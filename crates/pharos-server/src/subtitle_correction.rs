@@ -28,6 +28,10 @@ pub struct Ask<'a> {
     /// this file's: a sidecar added or removed between the read and the
     /// lookup moves the indices.
     pub read: Option<&'a std::path::Path>,
+    /// The signature (mtime, size) of the sidecar a derived body was made
+    /// from, such as the styled track's source: the row must be for a file
+    /// with that signature.
+    pub made_from: Option<(i64, u64)>,
 }
 
 /// How a delivery decided, the `outcome` label of
@@ -38,6 +42,9 @@ pub enum Outcome {
     Applied,
     /// The client asked for the track as it is (`?raw=1`).
     Raw,
+    /// Two of the item's sidecars share the track's key (the same file name
+    /// in two folders), so the row cannot be told apart.
+    Ambiguous,
     /// The policy serves no corrections at all.
     Off,
     /// No current check row for this track.
@@ -53,9 +60,10 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Applied,
         Self::Raw,
+        Self::Ambiguous,
         Self::Off,
         Self::NotChecked,
         Self::Stale,
@@ -68,6 +76,7 @@ impl Outcome {
         match self {
             Self::Applied => "applied",
             Self::Raw => "raw",
+            Self::Ambiguous => "ambiguous",
             Self::Off => "off",
             Self::NotChecked => "not_checked",
             Self::Stale => "stale",
@@ -115,6 +124,12 @@ pub fn correction_of(row: &SubtitleCheckRow, policy: Policy) -> Result<Correctio
     Correction::new(row.ratio.unwrap_or(1.0), pieces).ok_or(Outcome::NoCorrection)
 }
 
+/// Whether more than one of the item's tracks has `key`: the key hashes a
+/// sidecar's file name only, so the same name in two folders collides.
+fn shares_key(candidates: &[crate::subtitle_styling::SubtitleCandidate], key: &str) -> bool {
+    candidates.iter().filter(|c| source_key(c) == key).count() > 1
+}
+
 /// What a delivery of `stream_index` should apply, with the row's key when
 /// one was found.
 pub async fn lookup<S: SubtitleCheckStore>(
@@ -130,14 +145,14 @@ pub async fn lookup<S: SubtitleCheckStore>(
     if policy == Policy::default() {
         return (Err(Outcome::Off), None);
     }
-    let Some(c) = candidates_for(item)
-        .await
-        .into_iter()
-        .find(|c| c.index == stream_index)
-    else {
+    let candidates = candidates_for(item).await;
+    let Some(c) = candidates.iter().find(|c| c.index == stream_index) else {
         return (Err(Outcome::NotChecked), None);
     };
-    let key = source_key(&c);
+    let key = source_key(c);
+    if shares_key(&candidates, &key) {
+        return (Err(Outcome::Ambiguous), Some(key));
+    }
     if ask
         .read
         .is_some_and(|read| c.sidecar.as_deref() != Some(read))
@@ -159,8 +174,10 @@ pub async fn lookup<S: SubtitleCheckStore>(
         Some(p) => signature(p).await,
         None => None,
     };
+    let stored = row.sidecar_mtime.zip(row.sidecar_size);
     let current = video == Some((row.source_mtime, row.source_size))
-        && sidecar == row.sidecar_mtime.zip(row.sidecar_size);
+        && sidecar == stored
+        && ask.made_from.map_or(true, |from| stored == Some(from));
     if !current {
         return (Err(Outcome::Stale), Some(key));
     }
@@ -423,15 +440,15 @@ mod tests {
         assert_eq!(other, SRT.as_bytes());
         let raw = Ask {
             raw: true,
-            read: None,
+            ..Ask::default()
         };
         let asked = correct(&s.store, DEFAULT, &s.item, s.index, "srt", raw, SRT.into()).await;
         assert_eq!(asked, SRT.as_bytes(), "?raw=1");
         // The route read another file than the row's (indices moved).
         let elsewhere = s.dir.path().join("film.fr.srt");
         let moved = Ask {
-            raw: false,
             read: Some(&elsewhere),
+            ..Ask::default()
         };
         let read = correct(
             &s.store,
@@ -444,6 +461,22 @@ mod tests {
         )
         .await;
         assert_eq!(read, SRT.as_bytes());
+        // A styled body made from another file than the row's.
+        let other = Ask {
+            made_from: Some((1, 1)),
+            ..Ask::default()
+        };
+        let styled = correct(
+            &s.store,
+            DEFAULT,
+            &s.item,
+            s.index,
+            "styled",
+            other,
+            SRT.into(),
+        )
+        .await;
+        assert_eq!(styled, SRT.as_bytes());
         // Someone fixed the sidecar by hand after the check.
         std::fs::write(s.dir.path().join("film.en.srt"), format!("{SRT}\n")).unwrap();
         assert_eq!(served(&s, DEFAULT).await, SRT);
@@ -454,9 +487,34 @@ mod tests {
                 ("not_trusted,vtt".to_owned(), 1),
                 ("raw,srt".to_owned(), 1),
                 ("stale,ass".to_owned(), 1),
+                ("stale,styled".to_owned(), 1),
                 ("stale,vtt".to_owned(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn the_same_sidecar_name_in_two_folders_is_ambiguous() {
+        let at = |index: u32, path: &str| crate::subtitle_styling::SubtitleCandidate {
+            index,
+            language: None,
+            codec: None,
+            hearing_impaired: false,
+            is_default: false,
+            forced: false,
+            signs_only: false,
+            sidecar: Some(path.into()),
+        };
+        let two = [
+            at(4, "/m/Subs/film/English.srt"),
+            at(5, "/m/Subtitles/film/English.srt"),
+        ];
+        assert!(shares_key(&two, &source_key(&two[0])));
+        let apart = [
+            at(4, "/m/Subs/film/English.srt"),
+            at(5, "/m/Subs/film/French.srt"),
+        ];
+        assert!(!shares_key(&apart, &source_key(&apart[0])));
     }
 
     #[test]
