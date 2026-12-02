@@ -313,12 +313,12 @@ mod tests {
 
     #[test]
     fn only_a_blocks_timing_line_moves_and_ass_is_known_by_its_shape() {
-        let srt = "1\n00:00:01,000 --> 00:00:02,000\nShe said 00:00:01,000 --> 00:00:02,000\n[Events] was the title\n";
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nShe said 00:00:01,000 --> 00:00:02,000\n00:00:10,000 --> 00:00:11,000\n[Events] was the title\n";
         let (out, f) = two_pieces().apply(srt.as_bytes());
         assert_eq!(f, Some(Format::Srt), "a mention of [Events] in a cue");
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "1\n00:00:03,000 --> 00:00:04,000\nShe said 00:00:01,000 --> 00:00:02,000\n[Events] was the title\n"
+            "1\n00:00:03,000 --> 00:00:04,000\nShe said 00:00:01,000 --> 00:00:02,000\n00:00:10,000 --> 00:00:11,000\n[Events] was the title\n"
         );
     }
 
