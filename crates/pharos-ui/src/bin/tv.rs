@@ -19,12 +19,20 @@ fn main() {
     // the panicking thread printed tens of millions of frames, never got to
     // unwind, and the panic message scrolled out of logcat. Log the message
     // and where it came from instead.
+    //
+    // Then end the process (B1542). A panic on the UI thread kills the
+    // Dioxus runtime but not the activity: the WebView kept its last page
+    // ("Loading…"), the remote did nothing, and opening the app from the
+    // launcher only resumed that dead process. Ended, the next open starts
+    // it fresh.
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
         log::error!(
             "pharos: panic on thread {}: {info}",
             thread.name().unwrap_or("<unnamed>")
         );
+        log::error!("pharos: panic ends the app so the next open starts fresh");
+        std::process::abort();
     }));
     log::info!(
         "pharos: start tokio={}",
