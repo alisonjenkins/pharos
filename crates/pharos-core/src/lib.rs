@@ -2166,6 +2166,10 @@ pub struct SubtitleCheckRow {
     /// Not before this unix second, while `verdict` is `None`.
     pub retry_at: Option<i64>,
     pub checked_at: i64,
+    /// A timing-only check's correction (FR-026, migration 0083): JSON
+    /// `[{"from_ms", "offset_ms"}, ...]`, keyed by the subtitle time of each
+    /// piece's first cue; `None` for every other row.
+    pub pieces_json: Option<String>,
 }
 
 /// Storage for [`SubtitleCheckRow`]s. Split from [`MediaStore`] like
