@@ -26,8 +26,11 @@
 //!    [`MIN_PIECE_CUES`] is then searched on its own; a best offset that
 //!    stands out ([`PROMINENT`]) and is not yet a candidate becomes one, and
 //!    the pass runs again, up to [`ROUNDS`] times.
-//! 4. **Refine.** Each piece's offset is searched again frame by frame within
-//!    ±[`REFINE_MS`] over its own cues.
+//! 4. **Refine and prune.** Each piece's offset is searched again frame by
+//!    frame within ±[`REFINE_MS`] over its own cues. The candidate of the
+//!    weakest piece that does not stand out is dropped and the pass runs
+//!    again, unless it is the whole track's best, a strong piece's, or 0:
+//!    cues that cannot be placed stay at their own times.
 //!
 //! Scores are in frames: the cue frames on the reference beyond chance, so a
 //! long line counts for more than a short one. Every piece carries its lift
@@ -298,6 +301,64 @@ fn spread(reference: &Reference, cues: &[(i64, i64)], offset: i64) -> f64 {
     (scores.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n).sqrt()
 }
 
+/// The pieces of `path`, each refined within ±[`REFINE_MS`] of its
+/// candidate, neighbours at the same offset joined, each with the index of
+/// the candidate it came from. A piece's runner-up is the best other
+/// candidate's lift over its cues, floored at chance.
+fn refined(
+    reference: &Reference,
+    fr: &[(i64, i64)],
+    cands: &[i64],
+    path: &[usize],
+    range: i64,
+) -> Vec<(Piece, usize)> {
+    let refine = REFINE_MS / FRAME_MS;
+    let gap = PEAK_GAP_MS / FRAME_MS;
+    let lift_at = |lifts: &[f64], o: i64| {
+        lifts
+            .get(usize::try_from(o + range).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY)
+    };
+    let mut spans: Vec<(usize, usize, i64, usize)> = Vec::new();
+    for (first, last, c) in runs(path) {
+        let own = scan(reference, &fr[first..=last], range);
+        let near = |i: usize| (i64::try_from(i).unwrap_or(0) - range - cands[c]).abs() <= refine;
+        let Some((o, _)) = own
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| near(*i))
+            .map(|(i, &l)| (i64::try_from(i).unwrap_or(0) - range, l))
+            .max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.abs().cmp(&x.0.abs())))
+        else {
+            continue;
+        };
+        match spans.last_mut() {
+            Some(prev) if prev.2 == o => prev.1 = last,
+            _ => spans.push((first, last, o, c)),
+        }
+    }
+    spans
+        .into_iter()
+        .map(|(first, last, o, c)| {
+            let own = scan(reference, &fr[first..=last], range);
+            let runner_up = cands
+                .iter()
+                .filter(|&&k| (k - o).abs() >= gap)
+                .map(|&k| lift_at(&own, k))
+                .fold(0.0, f64::max);
+            let piece = Piece {
+                first,
+                last,
+                offset_ms: o * FRAME_MS,
+                lift: lift_at(&own, o),
+                runner_up,
+            };
+            (piece, c)
+        })
+        .collect()
+}
+
 /// FR-023/FR-024: where `cues` sit against `reference`, piece by piece.
 /// `cues` are `(start_ms, end_ms)` in start order. `None` when nothing lines
 /// up better than chance.
@@ -355,49 +416,33 @@ pub fn place(reference: &Speech, cues: &[(i64, i64)]) -> Option<Placement> {
         }
         path = assign(&reference, &fr, &cands, switch);
     }
-    // Step 4: refine each piece, then merge neighbours that agree.
-    let lift_at = |lifts: &[f64], o: i64| {
-        lifts
-            .get(usize::try_from(o + range).unwrap_or(usize::MAX))
-            .copied()
-            .unwrap_or(f64::NEG_INFINITY)
-    };
-    let gap = PEAK_GAP_MS / FRAME_MS;
-    let against = |lifts: &[f64], o: i64| {
-        cands
+    // Step 4: refine each piece, then drop the candidate of the weakest
+    // piece that does not stand out and run again: against a weak reference
+    // (the speech map) a run of a few dozen cues can beat the true offset by
+    // chance, and its piece would sink a placement that is right elsewhere.
+    let mut pieces = refined(&reference, &fr, &cands, &path, range);
+    for _ in 0..cands.len() {
+        let strong = |p: &Piece| p.cues() >= MIN_PIECE_CUES && p.prominence() >= PROMINENT;
+        let Some(&(_, weakest)) = pieces
             .iter()
-            .filter(|&&c| (c - o).abs() >= gap)
-            .map(|&c| lift_at(lifts, c))
-            .fold(0.0, f64::max)
-    };
-    let mut spans: Vec<(usize, usize, i64)> = Vec::new();
-    for (first, last, c) in runs(&path) {
-        let own = scan(&reference, &fr[first..=last], range);
-        let near = |i: usize| (i64::try_from(i).unwrap_or(0) - range - cands[c]).abs() <= refine;
-        let (o, _) = own
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| near(*i))
-            .map(|(i, &l)| (i64::try_from(i).unwrap_or(0) - range, l))
-            .max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.abs().cmp(&x.0.abs())))?;
-        match spans.last_mut() {
-            Some(prev) if prev.2 == o => prev.1 = last,
-            _ => spans.push((first, last, o)),
+            .filter(|(p, _)| !strong(p))
+            .min_by(|a, b| a.0.prominence().total_cmp(&b.0.prominence()))
+        else {
+            break;
+        };
+        // The whole track's best stays, and so does a candidate another
+        // piece stands on, and the cues' own times: cues that cannot be
+        // placed are better left where they are than moved with a cut they
+        // may be on the other side of.
+        let shared = pieces.iter().any(|(p, c)| *c == weakest && strong(p));
+        if weakest == 0 || shared || cands[weakest] == 0 {
+            break;
         }
+        cands.remove(weakest);
+        path = assign(&reference, &fr, &cands, switch);
+        pieces = refined(&reference, &fr, &cands, &path, range);
     }
-    let pieces = spans
-        .into_iter()
-        .map(|(first, last, o)| {
-            let own = scan(&reference, &fr[first..=last], range);
-            Piece {
-                first,
-                last,
-                offset_ms: o * FRAME_MS,
-                lift: lift_at(&own, o),
-                runner_up: against(&own, o),
-            }
-        })
-        .collect();
+    let pieces = pieces.into_iter().map(|(p, _)| p).collect();
     let whole = Piece {
         first: 0,
         last: cues.len() - 1,
