@@ -164,9 +164,18 @@ thread_local! {
     static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Start timing the hand-over from `from` (ended now) to `to`.
-pub fn ended(from: ItemRef, to: ItemRef, path: Path, now: f64) {
-    PROBE.with_borrow_mut(|p| *p = Some(Probe::ended(from, to, path, now)));
+/// Start timing the hand-over from `from` (ended now) to `to`. Returns the
+/// hand-over this one replaces when that was still waiting for its song to
+/// play (`from`, `to`), so the caller can say it went unreported.
+pub fn ended(from: ItemRef, to: ItemRef, path: Path, now: f64) -> Option<(ItemRef, ItemRef)> {
+    PROBE.with_borrow_mut(|p| {
+        let replaced = p
+            .as_ref()
+            .filter(|probe| now - probe.ended_ms <= GIVE_UP_MS)
+            .map(|probe| (probe.from, probe.to));
+        *p = Some(Probe::ended(from, to, path, now));
+        replaced
+    })
 }
 
 pub fn mounted(id: ItemRef, now: f64) {
@@ -291,6 +300,23 @@ mod tests {
             playing(id(2), 900.0).is_none(),
             "a play after a close is the listener's"
         );
+    }
+
+    #[test]
+    fn a_new_hand_over_names_the_live_one_it_replaces() {
+        cancel();
+        assert_eq!(ended(id(1), id(2), Path::Cut, 0.0), None);
+        assert_eq!(
+            ended(id(2), id(3), Path::Cut, 100.0),
+            Some((id(1), id(2))),
+            "the first never played"
+        );
+        assert_eq!(
+            ended(id(3), id(4), Path::Cut, 100.0 + GIVE_UP_MS + 1.0),
+            None,
+            "one left too long was already given up"
+        );
+        cancel();
     }
 
     #[test]

@@ -8899,12 +8899,16 @@ fn Player(
                     // Timed to the next song's `playing` (B1543); a song on
                     // the phone's own player is handed over there.
                     if music && io.read().music().is_none() {
-                        super::song_gap::ended(
+                        if let Some((from, was)) = super::song_gap::ended(
                             playing_id,
                             to,
                             super::song_gap::Path::Cut,
                             platform::now_ms(),
-                        );
+                        ) {
+                            platform::info(&format!(
+                                "pharos: song gap dropped from={from} to={was} reason=replaced"
+                            ));
+                        }
                     }
                     go(to);
                 }
