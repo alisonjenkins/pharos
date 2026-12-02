@@ -19,12 +19,25 @@ pub struct Policy {
     pub other: bool,
 }
 
+/// What a delivery asks for and what it read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ask<'a> {
+    /// FR-012 `?raw=1`: the track as it is, uncorrected.
+    pub raw: bool,
+    /// The sidecar file the route read, when it read one. The row must be
+    /// this file's: a sidecar added or removed between the read and the
+    /// lookup moves the indices.
+    pub read: Option<&'a std::path::Path>,
+}
+
 /// How a delivery decided, the `outcome` label of
 /// `pharos_subtitle_correction_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The track was served corrected.
     Applied,
+    /// The client asked for the track as it is (`?raw=1`).
+    Raw,
     /// The policy serves no corrections at all.
     Off,
     /// No current check row for this track.
@@ -40,8 +53,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Applied,
+        Self::Raw,
         Self::Off,
         Self::NotChecked,
         Self::Stale,
@@ -53,6 +67,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Applied => "applied",
+            Self::Raw => "raw",
             Self::Off => "off",
             Self::NotChecked => "not_checked",
             Self::Stale => "stale",
@@ -107,7 +122,11 @@ pub async fn lookup<S: SubtitleCheckStore>(
     policy: Policy,
     item: &MediaItem,
     stream_index: u32,
+    ask: Ask<'_>,
 ) -> (Result<Correction, Outcome>, Option<String>) {
+    if ask.raw {
+        return (Err(Outcome::Raw), None);
+    }
     if policy == Policy::default() {
         return (Err(Outcome::Off), None);
     }
@@ -119,6 +138,12 @@ pub async fn lookup<S: SubtitleCheckStore>(
         return (Err(Outcome::NotChecked), None);
     };
     let key = source_key(&c);
+    if ask
+        .read
+        .is_some_and(|read| c.sidecar.as_deref() != Some(read))
+    {
+        return (Err(Outcome::Stale), Some(key));
+    }
     let rows = match store.subtitle_checks(item.id).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -152,9 +177,10 @@ pub async fn correct<S: SubtitleCheckStore>(
     item: &MediaItem,
     stream_index: u32,
     route: &'static str,
+    ask: Ask<'_>,
     body: Vec<u8>,
 ) -> Vec<u8> {
-    let (found, key) = lookup(store, policy, item, stream_index).await;
+    let (found, key) = lookup(store, policy, item, stream_index, ask).await;
     let (body, outcome) = match found {
         Ok(fix) => {
             let (out, format) = fix.apply(&body);
@@ -329,6 +355,7 @@ mod tests {
             &s.item,
             s.index,
             "vtt",
+            Ask::default(),
             SRT.as_bytes().to_vec(),
         )
         .await;
@@ -383,8 +410,40 @@ mod tests {
         let speech = shelf(SPEECH).await;
         assert_eq!(served(&speech, DEFAULT).await, SRT);
         let s = shelf(REF).await;
-        let other = correct(&s.store, DEFAULT, &s.item, s.index + 7, "js", SRT.into()).await;
+        let other = correct(
+            &s.store,
+            DEFAULT,
+            &s.item,
+            s.index + 7,
+            "js",
+            Ask::default(),
+            SRT.into(),
+        )
+        .await;
         assert_eq!(other, SRT.as_bytes());
+        let raw = Ask {
+            raw: true,
+            read: None,
+        };
+        let asked = correct(&s.store, DEFAULT, &s.item, s.index, "srt", raw, SRT.into()).await;
+        assert_eq!(asked, SRT.as_bytes(), "?raw=1");
+        // The route read another file than the row's (indices moved).
+        let elsewhere = s.dir.path().join("film.fr.srt");
+        let moved = Ask {
+            raw: false,
+            read: Some(&elsewhere),
+        };
+        let read = correct(
+            &s.store,
+            DEFAULT,
+            &s.item,
+            s.index,
+            "ass",
+            moved,
+            SRT.into(),
+        )
+        .await;
+        assert_eq!(read, SRT.as_bytes());
         // Someone fixed the sidecar by hand after the check.
         std::fs::write(s.dir.path().join("film.en.srt"), format!("{SRT}\n")).unwrap();
         assert_eq!(served(&s, DEFAULT).await, SRT);
@@ -393,6 +452,8 @@ mod tests {
             [
                 ("not_checked,js".to_owned(), 1),
                 ("not_trusted,vtt".to_owned(), 1),
+                ("raw,srt".to_owned(), 1),
+                ("stale,ass".to_owned(), 1),
                 ("stale,vtt".to_owned(), 1),
             ]
         );
