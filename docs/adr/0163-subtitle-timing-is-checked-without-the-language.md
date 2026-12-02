@@ -1,8 +1,8 @@
 # ADR-0163: Subtitle timing is checked without the language, piece by piece
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-02T18:30:00Z
-- **Deciders:** Alison Jenkins (pending her OK on `apply_reference` defaulting on)
+- **Deciders:** Alison Jenkins (chose 2026-12-02T18:42:10Z to serve corrections automatically when an in-sync track agrees)
 
 ## Context
 
@@ -40,20 +40,25 @@ few probes, without the aligner (spec 040 FR-023 to FR-028):
     pass runs again.
   - Each piece's offset is refined to 100 ms.
   One ratio holds for the whole track.
-- **Verdict.** A track is `retimed` only when:
-  - its whole-track best stands out at least twice the best elsewhere;
-  - every piece has at least 8 cues;
-  - every piece beats the other candidates at least twice over.
-  Otherwise it is `unknown`, and the reason gives the numbers. A first
+- **Verdict.** A piece's prominence is its lift over the best offset at
+  least 3 s away in its own ±300 s scan. A track is `retimed` only when:
+  - its whole-track best stands out at least twice the best elsewhere, or
+    it splits into two or more pieces that each stand out at least twice;
+  - every judged piece has at least 8 cues and stands out at least twice;
+  - the pieces stay in order.
+  A weak piece within 2.5 s of the cues' own times is kept there (offset 0)
+  and not judged, at ratio 1 only, since at another ratio offset 0 still
+  moves it. Otherwise it is `unknown`, and the reason gives the numbers. A first
   version scored per window and per cue. On the real episode it placed every
   track, the in-sync ones included, in many wrong pieces, and another
   episode's track looked as confident as the right one. The whole-track
   prominence is what separates them: 3.5 to 7 times for the right track,
   1.07 for the wrong one.
-- **Storage.** The pieces go in the check row as `pieces_json`, schema 50
-  (migration 0083).
+- **Storage.** The pieces go in the check row as `pieces_json`
+  (migration 0083; no API schema change).
 - **Serving.** A retimed track is served corrected, cue by cue, and media files
-  are never written.
+  are never written. Only the served text's timing lines are rewritten, and
+  only while the row is current for the files on disk.
   - Corrections against a reference track serve by default
     (`[subtitle_check].apply_reference = true`), because the reference is the
     video's own timing.
@@ -61,6 +66,10 @@ few probes, without the aligner (spec 040 FR-023 to FR-028):
     (default `false`) until calibrated, as ADR-0122 set.
 
 ## Consequences
+
+- The check and its storage land first; serving (FR-027) lands in a
+  following change. Until then, timing-only results are logged and stored
+  only.
 
 - Translated tracks get the same automatic correction as same-language ones.
   So do tracks timed for another cut: a missing opening, a recap, or a different
