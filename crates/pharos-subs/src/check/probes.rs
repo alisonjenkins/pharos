@@ -37,13 +37,72 @@ impl std::fmt::Display for TooFewLines {
 /// Words in a style name that mark it as signs, songs or typesetting.
 const SIGN_STYLE_WORDS: &[&str] = &[
     "sign", "signs", "song", "songs", "op", "ed", "opening", "ending", "karaoke", "kara", "lyric",
-    "lyrics", "title", "titles", "typeset", "ts", "insert",
+    "lyrics", "title", "titles", "typeset", "ts", "insert", "end",
 ];
 
+/// The words of a style name, lower-cased: split on anything not a letter or
+/// digit and at a lower-to-upper case change, so `opBaixo` is `op` + `baixo`.
+fn style_words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if !c.is_alphanumeric() {
+            words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower {
+            words.push(std::mem::take(&mut word));
+        }
+        prev_lower = c.is_lowercase();
+        word.extend(c.to_lowercase());
+    }
+    words.extend((!word.is_empty()).then_some(word));
+    words
+}
+
 fn is_sign_style(name: &str) -> bool {
-    name.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| SIGN_STYLE_WORDS.contains(&w) || w.starts_with("sign"))
+    style_words(name)
+        .iter()
+        .any(|w| SIGN_STYLE_WORDS.contains(&w.as_str()) || w.starts_with("sign"))
+}
+
+/// A style with at least this many lines, all starting within
+/// [`BURST_SPAN_MS`], is a song when another style runs through the track.
+const BURST_LINES: usize = 6;
+const BURST_SPAN_MS: i64 = 120_000;
+/// The share of the track's span the dialogue style must cover.
+const BURST_MAIN_SHARE: f64 = 0.5;
+
+/// Styles whose lines come in one short burst while another style carries the
+/// dialogue through the track: an opening or ending sung under its own style
+/// name (FR-024). Their lines sit where the song plays, not where anyone
+/// speaks, so a timing check would read them as speech.
+fn burst_styles(events: &[&crate::model::Event]) -> Vec<usize> {
+    let mut span: std::collections::BTreeMap<usize, (i64, i64, usize)> =
+        std::collections::BTreeMap::new();
+    for e in events {
+        let s = span.entry(e.style).or_insert((e.start_ms, e.start_ms, 0));
+        s.0 = s.0.min(e.start_ms);
+        s.1 = s.1.max(e.start_ms);
+        s.2 += 1;
+    }
+    let (Some(lo), Some(hi)) = (
+        events.iter().map(|e| e.start_ms).min(),
+        events.iter().map(|e| e.start_ms).max(),
+    ) else {
+        return Vec::new();
+    };
+    let track = (hi - lo).max(1) as f64;
+    let main = |me: usize| {
+        span.iter()
+            .any(|(&k, &(a, b, _))| k != me && (b - a) as f64 > track * BURST_MAIN_SHARE)
+    };
+    span.iter()
+        .filter(|&(&k, &(a, b, n))| n >= BURST_LINES && b - a <= BURST_SPAN_MS && main(k))
+        .map(|(&k, _)| k)
+        .collect()
 }
 
 fn has_music_note(text: &str) -> bool {
@@ -168,7 +227,7 @@ fn eligible(script: &Script) -> Vec<Eligible> {
 /// music, not the speech) but with no word minimum, since a translation's
 /// words are not counted.
 pub fn timing_cues(script: &Script) -> Vec<(i64, i64)> {
-    let mut cues: Vec<(i64, i64)> = script
+    let spoken: Vec<&crate::model::Event> = script
         .events
         .iter()
         .filter(|e| e.end_ms > e.start_ms)
@@ -181,6 +240,11 @@ pub fn timing_cues(script: &Script) -> Vec<(i64, i64)> {
         })
         .filter(|e| !has_music_note(&e.text))
         .filter(|e| !clean_text(&e.text).trim().is_empty())
+        .collect();
+    let songs = burst_styles(&spoken);
+    let mut cues: Vec<(i64, i64)> = spoken
+        .iter()
+        .filter(|e| !songs.contains(&e.style))
         .map(|e| (e.start_ms, e.end_ms))
         .collect();
     cues.sort_unstable();
@@ -375,6 +439,72 @@ mod tests {
             timing_cues(&script),
             [(1_000, 2_000), (9_000, 10_000), (13_000, 13_200)]
         );
+    }
+
+    #[test]
+    fn style_names_split_at_case_changes() {
+        assert_eq!(style_words("opBaixo"), ["op", "baixo"]);
+        assert_eq!(style_words("EndBaixo"), ["end", "baixo"]);
+        assert_eq!(style_words("Signs-Top 2"), ["signs", "top", "2"]);
+        assert_eq!(style_words("OP"), ["op"]);
+        assert!(is_sign_style("opNihongo"));
+        assert!(is_sign_style("EndBaixo"));
+        assert!(!is_sign_style("Default"));
+        assert!(!is_sign_style("Dialogue"));
+        assert!(!is_sign_style("Italics"));
+    }
+
+    #[test]
+    fn a_song_sung_under_its_own_style_is_not_timed_as_speech() {
+        let mut src = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\nStyle: Cancao,Arial\nStyle: Flash,Arial\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for m in 0..20 {
+            src.push_str(&format!(
+                "Dialogue: 0,0:{m:02}:00.00,0:{m:02}:02.00,Default,,0,0,0,,line {m}\n"
+            ));
+        }
+        // Twelve sung lines inside 90 s: a song.
+        for k in 0..12 {
+            let s = 70 + k * 7;
+            src.push_str(&format!(
+                "Dialogue: 0,0:{:02}:{:02}.00,0:{:02}:{:02}.50,Cancao,,0,0,0,,sung {k}\n",
+                s / 60,
+                s % 60,
+                s / 60,
+                s % 60
+            ));
+        }
+        // Five lines of another style close together: too few to call a song.
+        for k in 0..5 {
+            src.push_str(&format!(
+                "Dialogue: 0,0:10:{:02}.00,0:10:{:02}.50,Flash,,0,0,0,,flash {k}\n",
+                10 + k * 5,
+                10 + k * 5
+            ));
+        }
+        let cues = timing_cues(&Script::parse(&src));
+        assert_eq!(cues.len(), 25, "{cues:?}");
+        assert!(cues
+            .iter()
+            .all(|&(s, _)| !(70_000..160_000).contains(&s) || s % 60_000 == 0));
+    }
+
+    #[test]
+    fn a_track_in_one_style_burst_keeps_its_lines() {
+        // A short track whose every line sits in one style: no other style
+        // carries the dialogue, so nothing is a song.
+        let mut src = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for k in 0..10 {
+            src.push_str(&format!(
+                "Dialogue: 0,0:00:{:02}.00,0:00:{:02}.50,Default,,0,0,0,,line {k}\n",
+                k * 5,
+                k * 5
+            ));
+        }
+        assert_eq!(timing_cues(&Script::parse(&src)).len(), 10);
     }
 
     #[test]
