@@ -455,6 +455,22 @@ fn video_len_ms(item: &MediaItem, cues: &[(i64, i64)]) -> i64 {
         .unwrap_or_else(|| cues.iter().map(|c| c.1).max().unwrap_or(0) + 60_000)
 }
 
+/// FR-023: of the embedded tracks' spoken cues, the track with the most (at
+/// least [`MIN_REFERENCE_CUES`]) whose cues mark something within the video,
+/// as a timing map. A track whose cues all fall past the video's end is
+/// passed over for the next, not taken and then dropped.
+fn pick_reference(item: &MediaItem, found: Vec<(u32, Vec<(i64, i64)>)>) -> Option<(u32, Speech)> {
+    found
+        .into_iter()
+        .filter(|(_, cues)| cues.len() >= MIN_REFERENCE_CUES)
+        .filter_map(|(index, cues)| {
+            let map = Speech::from_cues(&cues, video_len_ms(item, &cues));
+            map.any_speech().then_some((index, cues.len(), map))
+        })
+        .max_by_key(|&(index, n, _)| (n, std::cmp::Reverse(index)))
+        .map(|(index, _, map)| (index, map))
+}
+
 fn inside(item: &MediaItem, start_ms: u64) -> bool {
     item.probe.duration_ms.map_or(true, |d| start_ms < d)
 }
@@ -927,13 +943,7 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         let started = Instant::now();
         // A reference whose cues all fall outside the video's length marks
         // nothing; the speech map is used instead.
-        let track = self
-            .reference_track(item, c)
-            .await
-            .and_then(|(index, cues)| {
-                let map = Speech::from_cues(&cues, video_len_ms(item, &cues));
-                map.any_speech().then_some((index, map))
-            });
+        let track = self.reference_track(item, c).await;
         let (reference, speech) = match track {
             Some((index, map)) => (TimingRef::Track(index), map),
             None => {
@@ -969,14 +979,14 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
     }
 
     /// FR-023: the embedded text track of the same file, other than `c`,
-    /// with the most spoken cues (at least [`MIN_REFERENCE_CUES`]), and those
-    /// cues. Read through the subtitle cache, as the styling job reads it.
+    /// chosen by [`pick_reference`], as a timing map. Read through the
+    /// subtitle cache, as the styling job reads it.
     async fn reference_track(
         &self,
         item: &MediaItem,
         c: &SubtitleCandidate,
-    ) -> Option<(u32, Vec<(i64, i64)>)> {
-        let mut best: Option<(u32, Vec<(i64, i64)>)> = None;
+    ) -> Option<(u32, Speech)> {
+        let mut found: Vec<(u32, Vec<(i64, i64)>)> = Vec::new();
         for other in candidates_for(item).await {
             if other.sidecar.is_some() || other.index == c.index || !other.is_text() {
                 continue;
@@ -989,14 +999,9 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                 read_source(self.cache.as_ref(), item, &other, &permit).await
             };
             let Ok(text) = text else { continue };
-            let cues = probes::timing_cues(&Script::parse(&text));
-            if cues.len() >= MIN_REFERENCE_CUES
-                && best.as_ref().map_or(true, |b| cues.len() > b.1.len())
-            {
-                best = Some((other.index, cues));
-            }
+            found.push((other.index, probes::timing_cues(&Script::parse(&text))));
         }
-        best
+        pick_reference(item, found)
     }
 
     /// FR-006: one timing's two requests, the probes and then their decoys in
@@ -1881,6 +1886,36 @@ mod tests {
         assert_eq!(r.attempts, 1);
         assert_eq!(r.reason, "speech_decode_error:ffmpeg exited 1");
         assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn the_reference_is_the_fullest_track_that_marks_the_video() {
+        let item = MediaItem {
+            probe: MediaProbe {
+                duration_ms: Some(600_000),
+                ..MediaProbe::default()
+            },
+            ..MediaItem::default()
+        };
+        let at = |from: i64, n: i64| -> Vec<(i64, i64)> {
+            (0..n)
+                .map(|i| (from + i * 3_000, from + i * 3_000 + 2_000))
+                .collect()
+        };
+        // Track 2 has the most cues but all past the video's end; track 3
+        // marks it; track 4 has too few cues to be a reference.
+        let found = vec![
+            (2, at(700_000, 120)),
+            (3, at(1_000, 80)),
+            (4, at(1_000, 20)),
+        ];
+        let (index, map) = pick_reference(&item, found).unwrap();
+        assert_eq!(index, 3);
+        assert!(map.any_speech());
+        assert!(pick_reference(&item, vec![(2, at(700_000, 120))]).is_none());
+        // Equal counts: the lower index, so the choice is stable.
+        let tie = vec![(5, at(1_000, 60)), (3, at(2_000, 60))];
+        assert_eq!(pick_reference(&item, tie).unwrap().0, 3);
     }
 
     #[test]
