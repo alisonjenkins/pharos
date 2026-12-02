@@ -380,9 +380,15 @@ pub fn decide_timing(
         TimingRef::Track(_) => t.reference_prominence,
         TimingRef::Speech => t.speech_prominence,
     };
-    // A track of another video lines up about as well everywhere.
+    let strong = |p: &super::piecewise::Piece| {
+        p.cues() >= super::piecewise::MIN_PIECE_CUES && p.prominence() >= margin
+    };
+    // A track of another video lines up about as well everywhere. A track
+    // cut in two near-equal halves does too as a whole, but each half stands
+    // out on its own: that is judged piece by piece.
     let whole = &placement.whole;
-    if whole.prominence() < margin {
+    let split_clearly = placement.pieces.len() >= 2 && placement.pieces.iter().all(strong);
+    if whole.prominence() < margin && !split_clearly {
         return Verdict::unknown(
             UnknownClass::NoTimingMatch,
             format_args!(
@@ -394,9 +400,6 @@ pub fn decide_timing(
             ),
         );
     }
-    let strong = |p: &super::piecewise::Piece| {
-        p.cues() >= super::piecewise::MIN_PIECE_CUES && p.prominence() >= margin
-    };
     // A weak piece near the cues' own times is left where it is: the search
     // keeps 0 as a candidate for exactly the cues a cut did not move. At
     // another ratio "where it is" would still move it, so it is judged.
@@ -823,6 +826,26 @@ mod tests {
             &TimingThresholds::default(),
         );
         assert_eq!(v.reason_class(), "weak_pieces", "{v}");
+    }
+
+    #[test]
+    fn two_clear_halves_are_retimed_though_neither_stands_out_for_the_whole() {
+        // Cut in the middle: each half's offset is the other's runner-up for
+        // the whole track, yet each stands out in its own scan.
+        let cues = every_4s(100);
+        let halves = vec![
+            piece(0, 49, 2_000, 0.6, 0.1),
+            piece(50, 99, 92_400, 0.6, 0.1),
+        ];
+        let mut p = placed(1.0, halves);
+        p.whole = piece(0, 99, 92_400, 0.31, 0.30);
+        let t = TimingThresholds::default();
+        let v = decide_timing(TimingRef::Track(2), &cues, Some(&p), &t);
+        assert_eq!(v.label(), "retimed", "{v}");
+        // One weak half and another episode's track stays no match.
+        p.pieces[0].runner_up = 0.5;
+        let v = decide_timing(TimingRef::Track(2), &cues, Some(&p), &t);
+        assert_eq!(v.reason_class(), "no_timing_match", "{v}");
     }
 
     #[test]
