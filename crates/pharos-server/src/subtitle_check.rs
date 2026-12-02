@@ -49,8 +49,11 @@ use pharos_core::{
 };
 use pharos_subs::check::coarse::{self, Shift, Speech};
 use pharos_subs::check::lang;
+use pharos_subs::check::piecewise::{self, Placement};
 use pharos_subs::check::probes::{self, Probe};
-use pharos_subs::check::verdict::{self, Candidate, Thresholds, UnknownClass, Verdict};
+use pharos_subs::check::verdict::{
+    self, Candidate, Thresholds, TimingRef, TimingThresholds, UnknownClass, Verdict,
+};
 use pharos_subs::Script;
 use std::collections::HashMap;
 use std::future::Future;
@@ -61,7 +64,13 @@ use tokio::sync::Semaphore;
 
 /// Bumped when the probe picker, the rules or the request change, so every
 /// track is checked again.
-pub const CHECK_VERSION: u32 = 2;
+pub const CHECK_VERSION: u32 = 3;
+/// Rows of this version stay current unless the gate stopped them: version 3
+/// added the timing-only check (FR-023) for exactly those, and nothing else
+/// changed, so the aligner is not asked about every film again.
+const KEPT_VERSION: u32 = 2;
+/// FR-023: an embedded track needs this many spoken cues to be a reference.
+pub const MIN_REFERENCE_CUES: usize = 50;
 /// FR-007: each probe's window ends this much after the cue.
 pub const PAD_MS: u64 = 2_000;
 /// FR-015a: an aligner failure is retried no sooner than this (seconds), as
@@ -205,16 +214,19 @@ pub enum Stage {
     One,
     /// FR-008: the wide search.
     Two,
+    /// FR-023: the timing-only check, for a track the gate stops.
+    Timing,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 3] = [Stage::Gate, Stage::One, Stage::Two];
+    pub const ALL: [Stage; 4] = [Stage::Gate, Stage::One, Stage::Two, Stage::Timing];
 
     pub fn label(self) -> &'static str {
         match self {
             Stage::Gate => "gate",
             Stage::One => "1",
             Stage::Two => "2",
+            Stage::Timing => "timing",
         }
     }
 }
@@ -267,10 +279,26 @@ struct Sigs {
 
 impl Sigs {
     fn matches(&self, row: &SubtitleCheckRow) -> bool {
-        row.check_version == CHECK_VERSION
+        let current = row.check_version == CHECK_VERSION
+            || (row.check_version == KEPT_VERSION && !stopped_at_gate(row));
+        current
             && (row.source_mtime, row.source_size) == self.video
             && row.sidecar_mtime.zip(row.sidecar_size) == self.sidecar
     }
+}
+
+/// A row the gate ended (FR-002 to FR-004), which FR-023 now checks by
+/// timing.
+fn stopped_at_gate(row: &SubtitleCheckRow) -> bool {
+    row.verdict.as_deref() == Some("unknown")
+        && [
+            UnknownClass::LanguageMismatch,
+            UnknownClass::Script,
+            UnknownClass::LanguageUntagged,
+            UnknownClass::TooFewLines,
+        ]
+        .iter()
+        .any(|c| row.reason.starts_with(c.label()))
 }
 
 /// What to do with a track, given its stored row.
@@ -325,6 +353,7 @@ pub struct Checker<S, A, Q, L> {
     pub bg_io: Arc<Semaphore>,
     pub cache: Option<SubtitleCache>,
     pub thresholds: Thresholds,
+    pub timing: TimingThresholds,
     pub busy_poll: Duration,
     pub health_poll: Duration,
 }
@@ -368,6 +397,7 @@ pub fn spawn<S, Q>(
         bg_io,
         cache,
         thresholds,
+        timing: TimingThresholds::default(),
         busy_poll: BUSY_POLL,
         health_poll: HEALTH_POLL,
     };
@@ -417,6 +447,14 @@ fn window_at(p: &Probe, at: Option<Shift>) -> Option<(u64, u64)> {
 
 /// A window starting at `start_ms` begins inside the file (or its length is
 /// not known).
+/// The reference's length: the video's, else just past its last cue.
+fn video_len_ms(item: &MediaItem, cues: &[(i64, i64)]) -> i64 {
+    item.probe
+        .duration_ms
+        .and_then(|d| i64::try_from(d).ok())
+        .unwrap_or_else(|| cues.iter().map(|c| c.1).max().unwrap_or(0) + 60_000)
+}
+
 fn inside(item: &MediaItem, start_ms: u64) -> bool {
     item.probe.duration_ms.map_or(true, |d| start_ms < d)
 }
@@ -474,6 +512,10 @@ struct Measured {
     aligner_s: f64,
     /// FR-009: time spent decoding and matching, when stage 2 ran.
     coarse_s: Option<f64>,
+    /// FR-028: the timing-only check's reference and placement.
+    timing: Option<(TimingRef, Option<Placement>)>,
+    /// FR-023: time spent reading the reference and placing the cues.
+    timing_s: Option<f64>,
 }
 
 impl Measured {
@@ -504,6 +546,30 @@ impl Measured {
             })
         }));
         Some(serde_json::json!({ "stages": stages }).to_string())
+    }
+
+    /// FR-028: the timing-only check for the log: the reference, the whole
+    /// track's best and every piece.
+    fn timing_summary(&self) -> String {
+        let Some((reference, placement)) = &self.timing else {
+            return String::new();
+        };
+        let Some(p) = placement else {
+            return format!("ref={reference} none");
+        };
+        let piece = |q: &piecewise::Piece| {
+            format!(
+                "{}-{}:{:+}ms {:.3}/{:.3}",
+                q.first, q.last, q.offset_ms, q.lift, q.runner_up
+            )
+        };
+        let pieces: Vec<String> = p.pieces.iter().map(piece).collect();
+        format!(
+            "ref={reference} ratio={:.6} whole={} pieces=[{}]",
+            p.ratio,
+            piece(&p.whole),
+            pieces.join(", ")
+        )
     }
 
     /// The stage-2 timings tried, for the log: `offset@ratio:median/decoy`
@@ -738,15 +804,14 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                 lang::Skip::Script { .. } => UnknownClass::Script,
                 lang::Skip::LanguageUntagged => UnknownClass::LanguageUntagged,
             };
-            return Ok((Verdict::unknown(class, skip), Stage::Gate));
+            let gate = Verdict::unknown(class, skip);
+            return Ok(self.by_timing(item, c, script, gate, measured).await);
         }
         let picked = match probes::pick_probes(script) {
             Ok(p) => p,
             Err(few) => {
-                return Ok((
-                    Verdict::unknown(UnknownClass::TooFewLines, few),
-                    Stage::Gate,
-                ))
+                let gate = Verdict::unknown(UnknownClass::TooFewLines, few);
+                return Ok(self.by_timing(item, c, script, gate, measured).await);
             }
         };
         let asked = self.ask(item, &picked, None, &mut measured.aligner_s).await;
@@ -829,6 +894,99 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
             verdict::decide(&stage1, Some(&tried), &self.thresholds),
             Stage::Two,
         ))
+    }
+
+    /// FR-023 to FR-025: a track the gate stopped, placed by timing alone
+    /// against the file's own embedded text track, else its speech. `gate`
+    /// is the gate's verdict, kept when the track has too few spoken cues
+    /// to place.
+    async fn by_timing(
+        &self,
+        item: &MediaItem,
+        c: &SubtitleCandidate,
+        script: &Script,
+        gate: Verdict,
+        measured: &mut Measured,
+    ) -> (Verdict, Stage) {
+        let cues = probes::timing_cues(script);
+        if cues.len() < piecewise::MIN_PIECE_CUES {
+            return (gate, Stage::Gate);
+        }
+        self.wait_for_transcodes().await;
+        let started = Instant::now();
+        let (reference, speech) = match self.reference_track(item, c).await {
+            Some((index, cues)) => (
+                TimingRef::Track(index),
+                Ok(Speech::from_cues(&cues, video_len_ms(item, &cues))),
+            ),
+            None => {
+                let _permit = BgPermit::acquire(&self.bg_io).await;
+                let heard = self
+                    .ears
+                    .speech(&item.path, audio_stream(item).map(|t| t.stream_index))
+                    .await;
+                (TimingRef::Speech, heard)
+            }
+        };
+        let speech = match speech {
+            Ok(s) => s,
+            Err(e) => {
+                measured.timing_s = Some(started.elapsed().as_secs_f64());
+                measured.timing = Some((reference, None));
+                return (
+                    Verdict::unknown(
+                        UnknownClass::NoTimingMatch,
+                        format_args!("no_timing_match ref={reference} decode_error:{e}"),
+                    ),
+                    Stage::Timing,
+                );
+            }
+        };
+        // Pure and CPU-bound (about 0.1 s for an episode): off the runtime.
+        let placed = {
+            let cues = cues.clone();
+            tokio::task::spawn_blocking(move || piecewise::place(&speech, &cues))
+                .await
+                .ok()
+                .flatten()
+        };
+        let timing_s = started.elapsed().as_secs_f64();
+        measured.timing_s = Some(timing_s);
+        metrics::histogram!("pharos_subtitle_check_timing_seconds").record(timing_s);
+        let v = verdict::decide_timing(reference, &cues, placed.as_ref(), &self.timing);
+        measured.timing = Some((reference, placed));
+        (v, Stage::Timing)
+    }
+
+    /// FR-023: the embedded text track of the same file, other than `c`,
+    /// with the most spoken cues (at least [`MIN_REFERENCE_CUES`]), and those
+    /// cues. Read through the subtitle cache, as the styling job reads it.
+    async fn reference_track(
+        &self,
+        item: &MediaItem,
+        c: &SubtitleCandidate,
+    ) -> Option<(u32, Vec<(i64, i64)>)> {
+        let mut best: Option<(u32, Vec<(i64, i64)>)> = None;
+        for other in candidates_for(item).await {
+            if other.sidecar.is_some() || other.index == c.index || !other.is_text() {
+                continue;
+            }
+            if other.signs_only || other.forced {
+                continue;
+            }
+            let text = {
+                let permit = BgPermit::acquire(&self.bg_io).await;
+                read_source(self.cache.as_ref(), item, &other, &permit).await
+            };
+            let Ok(text) = text else { continue };
+            let cues = probes::timing_cues(&Script::parse(&text));
+            if cues.len() >= MIN_REFERENCE_CUES
+                && best.as_ref().map_or(true, |b| cues.len() > b.1.len())
+            {
+                best = Some((other.index, cues));
+            }
+        }
+        best
     }
 
     /// FR-006: one timing's two requests, the probes and then their decoys in
@@ -915,11 +1073,23 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         measured: &Measured,
         attempts: u32,
     ) -> SubtitleCheckRow {
-        let (offset_ms, ratio) = match v {
+        let (offset_ms, ratio, pieces_json) = match v {
             Some(Verdict::Retimed {
                 offset_ms, ratio, ..
-            }) => (Some(*offset_ms), Some(*ratio)),
-            _ => (None, None),
+            }) => (Some(*offset_ms), Some(*ratio), None),
+            Some(t @ Verdict::Timed { ratio, pieces, .. }) if t.label() == "retimed" => {
+                let one = (pieces.len() == 1).then(|| pieces[0].offset_ms);
+                let json: Vec<serde_json::Value> = pieces
+                    .iter()
+                    .map(|p| serde_json::json!({"from_ms": p.from_ms, "offset_ms": p.offset_ms}))
+                    .collect();
+                (
+                    one,
+                    Some(*ratio),
+                    Some(serde_json::Value::Array(json).to_string()),
+                )
+            }
+            _ => (None, None, None),
         };
         SubtitleCheckRow {
             item_id: item.id,
@@ -937,7 +1107,7 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
             attempts,
             retry_at: None,
             checked_at: now_secs(),
-            pieces_json: None,
+            pieces_json,
         }
     }
 
@@ -979,6 +1149,8 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
             stage2 = %measured.stage2_summary(&self.thresholds),
             aligner_s = measured.aligner_s,
             coarse_s = measured.coarse_s,
+            timing = %measured.timing_summary(),
+            timing_s = measured.timing_s,
             elapsed_s = started.elapsed().as_secs_f64(),
             "subtitle check"
         );
@@ -1305,6 +1477,7 @@ mod tests {
             bg_io: Arc::new(Semaphore::new(1)),
             cache: None,
             thresholds: Thresholds::default(),
+            timing: TimingThresholds::default(),
             busy_poll: Duration::from_millis(1),
             health_poll: Duration::from_millis(1),
         }
@@ -1591,8 +1764,119 @@ mod tests {
         let sum = job(&lib, &fake).run_pass().await;
         assert_eq!(sum.verdicts.get("unknown"), Some(&2));
         assert!(fake.calls().is_empty());
-        assert_eq!(row(&lib, 1).await.reason, "language_mismatch:en/ja");
+        // FR-023: the gate's track is placed by timing, and with no speech
+        // heard nothing lines up; one line is too few to place.
+        assert_eq!(
+            row(&lib, 1).await.reason,
+            "no_timing_match ref=speech cues=20"
+        );
         assert_eq!(row(&lib, 2).await.reason, "too_few_lines:1");
+    }
+
+    /// An SRT of `cues`, each line's text naming it.
+    fn srt_of(cues: &[(i64, i64)]) -> String {
+        let t = |ms: i64| {
+            format!(
+                "{:02}:{:02}:{:02},{:03}",
+                ms / 3_600_000,
+                ms / 60_000 % 60,
+                ms / 1_000 % 60,
+                ms % 1_000
+            )
+        };
+        cues.iter()
+            .enumerate()
+            .map(|(i, &(a, b))| format!("{}\n{} --> {}\nline {i}\n\n", i + 1, t(a), t(b)))
+            .collect()
+    }
+
+    /// Dialogue-like cues from `from_ms` to `to_ms`, gaps up to 4 s.
+    fn talk(from_ms: i64, to_ms: i64, mut seed: u64) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        let mut t = from_ms;
+        while t < to_ms {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let len = 800 + i64::try_from(seed >> 52).unwrap() % 3_000;
+            let gap = 300 + i64::try_from((seed >> 40) & 0xfff).unwrap();
+            out.push((t, t + len));
+            t += len + gap;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_translated_track_timed_without_the_opening_is_retimed_in_two_pieces() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        // As the video has them: a cold open, a 90 s opening, the episode.
+        let cold = talk(2_000, 62_000, 3);
+        let body = talk(160_000, 1_400_000, 9);
+        let mut on = vec![false; 15_000];
+        for &(a, b) in cold.iter().chain(&body) {
+            on[usize::try_from(a / 100).unwrap()..usize::try_from(b / 100).unwrap()].fill(true);
+        }
+        // The English track was timed for a cut without the opening.
+        let shift = |c: &[(i64, i64)], by: i64| -> Vec<(i64, i64)> {
+            c.iter().map(|&(a, b)| (a + by, b + by)).collect()
+        };
+        let mut track = shift(&cold, -2_000);
+        track.extend(shift(&body, -92_400));
+        let text = srt_of(&track);
+        let lib = library(&[(1, "anime.mkv", MediaKind::Episode, "jpn", Some(&text))]).await;
+        let fake = Fake::new(900, 250);
+        let ears = Ears::hearing(Ok(Speech::from_frames(on)));
+        let sum = job_hearing(&lib, &fake, ears).run_pass().await;
+        assert_eq!(sum.verdicts.get("retimed"), Some(&1), "{sum:?}");
+        assert!(fake.calls().is_empty(), "no aligner request");
+        let r = row(&lib, 1).await;
+        assert!(r.reason.starts_with("pieces=2 ref=speech"), "{}", r.reason);
+        let pieces: Vec<serde_json::Value> =
+            serde_json::from_str(r.pieces_json.as_deref().unwrap()).unwrap();
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        assert_eq!(pieces[0]["from_ms"], track[0].0);
+        assert_eq!(pieces[1]["from_ms"], track[cold.len()].0);
+        let off = |i: usize| pieces[i]["offset_ms"].as_i64().unwrap();
+        assert!((off(0) - 2_000).abs() <= 100, "{pieces:?}");
+        assert!((off(1) - 92_400).abs() <= 100, "{pieces:?}");
+        assert_eq!((r.offset_ms, r.ratio), (None, Some(1.0)));
+        assert_eq!(counts(&snap), [("retimed,pieces,timing".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn rows_the_gate_ended_before_the_timing_check_are_checked_again() {
+        let sigs = Sigs {
+            video: (1, 2),
+            sidecar: None,
+        };
+        let at = |version: u32, verdict: &str, reason: &str| SubtitleCheckRow {
+            item_id: 1,
+            source_key: "stream:2".into(),
+            source_mtime: 1,
+            source_size: 2,
+            sidecar_mtime: None,
+            sidecar_size: None,
+            check_version: version,
+            verdict: Some(verdict.into()),
+            reason: reason.into(),
+            offset_ms: None,
+            ratio: None,
+            scores_json: None,
+            attempts: 0,
+            retry_at: None,
+            checked_at: 0,
+            pieces_json: None,
+        };
+        let due_of = |r: SubtitleCheckRow| due(Some(&r), &sigs, 0);
+        assert_eq!(
+            due_of(at(2, "unknown", "language_mismatch:en/ja")),
+            Due::Fresh
+        );
+        assert_eq!(due_of(at(2, "unknown", "too_few_lines:3")), Due::Fresh);
+        assert_eq!(due_of(at(2, "fits", "median=0.90")), Due::No);
+        assert_eq!(due_of(at(2, "unknown", "inconclusive x")), Due::No);
+        assert_eq!(due_of(at(3, "unknown", "language_mismatch:en/ja")), Due::No);
+        assert_eq!(due_of(at(1, "fits", "median=0.90")), Due::Fresh);
     }
 
     #[tokio::test]
@@ -1671,6 +1955,7 @@ mod tests {
             bg_io: Arc::new(Semaphore::new(1)),
             cache: None,
             thresholds: Thresholds::default(),
+            timing: TimingThresholds::default(),
             busy_poll: Duration::from_millis(1),
             health_poll: Duration::from_millis(1),
         };
