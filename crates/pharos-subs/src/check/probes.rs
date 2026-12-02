@@ -101,9 +101,12 @@ fn burst_styles(events: &[&crate::model::Event]) -> Vec<usize> {
         return Vec::new();
     };
     let track = (hi - lo).max(1) as f64;
+    // The dialogue style must itself run longer than a burst, so two short
+    // styles on a short track never count as each other's dialogue.
     let main = |me: usize| {
-        span.iter()
-            .any(|(&k, &(a, b, _))| k != me && (b - a) as f64 > track * BURST_MAIN_SHARE)
+        span.iter().any(|(&k, &(a, b, _))| {
+            k != me && b - a > BURST_SPAN_MS && (b - a) as f64 > track * BURST_MAIN_SHARE
+        })
     };
     span.iter()
         .filter(|&(&k, &(a, b, n))| n >= BURST_LINES && b - a <= BURST_SPAN_MS && main(k))
@@ -497,6 +500,23 @@ mod tests {
         assert!(cues
             .iter()
             .all(|&(s, _)| !(70_000..160_000).contains(&s) || s % 60_000 == 0));
+    }
+
+    #[test]
+    fn two_short_styles_on_a_short_track_keep_each_others_lines() {
+        // Six lines each, both across the whole 90 s: neither is a song
+        // under the other's dialogue.
+        let mut src = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\nStyle: Alt,Arial\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for k in 0..6 {
+            for (style, at) in [("Default", k * 15), ("Alt", k * 15 + 7)] {
+                src.push_str(&format!(
+                    "Dialogue: 0,0:01:{at:02}.00,0:01:{at:02}.50,{style},,0,0,0,,{style} {k}\n"
+                ));
+            }
+        }
+        assert_eq!(timing_cues(&Script::parse(&src)).len(), 12);
     }
 
     #[test]
