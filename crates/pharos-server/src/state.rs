@@ -194,6 +194,10 @@ pub struct AppState {
     /// subtitle styling backfill. `None` where the job is not spawned (no
     /// `ffmpeg-lib`, tests).
     pub subtitle_styling: Option<crate::subtitle_styling::OnDemand>,
+    /// Spec 040 FR-027 — which subtitle check corrections delivery applies.
+    /// Off where nothing set it (tests); `main` sets it from
+    /// `[subtitle_check]`.
+    pub subtitle_corrections: crate::subtitle_correction::Policy,
     /// Load-balancing transcode scheduler (multi-GPU + all-CPU). When
     /// present, the live/uncached HLS path streams through it; the cached
     /// path uses its own clone held inside `HlsSegmentCache`.
@@ -793,6 +797,7 @@ impl AppState {
             integrity_sweep: None,
             integrity_deep: None,
             subtitle_styling: None,
+            subtitle_corrections: Default::default(),
             transcode_scheduler: None,
             remote: None,
             remote_cache: None,
@@ -944,6 +949,7 @@ impl AppState {
             integrity_sweep: None,
             integrity_deep: None,
             subtitle_styling: None,
+            subtitle_corrections: Default::default(),
             transcode_scheduler: None,
             remote: None,
             remote_cache: None,
@@ -1251,6 +1257,11 @@ impl AppState {
 
     pub fn with_trickplay_cache(mut self, cache: TrickplayCache) -> Self {
         self.trickplay = Some(cache);
+        self
+    }
+
+    pub fn with_subtitle_corrections(mut self, policy: crate::subtitle_correction::Policy) -> Self {
+        self.subtitle_corrections = policy;
         self
     }
 
