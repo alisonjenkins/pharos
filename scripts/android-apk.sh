@@ -73,6 +73,25 @@ cp "$main_dir/jniLibs/arm64-v8a/libmain.so" "$arm64_lib" || {
   echo "android-apk: the arm64 build left no jniLibs/arm64-v8a/libmain.so" >&2
   exit 1
 }
+# Google Play refuses a 64-bit library whose LOAD segments are aligned for
+# pages smaller than 16 KB (.cargo/config.toml sets the link flag).
+# shellcheck disable=SC2016 # expanded by the dev shell, not here
+readelf=$(nix develop .#android -c sh -c 'ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -n 1')
+aligns=$("$readelf" -lW "$arm64_lib" | sed -n 's/^ *LOAD .* \(0x[0-9a-fA-F]*\)$/\1/p')
+if [ -z "$aligns" ]; then
+  echo "android-apk: llvm-readelf found no LOAD segments in the arm64 library" >&2
+  exit 1
+fi
+small_align=
+for align in $aligns; do
+  [ $((align)) -ge 16384 ] || small_align="$small_align$align"$'\n'
+done
+if [ -n "$small_align" ]; then
+  printf 'event=android_page_align status=fail abi=arm64-v8a align=%s\n' "$(printf '%s' "$small_align" | tr '\n' ',')" >&2
+  echo "android-apk: the arm64 library is not aligned for 16 KB pages" >&2
+  exit 1
+fi
+printf 'event=android_page_align status=ok abi=arm64-v8a\n' >&2
 dx_build armv7-linux-androideabi
 mkdir -p "$main_dir/jniLibs/arm64-v8a"
 cp "$arm64_lib" "$main_dir/jniLibs/arm64-v8a/libmain.so"
