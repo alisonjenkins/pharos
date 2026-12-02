@@ -185,6 +185,11 @@ pub fn granted(id: ItemRef, now: f64) {
     });
 }
 
+/// Stop timing: the player closed, so nothing hands over.
+pub fn cancel() {
+    PROBE.with_borrow_mut(|p| *p = None);
+}
+
 /// `id` plays: the hand-over's report, once.
 pub fn playing(id: ItemRef, now: f64) -> Option<Report> {
     PROBE.with_borrow_mut(|p| {
@@ -274,6 +279,17 @@ mod tests {
         assert!(
             playing(id(2), 900.0).is_none(),
             "2 picked by hand later is not the hand-over's"
+        );
+    }
+
+    #[test]
+    fn a_close_ends_the_hand_over() {
+        ended(id(1), id(2), Path::Cut, 0.0);
+        let mut stage = crate::native::stage::Stage::default();
+        stage.close();
+        assert!(
+            playing(id(2), 900.0).is_none(),
+            "a play after a close is the listener's"
         );
     }
 

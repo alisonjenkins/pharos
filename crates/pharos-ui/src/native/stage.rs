@@ -517,8 +517,10 @@ impl Stage {
         self.keep_spot();
     }
 
-    /// Stop showing anything.
+    /// Stop showing anything. A song gap being timed ends with it: a
+    /// later play is the listener's, not a hand-over (B1543).
     pub fn close(&mut self) {
+        super::song_gap::cancel();
         self.video = false;
         self.lift = false;
         self.item = None;
