@@ -6950,7 +6950,11 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let Slot::Current { play, .. } = slot else {
             return;
         };
-        super::song_gap::granted(id, platform::now_ms());
+        // Only a negotiation that worked: a failed one retried later would
+        // put the wait on the wrong phase.
+        if matches!(playing.peek().as_ref(), Some(Some(Ok(_)))) {
+            super::song_gap::granted(id, platform::now_ms());
+        }
         if ctx_stage.peek().outgoing().is_some() {
             ctx_stage.write().ready(play);
         }
