@@ -132,6 +132,11 @@ impl Speech {
     pub(crate) fn on(&self) -> &[bool] {
         &self.on
     }
+
+    /// Whether any frame is marked: a map of nothing places nothing.
+    pub fn any_speech(&self) -> bool {
+        self.on.iter().any(|&f| f)
+    }
 }
 
 /// One place the cues could sit: `video_ms = sub_ms * ratio + offset_ms`.

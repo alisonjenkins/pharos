@@ -752,17 +752,27 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                         Err(se) => Ended::Skipped(se.to_string()),
                     };
                 }
-                (
-                    Verdict::unknown(
-                        UnknownClass::AlignerError,
-                        format_args!("aligner_error:{e}"),
+                match measured.timing {
+                    // The speech decode kept failing: nothing to place against.
+                    Some((reference, _)) => (
+                        Verdict::unknown(
+                            UnknownClass::NoTimingMatch,
+                            format_args!("no_timing_match ref={reference} {e}"),
+                        ),
+                        Stage::Timing,
                     ),
-                    if measured.coarse_s.is_some() {
-                        Stage::Two
-                    } else {
-                        Stage::One
-                    },
-                )
+                    None => (
+                        Verdict::unknown(
+                            UnknownClass::AlignerError,
+                            format_args!("aligner_error:{e}"),
+                        ),
+                        if measured.coarse_s.is_some() {
+                            Stage::Two
+                        } else {
+                            Stage::One
+                        },
+                    ),
+                }
             }
         };
         record(&verdict, stage);
@@ -805,13 +815,13 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                 lang::Skip::LanguageUntagged => UnknownClass::LanguageUntagged,
             };
             let gate = Verdict::unknown(class, skip);
-            return Ok(self.by_timing(item, c, script, gate, measured).await);
+            return self.by_timing(item, c, script, gate, measured).await;
         }
         let picked = match probes::pick_probes(script) {
             Ok(p) => p,
             Err(few) => {
                 let gate = Verdict::unknown(UnknownClass::TooFewLines, few);
-                return Ok(self.by_timing(item, c, script, gate, measured).await);
+                return self.by_timing(item, c, script, gate, measured).await;
             }
         };
         let asked = self.ask(item, &picked, None, &mut measured.aligner_s).await;
@@ -899,7 +909,8 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
     /// FR-023 to FR-025: a track the gate stopped, placed by timing alone
     /// against the file's own embedded text track, else its speech. `gate`
     /// is the gate's verdict, kept when the track has too few spoken cues
-    /// to place.
+    /// to place. A speech decode failure is an `Err`, retried like an aligner
+    /// failure (FR-015a).
     async fn by_timing(
         &self,
         item: &MediaItem,
@@ -907,39 +918,38 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         script: &Script,
         gate: Verdict,
         measured: &mut Measured,
-    ) -> (Verdict, Stage) {
+    ) -> Result<(Verdict, Stage), String> {
         let cues = probes::timing_cues(script);
         if cues.len() < piecewise::MIN_PIECE_CUES {
-            return (gate, Stage::Gate);
+            return Ok((gate, Stage::Gate));
         }
         self.wait_for_transcodes().await;
         let started = Instant::now();
-        let (reference, speech) = match self.reference_track(item, c).await {
-            Some((index, cues)) => (
-                TimingRef::Track(index),
-                Ok(Speech::from_cues(&cues, video_len_ms(item, &cues))),
-            ),
+        // A reference whose cues all fall outside the video's length marks
+        // nothing; the speech map is used instead.
+        let track = self
+            .reference_track(item, c)
+            .await
+            .and_then(|(index, cues)| {
+                let map = Speech::from_cues(&cues, video_len_ms(item, &cues));
+                map.any_speech().then_some((index, map))
+            });
+        let (reference, speech) = match track {
+            Some((index, map)) => (TimingRef::Track(index), map),
             None => {
                 let _permit = BgPermit::acquire(&self.bg_io).await;
                 let heard = self
                     .ears
                     .speech(&item.path, audio_stream(item).map(|t| t.stream_index))
                     .await;
-                (TimingRef::Speech, heard)
-            }
-        };
-        let speech = match speech {
-            Ok(s) => s,
-            Err(e) => {
-                measured.timing_s = Some(started.elapsed().as_secs_f64());
-                measured.timing = Some((reference, None));
-                return (
-                    Verdict::unknown(
-                        UnknownClass::NoTimingMatch,
-                        format_args!("no_timing_match ref={reference} decode_error:{e}"),
-                    ),
-                    Stage::Timing,
-                );
+                match heard {
+                    Ok(map) => (TimingRef::Speech, map),
+                    Err(e) => {
+                        measured.timing_s = Some(started.elapsed().as_secs_f64());
+                        measured.timing = Some((TimingRef::Speech, None));
+                        return Err(format!("speech_decode_error:{e}"));
+                    }
+                }
             }
         };
         // Pure and CPU-bound (about 0.1 s for an episode): off the runtime.
@@ -955,7 +965,7 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         metrics::histogram!("pharos_subtitle_check_timing_seconds").record(timing_s);
         let v = verdict::decide_timing(reference, &cues, placed.as_ref(), &self.timing);
         measured.timing = Some((reference, placed));
-        (v, Stage::Timing)
+        Ok((v, Stage::Timing))
     }
 
     /// FR-023: the embedded text track of the same file, other than `c`,
@@ -1841,6 +1851,21 @@ mod tests {
         assert!((off(1) - 92_400).abs() <= 100, "{pieces:?}");
         assert_eq!((r.offset_ms, r.ratio), (None, Some(1.0)));
         assert_eq!(counts(&snap), [("retimed,pieces,timing".to_owned(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_speech_decode_failure_is_retried_not_final() {
+        let text = srt();
+        let lib = library(&[(1, "anime.mkv", MediaKind::Episode, "jpn", Some(&text))]).await;
+        let fake = Fake::new(900, 250);
+        let ears = Ears::hearing(Err("ffmpeg exited 1".into()));
+        job_hearing(&lib, &fake, ears).run_pass().await;
+        let r = row(&lib, 1).await;
+        assert_eq!(r.verdict, None, "{r:?}");
+        assert!(r.retry_at.is_some(), "{r:?}");
+        assert_eq!(r.attempts, 1);
+        assert_eq!(r.reason, "speech_decode_error:ffmpeg exited 1");
+        assert!(fake.calls().is_empty());
     }
 
     #[test]
