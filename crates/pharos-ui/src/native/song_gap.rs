@@ -83,11 +83,17 @@ impl Probe {
         id == self.to && now - self.ended_ms <= GIVE_UP_MS
     }
 
-    /// The next song's player mounted. Only the first counts.
-    pub fn mounted(&mut self, id: ItemRef, now: f64) {
+    /// A player mounted. Only the next song's first counts; another song's
+    /// means the listener picked something else, so the hand-over is over
+    /// (`false`: drop the probe).
+    pub fn mounted(&mut self, id: ItemRef, now: f64) -> bool {
+        if id != self.to {
+            return false;
+        }
         if self.mine(id, now) && self.mounted_ms.is_none() {
             self.mounted_ms = Some(now);
         }
+        true
     }
 
     /// The next song's playback was negotiated.
@@ -165,8 +171,8 @@ pub fn ended(from: ItemRef, to: ItemRef, path: Path, now: f64) {
 
 pub fn mounted(id: ItemRef, now: f64) {
     PROBE.with_borrow_mut(|p| {
-        if let Some(p) = p.as_mut() {
-            p.mounted(id, now);
+        if p.as_mut().is_some_and(|probe| !probe.mounted(id, now)) {
+            *p = None;
         }
     });
 }
@@ -259,6 +265,16 @@ mod tests {
             .fields
             .iter()
             .any(|(k, v)| *k == "type" && v == "song_gap"));
+    }
+
+    #[test]
+    fn another_song_mounting_ends_the_hand_over() {
+        ended(id(1), id(2), Path::Cut, 0.0);
+        mounted(id(3), 5.0);
+        assert!(
+            playing(id(2), 900.0).is_none(),
+            "2 picked by hand later is not the hand-over's"
+        );
     }
 
     #[test]
