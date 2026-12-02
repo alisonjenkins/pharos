@@ -398,9 +398,11 @@ pub fn decide_timing(
         p.cues() >= super::piecewise::MIN_PIECE_CUES && p.prominence() >= margin
     };
     // A weak piece near the cues' own times is left where it is: the search
-    // keeps 0 as a candidate for exactly the cues a cut did not move.
+    // keeps 0 as a candidate for exactly the cues a cut did not move. At
+    // another ratio "where it is" would still move it, so it is judged.
+    let unit_ratio = (placement.ratio - 1.0).abs() < 1e-9;
     let keepable = |p: &super::piecewise::Piece| {
-        !strong(p) && p.offset_ms.abs() <= super::piecewise::REFINE_MS
+        unit_ratio && !strong(p) && p.offset_ms.abs() <= super::piecewise::REFINE_MS
     };
     let pieces: Vec<TimedPiece> = placement
         .pieces
@@ -798,6 +800,22 @@ mod tests {
         assert!(v.to_string().contains("n=7 0.300/0.250 kept"), "{v}");
         // Nothing strong at all is not a correction.
         let p = placed(1.0, vec![piece(0, 99, 1_900, 0.3, 0.25)]);
+        let v = decide_timing(
+            TimingRef::Track(2),
+            &cues,
+            Some(&p),
+            &TimingThresholds::default(),
+        );
+        assert_eq!(v.reason_class(), "weak_pieces", "{v}");
+        // At another speed, offset 0 still moves the cue, so the weak piece
+        // is judged instead of kept.
+        let p = placed(
+            25.0 / 23.976,
+            vec![
+                piece(0, 6, 1_900, 0.3, 0.25),
+                piece(7, 99, 92_400, 0.7, 0.05),
+            ],
+        );
         let v = decide_timing(
             TimingRef::Track(2),
             &cues,
