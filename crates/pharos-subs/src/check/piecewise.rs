@@ -558,8 +558,9 @@ mod tests {
         // Either a piece of their own, too short to trust, or near their
         // own times; never 90 s into the opening.
         let first = got.offset_of(0).unwrap();
+        let own = got.pieces.iter().find(|p| p.first == 0).unwrap();
         assert!(
-            first.abs() <= 5_000 || got.smallest_piece() < MIN_PIECE_CUES,
+            first.abs() <= 5_000 || own.cues() < MIN_PIECE_CUES,
             "{got:?}"
         );
     }
