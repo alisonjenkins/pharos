@@ -175,20 +175,24 @@ pub struct TimedPiece {
     pub runner_up: f64,
 }
 
-/// FR-025 thresholds: how far each piece must beat its runner-up.
+/// FR-025 thresholds: how many times its runner-up's lift each piece's
+/// lift must be ([`super::piecewise::Piece::prominence`]). On the
+/// 2026-12-02 calibration episode the right placement stood out 3.5 times
+/// against an in-sync track and 7 times against speech; a wrong episode's
+/// track, 1.07 times.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimingThresholds {
     /// Against an in-sync track of the same file.
-    pub reference_margin: f64,
+    pub reference_prominence: f64,
     /// Against the audio's speech map.
-    pub speech_margin: f64,
+    pub speech_prominence: f64,
 }
 
 impl Default for TimingThresholds {
     fn default() -> Self {
         Self {
-            reference_margin: 0.3,
-            speech_margin: 0.15,
+            reference_prominence: 2.0,
+            speech_prominence: 2.0,
         }
     }
 }
@@ -339,7 +343,7 @@ impl std::fmt::Display for Verdict {
                     }
                     write!(
                         f,
-                        "{:.1}s:{:+.1}s n={} {:.2}/{:.2}",
+                        "{:.1}s:{:+.1}s n={} {:.3}/{:.3}",
                         p.from_ms as f64 / 1000.0,
                         p.offset_ms as f64 / 1000.0,
                         p.cues,
@@ -368,6 +372,24 @@ pub fn decide_timing(
             format_args!("no_timing_match ref={reference} cues={}", cues.len()),
         );
     };
+    let margin = match reference {
+        TimingRef::Track(_) => t.reference_prominence,
+        TimingRef::Speech => t.speech_prominence,
+    };
+    // A track of another video lines up about as well everywhere.
+    let whole = &placement.whole;
+    if whole.prominence() < margin {
+        return Verdict::unknown(
+            UnknownClass::NoTimingMatch,
+            format_args!(
+                "no_timing_match ref={reference} cues={} best={:+.1}s {:.3}/{:.3}",
+                cues.len(),
+                whole.offset_ms as f64 / 1000.0,
+                whole.lift,
+                whole.runner_up
+            ),
+        );
+    }
     let pieces: Vec<TimedPiece> = placement
         .pieces
         .iter()
@@ -384,12 +406,8 @@ pub fn decide_timing(
         ratio: placement.ratio,
         pieces,
     };
-    let margin = match reference {
-        TimingRef::Track(_) => t.reference_margin,
-        TimingRef::Speech => t.speech_margin,
-    };
     let smallest = placement.smallest_piece();
-    let weakest = placement.min_margin();
+    let weakest = placement.min_prominence();
     if timed.timed_fits() && weakest >= margin {
         return timed;
     }
@@ -407,7 +425,7 @@ pub fn decide_timing(
         let order = if in_order { "" } else { " out_of_order" };
         return Verdict::unknown(
             UnknownClass::WeakPieces,
-            format_args!("weak_pieces:{smallest}/{weakest:.2}{order} {timed}"),
+            format_args!("weak_pieces:{smallest}/x{weakest:.1}{order} {timed}"),
         );
     }
     timed
@@ -686,8 +704,14 @@ mod tests {
         }
     }
 
+    /// A placement whose whole track stands out 10 times.
     fn placed(ratio: f64, pieces: Vec<Piece>) -> Placement {
-        Placement { ratio, pieces }
+        let last = pieces.last().map_or(0, |p| p.last);
+        Placement {
+            ratio,
+            pieces,
+            whole: piece(0, last, 0, 0.5, 0.05),
+        }
     }
 
     #[test]
@@ -710,7 +734,7 @@ mod tests {
         assert_eq!(v.reason_class(), "pieces");
         assert_eq!(
             v.to_string(),
-            "pieces=2 ref=track:2 ratio=1.000000 [0.0s:+2.0s n=15 0.60/0.05, 60.0s:+92.4s n=85 0.70/0.01]"
+            "pieces=2 ref=track:2 ratio=1.000000 [0.0s:+2.0s n=15 0.600/0.050, 60.0s:+92.4s n=85 0.700/0.010]"
         );
         let Verdict::Timed { pieces, .. } = &v else {
             panic!("{v:?}")
@@ -748,29 +772,36 @@ mod tests {
             piece(7, 99, 92_400, 0.7, 0.0),
         ]);
         assert!(r.starts_with("weak_pieces:7/"), "{r}");
-        // A margin under the reference's 0.3.
-        weak(vec![piece(0, 99, 30_000, 0.5, 0.3)]);
+        // Under twice its runner-up.
+        let r = weak(vec![piece(0, 99, 30_000, 0.5, 0.3)]);
+        assert!(r.starts_with("weak_pieces:100/x1.7"), "{r}");
         // A later piece moved back over the one before it.
         let r = weak(vec![
             piece(0, 49, 60_000, 0.6, 0.0),
             piece(50, 99, 0, 0.7, 0.0),
         ]);
         assert!(r.contains("out_of_order"), "{r}");
-        // A speech margin is lower: 0.2 passes against speech, not a track.
-        let p = placed(1.0, vec![piece(0, 99, 30_000, 0.5, 0.3)]);
+        // A weak lift with a runner-up at chance still stands out.
+        let p = placed(1.0, vec![piece(0, 99, 30_000, 0.05, 0.007)]);
         let v = decide_timing(TimingRef::Speech, &cues, Some(&p), &t);
         assert_eq!(v.label(), "retimed", "{v}");
     }
 
     #[test]
-    fn nothing_placed_is_no_timing_match() {
-        let v = decide_timing(
-            TimingRef::Speech,
-            &every_4s(10),
-            None,
-            &TimingThresholds::default(),
-        );
+    fn nothing_placed_or_nothing_standing_out_is_no_timing_match() {
+        let t = TimingThresholds::default();
+        let v = decide_timing(TimingRef::Speech, &every_4s(10), None, &t);
         assert_eq!(v.reason_class(), "no_timing_match");
         assert_eq!(v.to_string(), "no_timing_match ref=speech cues=10");
+        // Another episode's track: its best is barely above the next best.
+        let cues = every_4s(100);
+        let mut p = placed(1.0, vec![piece(0, 99, -60_200, 0.048, 0.0)]);
+        p.whole = piece(0, 99, -60_200, 0.048, 0.045);
+        let v = decide_timing(TimingRef::Track(2), &cues, Some(&p), &t);
+        assert_eq!(v.reason_class(), "no_timing_match");
+        assert_eq!(
+            v.to_string(),
+            "no_timing_match ref=track:2 cues=100 best=-60.2s 0.048/0.045"
+        );
     }
 }

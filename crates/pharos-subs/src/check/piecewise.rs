@@ -8,45 +8,57 @@
 //!
 //! A single shift cannot fix a track timed for another cut of the video (one
 //! without the opening song, or with a recap): the cues before the cut sit
-//! at one offset and the cues after it at another. So the search runs in
-//! three steps:
+//! at one offset and the cues after it at another. References are dense
+//! (an in-sync track covers about 70% of a dialogue-heavy episode, an energy
+//! speech map as much with music under it), so a few cues line up with
+//! chance somewhere in ±5 min about as well as at their true offset; only
+//! many cues together stand out. So the search works from the whole track
+//! down:
 //!
-//! 1. **Candidates.** Each window of [`WINDOWS_MS`] of cues finds its own best
-//!    offset within ±[`RANGE_MS`]; the distinct winners are the candidates.
-//! 2. **Pieces.** A Viterbi pass picks one candidate per cue, scoring how
-//!    well each cue lines up with the reference and charging [`SWITCH`] for
-//!    every change of offset, so a change needs several cues of evidence.
-//! 3. **Refine.** Each piece's offset is searched again frame by frame within
+//! 1. **Ratio.** The whole track is scored at every offset within
+//!    ±[`RANGE_MS`], at ratio 1 and each of [`RATIOS`]; a speed ratio is kept
+//!    only when its best beats ratio 1's clearly.
+//! 2. **Candidates.** The whole track's best [`GLOBAL_PEAKS`] offsets, and 0
+//!    (the cues' own times, right for whatever part a cut did not move).
+//! 3. **Pieces.** A Viterbi pass picks one candidate per cue, charging for
+//!    each change [`SWITCH_SIGMAS`] standard deviations of a cue's score, so a
+//!    change needs many cues of evidence. Each piece of at least
+//!    [`MIN_PIECE_CUES`] is then searched on its own; a best offset that
+//!    stands out ([`PROMINENT`]) and is not yet a candidate becomes one, and
+//!    the pass runs again, up to [`ROUNDS`] times.
+//! 4. **Refine.** Each piece's offset is searched again frame by frame within
 //!    ±[`REFINE_MS`] over its own cues.
 //!
-//! Every piece carries its lift and the best other candidate's lift over the
-//! same cues, so the caller can refuse a placement that is not clearly better
-//! than the next one.
+//! Scores are in frames: the cue frames on the reference beyond chance, so a
+//! long line counts for more than a short one. Every piece carries its lift
+//! (score over its frames) at its offset and the best lift anywhere else in
+//! ±[`RANGE_MS`] (at least [`PEAK_GAP_MS`] away), so the caller can ask how
+//! far the placement stands out.
 
 use super::coarse::{frame_of, Speech, FRAME_MS, RATIOS};
 
 /// Offsets searched either way: a missing opening or recap is up to a few
 /// minutes.
 pub const RANGE_MS: i64 = 300_000;
-/// Candidate windows, by time: the long one finds an offset in sparse
-/// dialogue, the short one a short piece such as a cold open.
-pub const WINDOWS_MS: [i64; 2] = [120_000, 30_000];
-/// A window needs this many cues to vote.
-const MIN_WINDOW_CUES: usize = 6;
-/// Candidates closer than this are one.
-const CANDIDATE_GAP_MS: i64 = 2_000;
-/// Most candidates the pieces choose from.
-const MAX_CANDIDATES: usize = 8;
-/// A window's winner must line up at least this much better than chance.
-const MIN_WINDOW_LIFT: f64 = 0.15;
-/// Cost of changing offset between two cues, in summed per-cue lift: about
-/// five well-placed cues must agree before a change pays.
-pub const SWITCH: f64 = 4.0;
+/// A runner-up is at least this far from the offset it is compared with.
+pub const PEAK_GAP_MS: i64 = 3_000;
+/// Whole-track peaks taken as candidates.
+pub const GLOBAL_PEAKS: usize = 3;
+/// A piece's own best offset joins the candidates when its lift is at least
+/// this many times its runner-up's.
+pub const PROMINENT: f64 = 2.0;
+/// Viterbi passes, each adding the pieces' own prominent offsets.
+pub const ROUNDS: usize = 3;
+/// Cost of changing offset between two cues, in standard deviations of one
+/// cue's score at the best offset.
+pub const SWITCH_SIGMAS: f64 = 11.0;
 /// Each piece's offset is refined this far either way.
-pub const REFINE_MS: i64 = 1_000;
+pub const REFINE_MS: i64 = 2_500;
 /// A piece with fewer cues is too little evidence to move them: a few lines
-/// can line up with chance (FR-024).
+/// can line up with chance (FR-025).
 pub const MIN_PIECE_CUES: usize = 8;
+/// A speed ratio must beat ratio 1's best lift by this factor.
+pub const RATIO_BEATS: f64 = 1.2;
 
 /// One run of consecutive cues sharing an offset:
 /// `video_ms = sub_ms * ratio + offset_ms`.
@@ -57,10 +69,27 @@ pub struct Piece {
     /// Index of its last cue, inclusive.
     pub last: usize,
     pub offset_ms: i64,
-    /// Mean share of the piece's cue frames on the reference beyond chance.
+    /// Share of the piece's cue frames on the reference beyond chance.
     pub lift: f64,
-    /// The same for the best other candidate over the same cues.
+    /// The best lift of the same cues at any other candidate offset (at
+    /// least [`PEAK_GAP_MS`] away): what the piece was chosen over.
     pub runner_up: f64,
+}
+
+impl Piece {
+    /// How many times its runner-up the piece's lift is; large when the
+    /// runner-up is at or below chance.
+    pub fn prominence(&self) -> f64 {
+        if self.lift <= 0.0 {
+            0.0
+        } else {
+            self.lift / self.runner_up.max(self.lift / 100.0)
+        }
+    }
+
+    pub fn cues(&self) -> usize {
+        self.last + 1 - self.first
+    }
 }
 
 /// Where a whole track sits.
@@ -68,6 +97,11 @@ pub struct Piece {
 pub struct Placement {
     pub ratio: f64,
     pub pieces: Vec<Piece>,
+    /// The whole track at its best single offset: its lift and the best lift
+    /// anywhere else in ±[`RANGE_MS`]. A track that is not of this video
+    /// lines up about as well everywhere, so this is what tells it apart; a
+    /// piece's own runner-up only says it beat the other candidates.
+    pub whole: Piece,
 }
 
 impl Placement {
@@ -81,18 +115,19 @@ impl Placement {
 
     /// Cues in the smallest piece.
     pub fn smallest_piece(&self) -> usize {
-        self.pieces
-            .iter()
-            .map(|p| p.last + 1 - p.first)
-            .min()
-            .unwrap_or(0)
+        self.pieces.iter().map(Piece::cues).min().unwrap_or(0)
     }
 
-    /// The weakest margin over the runner-up of any piece.
-    pub fn min_margin(&self) -> f64 {
+    /// How far the whole track's best offset stands out.
+    pub fn prominence(&self) -> f64 {
+        self.whole.prominence()
+    }
+
+    /// The least prominent piece's prominence.
+    pub fn min_prominence(&self) -> f64 {
         self.pieces
             .iter()
-            .map(|p| p.lift - p.runner_up)
+            .map(Piece::prominence)
             .fold(f64::INFINITY, f64::min)
     }
 }
@@ -126,13 +161,12 @@ impl Reference {
     }
 
     /// One cue's frames `[a, b)` at `offset` frames: frames on the reference
-    /// beyond chance, over the cue's length (`-1..=1`). A cue pushed past
-    /// either end of the video scores 0 for the frames outside it.
-    fn lift(&self, (a, b): (i64, i64), offset: i64) -> f64 {
+    /// beyond chance. Frames pushed past either end of the video count 0.
+    fn score(&self, (a, b): (i64, i64), offset: i64) -> f64 {
         let (s, e) = (a + offset, b + offset);
         let hits = self.at(e) - self.at(s);
         let inside = e.clamp(0, self.len) - s.clamp(0, self.len);
-        (hits as f64 - inside as f64 * self.p) / (b - a) as f64
+        hits as f64 - inside as f64 * self.p
     }
 }
 
@@ -146,85 +180,65 @@ fn frames(cues: &[(i64, i64)], ratio: f64) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// The best offset (frames) in `range` for cues `idx`, and its mean lift.
-fn best_offset(
-    reference: &Reference,
-    cues: &[(i64, i64)],
-    idx: std::ops::Range<usize>,
-    range: std::ops::RangeInclusive<i64>,
-) -> Option<(i64, f64)> {
-    let n = idx.len();
-    if n == 0 {
-        return None;
+/// Lift of `cues` at every offset in `-range..=range` frames, index
+/// `o + range`.
+fn scan(reference: &Reference, cues: &[(i64, i64)], range: i64) -> Vec<f64> {
+    let total: i64 = cues.iter().map(|(a, b)| b - a).sum();
+    if total == 0 {
+        return Vec::new();
     }
-    range
-        .map(|o| {
-            let sum: f64 = cues[idx.clone()]
-                .iter()
-                .map(|&c| reference.lift(c, o))
-                .sum();
-            (o, sum / n as f64)
-        })
-        // Ties go to the smaller shift, so silence never invents one.
+    (-range..=range)
+        .map(|o| cues.iter().map(|&c| reference.score(c, o)).sum::<f64>() / total as f64)
+        .collect()
+}
+
+/// The best offset of a scan and its lift, ties to the smaller shift.
+fn best(lifts: &[f64], range: i64) -> Option<(i64, f64)> {
+    lifts
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (i64::try_from(i).unwrap_or(0) - range, l))
         .max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.abs().cmp(&x.0.abs())))
 }
 
-/// Step 1: each window's winning offset (frames), distinct, best first.
-fn candidates(reference: &Reference, cues: &[(i64, i64)]) -> Vec<i64> {
-    let range = RANGE_MS / FRAME_MS;
-    let mut won: Vec<(i64, f64)> = Vec::new();
-    for window in WINDOWS_MS.map(|w| w / FRAME_MS) {
-        windows(reference, cues, window, range, &mut won);
-    }
-    won.sort_by(|x, y| y.1.total_cmp(&x.1));
-    let gap = CANDIDATE_GAP_MS / FRAME_MS;
+/// The best lift at least [`PEAK_GAP_MS`] from `at`.
+fn runner_up(lifts: &[f64], range: i64, at: i64) -> f64 {
+    let gap = PEAK_GAP_MS / FRAME_MS;
+    lifts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| (i64::try_from(*i).unwrap_or(0) - range - at).abs() >= gap)
+        .map(|(_, &l)| l)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// The `k` best offsets of a scan, at least [`PEAK_GAP_MS`] apart, above
+/// chance.
+fn peaks(lifts: &[f64], range: i64, k: usize) -> Vec<i64> {
+    let mut order: Vec<(i64, f64)> = lifts
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (i64::try_from(i).unwrap_or(0) - range, l))
+        .filter(|(_, l)| *l > 0.0)
+        .collect();
+    order.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.abs().cmp(&y.0.abs())));
+    let gap = PEAK_GAP_MS / FRAME_MS;
     let mut out: Vec<i64> = Vec::new();
-    for (o, _) in won {
-        if out.len() == MAX_CANDIDATES {
+    for (o, _) in order {
+        if out.len() == k {
             break;
         }
-        if out.iter().all(|&k| (k - o).abs() >= gap) {
+        if out.iter().all(|&q| (q - o).abs() >= gap) {
             out.push(o);
         }
     }
     out
 }
 
-/// Each `window`-frame stretch of cues' winning offset, into `won`.
-fn windows(
-    reference: &Reference,
-    cues: &[(i64, i64)],
-    window: i64,
-    range: i64,
-    won: &mut Vec<(i64, f64)>,
-) {
-    let mut start = 0;
-    while start < cues.len() {
-        let from = cues[start].0;
-        let end = cues[start..]
-            .iter()
-            .position(|c| c.0 >= from + window)
-            .map_or(cues.len(), |k| start + k);
-        if end - start >= MIN_WINDOW_CUES {
-            if let Some(w) = best_offset(reference, cues, start..end, -range..=range) {
-                if w.1 >= MIN_WINDOW_LIFT {
-                    won.push(w);
-                }
-            }
-        }
-        // Half-overlapping windows, so a cut is never only at an edge.
-        let half = cues[start..end]
-            .iter()
-            .position(|c| c.0 >= from + window / 2)
-            .map_or(end, |k| start + k);
-        start = half.max(start + 1);
-    }
-}
-
-/// Step 2: one candidate index per cue, by Viterbi.
-fn assign(reference: &Reference, cues: &[(i64, i64)], cands: &[i64]) -> Vec<usize> {
+/// One candidate index per cue, by Viterbi, `switch` per change.
+fn assign(reference: &Reference, cues: &[(i64, i64)], cands: &[i64], switch: f64) -> Vec<usize> {
     let k = cands.len();
-    let mut score: Vec<f64> = cands.iter().map(|&o| reference.lift(cues[0], o)).collect();
+    let mut score: Vec<f64> = cands.iter().map(|&o| reference.score(cues[0], o)).collect();
     let mut back: Vec<Vec<usize>> = Vec::with_capacity(cues.len());
     back.push((0..k).collect());
     for &cue in &cues[1..] {
@@ -237,13 +251,13 @@ fn assign(reference: &Reference, cues: &[(i64, i64)], cands: &[i64]) -> Vec<usiz
         let mut next = Vec::with_capacity(k);
         let mut from = Vec::with_capacity(k);
         for (j, &o) in cands.iter().enumerate() {
-            let (stay, switch) = (score[j], best_score - SWITCH);
-            let (prev, base) = if stay >= switch {
+            let (stay, moved) = (score[j], best_score - switch);
+            let (prev, base) = if stay >= moved {
                 (j, stay)
             } else {
-                (best_prev, switch)
+                (best_prev, moved)
             };
-            next.push(base + reference.lift(cue, o));
+            next.push(base + reference.score(cue, o));
             from.push(prev);
         }
         score = next;
@@ -263,63 +277,139 @@ fn assign(reference: &Reference, cues: &[(i64, i64)], cands: &[i64]) -> Vec<usiz
     path
 }
 
-/// The track's placement at `ratio`, or `None` when nothing lines up better
-/// than chance. `cues` are `(start_ms, end_ms)` in start order.
-fn place_at(reference: &Reference, cues: &[(i64, i64)], ratio: f64) -> Option<(Placement, f64)> {
-    let fr = frames(cues, ratio);
-    let cands = candidates(reference, &fr);
-    if cands.is_empty() {
-        return None;
-    }
-    let path = assign(reference, &fr, &cands);
-    let refine = REFINE_MS / FRAME_MS;
-    let mut pieces = Vec::new();
-    let mut total = 0.0;
+/// Runs of equal values in `path`, as `(first, last, value)`.
+fn runs(path: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
     let mut first = 0;
     for i in 1..=path.len() {
-        if i < path.len() && path[i] == path[first] {
-            continue;
+        if i == path.len() || path[i] != path[first] {
+            out.push((first, i - 1, path[first]));
+            first = i;
         }
-        let o = cands[path[first]];
-        let (offset, lift) = best_offset(reference, &fr, first..i, o - refine..=o + refine)?;
-        let runner_up = cands
-            .iter()
-            .filter(|&&c| (c - o).abs() > refine)
-            .map(|&c| {
-                fr[first..i]
-                    .iter()
-                    .map(|&q| reference.lift(q, c))
-                    .sum::<f64>()
-                    / (i - first) as f64
-            })
-            .fold(0.0, f64::max);
-        total += lift * (i - first) as f64;
-        pieces.push(Piece {
-            first,
-            last: i - 1,
-            offset_ms: offset * FRAME_MS,
-            lift,
-            runner_up,
-        });
-        first = i;
     }
-    Some((Placement { ratio, pieces }, total))
+    out
 }
 
-/// FR-023: where `cues` sit against `reference`, at ratio 1 or one of
-/// [`RATIOS`], piece by piece. `cues` are `(start_ms, end_ms)` in start
-/// order. `None` when nothing lines up better than chance.
+/// Standard deviation of each cue's score at `offset`.
+fn spread(reference: &Reference, cues: &[(i64, i64)], offset: i64) -> f64 {
+    let n = cues.len() as f64;
+    let scores: Vec<f64> = cues.iter().map(|&c| reference.score(c, offset)).collect();
+    let mean = scores.iter().sum::<f64>() / n;
+    (scores.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n).sqrt()
+}
+
+/// FR-023/FR-024: where `cues` sit against `reference`, piece by piece.
+/// `cues` are `(start_ms, end_ms)` in start order. `None` when nothing lines
+/// up better than chance.
 pub fn place(reference: &Speech, cues: &[(i64, i64)]) -> Option<Placement> {
     let reference = Reference::new(reference)?;
     if cues.is_empty() || cues.windows(2).any(|w| w[1].0 < w[0].0) {
         return None;
     }
-    std::iter::once(1.0)
-        .chain(RATIOS)
-        .filter_map(|r| place_at(&reference, cues, r))
-        // A ratio must beat 1 outright, never on a tie.
-        .reduce(|best, next| if next.1 > best.1 { next } else { best })
-        .map(|(p, _)| p)
+    let range = RANGE_MS / FRAME_MS;
+    // Step 1: the ratio, from the whole track.
+    let at_ratio = |r: f64| {
+        let fr = frames(cues, r);
+        let lifts = scan(&reference, &fr, range);
+        best(&lifts, range).map(|b| (r, fr, lifts, b))
+    };
+    let mut chosen = at_ratio(1.0)?;
+    for r in RATIOS {
+        if let Some(other) = at_ratio(r) {
+            if other.3 .1 > chosen.3 .1.max(0.0) * RATIO_BEATS && other.3 .1 > 0.0 {
+                chosen = other;
+            }
+        }
+    }
+    let (ratio, fr, lifts, (top, top_lift)) = chosen;
+    if top_lift <= 0.0 {
+        return None;
+    }
+    // Step 2: the whole track's peaks, and the cues' own times.
+    let mut cands = peaks(&lifts, range, GLOBAL_PEAKS);
+    if !cands.contains(&0) {
+        cands.push(0);
+    }
+    let switch = SWITCH_SIGMAS * spread(&reference, &fr, top).max(1.0);
+    let refine = REFINE_MS / FRAME_MS;
+    // Step 3: pieces, adding each long piece's own prominent offset.
+    let mut path = assign(&reference, &fr, &cands, switch);
+    for _ in 0..ROUNDS {
+        let mut added = false;
+        for (first, last, _) in runs(&path) {
+            if last + 1 - first < MIN_PIECE_CUES {
+                continue;
+            }
+            let own = scan(&reference, &fr[first..=last], range);
+            let Some((o, lift)) = best(&own, range) else {
+                continue;
+            };
+            let prominent = lift > 0.0 && lift >= PROMINENT * runner_up(&own, range, o).max(0.0);
+            if prominent && cands.iter().all(|&c| (c - o).abs() > refine) {
+                cands.push(o);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+        path = assign(&reference, &fr, &cands, switch);
+    }
+    // Step 4: refine each piece, then merge neighbours that agree.
+    let lift_at = |lifts: &[f64], o: i64| {
+        lifts
+            .get(usize::try_from(o + range).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY)
+    };
+    let gap = PEAK_GAP_MS / FRAME_MS;
+    let against = |lifts: &[f64], o: i64| {
+        cands
+            .iter()
+            .filter(|&&c| (c - o).abs() >= gap)
+            .map(|&c| lift_at(lifts, c))
+            .fold(0.0, f64::max)
+    };
+    let mut spans: Vec<(usize, usize, i64)> = Vec::new();
+    for (first, last, c) in runs(&path) {
+        let own = scan(&reference, &fr[first..=last], range);
+        let near = |i: usize| (i64::try_from(i).unwrap_or(0) - range - cands[c]).abs() <= refine;
+        let (o, _) = own
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| near(*i))
+            .map(|(i, &l)| (i64::try_from(i).unwrap_or(0) - range, l))
+            .max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.abs().cmp(&x.0.abs())))?;
+        match spans.last_mut() {
+            Some(prev) if prev.2 == o => prev.1 = last,
+            _ => spans.push((first, last, o)),
+        }
+    }
+    let pieces = spans
+        .into_iter()
+        .map(|(first, last, o)| {
+            let own = scan(&reference, &fr[first..=last], range);
+            Piece {
+                first,
+                last,
+                offset_ms: o * FRAME_MS,
+                lift: lift_at(&own, o),
+                runner_up: against(&own, o),
+            }
+        })
+        .collect();
+    let whole = Piece {
+        first: 0,
+        last: cues.len() - 1,
+        offset_ms: top * FRAME_MS,
+        lift: top_lift,
+        runner_up: runner_up(&lifts, range, top),
+    };
+    Some(Placement {
+        ratio,
+        pieces,
+        whole,
+    })
 }
 
 #[cfg(test)]
@@ -348,86 +438,129 @@ mod tests {
 
     type Cues = Vec<(i64, i64)>;
 
-    fn shifted(cues: &[(i64, i64)], by: i64) -> Vec<(i64, i64)> {
+    fn shifted(cues: &[(i64, i64)], by: i64) -> Cues {
         cues.iter().map(|&(a, b)| (a + by, b + by)).collect()
     }
 
+    /// The same lines as another translation times them: each start and end
+    /// moved up to ±300 ms, and about a third of neighbouring pairs merged.
+    fn translated(cues: &[(i64, i64)], mut seed: u64) -> Cues {
+        let mut out: Cues = Vec::new();
+        let mut merge = false;
+        for &(a, b) in cues {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let j = |s: u64| i64::try_from(s % 601).unwrap() - 300;
+            let (a, b) = (a + j(seed >> 20), b + j(seed >> 40));
+            match out.last_mut() {
+                Some(last) if merge => last.1 = b.max(last.1),
+                _ => out.push((a, b.max(a + 100))),
+            }
+            merge = !merge && (seed >> 60) % 3 == 0;
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// The video's own timing: a busy cold open (about 15 lines in a
-    /// minute), a 90 s opening song with no lines, then the episode.
+    /// minute), a 90 s opening song with no spoken lines, then the episode
+    /// with lines about 70% of the time, as on the calibration episode.
     fn video() -> (Cues, Cues) {
         let cold = lines(2_000, 62_000, 3, 1);
         assert!((12..=20).contains(&cold.len()), "{}", cold.len());
-        (cold, dialogue(160_000, 1_400_000, 9))
+        (cold, lines(160_000, 1_400_000, 9, 1))
+    }
+
+    /// The video's timing as an in-sync track of another language shows it.
+    fn reference(lines: &[&Cues]) -> Speech {
+        let all: Cues = lines.iter().flat_map(|c| c.iter().copied()).collect();
+        Speech::from_cues(&translated(&all, 77), 1_500_000)
     }
 
     #[test]
     fn a_track_timed_without_the_opening_is_placed_in_two_pieces() {
         let (cold, body) = video();
-        let reference: Vec<_> = cold.iter().chain(&body).copied().collect();
-        let speech = Speech::from_cues(&reference, 1_500_000);
+        let speech = reference(&[&cold, &body]);
         // Timed for a cut with no opening: the cold open 2 s early, the
         // episode 92.4 s early.
         let mut track = shifted(&cold, -2_000);
         track.extend(shifted(&body, -92_400));
         let got = place(&speech, &track).unwrap();
         assert_eq!(got.ratio, 1.0);
-        let offsets: Vec<i64> = got.pieces.iter().map(|p| p.offset_ms).collect();
-        assert_eq!(offsets, [2_000, 92_400], "{got:?}");
+        assert_eq!(got.pieces.len(), 2, "{got:?}");
+        assert!(
+            (got.pieces[0].offset_ms - 2_000).abs() <= FRAME_MS,
+            "{got:?}"
+        );
+        assert!(
+            (got.pieces[1].offset_ms - 92_400).abs() <= FRAME_MS,
+            "{got:?}"
+        );
         assert_eq!(got.pieces[0].last + 1, cold.len(), "{got:?}");
         assert!(got.smallest_piece() >= MIN_PIECE_CUES, "{got:?}");
-        assert!(got.min_margin() > 0.3, "{got:?}");
+        assert!(got.min_prominence() >= 2.0, "{got:?}");
+        assert!(got.prominence() >= 2.0, "{got:?}");
     }
 
     #[test]
-    fn a_short_cold_open_is_too_few_cues_to_trust() {
-        // Seven lines spread over a minute: too few for a piece of their own.
+    fn a_short_cold_open_is_not_moved_with_the_episode() {
+        // Seven lines spread over a minute: too few to stand out on their own.
         let cold = dialogue(2_000, 60_000, 3);
-        let body = dialogue(160_000, 1_400_000, 9);
-        let reference: Vec<_> = cold.iter().chain(&body).copied().collect();
-        let speech = Speech::from_cues(&reference, 1_500_000);
+        let body = lines(160_000, 1_400_000, 9, 1);
+        let speech = reference(&[&cold, &body]);
         let mut track = shifted(&cold, -2_000);
         track.extend(shifted(&body, -92_400));
         let got = place(&speech, &track).unwrap();
-        assert!(got.smallest_piece() < MIN_PIECE_CUES, "{got:?}");
-        assert_eq!(got.offset_of(track.len() - 1), Some(92_400), "{got:?}");
+        let last = got.offset_of(track.len() - 1).unwrap();
+        assert!((last - 92_400).abs() <= FRAME_MS, "{got:?}");
+        // Either a piece of their own, too short to trust, or near their
+        // own times; never 90 s into the opening.
+        let first = got.offset_of(0).unwrap();
+        assert!(
+            first.abs() <= 5_000 || got.smallest_piece() < MIN_PIECE_CUES,
+            "{got:?}"
+        );
     }
 
     #[test]
     fn a_track_off_by_one_shift_is_one_piece() {
         let (cold, body) = video();
-        let reference: Vec<_> = cold.iter().chain(&body).copied().collect();
-        let speech = Speech::from_cues(&reference, 1_500_000);
-        let got = place(&speech, &shifted(&reference, 45_000)).unwrap();
+        let speech = reference(&[&cold, &body]);
+        let all: Cues = cold.iter().chain(&body).copied().collect();
+        let got = place(&speech, &shifted(&all, 45_000)).unwrap();
         assert_eq!(got.pieces.len(), 1, "{got:?}");
-        assert_eq!(got.pieces[0].offset_ms, -45_000);
-        let fits = place(&speech, &reference).unwrap();
-        assert_eq!(fits.pieces.len(), 1);
-        assert_eq!(fits.pieces[0].offset_ms, 0);
+        assert!(
+            (got.pieces[0].offset_ms + 45_000).abs() <= FRAME_MS,
+            "{got:?}"
+        );
+        assert!(got.min_prominence() >= 2.0, "{got:?}");
+        let fits = place(&speech, &all).unwrap();
+        assert_eq!(fits.pieces.len(), 1, "{fits:?}");
+        assert!(fits.pieces[0].offset_ms.abs() <= FRAME_MS, "{fits:?}");
     }
 
     #[test]
     fn a_track_at_another_speed_finds_its_ratio() {
-        let reference = dialogue(5_000, 1_300_000, 11);
+        let body = lines(5_000, 1_300_000, 11, 1);
         let r = 25.0 / 23.976;
-        let speech = Speech::from_cues(&reference, 1_400_000);
-        let track: Vec<(i64, i64)> = reference
+        let speech = reference(&[&body]);
+        let track: Cues = body
             .iter()
             .map(|&(a, b)| ((a as f64 / r) as i64, (b as f64 / r) as i64))
             .collect();
         let got = place(&speech, &track).unwrap();
         assert!((got.ratio - r).abs() < 1e-9, "{got:?}");
         assert!(
-            got.pieces.iter().all(|p| p.offset_ms.abs() <= FRAME_MS),
+            got.pieces.iter().all(|p| p.offset_ms.abs() <= 2 * FRAME_MS),
             "{got:?}"
         );
     }
 
     #[test]
-    fn an_unrelated_track_has_no_clear_margin() {
-        let speech = Speech::from_cues(&dialogue(5_000, 1_300_000, 21), 1_400_000);
-        let other = dialogue(5_000, 1_300_000, 22);
+    fn another_episodes_track_does_not_stand_out() {
+        let speech = reference(&[&lines(5_000, 1_400_000, 21, 1)]);
+        let other = lines(5_000, 1_400_000, 22, 1);
         if let Some(got) = place(&speech, &other) {
-            assert!(got.min_margin() < 0.2, "{got:?}");
+            assert!(got.prominence() < 2.0, "{got:?}");
         }
     }
 
