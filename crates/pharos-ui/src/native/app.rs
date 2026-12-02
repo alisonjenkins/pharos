@@ -8233,7 +8233,7 @@ fn Player(
         })
     };
     // The engines call back from browser events, outside the Dioxus runtime.
-    let fatal = use_coroutine({
+    let fatal = use_outside_channel({
         let stop = stop.clone();
         let (p, last_ms, broke_at) = (Rc::clone(&p), Rc::clone(&last_ms.0), Rc::clone(&broke_at));
         move |mut reasons: UnboundedReceiver<Fatal>| {
@@ -8383,7 +8383,12 @@ fn Player(
                 }
             }
             spawn(async move {
-                let on_fatal: OnFatal = Rc::new(move |reason| fatal.send(reason));
+                let on_fatal: OnFatal = Rc::new(move |reason: Fatal| {
+                    let line = format!("pharos: playback fatal after the player closed item={playing_id} reason={}", reason.reason);
+                    if !fatal.send(reason) {
+                        platform::info(&line);
+                    }
+                });
                 let adapts = p.engine.adapts_quality();
                 let on_fragment: OnFragment = {
                     let (watch, assess) = (watch.clone(), Rc::clone(&assess));
@@ -8432,7 +8437,7 @@ fn Player(
     // A burned subtitle is in the picture, not a text track.
     let burned = p.burned();
     // The renderer calls back from worker events, outside the Dioxus runtime.
-    let styled_events = use_coroutine({
+    let styled_events = use_outside_channel({
         let (styled, styled_for, styled_url_for) = (
             Rc::clone(&styled),
             Rc::clone(&styled_for),
@@ -8539,8 +8544,13 @@ fn Player(
                 if styled_for.get() != pick {
                     return;
                 }
-                let report: Rc<dyn Fn(Result<(), String>)> =
-                    Rc::new(move |result| styled_events.send((pick, result)));
+                let report: Rc<dyn Fn(Result<(), String>)> = Rc::new(move |result| {
+                    if !styled_events.send((pick, result)) {
+                        platform::info(&format!(
+                            "pharos: styled subtitles answer after the player closed pick={pick}"
+                        ));
+                    }
+                });
                 match platform::styled_subtitles(VIDEO_ID, &url, &fonts, Rc::clone(&report)).await {
                     Ok(s) if styled_for.get() == pick => *styled.borrow_mut() = Some(s),
                     Ok(_) => {}
@@ -8623,7 +8633,7 @@ fn Player(
         }
     });
     // The Rust renderer calls back outside the Dioxus runtime too.
-    let rust_events = use_coroutine({
+    let rust_events = use_outside_channel({
         let (rust, rust_for) = (Rc::clone(&rust), Rc::clone(&rust_for));
         move |mut events: UnboundedReceiver<(u64, FallbackReason)>| {
             let (rust, rust_for) = (Rc::clone(&rust), Rc::clone(&rust_for));
@@ -8654,8 +8664,13 @@ fn Player(
             rust_state.set(RustState::Starting);
             let (rust, rust_for) = (Rc::clone(&rust), Rc::clone(&rust_for));
             spawn(async move {
-                let report: Rc<dyn Fn(FallbackReason)> =
-                    Rc::new(move |reason| rust_events.send((pick, reason)));
+                let report: Rc<dyn Fn(FallbackReason)> = Rc::new(move |reason| {
+                    if !rust_events.send((pick, reason)) {
+                        platform::info(&format!(
+                            "pharos: rust subtitles fallback after the player closed pick={pick}"
+                        ));
+                    }
+                });
                 let started = platform::rust_subtitles(VIDEO_ID, &url, report).await;
                 if rust_for.get() != pick {
                     return;
@@ -10045,6 +10060,50 @@ fn Player(
     }
 }
 
+/// A way into a component for callbacks that run outside the Dioxus
+/// runtime: the page's subtitle renderers and the playback engine. A
+/// `Coroutine`'s `send` unwraps its sender, so one of those callbacks firing
+/// after the player is gone (Up Next's Play now stops the styled renderer,
+/// whose answer lands 0.6 s later) panicked on the main thread and left the
+/// TV's window up with nothing behind it (B1541). This `send` says `false`
+/// instead, for the caller to log.
+pub(crate) struct OutsideSender<T: 'static> {
+    coroutine: Coroutine<T>,
+    // Owned by the same component as the coroutine, so it goes with it.
+    alive: CopyValue<()>,
+}
+
+impl<T> Clone for OutsideSender<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for OutsideSender<T> {}
+
+impl<T> OutsideSender<T> {
+    /// Hands `msg` to the component; `false` once it has unmounted.
+    pub(crate) fn send(&self, msg: T) -> bool {
+        if self.alive.try_read().is_err() {
+            return false;
+        }
+        self.coroutine.send(msg);
+        true
+    }
+}
+
+/// [`use_coroutine`] for [`OutsideSender`]s.
+pub(crate) fn use_outside_channel<T, G, F>(init: G) -> OutsideSender<T>
+where
+    T: 'static,
+    G: FnMut(UnboundedReceiver<T>) -> F + 'static,
+    F: std::future::Future<Output = ()> + 'static,
+{
+    let coroutine = use_coroutine(init);
+    let alive = use_hook(|| CopyValue::new(()));
+    OutsideSender { coroutine, alive }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -10714,6 +10773,54 @@ mod tests {
     }
 
     use super::*;
+
+    /// B1541 / V1508: a callback from outside the runtime that reaches a
+    /// player already gone is told so, where a `Coroutine` send panicked
+    /// (the TV's UI thread died after Up Next's Play now).
+    #[test]
+    fn an_outside_send_after_the_player_closed_returns_false() {
+        thread_local! {
+            static SHOWN: Cell<bool> = const { Cell::new(true) };
+            static SENDER: Cell<Option<OutsideSender<u32>>> = const { Cell::new(None) };
+            static GOT: Cell<u32> = const { Cell::new(0) };
+        }
+        #[component]
+        fn Player() -> Element {
+            let sender = use_outside_channel(|mut rx: UnboundedReceiver<u32>| async move {
+                while let Some(n) = rx.next().await {
+                    GOT.with(|g| g.set(n));
+                }
+            });
+            SENDER.with(|s| s.set(Some(sender)));
+            rsx! { div { "player" } }
+        }
+        fn root() -> Element {
+            let shown = SHOWN.with(Cell::get);
+            rsx! { if shown { Player {} } }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let sender = SENDER.with(Cell::get).unwrap();
+        assert!(sender.send(1), "a mounted player takes the message");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), dom.wait_for_work())
+                .await;
+        });
+        dom.render_immediate_to_vec();
+        assert_eq!(GOT.with(Cell::get), 1);
+        SHOWN.with(|s| s.set(false));
+        dom.mark_dirty(ScopeId::APP);
+        dom.render_immediate_to_vec();
+        assert!(!dioxus_ssr::render(&dom).contains("player"));
+        assert!(
+            !sender.send(2),
+            "a closed player's send says so, not panics"
+        );
+    }
 
     /// A refused resume ends the cached user, so a later sign-in as someone
     /// else is never served the first user's downloads; a refusal for a
