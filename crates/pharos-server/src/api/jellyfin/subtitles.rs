@@ -19,6 +19,7 @@
 //! real ffprobe stream indices.
 
 use super::items::query_param;
+use crate::subtitle_correction::Ask;
 use crate::{bg_io::BgPermit, state::AppState};
 use actix_web::{error, http::header, web, HttpRequest, HttpResponse};
 use pharos_cache::subtitle_cache::{
@@ -625,14 +626,20 @@ async fn deliver_ass_inner(
         let Some((sidecar_path, _)) = sidecar else {
             return Err(error::ErrorNotFound("no sidecar at that index"));
         };
-        tokio::fs::read(&sidecar_path)
+        let bytes = tokio::fs::read(&sidecar_path)
             .await
-            .map_err(|e| error::ErrorInternalServerError(format!("read: {e}")))?
+            .map_err(|e| error::ErrorInternalServerError(format!("read: {e}")))?;
+        (bytes, Some(sidecar_path))
     } else {
         *track = DeliveredTrack::embedded(&item, stream_index);
-        ass_script(state, &item, stream_index).await?
+        (ass_script(state, &item, stream_index).await?, None)
     };
-    let bytes = corrected(state, &item, stream_index, "ass", bytes).await;
+    let (bytes, read) = bytes;
+    let ask = Ask {
+        raw: parse_raw(query),
+        read: read.as_deref(),
+    };
+    let bytes = corrected(state, &item, stream_index, "ass", ask, bytes).await;
     Ok(HttpResponse::Ok()
         .content_type("text/x-ssa; charset=utf-8")
         .insert_header((header::CACHE_CONTROL, "private, max-age=3600"))
@@ -706,13 +713,35 @@ async fn deliver_styled_ass(
     let _guard;
     if let Some(cache) = cache {
         if let Some(bytes) = cache.get(&item.path, mtime, styled_idx, kind).await {
-            let bytes = corrected(state, item, row.source_index, "styled", (*bytes).clone()).await;
+            let bytes = corrected(
+                state,
+                item,
+                row.source_index,
+                "styled",
+                Ask {
+                    raw: parse_raw(query),
+                    read: None,
+                },
+                (*bytes).clone(),
+            )
+            .await;
             return Ok(styled_response(tier, bytes));
         }
         let lock = cache.lock(&item.path, mtime, styled_idx, kind).await;
         _guard = lock.lock_owned().await;
         if let Some(bytes) = cache.get(&item.path, mtime, styled_idx, kind).await {
-            let bytes = corrected(state, item, row.source_index, "styled", (*bytes).clone()).await;
+            let bytes = corrected(
+                state,
+                item,
+                row.source_index,
+                "styled",
+                Ask {
+                    raw: parse_raw(query),
+                    read: None,
+                },
+                (*bytes).clone(),
+            )
+            .await;
             return Ok(styled_response(tier, bytes));
         }
     }
@@ -739,7 +768,18 @@ async fn deliver_styled_ass(
             .clone(),
         None => script,
     };
-    let bytes = corrected(state, item, row.source_index, "styled", bytes).await;
+    let bytes = corrected(
+        state,
+        item,
+        row.source_index,
+        "styled",
+        Ask {
+            raw: parse_raw(query),
+            read: None,
+        },
+        bytes,
+    )
+    .await;
     Ok(styled_response(tier, bytes))
 }
 
@@ -1375,7 +1415,8 @@ async fn stream_srt(
     let (id, msid, stream_index) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
     let forced_only = parse_forced_only(req.query_string());
-    deliver_srt(&state, &id, Some(&msid), stream_index, forced_only).await
+    let raw = parse_raw(req.query_string());
+    deliver_srt(&state, &id, Some(&msid), stream_index, forced_only, raw).await
 }
 
 async fn stream_srt_short(
@@ -1386,7 +1427,8 @@ async fn stream_srt_short(
     let (id, stream_index) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
     let forced_only = parse_forced_only(req.query_string());
-    deliver_srt(&state, &id, None, stream_index, forced_only).await
+    let raw = parse_raw(req.query_string());
+    deliver_srt(&state, &id, None, stream_index, forced_only, raw).await
 }
 
 /// P40 — SRT-form delivery. ffmpeg converts the embedded stream to
@@ -1399,6 +1441,7 @@ async fn deliver_srt(
     media_source_id: Option<&str>,
     stream_index: u32,
     forced_only: bool,
+    raw: bool,
 ) -> Result<HttpResponse, actix_web::Error> {
     let id: u64 = pharos_jellyfin_api::dto::parse_item_id(id_str)
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
@@ -1457,7 +1500,15 @@ async fn deliver_srt(
             .get(&item.path, mtime, stream_index, SubtitleKind::EmbeddedSrt)
             .await
         {
-            let bytes = corrected(state, &item, stream_index, "srt", (*bytes).clone()).await;
+            let bytes = corrected(
+                state,
+                &item,
+                stream_index,
+                "srt",
+                Ask { raw, read: None },
+                (*bytes).clone(),
+            )
+            .await;
             return Ok(srt_response(bytes));
         }
         let lock = cache
@@ -1468,7 +1519,15 @@ async fn deliver_srt(
             .get(&item.path, mtime, stream_index, SubtitleKind::EmbeddedSrt)
             .await
         {
-            let bytes = corrected(state, &item, stream_index, "srt", (*bytes).clone()).await;
+            let bytes = corrected(
+                state,
+                &item,
+                stream_index,
+                "srt",
+                Ask { raw, read: None },
+                (*bytes).clone(),
+            )
+            .await;
             return Ok(srt_response(bytes));
         }
         let out =
@@ -1482,13 +1541,29 @@ async fn deliver_srt(
                 out,
             )
             .await;
-        let bytes = corrected(state, &item, stream_index, "srt", (*stored).clone()).await;
+        let bytes = corrected(
+            state,
+            &item,
+            stream_index,
+            "srt",
+            Ask { raw, read: None },
+            (*stored).clone(),
+        )
+        .await;
         return Ok(srt_response(bytes));
     }
 
     // No cache configured (tests / minimal deploys): spawn per-fetch.
     let out = run_ffmpeg_embedded_srt(input, stream_index, &BgPermit::playback_priority()).await?;
-    let out = corrected(state, &item, stream_index, "srt", out).await;
+    let out = corrected(
+        state,
+        &item,
+        stream_index,
+        "srt",
+        Ask { raw, read: None },
+        out,
+    )
+    .await;
     Ok(srt_response(out))
 }
 
@@ -1542,7 +1617,17 @@ async fn stream_vtt(
     let user = bearer(&state, &req, &id, "subtitle").await?;
     let forced_only = parse_forced_only(req.query_string());
     let style = subtitle_style_for(&state, user.id).await;
-    deliver_vtt(&state, &id, Some(&msid), stream_index, forced_only, style).await
+    let raw = parse_raw(req.query_string());
+    deliver_vtt(
+        &state,
+        &id,
+        Some(&msid),
+        stream_index,
+        forced_only,
+        raw,
+        style,
+    )
+    .await
 }
 
 async fn stream_vtt_short(
@@ -1554,7 +1639,8 @@ async fn stream_vtt_short(
     let user = bearer(&state, &req, &id, "subtitle").await?;
     let forced_only = parse_forced_only(req.query_string());
     let style = subtitle_style_for(&state, user.id).await;
-    deliver_vtt(&state, &id, None, stream_index, forced_only, style).await
+    let raw = parse_raw(req.query_string());
+    deliver_vtt(&state, &id, None, stream_index, forced_only, raw, style).await
 }
 
 fn parse_forced_only(qs: &str) -> bool {
@@ -1577,6 +1663,7 @@ async fn deliver_vtt(
     media_source_id: Option<&str>,
     stream_index: u32,
     forced_only: bool,
+    raw: bool,
     style: SubtitleStyle,
 ) -> Result<HttpResponse, actix_web::Error> {
     let mut track = DeliveredTrack::default();
@@ -1586,6 +1673,7 @@ async fn deliver_vtt(
         media_source_id,
         stream_index,
         forced_only,
+        raw,
         style,
         &mut track,
     )
@@ -1594,12 +1682,14 @@ async fn deliver_vtt(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_vtt_inner(
     state: &AppState,
     id_str: &str,
     media_source_id: Option<&str>,
     stream_index: u32,
     forced_only: bool,
+    raw: bool,
     style: SubtitleStyle,
     track: &mut DeliveredTrack,
 ) -> Result<HttpResponse, actix_web::Error> {
@@ -1627,7 +1717,11 @@ async fn deliver_vtt_inner(
             return Err(error::ErrorNotFound("no sidecar at that index"));
         };
         let bytes = sidecar_vtt(state, &sidecar_path, kind, stream_index).await?;
-        let bytes = corrected(state, &item, stream_index, "vtt", bytes).await;
+        let ask = Ask {
+            raw,
+            read: Some(&sidecar_path),
+        };
+        let bytes = corrected(state, &item, stream_index, "vtt", ask, bytes).await;
         return Ok(plain_vtt_response(bytes));
     }
     *track = DeliveredTrack::embedded(&item, stream_index);
@@ -1682,7 +1776,15 @@ async fn deliver_vtt_inner(
         &BgPermit::playback_priority(),
     )
     .await?;
-    let out = corrected(state, &item, stream_index, "vtt", out).await;
+    let out = corrected(
+        state,
+        &item,
+        stream_index,
+        "vtt",
+        Ask { raw, read: None },
+        out,
+    )
+    .await;
     Ok(vtt_response(out, style_lossy, &style))
 }
 
@@ -1693,7 +1795,14 @@ async fn stream_js(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, msid, stream_index) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
-    deliver_js(&state, &id, Some(&msid), stream_index).await
+    deliver_js(
+        &state,
+        &id,
+        Some(&msid),
+        stream_index,
+        parse_raw(req.query_string()),
+    )
+    .await
 }
 
 async fn stream_js_short(
@@ -1703,7 +1812,14 @@ async fn stream_js_short(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, stream_index) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
-    deliver_js(&state, &id, None, stream_index).await
+    deliver_js(
+        &state,
+        &id,
+        None,
+        stream_index,
+        parse_raw(req.query_string()),
+    )
+    .await
 }
 
 async fn stream_js_ticks(
@@ -1713,7 +1829,14 @@ async fn stream_js_ticks(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, msid, stream_index, _start_ticks) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
-    deliver_js(&state, &id, Some(&msid), stream_index).await
+    deliver_js(
+        &state,
+        &id,
+        Some(&msid),
+        stream_index,
+        parse_raw(req.query_string()),
+    )
+    .await
 }
 
 /// Serve a text subtitle track as jellyfin-web's JSON cue format
@@ -1727,6 +1850,7 @@ async fn deliver_js(
     id_str: &str,
     media_source_id: Option<&str>,
     stream_index: u32,
+    raw: bool,
 ) -> Result<HttpResponse, actix_web::Error> {
     let id: u64 = pharos_jellyfin_api::dto::parse_item_id(id_str)
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
@@ -1757,8 +1881,12 @@ async fn deliver_js(
         }
     }
 
-    let vtt = resolve_vtt_bytes(state, &item, stream_index).await?;
-    let vtt = corrected(state, &item, stream_index, "js", vtt).await;
+    let (vtt, read) = resolve_vtt_read(state, &item, stream_index).await?;
+    let ask = Ask {
+        raw,
+        read: read.as_deref(),
+    };
+    let vtt = corrected(state, &item, stream_index, "js", ask, vtt).await;
     let body = webvtt_to_track_events_json(&vtt);
     Ok(HttpResponse::Ok()
         .content_type("application/json; charset=utf-8")
@@ -1775,6 +1903,15 @@ async fn resolve_vtt_bytes(
     item: &pharos_core::MediaItem,
     stream_index: u32,
 ) -> Result<Vec<u8>, actix_web::Error> {
+    Ok(resolve_vtt_read(state, item, stream_index).await?.0)
+}
+
+/// [`resolve_vtt_bytes`], with the sidecar file read when it was one.
+async fn resolve_vtt_read(
+    state: &AppState,
+    item: &pharos_core::MediaItem,
+    stream_index: u32,
+) -> Result<(Vec<u8>, Option<std::path::PathBuf>), actix_web::Error> {
     let sidecar_base = sidecar_base_index(&item.probe);
     if stream_index >= sidecar_base {
         let offset = (stream_index - sidecar_base) as usize;
@@ -1782,27 +1919,28 @@ async fn resolve_vtt_bytes(
         let Some((path, kind)) = sidecars.into_iter().nth(offset) else {
             return Err(error::ErrorNotFound("no sidecar at that index"));
         };
-        return match kind {
+        let bytes = match kind {
             SidecarKind::Vtt => tokio::fs::read(&path)
                 .await
-                .map_err(|e| error::ErrorInternalServerError(format!("read: {e}"))),
+                .map_err(|e| error::ErrorInternalServerError(format!("read: {e}")))?,
             SidecarKind::Convert => {
                 let input = path
                     .to_str()
                     .ok_or_else(|| error::ErrorInternalServerError("non-utf8 path"))?;
-                let out = run_ffmpeg_srt_to_vtt(input).await?;
-                Ok(out)
+                run_ffmpeg_srt_to_vtt(input).await?
             }
         };
+        return Ok((bytes, Some(path)));
     }
 
-    embedded_vtt(
+    let bytes = embedded_vtt(
         state.subtitles.as_ref(),
         item,
         stream_index,
         &BgPermit::playback_priority(),
     )
-    .await
+    .await?;
+    Ok((bytes, None))
 }
 
 /// How an embedded-subtitle request was answered, the `temp` label of
@@ -2804,6 +2942,7 @@ async fn corrected(
     item: &pharos_core::MediaItem,
     stream_index: u32,
     route: &'static str,
+    ask: Ask<'_>,
     body: Vec<u8>,
 ) -> Vec<u8> {
     crate::subtitle_correction::correct(
@@ -2812,9 +2951,15 @@ async fn corrected(
         item,
         stream_index,
         route,
+        ask,
         body,
     )
     .await
+}
+
+/// Spec 040 FR-012: `?raw=1` serves a track without its correction.
+fn parse_raw(qs: &str) -> bool {
+    query_param(qs, "raw").is_some_and(|v| matches!(v, "1" | "true"))
 }
 
 async fn run_ffmpeg_srt_to_vtt(input: &str) -> Result<Vec<u8>, actix_web::Error> {

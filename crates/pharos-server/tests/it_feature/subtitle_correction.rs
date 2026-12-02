@@ -151,6 +151,8 @@ async fn a_track_an_in_sync_track_placed_is_served_corrected() {
     let (status, js) = get(&rig, SERVED, "stream.js").await;
     assert_eq!(status, 200, "{js}");
     assert!(js.contains("1624000000"), "162.4 s in ticks: {js}");
+    let (_, raw) = get(&rig, SERVED, "stream.vtt?raw=1").await;
+    assert_eq!(raw, VTT, "FR-012: ?raw=1 serves the track uncorrected");
     let (status, ass) = get(&rig, SERVED, "stream.ass").await;
     assert_eq!(status, 200, "{ass}");
     assert!(ass.contains("00:02:42.400 --> 00:02:44.400"), "{ass}");
