@@ -8,4 +8,5 @@ pub mod coarse;
 pub mod lang;
 pub mod piecewise;
 pub mod probes;
+pub mod serve;
 pub mod verdict;
