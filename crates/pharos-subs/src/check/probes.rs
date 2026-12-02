@@ -162,6 +162,31 @@ fn eligible(script: &Script) -> Vec<Eligible> {
     cues
 }
 
+/// FR-023: the cues whose timing a timing-only check compares, as
+/// `(start_ms, end_ms)` in start order: spoken lines only, without the
+/// FR-004 signs, songs and music lines (which follow the picture or the
+/// music, not the speech) but with no word minimum, since a translation's
+/// words are not counted.
+pub fn timing_cues(script: &Script) -> Vec<(i64, i64)> {
+    let mut cues: Vec<(i64, i64)> = script
+        .events
+        .iter()
+        .filter(|e| e.end_ms > e.start_ms)
+        .filter(|e| !e.positioned)
+        .filter(|e| {
+            !script
+                .styles
+                .get(e.style)
+                .is_some_and(|s| is_sign_style(&s.name))
+        })
+        .filter(|e| !has_music_note(&e.text))
+        .filter(|e| !clean_text(&e.text).trim().is_empty())
+        .map(|e| (e.start_ms, e.end_ms))
+        .collect();
+    cues.sort_unstable();
+    cues
+}
+
 /// FR-004 / FR-005: picks up to [`MAX_PROBES`] probes spread evenly over the
 /// track's span, each with a decoy.
 pub fn pick_probes(script: &Script) -> Result<Vec<Probe>, TooFewLines> {
@@ -331,6 +356,25 @@ mod tests {
         // Only the five spoken lines are left; the repeated pair is dropped.
         assert_eq!(err, TooFewLines(5));
         assert_eq!(err.to_string(), "too_few_lines:5");
+    }
+
+    #[test]
+    fn timing_cues_are_spoken_lines_in_start_order() {
+        let mut src = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\nStyle: Signs-Top,Arial\nStyle: OP,Arial\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        src.push_str("Dialogue: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,later\n");
+        src.push_str("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,earlier\n");
+        src.push_str("Dialogue: 0,0:00:03.00,0:00:04.00,Signs-Top,,0,0,0,,a shop sign\n");
+        src.push_str("Dialogue: 0,0:00:05.00,0:00:06.00,OP,,0,0,0,,a sung line\n");
+        src.push_str("Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\\pos(5,5)}a board\n");
+        src.push_str("Dialogue: 0,0:00:11.00,0:00:12.00,Default,,0,0,0,,\u{266a} la la\n");
+        src.push_str("Dialogue: 0,0:00:13.00,0:00:13.20,Default,,0,0,0,,hm\n");
+        let script = Script::parse(&src);
+        assert_eq!(
+            timing_cues(&script),
+            [(1_000, 2_000), (9_000, 10_000), (13_000, 13_200)]
+        );
     }
 
     #[test]
