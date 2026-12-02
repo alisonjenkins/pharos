@@ -710,8 +710,21 @@ async fn deliver_styled_ass(
         speakers,
     };
     let mtime = mtime_secs(&item.path).await;
-    // The correction must be for the sidecar this styled track was made from.
+    // The correction must be for the sidecar this styled track was made from:
+    // that file (by path, so its key) and its signature as the plan stored it.
     let made_from = row.sidecar_mtime.zip(row.sidecar_size);
+    let source_offset = row
+        .source_index
+        .checked_sub(sidecar_base_index(&item.probe))
+        .and_then(|offset| usize::try_from(offset).ok());
+    let source_path = match (made_from, source_offset) {
+        (Some(_), Some(offset)) => discover_sidecars(&item.path)
+            .await
+            .into_iter()
+            .nth(offset)
+            .map(|(path, _)| path),
+        _ => None,
+    };
     let cache = state.subtitles.as_ref();
     let _guard;
     if let Some(cache) = cache {
@@ -723,8 +736,8 @@ async fn deliver_styled_ass(
                 "styled",
                 Ask {
                     raw: parse_raw(query),
+                    read: source_path.as_deref(),
                     made_from,
-                    ..Ask::default()
                 },
                 (*bytes).clone(),
             )
@@ -741,8 +754,8 @@ async fn deliver_styled_ass(
                 "styled",
                 Ask {
                     raw: parse_raw(query),
+                    read: source_path.as_deref(),
                     made_from,
-                    ..Ask::default()
                 },
                 (*bytes).clone(),
             )
@@ -780,8 +793,8 @@ async fn deliver_styled_ass(
         "styled",
         Ask {
             raw: parse_raw(query),
+            read: source_path.as_deref(),
             made_from,
-            ..Ask::default()
         },
         bytes,
     )
