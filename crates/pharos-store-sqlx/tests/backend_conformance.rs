@@ -3262,6 +3262,7 @@ where
         attempts: 1,
         retry_at: Some(1_700_003_600),
         checked_at: 1_700_000_000,
+        pieces_json: None,
     };
     let checked = pharos_core::SubtitleCheckRow {
         verdict: Some("retimed".into()),
@@ -3274,6 +3275,21 @@ where
         checked_at: 1_700_004_000,
         ..pending.clone()
     };
+    // FR-026: a piecewise correction survives the round trip and the index.
+    let pieces = pharos_core::SubtitleCheckRow {
+        source_key: "sidecar:0abc".into(),
+        sidecar_mtime: Some(1_700_000_003),
+        sidecar_size: Some(4_096),
+        verdict: Some("retimed".into()),
+        reason: "pieces=2 ref=track:2".into(),
+        ratio: Some(1.0),
+        pieces_json: Some(
+            r#"[{"from_ms":0,"offset_ms":2000},{"from_ms":62100,"offset_ms":92400}]"#.into(),
+        ),
+        attempts: 0,
+        retry_at: None,
+        ..pending.clone()
+    };
     let sidecar = pharos_core::SubtitleCheckRow {
         source_key: "sidecar:00ff".into(),
         sidecar_mtime: Some(1_700_000_002),
@@ -3284,7 +3300,7 @@ where
         retry_at: None,
         ..pending.clone()
     };
-    for row in [pending, checked.clone(), sidecar.clone()] {
+    for row in [pending, checked.clone(), sidecar.clone(), pieces.clone()] {
         SubtitleCheckStore::put_subtitle_check(&store, row)
             .await
             .unwrap();
@@ -3293,7 +3309,7 @@ where
         SubtitleCheckStore::subtitle_checks(&store, film)
             .await
             .unwrap(),
-        vec![sidecar.clone(), checked.clone()]
+        vec![sidecar.clone(), pieces.clone(), checked.clone()]
     );
     let index: Vec<_> = SubtitleCheckStore::subtitle_check_index(&store)
         .await
@@ -3305,6 +3321,7 @@ where
         index,
         vec![
             sidecar,
+            pieces,
             pharos_core::SubtitleCheckRow {
                 scores_json: None,
                 ..checked

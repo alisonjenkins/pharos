@@ -1,4 +1,5 @@
-//! `SubtitleCheckStore` for both backends (spec 040, migration 0081): one row
+//! `SubtitleCheckStore` for both backends (spec 040, migrations 0081 and
+//! 0083): one row
 //! per item and subtitle track source; see [`pharos_core::SubtitleCheckRow`].
 
 use pharos_core::{DomainError, DomainResult, MediaId, SubtitleCheckRow};
@@ -6,24 +7,26 @@ use pharos_core::{DomainError, DomainResult, MediaId, SubtitleCheckRow};
 const PUT: &str = "INSERT INTO subtitle_check \
        (item_id, source_key, source_mtime, source_size, sidecar_mtime, sidecar_size, \
         check_version, verdict, reason, offset_ms, ratio, scores_json, attempts, retry_at, \
-        checked_at) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+        checked_at, pieces_json) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
      ON CONFLICT (item_id, source_key) DO UPDATE SET \
        source_mtime = excluded.source_mtime, source_size = excluded.source_size, \
        sidecar_mtime = excluded.sidecar_mtime, sidecar_size = excluded.sidecar_size, \
        check_version = excluded.check_version, verdict = excluded.verdict, \
        reason = excluded.reason, offset_ms = excluded.offset_ms, ratio = excluded.ratio, \
        scores_json = excluded.scores_json, attempts = excluded.attempts, \
-       retry_at = excluded.retry_at, checked_at = excluded.checked_at";
+       retry_at = excluded.retry_at, checked_at = excluded.checked_at, \
+       pieces_json = excluded.pieces_json";
 
 const GET: &str = "SELECT item_id, source_key, source_mtime, source_size, sidecar_mtime, \
      sidecar_size, check_version, verdict, reason, offset_ms, ratio, scores_json, attempts, \
-     retry_at, checked_at FROM subtitle_check WHERE item_id = $1 ORDER BY source_key";
+     retry_at, checked_at, pieces_json FROM subtitle_check WHERE item_id = $1 ORDER BY source_key";
 
 /// `scores_json` is selected as NULL: the scores are the bulk of the data.
+/// `pieces_json` is kept: a few pieces, and what serving reads.
 const INDEX: &str = "SELECT item_id, source_key, source_mtime, source_size, sidecar_mtime, \
      sidecar_size, check_version, verdict, reason, offset_ms, ratio, CAST(NULL AS TEXT) AS scores_json, \
-     attempts, retry_at, checked_at FROM subtitle_check ORDER BY item_id, source_key";
+     attempts, retry_at, checked_at, pieces_json FROM subtitle_check ORDER BY item_id, source_key";
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -42,6 +45,7 @@ struct Row {
     attempts: i64,
     retry_at: Option<i64>,
     checked_at: i64,
+    pieces_json: Option<String>,
 }
 
 fn backend(e: sqlx::Error) -> DomainError {
@@ -75,6 +79,7 @@ fn from_row(r: Row) -> DomainResult<SubtitleCheckRow> {
         attempts: conv(r.attempts, "attempts")?,
         retry_at: r.retry_at,
         checked_at: r.checked_at,
+        pieces_json: r.pieces_json,
     })
 }
 
@@ -102,6 +107,7 @@ macro_rules! impl_store {
                     .bind(i64::from(row.attempts))
                     .bind(row.retry_at)
                     .bind(row.checked_at)
+                    .bind(row.pieces_json)
                     .execute(self.pool())
                     .await
                     .map_err(backend)?;
