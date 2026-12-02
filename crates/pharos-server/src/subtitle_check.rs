@@ -1851,6 +1851,21 @@ mod tests {
         assert!((off(1) - 92_400).abs() <= 100, "{pieces:?}");
         assert_eq!((r.offset_ms, r.ratio), (None, Some(1.0)));
         assert_eq!(counts(&snap), [("retimed,pieces,timing".to_owned(), 1)]);
+        // Disarm check: without the histogram record this finds nothing.
+        assert_eq!(timings(&snap), 1, "one placement timed");
+    }
+
+    /// Placements timed in `pharos_subtitle_check_timing_seconds`.
+    fn timings(snap: &pharos_test_metrics::CumulativeSnapshotter) -> usize {
+        snap.snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_check_timing_seconds")
+            .map(|(.., v)| match v {
+                DebugValue::Histogram(h) => h.len(),
+                _ => 0,
+            })
+            .sum()
     }
 
     #[tokio::test]
