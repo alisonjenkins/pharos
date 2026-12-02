@@ -201,7 +201,7 @@ fn parse_clock(s: &str) -> Option<i64> {
         if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        secs = secs * 60 + p.parse::<i64>().ok()?;
+        secs = secs.checked_mul(60)?.checked_add(p.parse::<i64>().ok()?)?;
     }
     if !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -212,7 +212,7 @@ fn parse_clock(s: &str) -> Option<i64> {
         2 => frac.parse::<i64>().ok()? * 10,
         _ => frac.get(..3)?.parse::<i64>().ok()?,
     };
-    Some(secs * 1000 + ms)
+    secs.checked_mul(1000)?.checked_add(ms)
 }
 
 /// `hh:mm:ss<sep>mmm`.
@@ -320,6 +320,14 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "1\n00:00:03,000 --> 00:00:04,000\nShe said 00:00:01,000 --> 00:00:02,000\n[Events] was the title\n"
         );
+    }
+
+    #[test]
+    fn clocks_too_large_to_hold_are_left_alone() {
+        assert_eq!(parse_clock("99999999999999999:00:00.000"), None);
+        assert_eq!(parse_clock("9223372036854775:00.000"), None);
+        let far = Correction::new(1.0, vec![(0, i64::MAX)]).unwrap();
+        assert_eq!(far.cue(1_000, 2_000), (i64::MAX, i64::MAX));
     }
 
     #[test]
