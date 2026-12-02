@@ -34,7 +34,7 @@ members = [
 [workspace.package]
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.87"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/ali/pharos"
 # Internal crates — distribution is via the `pharos` binary, the
