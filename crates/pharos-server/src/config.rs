@@ -427,6 +427,10 @@ pub struct SubtitleCheckConfig {
     /// Serve corrections and mark tracks (FR-012/FR-013). Off until a
     /// calibration run (FR-014); while off, checks only log and store.
     pub apply: bool,
+    /// Serve timing-check corrections made against an in-sync embedded track
+    /// (FR-027): the release's own track is the video's timing, so these are
+    /// on by default. Speech and aligner corrections wait for `apply`.
+    pub apply_reference: bool,
     /// `T_median`.
     pub median: f32,
     /// `T_line`.
@@ -441,6 +445,7 @@ impl Default for SubtitleCheckConfig {
         Self {
             enabled: true,
             apply: false,
+            apply_reference: true,
             median: t.median,
             line: t.line,
             margin: t.margin,
@@ -449,6 +454,14 @@ impl Default for SubtitleCheckConfig {
 }
 
 impl SubtitleCheckConfig {
+    /// Which stored corrections subtitle delivery applies (FR-027).
+    pub fn corrections(&self) -> crate::subtitle_correction::Policy {
+        crate::subtitle_correction::Policy {
+            reference: self.apply_reference,
+            other: self.apply,
+        }
+    }
+
     pub fn thresholds(&self) -> pharos_subs::check::verdict::Thresholds {
         pharos_subs::check::verdict::Thresholds {
             median: self.median,
@@ -2445,6 +2458,25 @@ mod tests {
         .unwrap();
         let t = tuned.subtitle_check.thresholds();
         assert_eq!((t.median, t.line, t.margin), (0.5, 0.5, 0.25));
+        assert_eq!(
+            cfg.subtitle_check.corrections(),
+            crate::subtitle_correction::Policy {
+                reference: true,
+                other: false
+            },
+            "in-sync-track corrections are served by default, the rest wait for apply"
+        );
+        let off = Config::from_toml_str(&format!(
+            "{base}\n[subtitle_check]\napply_reference = false\napply = true\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            off.subtitle_check.corrections(),
+            crate::subtitle_correction::Policy {
+                reference: false,
+                other: true
+            }
+        );
 
         let _env = [EnvVar::set("PHAROS_SUBTITLE_CHECK_ENABLED", "false")];
         assert!(!cfg.apply_env().subtitle_check.enabled);

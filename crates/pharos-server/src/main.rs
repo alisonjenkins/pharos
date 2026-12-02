@@ -2033,6 +2033,8 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
     {
         state = state.with_subtitle_styling(subtitle_styling);
     }
+    // Spec 040 FR-027 — serve the corrections the policy trusts.
+    state = state.with_subtitle_corrections(cfg.subtitle_check.corrections());
     // Spec 040 — check each text subtitle track against its video with the
     // aligner, after karaoke and viewers' transcodes; log and store only
     // until `[subtitle_check].apply`.
