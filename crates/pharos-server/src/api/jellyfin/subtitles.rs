@@ -638,6 +638,7 @@ async fn deliver_ass_inner(
     let ask = Ask {
         raw: parse_raw(query),
         read: read.as_deref(),
+        ..Ask::default()
     };
     let bytes = corrected(state, &item, stream_index, "ass", ask, bytes).await;
     Ok(HttpResponse::Ok()
@@ -709,6 +710,8 @@ async fn deliver_styled_ass(
         speakers,
     };
     let mtime = mtime_secs(&item.path).await;
+    // The correction must be for the sidecar this styled track was made from.
+    let made_from = row.sidecar_mtime.zip(row.sidecar_size);
     let cache = state.subtitles.as_ref();
     let _guard;
     if let Some(cache) = cache {
@@ -720,7 +723,8 @@ async fn deliver_styled_ass(
                 "styled",
                 Ask {
                     raw: parse_raw(query),
-                    read: None,
+                    made_from,
+                    ..Ask::default()
                 },
                 (*bytes).clone(),
             )
@@ -737,7 +741,8 @@ async fn deliver_styled_ass(
                 "styled",
                 Ask {
                     raw: parse_raw(query),
-                    read: None,
+                    made_from,
+                    ..Ask::default()
                 },
                 (*bytes).clone(),
             )
@@ -775,7 +780,8 @@ async fn deliver_styled_ass(
         "styled",
         Ask {
             raw: parse_raw(query),
-            read: None,
+            made_from,
+            ..Ask::default()
         },
         bytes,
     )
@@ -1505,7 +1511,10 @@ async fn deliver_srt(
                 &item,
                 stream_index,
                 "srt",
-                Ask { raw, read: None },
+                Ask {
+                    raw,
+                    ..Ask::default()
+                },
                 (*bytes).clone(),
             )
             .await;
@@ -1524,7 +1533,10 @@ async fn deliver_srt(
                 &item,
                 stream_index,
                 "srt",
-                Ask { raw, read: None },
+                Ask {
+                    raw,
+                    ..Ask::default()
+                },
                 (*bytes).clone(),
             )
             .await;
@@ -1546,7 +1558,10 @@ async fn deliver_srt(
             &item,
             stream_index,
             "srt",
-            Ask { raw, read: None },
+            Ask {
+                raw,
+                ..Ask::default()
+            },
             (*stored).clone(),
         )
         .await;
@@ -1560,7 +1575,10 @@ async fn deliver_srt(
         &item,
         stream_index,
         "srt",
-        Ask { raw, read: None },
+        Ask {
+            raw,
+            ..Ask::default()
+        },
         out,
     )
     .await;
@@ -1720,6 +1738,7 @@ async fn deliver_vtt_inner(
         let ask = Ask {
             raw,
             read: Some(&sidecar_path),
+            ..Ask::default()
         };
         let bytes = corrected(state, &item, stream_index, "vtt", ask, bytes).await;
         return Ok(plain_vtt_response(bytes));
@@ -1781,7 +1800,10 @@ async fn deliver_vtt_inner(
         &item,
         stream_index,
         "vtt",
-        Ask { raw, read: None },
+        Ask {
+            raw,
+            ..Ask::default()
+        },
         out,
     )
     .await;
@@ -1885,6 +1907,7 @@ async fn deliver_js(
     let ask = Ask {
         raw,
         read: read.as_deref(),
+        ..Ask::default()
     };
     let vtt = corrected(state, &item, stream_index, "js", ask, vtt).await;
     let body = webvtt_to_track_events_json(&vtt);
