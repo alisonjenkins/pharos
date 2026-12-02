@@ -41,21 +41,27 @@ const SIGN_STYLE_WORDS: &[&str] = &[
 ];
 
 /// The words of a style name, lower-cased: split on anything not a letter or
-/// digit and at a lower-to-upper case change, so `opBaixo` is `op` + `baixo`.
+/// digit, at a lower-to-upper case change and where a run of capitals ends
+/// before a capitalised word, so `opBaixo` and `OPBaixo` are both
+/// `op` + `baixo`.
 fn style_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
-    let mut prev_lower = false;
-    for c in name.chars() {
+    for (i, &c) in chars.iter().enumerate() {
         if !c.is_alphanumeric() {
             words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
-            prev_lower = false;
             continue;
         }
-        if c.is_uppercase() && prev_lower {
+        let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+        let next = chars.get(i + 1).copied();
+        let boundary = c.is_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_lowercase() || (p.is_uppercase() && next.is_some_and(char::is_lowercase))
+            });
+        if boundary && !word.is_empty() {
             words.push(std::mem::take(&mut word));
         }
-        prev_lower = c.is_lowercase();
         word.extend(c.to_lowercase());
     }
     words.extend((!word.is_empty()).then_some(word));
@@ -447,6 +453,9 @@ mod tests {
         assert_eq!(style_words("EndBaixo"), ["end", "baixo"]);
         assert_eq!(style_words("Signs-Top 2"), ["signs", "top", "2"]);
         assert_eq!(style_words("OP"), ["op"]);
+        assert_eq!(style_words("OPBaixo"), ["op", "baixo"]);
+        assert_eq!(style_words("EDRomaji"), ["ed", "romaji"]);
+        assert!(is_sign_style("OPBaixo"));
         assert!(is_sign_style("opNihongo"));
         assert!(is_sign_style("EndBaixo"));
         assert!(!is_sign_style("Default"));
