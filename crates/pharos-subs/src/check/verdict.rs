@@ -173,6 +173,9 @@ pub struct TimedPiece {
     pub cues: usize,
     pub lift: f64,
     pub runner_up: f64,
+    /// Too short or not standing out, but found near the cues' own times:
+    /// served at offset 0 (left where they are) rather than trusted.
+    pub kept: bool,
 }
 
 /// FR-025 thresholds: how many times its runner-up's lift each piece's
@@ -343,12 +346,13 @@ impl std::fmt::Display for Verdict {
                     }
                     write!(
                         f,
-                        "{:.1}s:{:+.1}s n={} {:.3}/{:.3}",
+                        "{:.1}s:{:+.1}s n={} {:.3}/{:.3}{}",
                         p.from_ms as f64 / 1000.0,
                         p.offset_ms as f64 / 1000.0,
                         p.cues,
                         p.lift,
-                        p.runner_up
+                        p.runner_up,
+                        if p.kept { " kept" } else { "" }
                     )?;
                 }
                 f.write_str("]")
@@ -390,15 +394,24 @@ pub fn decide_timing(
             ),
         );
     }
+    let strong = |p: &super::piecewise::Piece| {
+        p.cues() >= super::piecewise::MIN_PIECE_CUES && p.prominence() >= margin
+    };
+    // A weak piece near the cues' own times is left where it is: the search
+    // keeps 0 as a candidate for exactly the cues a cut did not move.
+    let keepable = |p: &super::piecewise::Piece| {
+        !strong(p) && p.offset_ms.abs() <= super::piecewise::REFINE_MS
+    };
     let pieces: Vec<TimedPiece> = placement
         .pieces
         .iter()
         .map(|p| TimedPiece {
             from_ms: cues.get(p.first).map_or(0, |c| c.0),
-            offset_ms: p.offset_ms,
-            cues: p.last + 1 - p.first,
+            offset_ms: if keepable(p) { 0 } else { p.offset_ms },
+            cues: p.cues(),
             lift: p.lift,
             runner_up: p.runner_up,
+            kept: keepable(p),
         })
         .collect();
     let timed = Verdict::Timed {
@@ -406,8 +419,18 @@ pub fn decide_timing(
         ratio: placement.ratio,
         pieces,
     };
-    let smallest = placement.smallest_piece();
-    let weakest = placement.min_prominence();
+    let judged: Vec<_> = placement.pieces.iter().filter(|p| !keepable(p)).collect();
+    let smallest = judged.iter().map(|p| p.cues()).min().unwrap_or(0);
+    let weakest = judged
+        .iter()
+        .map(|p| p.prominence())
+        .fold(f64::INFINITY, f64::min);
+    if judged.is_empty() {
+        return Verdict::unknown(
+            UnknownClass::WeakPieces,
+            format_args!("weak_pieces:none_strong {timed}"),
+        );
+    }
     if timed.timed_fits() && weakest >= margin {
         return timed;
     }
@@ -417,10 +440,16 @@ pub fn decide_timing(
         cues.get(i)
             .map_or(0, |c| (c.0 as f64 * placement.ratio) as i64 + o)
     };
+    let Verdict::Timed { pieces, .. } = &timed else {
+        return timed;
+    };
     let in_order = placement
         .pieces
+        .iter()
+        .zip(pieces)
+        .collect::<Vec<_>>()
         .windows(2)
-        .all(|w| at(w[1].first, w[1].offset_ms) >= at(w[0].last, w[0].offset_ms));
+        .all(|w| at(w[1].0.first, w[1].1.offset_ms) >= at(w[0].0.last, w[0].1.offset_ms));
     if smallest < super::piecewise::MIN_PIECE_CUES || weakest < margin || !in_order {
         let order = if in_order { "" } else { " out_of_order" };
         return Verdict::unknown(
@@ -743,6 +772,42 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_piece_near_its_own_times_is_left_there() {
+        // A sparse cold open: seven lines found 1.9 s late, not standing out;
+        // the episode after the cut placed clearly.
+        let cues = every_4s(100);
+        let p = placed(
+            1.0,
+            vec![
+                piece(0, 6, 1_900, 0.3, 0.25),
+                piece(7, 99, 92_400, 0.7, 0.05),
+            ],
+        );
+        let v = decide_timing(
+            TimingRef::Track(2),
+            &cues,
+            Some(&p),
+            &TimingThresholds::default(),
+        );
+        assert_eq!(v.label(), "retimed", "{v}");
+        let Verdict::Timed { pieces, .. } = &v else {
+            panic!("{v:?}")
+        };
+        assert_eq!((pieces[0].offset_ms, pieces[0].kept), (0, true));
+        assert_eq!((pieces[1].offset_ms, pieces[1].kept), (92_400, false));
+        assert!(v.to_string().contains("n=7 0.300/0.250 kept"), "{v}");
+        // Nothing strong at all is not a correction.
+        let p = placed(1.0, vec![piece(0, 99, 1_900, 0.3, 0.25)]);
+        let v = decide_timing(
+            TimingRef::Track(2),
+            &cues,
+            Some(&p),
+            &TimingThresholds::default(),
+        );
+        assert_eq!(v.reason_class(), "weak_pieces", "{v}");
+    }
+
+    #[test]
     fn one_piece_at_no_shift_fits_and_one_shifted_piece_is_an_offset() {
         let cues = every_4s(60);
         let t = TimingThresholds::default();
@@ -766,9 +831,9 @@ mod tests {
             assert_eq!(v.reason_class(), "weak_pieces", "{v}");
             v.to_string()
         };
-        // Seven cues are too few.
+        // Seven cues are too few to move 30 s.
         let r = weak(vec![
-            piece(0, 6, 2_000, 0.6, 0.0),
+            piece(0, 6, 30_000, 0.6, 0.0),
             piece(7, 99, 92_400, 0.7, 0.0),
         ]);
         assert!(r.starts_with("weak_pieces:7/"), "{r}");
