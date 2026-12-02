@@ -135,7 +135,66 @@ pub enum Verdict {
         class: UnknownClass,
         reason: String,
     },
+    /// FR-025: a timing-only check's placement, `fits` when it is one piece
+    /// at no shift, else `retimed`.
+    Timed {
+        reference: TimingRef,
+        ratio: f64,
+        pieces: Vec<TimedPiece>,
+    },
 }
+
+/// FR-023: what a timing-only check placed the cues against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimingRef {
+    /// An embedded text track of the same file, by its index.
+    Track(u32),
+    /// The audio's speech map.
+    Speech,
+}
+
+impl std::fmt::Display for TimingRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Track(i) => write!(f, "track:{i}"),
+            Self::Speech => f.write_str("speech"),
+        }
+    }
+}
+
+/// FR-026: one piece of a placement, keyed by subtitle time so serving can
+/// apply it to every cue, signs included: cue time `t` takes the offset of
+/// the last piece with `from_ms <= t` (the first piece for earlier cues).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedPiece {
+    /// Subtitle time of the piece's first placed cue.
+    pub from_ms: i64,
+    pub offset_ms: i64,
+    pub cues: usize,
+    pub lift: f64,
+    pub runner_up: f64,
+}
+
+/// FR-025 thresholds: how far each piece must beat its runner-up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimingThresholds {
+    /// Against an in-sync track of the same file.
+    pub reference_margin: f64,
+    /// Against the audio's speech map.
+    pub speech_margin: f64,
+}
+
+impl Default for TimingThresholds {
+    fn default() -> Self {
+        Self {
+            reference_margin: 0.3,
+            speech_margin: 0.15,
+        }
+    }
+}
+
+/// FR-025: a placement under this offset, in one piece at ratio 1, fits.
+pub const TIMING_FITS_MS: i64 = 500;
 
 /// Bounded reason classes of `unknown`, for the metric's `reason_class` label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,10 +213,14 @@ pub enum UnknownClass {
     NotSearched,
     /// FR-010: the best candidate is neither fitting nor decoy-level.
     Inconclusive,
+    /// FR-025: nothing lines up with the timing reference.
+    NoTimingMatch,
+    /// FR-025: a piece too short or too close to its runner-up.
+    WeakPieces,
 }
 
 impl UnknownClass {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::LanguageMismatch,
         Self::Script,
         Self::LanguageUntagged,
@@ -165,6 +228,8 @@ impl UnknownClass {
         Self::AlignerError,
         Self::NotSearched,
         Self::Inconclusive,
+        Self::NoTimingMatch,
+        Self::WeakPieces,
     ];
 
     pub fn label(self) -> &'static str {
@@ -176,6 +241,8 @@ impl UnknownClass {
             Self::AlignerError => "aligner_error",
             Self::NotSearched => "not_searched",
             Self::Inconclusive => "inconclusive",
+            Self::NoTimingMatch => "no_timing_match",
+            Self::WeakPieces => "weak_pieces",
         }
     }
 }
@@ -191,12 +258,32 @@ impl Verdict {
             Self::WrongVideo { .. } => "wrong_video",
             Self::Segmented { .. } => "segmented",
             Self::Unknown { .. } => "unknown",
+            Self::Timed { .. } if self.timed_fits() => "fits",
+            Self::Timed { .. } => "retimed",
+        }
+    }
+
+    /// A one-piece placement at ratio 1 within [`TIMING_FITS_MS`].
+    fn timed_fits(&self) -> bool {
+        match self {
+            Self::Timed { ratio, pieces, .. } => {
+                (ratio - 1.0).abs() < 1e-9
+                    && pieces.len() == 1
+                    && pieces[0].offset_ms.abs() < TIMING_FITS_MS
+            }
+            _ => false,
         }
     }
 
     /// FR-019 classes for verdicts other than `unknown`.
-    pub const REASON_CLASSES: [&'static str; 5] =
-        ["fits", "offset", "ratio", "decoy_level", "segmented"];
+    pub const REASON_CLASSES: [&'static str; 6] = [
+        "fits",
+        "offset",
+        "ratio",
+        "decoy_level",
+        "segmented",
+        "pieces",
+    ];
 
     /// Metric `reason_class` (FR-019): why the verdict, in a bounded word.
     pub fn reason_class(&self) -> &'static str {
@@ -207,6 +294,10 @@ impl Verdict {
             Self::WrongVideo { .. } => "decoy_level",
             Self::Segmented { .. } => "segmented",
             Self::Unknown { class, .. } => class.label(),
+            Self::Timed { .. } if self.timed_fits() => "fits",
+            Self::Timed { pieces, .. } if pieces.len() > 1 => "pieces",
+            Self::Timed { ratio, .. } if (ratio - 1.0).abs() >= 1e-9 => "ratio",
+            Self::Timed { .. } => "offset",
         }
     }
 
@@ -232,8 +323,94 @@ impl std::fmt::Display for Verdict {
                 write!(f, "offsets_ms={}", list.join(","))
             }
             Self::Unknown { reason, .. } => f.write_str(reason),
+            Self::Timed {
+                reference,
+                ratio,
+                pieces,
+            } => {
+                write!(
+                    f,
+                    "pieces={} ref={reference} ratio={ratio:.6} [",
+                    pieces.len()
+                )?;
+                for (i, p) in pieces.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(
+                        f,
+                        "{:.1}s:{:+.1}s n={} {:.2}/{:.2}",
+                        p.from_ms as f64 / 1000.0,
+                        p.offset_ms as f64 / 1000.0,
+                        p.cues,
+                        p.lift,
+                        p.runner_up
+                    )?;
+                }
+                f.write_str("]")
+            }
         }
     }
+}
+
+/// FR-025: the verdict of a timing-only check. `cues` are the placed cues
+/// in start order, as given to [`super::piecewise::place`]; `placement` is
+/// its answer.
+pub fn decide_timing(
+    reference: TimingRef,
+    cues: &[(i64, i64)],
+    placement: Option<&super::piecewise::Placement>,
+    t: &TimingThresholds,
+) -> Verdict {
+    let Some(placement) = placement.filter(|p| !p.pieces.is_empty()) else {
+        return Verdict::unknown(
+            UnknownClass::NoTimingMatch,
+            format_args!("no_timing_match ref={reference} cues={}", cues.len()),
+        );
+    };
+    let pieces: Vec<TimedPiece> = placement
+        .pieces
+        .iter()
+        .map(|p| TimedPiece {
+            from_ms: cues.get(p.first).map_or(0, |c| c.0),
+            offset_ms: p.offset_ms,
+            cues: p.last + 1 - p.first,
+            lift: p.lift,
+            runner_up: p.runner_up,
+        })
+        .collect();
+    let timed = Verdict::Timed {
+        reference,
+        ratio: placement.ratio,
+        pieces,
+    };
+    let margin = match reference {
+        TimingRef::Track(_) => t.reference_margin,
+        TimingRef::Speech => t.speech_margin,
+    };
+    let smallest = placement.smallest_piece();
+    let weakest = placement.min_margin();
+    if timed.timed_fits() && weakest >= margin {
+        return timed;
+    }
+    // A correction must not swap cues: each piece starts no earlier than
+    // the last cue of the piece before it.
+    let at = |i: usize, o: i64| {
+        cues.get(i)
+            .map_or(0, |c| (c.0 as f64 * placement.ratio) as i64 + o)
+    };
+    let in_order = placement
+        .pieces
+        .windows(2)
+        .all(|w| at(w[1].first, w[1].offset_ms) >= at(w[0].last, w[0].offset_ms));
+    if smallest < super::piecewise::MIN_PIECE_CUES || weakest < margin || !in_order {
+        let order = if in_order { "" } else { " out_of_order" };
+        return Verdict::unknown(
+            UnknownClass::WeakPieces,
+            format_args!("weak_pieces:{smallest}/{weakest:.2}{order} {timed}"),
+        );
+    }
+    timed
 }
 
 fn is_identity(c: &Candidate) -> bool {
@@ -490,5 +667,110 @@ mod tests {
             decide(&cand(0, 1.0, &RIGHT, &DECOY), None, &t()).reason_class(),
             "fits"
         );
+    }
+
+    use super::super::piecewise::{Piece, Placement};
+
+    /// Cues every 4 s from 0, one second long.
+    fn every_4s(n: i64) -> Vec<(i64, i64)> {
+        (0..n).map(|i| (i * 4_000, i * 4_000 + 1_000)).collect()
+    }
+
+    fn piece(first: usize, last: usize, offset_ms: i64, lift: f64, runner_up: f64) -> Piece {
+        Piece {
+            first,
+            last,
+            offset_ms,
+            lift,
+            runner_up,
+        }
+    }
+
+    fn placed(ratio: f64, pieces: Vec<Piece>) -> Placement {
+        Placement { ratio, pieces }
+    }
+
+    #[test]
+    fn a_track_placed_in_two_clear_pieces_is_retimed_by_piece() {
+        let cues = every_4s(100);
+        let p = placed(
+            1.0,
+            vec![
+                piece(0, 14, 2_000, 0.6, 0.05),
+                piece(15, 99, 92_400, 0.7, 0.01),
+            ],
+        );
+        let v = decide_timing(
+            TimingRef::Track(2),
+            &cues,
+            Some(&p),
+            &TimingThresholds::default(),
+        );
+        assert_eq!(v.label(), "retimed");
+        assert_eq!(v.reason_class(), "pieces");
+        assert_eq!(
+            v.to_string(),
+            "pieces=2 ref=track:2 ratio=1.000000 [0.0s:+2.0s n=15 0.60/0.05, 60.0s:+92.4s n=85 0.70/0.01]"
+        );
+        let Verdict::Timed { pieces, .. } = &v else {
+            panic!("{v:?}")
+        };
+        assert_eq!(pieces[1].from_ms, 60_000);
+    }
+
+    #[test]
+    fn one_piece_at_no_shift_fits_and_one_shifted_piece_is_an_offset() {
+        let cues = every_4s(60);
+        let t = TimingThresholds::default();
+        let fits = placed(1.0, vec![piece(0, 59, 100, 0.6, 0.1)]);
+        let v = decide_timing(TimingRef::Speech, &cues, Some(&fits), &t);
+        assert_eq!((v.label(), v.reason_class()), ("fits", "fits"));
+        let off = placed(1.0, vec![piece(0, 59, 45_000, 0.6, 0.1)]);
+        let v = decide_timing(TimingRef::Speech, &cues, Some(&off), &t);
+        assert_eq!((v.label(), v.reason_class()), ("retimed", "offset"));
+        let ratio = placed(25.0 / 23.976, vec![piece(0, 59, 0, 0.6, 0.1)]);
+        let v = decide_timing(TimingRef::Speech, &cues, Some(&ratio), &t);
+        assert_eq!((v.label(), v.reason_class()), ("retimed", "ratio"));
+    }
+
+    #[test]
+    fn a_short_close_or_crossing_piece_is_not_trusted() {
+        let cues = every_4s(100);
+        let t = TimingThresholds::default();
+        let weak = |p: Vec<Piece>| {
+            let v = decide_timing(TimingRef::Track(2), &cues, Some(&placed(1.0, p)), &t);
+            assert_eq!(v.reason_class(), "weak_pieces", "{v}");
+            v.to_string()
+        };
+        // Seven cues are too few.
+        let r = weak(vec![
+            piece(0, 6, 2_000, 0.6, 0.0),
+            piece(7, 99, 92_400, 0.7, 0.0),
+        ]);
+        assert!(r.starts_with("weak_pieces:7/"), "{r}");
+        // A margin under the reference's 0.3.
+        weak(vec![piece(0, 99, 30_000, 0.5, 0.3)]);
+        // A later piece moved back over the one before it.
+        let r = weak(vec![
+            piece(0, 49, 60_000, 0.6, 0.0),
+            piece(50, 99, 0, 0.7, 0.0),
+        ]);
+        assert!(r.contains("out_of_order"), "{r}");
+        // A speech margin is lower: 0.2 passes against speech, not a track.
+        let p = placed(1.0, vec![piece(0, 99, 30_000, 0.5, 0.3)]);
+        let v = decide_timing(TimingRef::Speech, &cues, Some(&p), &t);
+        assert_eq!(v.label(), "retimed", "{v}");
+    }
+
+    #[test]
+    fn nothing_placed_is_no_timing_match() {
+        let v = decide_timing(
+            TimingRef::Speech,
+            &every_4s(10),
+            None,
+            &TimingThresholds::default(),
+        );
+        assert_eq!(v.reason_class(), "no_timing_match");
+        assert_eq!(v.to_string(), "no_timing_match ref=speech cues=10");
     }
 }
