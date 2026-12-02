@@ -56,7 +56,11 @@ impl Correction {
     /// keeps its length (times its ratio). Never before zero.
     pub fn cue(&self, start: i64, end: i64) -> (i64, i64) {
         let off = self.offset_at(start);
-        let at = |t: i64| ((t as f64 * self.ratio).round() as i64 + off).max(0);
+        let at = |t: i64| {
+            ((t as f64 * self.ratio).round() as i64)
+                .saturating_add(off)
+                .max(0)
+        };
         (at(start), at(end))
     }
 
@@ -74,10 +78,20 @@ impl Correction {
         (out.into_bytes(), Some(format))
     }
 
-    /// SRT and WebVTT: every `start --> end[ settings]` line.
+    /// SRT and WebVTT: the `start --> end[ settings]` line of each block
+    /// (blocks are separated by blank lines). Only a block's first such line
+    /// is timing; a payload line that looks like one is text.
     fn arrows(&self, text: &str, format: Format) -> String {
         let sep = if format == Format::Srt { ',' } else { '.' };
+        let mut timed = false;
         map_lines(text, |line| {
+            if line.trim().is_empty() {
+                timed = false;
+                return None;
+            }
+            if timed {
+                return None;
+            }
             let (left, right) = line.split_once("-->")?;
             let right = right.trim_start();
             let (end_tok, rest) = right
@@ -86,6 +100,7 @@ impl Correction {
             let start = parse_clock(left.trim())?;
             let end = parse_clock(end_tok)?;
             let (s, e) = self.cue(start, end);
+            timed = true;
             Some(format!("{} --> {}{rest}", clock(s, sep), clock(e, sep)))
         })
     }
@@ -130,12 +145,19 @@ impl Correction {
     }
 }
 
-/// WebVTT by its header, ASS by an `[Events]` section, else SRT.
+/// WebVTT by its header; ASS when its first line is a section header
+/// (`[Script Info]`, `[Events]`, ...) and an `[Events]` section exists as a
+/// line of its own; else SRT, whose first line is a cue number. Text that
+/// merely mentions `[Events]` inside a cue is not ASS.
 pub fn sniff(text: &str) -> Format {
     let head = text.trim_start_matches('\u{feff}').trim_start();
+    let sectioned = head.starts_with('[');
+    let events = text
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("[events]"));
     if head.starts_with("WEBVTT") {
         Format::Vtt
-    } else if text.to_ascii_lowercase().contains("[events]") {
+    } else if sectioned && events {
         Format::Ass
     } else {
         Format::Srt
@@ -286,6 +308,17 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "[Events]\nFormat: Start, End, Text\nDialogue: 0:00:03.00,0:00:04.00,Hi\n"
+        );
+    }
+
+    #[test]
+    fn only_a_blocks_timing_line_moves_and_ass_is_known_by_its_shape() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nShe said 00:00:01,000 --> 00:00:02,000\n[Events] was the title\n";
+        let (out, f) = two_pieces().apply(srt.as_bytes());
+        assert_eq!(f, Some(Format::Srt), "a mention of [Events] in a cue");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "1\n00:00:03,000 --> 00:00:04,000\nShe said 00:00:01,000 --> 00:00:02,000\n[Events] was the title\n"
         );
     }
 
