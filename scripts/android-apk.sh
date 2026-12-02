@@ -8,18 +8,27 @@
 #   PHAROS_ANDROID_KEY_ALIAS           key alias in that keystore
 # Optional:
 #   PHAROS_ANDROID_APK_OUT             output path (default target/pharos-tv-<profile>.apk)
+#   PHAROS_ANDROID_AAB_OUT             --bundle output path (default target/pharos-tv-release.aab)
 #   PHAROS_ANDROID_VERSION_CODE        versionCode (default minutes since 2026-01-01 UTC)
 #   PHAROS_ANDROID_VERSION_NAME        versionName (default dx's, from the crate version)
 #   CARGO_TARGET_DIR                   cargo/dx target dir (default <repo>/target)
 
+# --bundle also writes a signed Android App Bundle for Google Play
+# (ADR-0160) from the same build as the APK. Play takes release builds only.
 profile=debug
 dx_flags=()
+bundle=0
 for arg in "$@"; do
   case "$arg" in
     --release) profile=release; dx_flags+=(--release) ;;
+    --bundle) bundle=1 ;;
     *) echo "android-apk: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+if [ "$bundle" -eq 1 ] && [ "$profile" != release ]; then
+  echo "android-apk: --bundle needs --release (Google Play refuses debuggable builds)" >&2
+  exit 2
+fi
 
 missing=0
 for var in PHAROS_ANDROID_KEYSTORE PHAROS_ANDROID_KEYSTORE_PASS_FILE PHAROS_ANDROID_KEY_ALIAS; do
@@ -177,3 +186,35 @@ nix develop .#android -c "$build_tools/apksigner" sign \
 verified=$(nix develop .#android -c "$build_tools/apksigner" verify --print-certs "$out")
 printf '%s\n' "$verified" | sed -n '1,2p'
 ls -l "$out"
+
+[ "$bundle" -eq 1 ] || exit 0
+aab_out=${PHAROS_ANDROID_AAB_OUT:-$target_dir/pharos-tv-release.aab}
+bundle_dir=$gradle_root/app/build/outputs/bundle
+rm -rf "$bundle_dir"
+echo "android-apk: bundling for Google Play (bundleRelease)" >&2
+(cd "$gradle_root" && nix develop "$root#android" -c ./gradlew --quiet bundleRelease) || {
+  echo "android-apk: gradle bundleRelease failed (see its error above)" >&2
+  exit 1
+}
+built_aab=$(find "$bundle_dir" -name '*.aab' | head -n 1)
+if [ -z "$built_aab" ]; then
+  echo "android-apk: no bundle found under $bundle_dir" >&2
+  exit 1
+fi
+# apksigner cannot sign a bundle; Play reads a jarsigner signature with the
+# upload key, which is the Pharos key (ADR-0160).
+mkdir -p "$(dirname "$aab_out")"
+nix develop .#android -c jarsigner \
+  -keystore "$PHAROS_ANDROID_KEYSTORE" \
+  -storepass:file "$PHAROS_ANDROID_KEYSTORE_PASS_FILE" \
+  -keypass:file "$PHAROS_ANDROID_KEYSTORE_PASS_FILE" \
+  -signedjar "$aab_out" "$built_aab" "$PHAROS_ANDROID_KEY_ALIAS" >/dev/null || {
+  echo "android-apk: jarsigner could not sign $built_aab" >&2
+  exit 1
+}
+nix develop .#android -c jarsigner -verify "$aab_out" >/dev/null || {
+  echo "android-apk: the signed bundle $aab_out does not verify" >&2
+  exit 1
+}
+printf 'event=android_bundle status=signed version_code=%s path=%q\n' "$version_code" "$aab_out" >&2
+ls -l "$aab_out"
