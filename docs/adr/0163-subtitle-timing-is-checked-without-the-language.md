@@ -31,14 +31,25 @@ few probes, without the aligner (spec 040 FR-023 to FR-028):
   the same file (the one with the most cues, at least 50), or else the speech
   map of the audio.
 - **Pieces.** `pharos_subs::check::piecewise` gives each run of consecutive
-  cues its own offset:
-  - 120 s and 30 s windows of cues each vote for an offset within ±300 s;
-  - a Viterbi pass picks one per cue, charging for each change;
-  - each piece's offset is refined to 100 ms.
+  cues its own offset, working from the whole track down. References are
+  dense, so a handful of cues lines up with chance somewhere as well as at
+  their true offset; only many cues together stand out.
+  - The candidates are the whole track's best offsets within ±300 s, and 0.
+  - A Viterbi pass picks one per cue, with a cost for each change.
+  - A long piece's own prominent best offset joins the candidates, and the
+    pass runs again.
+  - Each piece's offset is refined to 100 ms.
   One ratio holds for the whole track.
-- **Verdict.** A track is `retimed` only when every piece has at least 8 cues
-  and beats its runner-up by a margin: 0.3 against a reference track, 0.15
-  against speech. Otherwise it is `unknown`, and the reason gives the numbers.
+- **Verdict.** A track is `retimed` only when:
+  - its whole-track best stands out at least twice the best elsewhere;
+  - every piece has at least 8 cues;
+  - every piece beats the other candidates at least twice over.
+  Otherwise it is `unknown`, and the reason gives the numbers. A first
+  version scored per window and per cue. On the real episode it placed every
+  track, the in-sync ones included, in many wrong pieces, and another
+  episode's track looked as confident as the right one. The whole-track
+  prominence is what separates them: 3.5 to 7 times for the right track,
+  1.07 for the wrong one.
 - **Storage.** The pieces go in the check row as `pieces_json`, schema 50
   (migration 0083).
 - **Serving.** A retimed track is served corrected, cue by cue, and media files
