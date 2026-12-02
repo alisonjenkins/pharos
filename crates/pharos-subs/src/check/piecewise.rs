@@ -74,8 +74,8 @@ pub struct Piece {
     pub offset_ms: i64,
     /// Share of the piece's cue frames on the reference beyond chance.
     pub lift: f64,
-    /// The best lift of the same cues at any other candidate offset (at
-    /// least [`PEAK_GAP_MS`] away): what the piece was chosen over.
+    /// The best lift of the same cues at any offset at least
+    /// [`PEAK_GAP_MS`] away within ±[`RANGE_MS`].
     pub runner_up: f64,
 }
 
@@ -102,8 +102,7 @@ pub struct Placement {
     pub pieces: Vec<Piece>,
     /// The whole track at its best single offset: its lift and the best lift
     /// anywhere else in ±[`RANGE_MS`]. A track that is not of this video
-    /// lines up about as well everywhere, so this is what tells it apart; a
-    /// piece's own runner-up only says it beat the other candidates.
+    /// lines up about as well everywhere, so this is what tells it apart.
     pub whole: Piece,
 }
 
@@ -303,8 +302,11 @@ fn spread(reference: &Reference, cues: &[(i64, i64)], offset: i64) -> f64 {
 
 /// The pieces of `path`, each refined within ±[`REFINE_MS`] of its
 /// candidate, neighbours at the same offset joined, each with the index of
-/// the candidate it came from. A piece's runner-up is the best other
-/// candidate's lift over its cues, floored at chance.
+/// the candidate it came from. A piece's runner-up is its own cues' best
+/// lift anywhere else in ±[`RANGE_MS`]: a piece must stand out on its own,
+/// not only beat the other candidates (against speech, a run of 64 cues
+/// beat the candidates 2.85 times at a chance offset on the calibration
+/// episode).
 fn refined(
     reference: &Reference,
     fr: &[(i64, i64)],
@@ -313,7 +315,6 @@ fn refined(
     range: i64,
 ) -> Vec<(Piece, usize)> {
     let refine = REFINE_MS / FRAME_MS;
-    let gap = PEAK_GAP_MS / FRAME_MS;
     let lift_at = |lifts: &[f64], o: i64| {
         lifts
             .get(usize::try_from(o + range).unwrap_or(usize::MAX))
@@ -342,17 +343,12 @@ fn refined(
         .into_iter()
         .map(|(first, last, o, c)| {
             let own = scan(reference, &fr[first..=last], range);
-            let runner_up = cands
-                .iter()
-                .filter(|&&k| (k - o).abs() >= gap)
-                .map(|&k| lift_at(&own, k))
-                .fold(0.0, f64::max);
             let piece = Piece {
                 first,
                 last,
                 offset_ms: o * FRAME_MS,
                 lift: lift_at(&own, o),
-                runner_up,
+                runner_up: runner_up(&own, range, o),
             };
             (piece, c)
         })
@@ -423,22 +419,21 @@ pub fn place(reference: &Speech, cues: &[(i64, i64)]) -> Option<Placement> {
     let mut pieces = refined(&reference, &fr, &cands, &path, range);
     for _ in 0..cands.len() {
         let strong = |p: &Piece| p.cues() >= MIN_PIECE_CUES && p.prominence() >= PROMINENT;
-        let Some(&(_, weakest)) = pieces
-            .iter()
-            .filter(|(p, _)| !strong(p))
-            .min_by(|a, b| a.0.prominence().total_cmp(&b.0.prominence()))
-        else {
-            break;
-        };
         // The whole track's best stays, and so does a candidate another
         // piece stands on, and the cues' own times: cues that cannot be
         // placed are better left where they are than moved with a cut they
         // may be on the other side of.
-        let shared = pieces.iter().any(|(p, c)| *c == weakest && strong(p));
-        if weakest == 0 || shared || cands[weakest] == 0 {
+        let prunable =
+            |c: usize| c != 0 && cands[c] != 0 && !pieces.iter().any(|(p, k)| *k == c && strong(p));
+        let mut weak: Vec<&(Piece, usize)> = pieces
+            .iter()
+            .filter(|(p, c)| !strong(p) && prunable(*c))
+            .collect();
+        weak.sort_by(|a, b| a.0.prominence().total_cmp(&b.0.prominence()));
+        let Some(&&(_, drop)) = weak.first() else {
             break;
-        }
-        cands.remove(weakest);
+        };
+        cands.remove(drop);
         path = assign(&reference, &fr, &cands, switch);
         pieces = refined(&reference, &fr, &cands, &path, range);
     }
@@ -542,7 +537,10 @@ mod tests {
         );
         assert_eq!(got.pieces[0].last + 1, cold.len(), "{got:?}");
         assert!(got.smallest_piece() >= MIN_PIECE_CUES, "{got:?}");
-        assert!(got.min_prominence() >= 2.0, "{got:?}");
+        // The cold open is short and lands within a few seconds of its own
+        // times, so it need not stand out against its own scan; the verdict
+        // keeps such a piece where it is. The episode must stand out.
+        assert!(got.pieces[1].prominence() >= 2.0, "{got:?}");
         assert!(got.prominence() >= 2.0, "{got:?}");
     }
 
