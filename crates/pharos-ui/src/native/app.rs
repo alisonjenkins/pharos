@@ -8786,11 +8786,13 @@ fn Player(
                     if !*started.peek() {
                         let mut started = started;
                         started.set(true);
-                        if let Some(gap) = super::song_gap::playing(playing_id, platform::now_ms())
-                        {
-                            platform::info(&gap.line());
-                            platform::report_event(gap.event());
-                        }
+                    }
+                    // Not only the first: a queued repeat of this song
+                    // replays in place. A probe ends once, so later plays
+                    // report nothing.
+                    if let Some(gap) = super::song_gap::playing(playing_id, platform::now_ms()) {
+                        platform::info(&gap.line());
+                        platform::report_event(gap.event());
                     }
                     was_paused.0.set(false);
                     let now = platform::now_ms();
