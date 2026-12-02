@@ -115,6 +115,23 @@ impl Speech {
     pub fn speech_frames(&self) -> usize {
         self.on.iter().filter(|&&b| b).count()
     }
+
+    /// The frames another track's cues cover, `len_ms` long: an in-sync
+    /// track of the same video stands in for its speech (spec 040 FR-023).
+    pub fn from_cues(cues: &[(i64, i64)], len_ms: i64) -> Self {
+        let n = usize::try_from(len_ms.max(0) / FRAME_MS).unwrap_or(0);
+        let mut on = vec![false; n];
+        for (a, b) in cue_runs(cues, 1.0) {
+            let a = usize::try_from(a.max(0)).unwrap_or(0).min(n);
+            let b = usize::try_from(b.max(0)).unwrap_or(0).min(n);
+            on[a..b.max(a)].fill(true);
+        }
+        Self { on }
+    }
+
+    pub(crate) fn on(&self) -> &[bool] {
+        &self.on
+    }
 }
 
 /// One place the cues could sit: `video_ms = sub_ms * ratio + offset_ms`.
@@ -126,7 +143,7 @@ pub struct Shift {
     pub lift: f64,
 }
 
-fn frame_of(ms: f64) -> i64 {
+pub(crate) fn frame_of(ms: f64) -> i64 {
     // Frames of a film fit an i64 many times over.
     #[allow(clippy::cast_possible_truncation)]
     let f = (ms / FRAME_MS as f64).floor() as i64;
