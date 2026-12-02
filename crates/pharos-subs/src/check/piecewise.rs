@@ -557,12 +557,17 @@ mod tests {
         assert!((last - 92_400).abs() <= FRAME_MS, "{got:?}");
         // Either a piece of their own, too short to trust, or near their
         // own times; never 90 s into the opening.
-        let first = got.offset_of(0).unwrap();
-        let own = got.pieces.iter().find(|p| p.first == 0).unwrap();
-        assert!(
-            first.abs() <= 5_000 || own.cues() < MIN_PIECE_CUES,
-            "{got:?}"
-        );
+        for i in 0..cold.len() {
+            let own = got
+                .pieces
+                .iter()
+                .find(|p| p.first <= i && i <= p.last)
+                .unwrap();
+            assert!(
+                own.offset_ms.abs() <= 5_000 || own.cues() < MIN_PIECE_CUES,
+                "cold-open cue {i}: {got:?}"
+            );
+        }
     }
 
     #[test]
