@@ -48,9 +48,12 @@ few probes, without the aligner (spec 040 FR-023 to FR-028):
   - the pieces stay in order.
   A weak piece within 2.5 s of the cues' own times is kept there (offset 0)
   and not judged, at ratio 1 only, since at another ratio offset 0 still
-  moves it. A track placed as a single piece in total (kept pieces
-  count), at ratio 1 and less than 500 ms from its own times, is `fits`, not
-  `retimed`. Otherwise it is `unknown`, and the reason gives the numbers. A first
+  moves it. A track is `fits` instead of `retimed` when, beyond the
+  whole-track test above, it is placed as a single piece in total (kept
+  pieces count) at ratio 1, less than 500 ms from its own times, and that
+  piece has at least 8 cues and stands out at least twice in its own scan. A
+  weak single piece there is kept, nothing is judged, and the track is
+  `unknown` (`weak_pieces`). Otherwise it is `unknown`, and the reason gives the numbers. A first
   version scored per window and per cue. On the real episode it placed every
   track, the in-sync ones included, in many wrong pieces, and another
   episode's track looked as confident as the right one. The whole-track
