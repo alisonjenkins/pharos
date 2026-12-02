@@ -48,7 +48,8 @@ few probes, without the aligner (spec 040 FR-023 to FR-028):
   - the pieces stay in order.
   A weak piece within 2.5 s of the cues' own times is kept there (offset 0)
   and not judged, at ratio 1 only, since at another ratio offset 0 still
-  moves it. Otherwise it is `unknown`, and the reason gives the numbers. A first
+  moves it. A track whose only judged piece is at ratio 1 and within
+  500 ms of its own times is `fits`, not `retimed`. Otherwise it is `unknown`, and the reason gives the numbers. A first
   version scored per window and per cue. On the real episode it placed every
   track, the in-sync ones included, in many wrong pieces, and another
   episode's track looked as confident as the right one. The whole-track
@@ -78,11 +79,17 @@ few probes, without the aligner (spec 040 FR-023 to FR-028):
   at 8 kHz, or none when a reference track exists, plus a correlation over
   ±300 s.
 - A reference track that is itself out of sync would move a right track. We
-  accept this. Embedded tracks are muxed with the video, and the margin and
-  minimum piece size refuse an ambiguous placement. A wrong reference shows up
-  in the log line, which names the reference and every piece.
+  accept this, and the owner chose automatic serving on that basis: an
+  embedded track is taken as the video's timing because it was muxed with it,
+  and the margin and minimum piece size refuse an ambiguous placement. The
+  reference is not itself checked against the audio, which would cost the
+  audio decode the reference saves; that check can be added if a release with
+  a mistimed embedded track turns up. A wrong reference shows up in the log
+  line, which names the reference and every piece, and in the stored reason.
 - A short piece is not trusted: fewer than 8 lines, such as a sparse cold open.
-  The track is then `unknown` rather than corrected, and stays as it was.
+  Within 2.5 s of its own times (at ratio 1) it is left there and the rest of
+  the track is judged; anywhere else the track is `unknown` rather than
+  corrected, and stays as it was.
 - Serving now depends on a stored correction that can go stale. The row's
   signature fields (FR-015) re-check a track when either file changes.
 
