@@ -937,6 +937,7 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
             attempts,
             retry_at: None,
             checked_at: now_secs(),
+            pieces_json: None,
         }
     }
 
