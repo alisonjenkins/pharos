@@ -3,7 +3,7 @@
 **Created**: 2026-11-12T19:15:00Z
 **Status**: Draft, for review. Nothing built.
 **Scope**: A background job that checks each text subtitle track against its video's audio with the aligner (spec 039, ADR-0116). It says whether the track belongs to the video, measures a constant offset or a speed ratio, and Pharos applies that correction when it serves the track. The media files are never written.
-**Decision record**: ADR-0122. **Bugs reserved**: B1376-B1385. **Verification**: V1346-V1355.
+**Decision record**: ADR-0122, ADR-0163 (timing without the language). **Bugs reserved**: B1376-B1385. **Verification**: V1346-V1355, V1548-V1553. **Bugs**: B1548 (a translated track timed for another cut is not checked).
 
 ---
 
@@ -95,11 +95,28 @@ Twelve dialogue cues per track, each sent with its own times padded by ±2 s, ag
 - FR-021. `pharos_subtitle_check_aligner_seconds` (histogram) records aligner time per check.
 - FR-022. Karaoke contention needs a signal that does not exist today: `pharos_lyrics_align_wait_seconds` (histogram, no labels, buckets up to 1 h) records each karaoke job's time from queued to sent to the aligner. It ships first, on its own, so SC-003 has a baseline from before the job runs. It cannot see a karaoke request that is sent at once but then waits inside the aligner behind a check request (039 R5), so SC-003 also reads the existing `first_line_ms` field of the `lyrics: aligned` log line (queue to first timed line, which includes that wait). `first_line_ms` is only set when the aligner streams its answer (ADR-0121); a whole-JSON answer leaves it out, and `eta.actual_ms` cannot stand in because it includes the job's own compute. So SC-003, and with it `[subtitle_check].apply`, needs a streaming aligner; with a whole-JSON aligner the contention is unmeasured and the job stays log-only.
 
+### Timing without the language (added 2026-12-02)
+
+Found on a live episode (Alison, 2026-12-02T17:48Z): an English sidecar on Japanese audio, timed for a cut without the 90 s opening song, was 2 s off before the opening and 92.4 s off after it. FR-002 stopped the check at the language gate, so nothing flagged it, and one offset could not have fixed it.
+
+- FR-023. A track the language gate stops (`language_mismatch`, `script`, `language_untagged`) or that has too few probes (FR-004) gets a timing-only check instead of an `unknown` verdict. It never calls the aligner. Its cues (after the FR-004 removals, but with no word minimum) are placed against a reference with [`pharos_subs::check::piecewise`]:
+  - the **reference track**: an embedded text track of the same file, other than the one checked, with at least 50 cues, taken as in sync because it was muxed with the video (the release's own track). When there are several, the one with the most cues;
+  - else the **speech map** of the audio stream the gate reads (FR-009).
+- FR-024. The placement is a list of pieces, each a run of consecutive cues with one offset (`video = sub * ratio + offset`), at one ratio (1 or a FR-008 ratio) for the whole track, offsets within ±300 s. It is found by each 120 s and 30 s window of cues voting for its best offset, then a Viterbi pass choosing one of those per cue with a cost for each change, then refining each piece's offset to the 100 ms frame. Each piece carries its lift (share of its cue frames on the reference beyond chance) and the best other candidate's lift over the same cues.
+- FR-025. Verdict of a timing-only check:
+  - `fits`: one piece, ratio 1, offset within 500 ms.
+  - `retimed`: every piece has at least 8 cues and a margin (lift minus runner-up) of at least `T_piece_margin` (start 0.3 against a reference track, 0.15 against speech), and the cues stay in order after the correction. The reason names each piece: `pieces=2 ref=track:<index> ratio=1 [1-15:+2.0s 0.62/0.05, 16-367:+92.4s 0.77/0.01]`.
+  - `unknown`, reason `no_timing_match` when nothing lines up better than chance, or `weak_pieces:<smallest cues>/<smallest margin>` when a piece is too short or too close to its runner-up.
+  The stage is `timing` in FR-019's metric (a fourth bounded value), and the reason classes add `no_timing_match` and `weak_pieces`.
+- FR-026. A row stores the pieces as JSON (`pieces_json`: `[{"first":0,"last":14,"offset_ms":2000}, ...]` plus the ratio in `ratio`), schema 50, migration 0083. A one-piece `retimed` row also fills `offset_ms` as before.
+- FR-027. FR-012 serving applies a piecewise correction cue by cue: cue `i` gets its piece's offset. `[subtitle_check].apply` turns serving on for corrections against a reference track (`apply_reference`, default `true`: the reference is the video's own timing) separately from those against speech or the aligner (`apply`, default `false` until calibrated, FR-014).
+- FR-028. FR-020's log line for a timing-only check carries the reference (`track:<index>` or `speech`), every piece with its cue range, offset, lift and runner-up, and the candidates tried; a failure carries the same fields.
+
 ## Non-goals
 
 - Retiming each line on its own (as karaoke does for songs). A constant offset and a speed ratio cover the common cases at about a fifteenth of the cost.
-- Correcting `segmented` tracks (a different cut, removed ad breaks).
-- Checking translated subtitles for fit. The coarse search could still find their offset; that is a possible follow-up, not part of this version.
+- Correcting `segmented` tracks found by the aligner stages (a different cut, removed ad breaks). Superseded for timing-only checks by FR-024/FR-025, which correct a different cut piece by piece.
+- Checking translated subtitles' words. Their timing is checked by FR-023.
 - Non-Latin same-language tracks (needs a romaniser in the aligner).
 - Writing any media file or sidecar, or renaming swapped videos.
 
