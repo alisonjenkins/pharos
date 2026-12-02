@@ -8914,14 +8914,13 @@ fn Player(
                     // Timed to the next song's `playing` (B1543); a song on
                     // the phone's own player is handed over there.
                     if music && io.read().music().is_none() {
-                        if let Some(line) = super::song_gap::ended(
+                        super::song_gap::ended(
                             playing_id,
                             to,
                             super::song_gap::Path::Cut,
                             platform::now_ms(),
-                        ) {
-                            platform::info(&line);
-                        }
+                            platform::info,
+                        );
                     }
                     go(to);
                 }
