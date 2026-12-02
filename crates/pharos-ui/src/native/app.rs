@@ -6320,6 +6320,8 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
     let together = use_context::<Together>();
     let group_view = together.view;
     let StageCtx(mut ctx_stage) = use_context::<StageCtx>();
+    // The song a queue hands over to mounts its player (B1543).
+    use_hook(|| super::song_gap::mounted(id, platform::now_ms()));
     // A song that follows one handing over fades in as that one fades out.
     // Taken by the first player mounted, so a renegotiated one starts as is.
     let fade_in = use_hook(|| {
@@ -6948,6 +6950,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let Slot::Current { play, .. } = slot else {
             return;
         };
+        super::song_gap::granted(id, platform::now_ms());
         if ctx_stage.peek().outgoing().is_some() {
             ctx_stage.write().ready(play);
         }
@@ -8764,6 +8767,11 @@ fn Player(
                     if !*started.peek() {
                         let mut started = started;
                         started.set(true);
+                        if let Some(gap) = super::song_gap::playing(playing_id, platform::now_ms())
+                        {
+                            platform::info(&gap.line());
+                            platform::report_event(gap.event());
+                        }
                     }
                     was_paused.0.set(false);
                     let now = platform::now_ms();
@@ -8882,6 +8890,16 @@ fn Player(
                 let (to, line) = queue.peek().advance(playing_id, near.next);
                 platform::info(&line);
                 if let Some(to) = to {
+                    // Timed to the next song's `playing` (B1543); a song on
+                    // the phone's own player is handed over there.
+                    if music && io.read().music().is_none() {
+                        super::song_gap::ended(
+                            playing_id,
+                            to,
+                            super::song_gap::Path::Cut,
+                            platform::now_ms(),
+                        );
+                    }
                     go(to);
                 }
             }
