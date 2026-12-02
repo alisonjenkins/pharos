@@ -164,11 +164,11 @@ thread_local! {
     static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Start timing the hand-over from `from` (ended now) to `to`. Returns the
-/// line to log when this replaces a hand-over still waiting for its song to
-/// play, which then goes unreported.
-pub fn ended(from: ItemRef, to: ItemRef, path: Path, now: f64) -> Option<String> {
-    PROBE.with_borrow_mut(|p| {
+/// Start timing the hand-over from `from` (ended now) to `to`. When this
+/// replaces a hand-over still waiting for its song to play, which then goes
+/// unreported, `log` gets the line saying so.
+pub fn ended(from: ItemRef, to: ItemRef, path: Path, now: f64, log: impl FnOnce(&str)) {
+    let replaced = PROBE.with_borrow_mut(|p| {
         let replaced = p
             .as_ref()
             .filter(|probe| now - probe.ended_ms <= GIVE_UP_MS)
@@ -180,7 +180,10 @@ pub fn ended(from: ItemRef, to: ItemRef, path: Path, now: f64) -> Option<String>
             });
         *p = Some(Probe::ended(from, to, path, now));
         replaced
-    })
+    });
+    if let Some(line) = replaced {
+        log(&line);
+    }
 }
 
 pub fn mounted(id: ItemRef, now: f64) {
@@ -288,7 +291,7 @@ mod tests {
 
     #[test]
     fn another_song_mounting_ends_the_hand_over() {
-        ended(id(1), id(2), Path::Cut, 0.0);
+        ended(id(1), id(2), Path::Cut, 0.0, |_| {});
         mounted(id(3), 5.0);
         assert!(
             playing(id(2), 900.0).is_none(),
@@ -298,7 +301,7 @@ mod tests {
 
     #[test]
     fn a_close_ends_the_hand_over() {
-        ended(id(1), id(2), Path::Cut, 0.0);
+        ended(id(1), id(2), Path::Cut, 0.0, |_| {});
         let mut stage = crate::native::stage::Stage::default();
         stage.close();
         assert!(
@@ -309,31 +312,32 @@ mod tests {
 
     #[test]
     fn a_new_hand_over_names_the_live_one_it_replaces() {
+        let mut logged = Vec::new();
         cancel();
-        assert_eq!(ended(id(1), id(2), Path::Cut, 0.0), None);
+        ended(id(1), id(2), Path::Cut, 0.0, |l| logged.push(l.to_owned()));
+        assert!(logged.is_empty(), "nothing was waiting");
+        ended(id(2), id(3), Path::Cut, 100.0, |l| {
+            logged.push(l.to_owned())
+        });
         assert_eq!(
-            ended(id(2), id(3), Path::Cut, 100.0).as_deref(),
-            Some(
-                format!(
-                    "pharos: song gap dropped from={} to={} reason=replaced",
-                    id(1),
-                    id(2)
-                )
-                .as_str()
-            ),
-            "the first never played, and the line names it"
+            logged,
+            [format!(
+                "pharos: song gap dropped from={} to={} reason=replaced",
+                id(1),
+                id(2)
+            )],
+            "the first never played, and the line logged names it"
         );
-        assert_eq!(
-            ended(id(3), id(4), Path::Cut, 100.0 + GIVE_UP_MS + 1.0),
-            None,
-            "one left too long was already given up"
-        );
+        ended(id(3), id(4), Path::Cut, 100.0 + GIVE_UP_MS + 1.0, |l| {
+            logged.push(l.to_owned());
+        });
+        assert_eq!(logged.len(), 1, "one left too long was already given up");
         cancel();
     }
 
     #[test]
     fn the_report_is_given_once() {
-        ended(id(1), id(2), Path::Cut, 0.0);
+        ended(id(1), id(2), Path::Cut, 0.0, |_| {});
         assert!(playing(id(2), 10.0).is_some());
         assert!(
             playing(id(2), 20.0).is_none(),
