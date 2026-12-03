@@ -152,7 +152,7 @@ fn is_english(language: Option<&str>) -> bool {
 }
 
 fn is_untagged(language: Option<&str>) -> bool {
-    language.map_or(true, |l| {
+    language.is_none_or(|l| {
         let l = l.trim();
         l.is_empty() || l.eq_ignore_ascii_case("und")
     })

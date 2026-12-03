@@ -23,7 +23,7 @@ pub fn parse(text: &str) -> Vec<LyricLine> {
         // stamps keeps none.
         let keep_words = stamps.len() == 1;
         for at in stamps {
-            let valid_words = keep_words && word_times.first().map_or(true, |w| w.start_ms >= at);
+            let valid_words = keep_words && word_times.first().is_none_or(|w| w.start_ms >= at);
             timed.push((
                 at,
                 cleaned.clone(),

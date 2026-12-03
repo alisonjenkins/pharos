@@ -217,7 +217,7 @@ pub fn arrange(
 ) -> (Vec<Appearance>, Vec<ShowAppearances>) {
     let mut credit_of: HashMap<u64, &ItemPerson> = HashMap::new();
     for (id, credit) in credits.iter().filter(|(_, c)| acts(c)) {
-        let better = credit_of.get(id).map_or(true, |held| {
+        let better = credit_of.get(id).is_none_or(|held| {
             let rank = |c: &ItemPerson| (c.kind == PersonKind::Actor, character(c).is_some());
             rank(credit) > rank(held)
         });

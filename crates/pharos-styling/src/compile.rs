@@ -79,7 +79,7 @@ pub fn compile(
             .style_def
             .as_deref()
             .filter(|_| theme.style(style).is_none());
-        let light = own_style.map_or(true, |d| contrast::style_is_light(&d.format, &d.line));
+        let light = own_style.is_none_or(|d| contrast::style_is_light(&d.format, &d.line));
         let text = crate::glyphs::latin_punctuation(&line.raw);
         let text = contrast::event_text(&text, light);
         let mut ev = Event::on(line, i, style, text);
@@ -282,7 +282,7 @@ fn eases(lines: &[SourceLine]) -> Vec<Ease> {
         let l = &lines[i];
         let after = order
             .get(k + 1)
-            .map_or(true, |&j| lines[j].start_ms >= l.end_ms);
+            .is_none_or(|&j| lines[j].start_ms >= l.end_ms);
         alone.push(l.start_ms >= latest_end && after && !under_sign(l));
         latest_end = latest_end.max(l.end_ms);
     }

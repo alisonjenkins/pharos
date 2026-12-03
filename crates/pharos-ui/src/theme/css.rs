@@ -327,7 +327,7 @@ mod tests {
                         .take_while(|c| c.is_ascii_hexdigit())
                         .count();
                     let next_char = after_hash.chars().nth(hex_count);
-                    let is_boundary = next_char.map_or(true, |c| !c.is_ascii_alphanumeric());
+                    let is_boundary = next_char.is_none_or(|c| !c.is_ascii_alphanumeric());
                     if (3..=8).contains(&hex_count) && is_boundary {
                         panic!("offending line containing hex colour: {line}");
                     }

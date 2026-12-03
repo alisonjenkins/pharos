@@ -1308,7 +1308,7 @@ fn pick_episode<'a>(
         .collect();
     near.sort_by(|a, b| b.0.total_cmp(&a.0));
     match near.as_slice() {
-        [(best, ep), rest @ ..] if rest.first().map_or(true, |(next, _)| next < best) => {
+        [(best, ep), rest @ ..] if rest.first().is_none_or(|(next, _)| next < best) => {
             tracing::info!(
                 season,
                 episode,

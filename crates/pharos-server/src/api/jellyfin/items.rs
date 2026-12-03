@@ -1109,7 +1109,7 @@ async fn list_artists(
             if let Some(n) = src.filter(|s| !s.is_empty()) {
                 if name_prefix
                     .as_deref()
-                    .map_or(true, |pre| name_matches_letter(n, pre))
+                    .is_none_or(|pre| name_matches_letter(n, pre))
                     && seen.insert(n.to_string())
                 {
                     names.push(n.to_string());
@@ -1504,12 +1504,10 @@ async fn list_persons(
                 .as_deref()
                 .unwrap_or(&pc.person.name)
                 .to_lowercase();
-            let keep = starts_with.as_deref().map_or(true, |p| name.starts_with(p))
-                && or_greater
-                    .as_deref()
-                    .map_or(true, |p| sort_key.as_str() >= p)
-                && less_than.as_deref().map_or(true, |p| sort_key.as_str() < p)
-                && search.as_deref().map_or(true, |p| name.contains(p));
+            let keep = starts_with.as_deref().is_none_or(|p| name.starts_with(p))
+                && or_greater.as_deref().is_none_or(|p| sort_key.as_str() >= p)
+                && less_than.as_deref().is_none_or(|p| sort_key.as_str() < p)
+                && search.as_deref().is_none_or(|p| name.contains(p));
             keep.then_some((sort_key, pc.person, count))
         })
         .collect();
@@ -6381,7 +6379,7 @@ pub(crate) async fn music_groups_page(
     let named = |name: &str| {
         prefix
             .as_deref()
-            .map_or(true, |p| name_matches_letter(name, p))
+            .is_none_or(|p| name_matches_letter(name, p))
     };
     let marks = GroupMarks::read(state, user, &tracks, q.filters.as_deref()).await?;
     // Groups are sorted, filtered and paged on their names; only the page
@@ -6390,7 +6388,7 @@ pub(crate) async fn music_groups_page(
         MusicGrouping::Album => {
             let mut aggs = aggregate_albums(
                 &tracks,
-                |i| artist.map_or(true, |a| on_artist_page(i, a)),
+                |i| artist.is_none_or(|a| on_artist_page(i, a)),
                 |i| state.is_audiobook(i),
             );
             sort_album_aggs(
@@ -6504,7 +6502,7 @@ impl GroupMarks {
     /// lacks it.
     fn keeps(&self, group: MusicGrouping, key: &str) -> bool {
         let fits = |want: Option<bool>, lacking: &GroupKeys| {
-            want.map_or(true, |want| want != lacking.has(group, key))
+            want.is_none_or(|want| want != lacking.has(group, key))
         };
         fits(self.wanted.is_favorite, &self.unfavoured)
             && fits(self.wanted.is_played, &self.unplayed)

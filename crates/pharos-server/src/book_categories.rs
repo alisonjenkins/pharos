@@ -261,7 +261,7 @@ where
             .metadata
             .overview
             .as_deref()
-            .map_or(true, |o| o.trim().is_empty())
+            .is_none_or(|o| o.trim().is_empty())
             && !item.locked.contains(EditableField::Overview);
         if wants_shelf && item.locked.contains(EditableField::Genres) {
             wants_shelf = false;

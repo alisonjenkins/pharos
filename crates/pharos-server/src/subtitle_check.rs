@@ -418,7 +418,7 @@ fn window_at(p: &Probe, at: Option<Shift>) -> Option<(u64, u64)> {
 /// A window starting at `start_ms` begins inside the file (or its length is
 /// not known).
 fn inside(item: &MediaItem, start_ms: u64) -> bool {
-    item.probe.duration_ms.map_or(true, |d| start_ms < d)
+    item.probe.duration_ms.is_none_or(|d| start_ms < d)
 }
 
 /// A timing with nothing sent: every score NaN.

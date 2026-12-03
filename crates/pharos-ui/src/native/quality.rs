@@ -265,9 +265,8 @@ pub fn decide(i: &Inputs) -> Decision {
             Reason::LowEstimate
         };
         let fits = |r: u64| {
-            i.estimate_bps.map_or(true, |e| {
-                r.saturating_mul(DOWN_BELOW_TENTHS) <= e.saturating_mul(10)
-            })
+            i.estimate_bps
+                .is_none_or(|e| r.saturating_mul(DOWN_BELOW_TENTHS) <= e.saturating_mul(10))
         };
         let lower = || RUNGS.iter().copied().filter(|&r| r < current);
         // Rungs run highest first: the best one the link carries, else the

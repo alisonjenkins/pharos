@@ -169,7 +169,7 @@ fn apply_tag(tag: &str, cur: &mut Overrides, alignment: &mut Option<u8>, stats: 
     let next_is_value = |n: usize| {
         tag.as_bytes()
             .get(n)
-            .map_or(true, |c| c.is_ascii_digit() || *c == b'-' || *c == b'+')
+            .is_none_or(|c| c.is_ascii_digit() || *c == b'-' || *c == b'+')
     };
 
     if starts("alpha") {
@@ -209,7 +209,7 @@ fn apply_tag(tag: &str, cur: &mut Overrides, alignment: &mut Option<u8>, stats: 
         cur.underline = flag(after(1));
     } else if starts("s") && next_is_value(1) {
         cur.strike = flag(after(1));
-    } else if starts("c") && tag.as_bytes().get(1).map_or(true, |c| *c == b'&') {
+    } else if starts("c") && tag.as_bytes().get(1).is_none_or(|c| *c == b'&') {
         let v = after(1);
         cur.rgb[0] = if v.is_empty() { None } else { parse_bgr(v) };
     } else if starts("r") && !starts("rnd") {

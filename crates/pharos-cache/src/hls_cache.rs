@@ -3218,7 +3218,7 @@ impl HlsSegmentCache {
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|m| now.duration_since(m).ok())
-                .map_or(true, |age| age < grace);
+                .is_none_or(|age| age < grace);
             if recent {
                 continue;
             }
@@ -11609,7 +11609,7 @@ mod tests {
             snap.iter()
                 .filter(|(k, ..)| {
                     k.key().name() == name
-                        && label.map_or(true, |l| k.key().labels().any(|x| x.value() == l))
+                        && label.is_none_or(|l| k.key().labels().any(|x| x.value() == l))
                 })
                 .map(|(.., v)| match v {
                     DebugValue::Counter(n) => *n,

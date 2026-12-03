@@ -919,10 +919,10 @@ impl MasterSize {
     /// A ladder rung taller (or wider) than the client's bounds would be a
     /// variant the client cannot use; leave it out of the master.
     fn admits(self, rung_w: Option<u32>, rung_h: u32) -> bool {
-        self.limits.max_height().map_or(true, |m| rung_h <= m)
+        self.limits.max_height().is_none_or(|m| rung_h <= m)
             && rung_w
                 .zip(self.limits.max_width())
-                .map_or(true, |(w, m)| w <= m)
+                .is_none_or(|(w, m)| w <= m)
     }
 }
 
@@ -3118,7 +3118,7 @@ async fn init_source_segment(
     let Some(seg) = sched.playhead(StreamKey::of(psid)).await else {
         return (0, InitFrom::Start);
     };
-    let on_grid = item.probe.duration_ms.map_or(true, |ms| {
+    let on_grid = item.probe.duration_ms.is_none_or(|ms| {
         super::seek::SegmentGrid::new(ms as f64 / 1000.0, item.probe.frame_rate_mille)
             .checked(seg)
             .is_some()
@@ -3807,7 +3807,7 @@ fn copy_source_blocker(
     if video_codec != Some("h264") {
         return Some(CopyBlocker::Codec);
     }
-    if bitrate_cap.is_some_and(|cap| source_bitrate_bps.map_or(true, |src| cap < src)) {
+    if bitrate_cap.is_some_and(|cap| source_bitrate_bps.is_none_or(|src| cap < src)) {
         return Some(CopyBlocker::BitrateCap);
     }
     None

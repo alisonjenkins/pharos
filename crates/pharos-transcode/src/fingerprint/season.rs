@@ -223,7 +223,7 @@ fn overlap_consensus(
                 agreed += inside;
             }
         }
-        if best.as_ref().map_or(true, |(_, _, b)| agreed > *b) {
+        if best.as_ref().is_none_or(|(_, _, b)| agreed > *b) {
             best = Some((region, voters, agreed));
         }
     }

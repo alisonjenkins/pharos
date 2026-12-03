@@ -8924,7 +8924,7 @@ fn Player(
                 // starts inside the card window lands there too. A player
                 // already where the entry starts gets no seek: events queued
                 // at the old end are long gone after a moment.
-                let before_end = from.map_or(true, |f| state.position_ms < f.at_ms);
+                let before_end = from.is_none_or(|f| state.position_ms < f.at_ms);
                 let waited = up_next_reset.get().map(|since| now - since);
                 let settled = waited.is_some_and(|ms| ms >= UP_NEXT_RESET_SETTLE_MS);
                 if waited.is_some() && (before_end || event == MediaEvent::Seeked || settled) {

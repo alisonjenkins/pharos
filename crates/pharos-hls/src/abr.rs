@@ -350,7 +350,7 @@ impl Abr {
         }
 
         if fit > current {
-            let interval_ok = self.last_up_ms.map_or(true, |last_ms| {
+            let interval_ok = self.last_up_ms.is_none_or(|last_ms| {
                 inputs.now_ms.saturating_sub(last_ms) >= self.config.up_interval_ms
             });
             let fit_bw = self.ladder.get(fit)?.bandwidth_bps;

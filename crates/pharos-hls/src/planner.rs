@@ -307,7 +307,7 @@ impl Planner {
         let has_audio = self.audio.is_some();
         let forward_limit_ms = self.forward_limit_ms();
 
-        let audio_finished = self.audio.as_ref().map_or(true, |a| {
+        let audio_finished = self.audio.as_ref().is_none_or(|a| {
             !a.needs_init && is_track_covered_from_playhead(a, play_ms, &buffered.audio)
         });
         let video_finished = !self.video.needs_init
@@ -580,7 +580,7 @@ impl Planner {
             && self
                 .audio
                 .as_ref()
-                .map_or(true, |a| track_ready_for_eos(a, play_ms, &buffered.audio))
+                .is_none_or(|a| track_ready_for_eos(a, play_ms, &buffered.audio))
     }
 }
 

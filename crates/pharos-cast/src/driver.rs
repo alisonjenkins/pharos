@@ -861,7 +861,7 @@ impl<T: CastTransport> Driver<T> {
                         ),
                     );
                 }
-                let playing = self.clock.map_or(true, |c| c.playing);
+                let playing = self.clock.is_none_or(|c| c.playing);
                 if !playing {
                     self.expected_paused = true;
                     if let Err(halt) = self.send_cmd(CommandBody::Pause).await {

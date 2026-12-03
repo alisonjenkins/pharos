@@ -212,12 +212,12 @@ pub fn shifts_beyond(
                 ratio,
                 lift,
             });
-            if skip_ms.map_or(true, |skip| o_ms.abs() > skip) {
+            if skip_ms.is_none_or(|skip| o_ms.abs() > skip) {
                 kept += 1;
             }
         }
     }
-    peaks.retain(|p| skip_ms.map_or(true, |skip| p.offset_ms.abs() > skip));
+    peaks.retain(|p| skip_ms.is_none_or(|skip| p.offset_ms.abs() > skip));
     peaks
 }
 
