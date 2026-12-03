@@ -613,7 +613,16 @@ fn gapless_started(env: &mut Env, p: gapless::Promoted) -> R<()> {
         false,
         &p.player,
     )?;
-    snapshot::note_track(&p.item.id, &ids(&p.queue), length);
+    {
+        // Under the state lock, with the queue as it is now: a queue the
+        // listener set since the promotion is the one the snapshot shows
+        // (SetQueue publishes under the same lock).
+        let guard = state_lock()?;
+        let queue = guard
+            .as_ref()
+            .map_or_else(|| ids(&p.queue), |s| ids(&s.queue));
+        snapshot::note_track(&p.item.id, &queue, length);
+    }
     snapshot::note_duration(length);
     if let Err(e) = apply_volume(env, p.player.as_obj()) {
         log(&format!("gapless id={}: volume not set: {e}", p.item.id));
