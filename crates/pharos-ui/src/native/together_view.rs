@@ -299,7 +299,7 @@ pub fn GroupNotes(
     #[props(default)] toast: Option<String>,
 ) -> Element {
     // The toast saying who it waits on repeats the pill.
-    let toast = toast.filter(|t| wait.as_ref().map_or(true, |w| w.text() != *t));
+    let toast = toast.filter(|t| wait.as_ref().is_none_or(|w| w.text() != *t));
     if connection.is_none() && wait.is_none() && status.is_none() && !undo && toast.is_none() {
         return rsx! {};
     }

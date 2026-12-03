@@ -460,7 +460,7 @@ fn letter_pass(
                     .flat_map(|&k| tr[k].norm.iter().copied())
                     .collect();
                 let rt = ratio(&target, &heard);
-                if rt >= SOFT_MIN && got.map_or(true, |(g, _)| rt > g) {
+                if rt >= SOFT_MIN && got.is_none_or(|(g, _)| rt > g) {
                     got = Some((rt, win));
                 }
             }

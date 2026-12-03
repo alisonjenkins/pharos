@@ -150,7 +150,7 @@ async fn search_hints(
     // legacy empty-term-returns-the-corpus behaviour.
     let term_items: Vec<MediaItem> = if needle.is_empty() {
         all.iter()
-            .filter(|i| kinds.as_ref().map_or(true, |k| k.contains(&i.kind)))
+            .filter(|i| kinds.as_ref().is_none_or(|k| k.contains(&i.kind)))
             .cloned()
             .collect()
     } else {

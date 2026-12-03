@@ -137,7 +137,7 @@ impl GroupView {
     /// Whether the group drives a player showing `item`: a member who opens
     /// something else plays it on their own (B590).
     pub fn drives(&self, item: ItemRef) -> bool {
-        self.active && self.item.map_or(true, |on| on == item)
+        self.active && self.item.is_none_or(|on| on == item)
     }
 }
 
@@ -1877,7 +1877,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             let inner = self.inner.borrow();
             (
                 inner.active && inner.state.drives_stage(),
-                inner.player.as_ref().map_or(true, |p| p.paused()),
+                inner.player.as_ref().is_none_or(|p| p.paused()),
             )
         };
         if !active {

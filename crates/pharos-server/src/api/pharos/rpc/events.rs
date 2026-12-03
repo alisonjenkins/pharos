@@ -303,7 +303,7 @@ impl Pump {
         event
             .payload
             .topic()
-            .map_or(true, |t| self.topics.contains(&t))
+            .is_none_or(|t| self.topics.contains(&t))
     }
 
     fn take(&self, pending: &mut VecDeque<Event>) -> (Vec<Event>, u64) {

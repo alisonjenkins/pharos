@@ -640,7 +640,7 @@ async fn pump(
                 updates.push(update);
             }
         }
-        if msg.as_ref().map_or(true, changes_buffering) {
+        if msg.as_ref().is_none_or(changes_buffering) {
             if let Some(snap) = group.snapshot().await {
                 let now: HashSet<String> = snap
                     .buffering_members
@@ -1059,10 +1059,10 @@ impl Membership {
             group_seen::record(outcome, &user.name, &group, asked, answered, members);
         };
         let in_group = !self.left.get()
-            && self.deps.hub.resolve(&self.key).map_or(true, |s| {
+            && self.deps.hub.resolve(&self.key).is_none_or(|s| {
                 s.group
                     .as_ref()
-                    .map_or(true, |g| g.group_id == self.group.group_id)
+                    .is_none_or(|g| g.group_id == self.group.group_id)
             });
         if !in_group {
             record(Outcome::NotInGroup, 0, 0);

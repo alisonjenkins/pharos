@@ -211,7 +211,7 @@ impl TextPass {
         let i = self.mids.partition_point(|&m| m < t_ms);
         self.mids
             .get(i)
-            .is_some_and(|&m| m - t_ms <= TEXT_SAMPLE_MAX_AGE_MS && next_ms.map_or(true, |n| m < n))
+            .is_some_and(|&m| m - t_ms <= TEXT_SAMPLE_MAX_AGE_MS && next_ms.is_none_or(|n| m < n))
     }
 
     fn give_up(&self) -> bool {

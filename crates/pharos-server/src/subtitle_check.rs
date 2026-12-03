@@ -472,7 +472,7 @@ fn pick_reference(item: &MediaItem, found: Vec<(u32, Vec<(i64, i64)>)>) -> Optio
 }
 
 fn inside(item: &MediaItem, start_ms: u64) -> bool {
-    item.probe.duration_ms.map_or(true, |d| start_ms < d)
+    item.probe.duration_ms.is_none_or(|d| start_ms < d)
 }
 
 /// A timing with nothing sent: every score NaN.

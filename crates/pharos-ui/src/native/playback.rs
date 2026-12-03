@@ -1908,7 +1908,7 @@ fn has_word_start(text: &str, token: &str) -> bool {
         text[..at]
             .chars()
             .next_back()
-            .map_or(true, |c| !c.is_ascii_alphanumeric())
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
     })
 }
 
@@ -2110,9 +2110,9 @@ impl TierDrop {
         let video_over = window_ms >= TIER_DROP_WINDOW_MS
             && presented.max(dropped) >= TIER_DROP_MIN_FRAMES
             && over_budget(dropped, presented);
-        let cooled = self.last_drop_ms.map_or(true, |at| {
-            now_ms.saturating_sub(at) >= TIER_DROP_COOLDOWN_MS
-        });
+        let cooled = self
+            .last_drop_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= TIER_DROP_COOLDOWN_MS);
         let to = match self.tier {
             Tier::Desktop => Tier::Tv,
             Tier::Tv | Tier::Low => Tier::Low,
@@ -2446,7 +2446,7 @@ impl ReportClock {
             MediaEvent::TimeUpdate => {
                 let due = self
                     .last_report_ms
-                    .map_or(true, |last| now_ms - last >= REPORT_INTERVAL_MS);
+                    .is_none_or(|last| now_ms - last >= REPORT_INTERVAL_MS);
                 if self.paused || !due {
                     return None;
                 }

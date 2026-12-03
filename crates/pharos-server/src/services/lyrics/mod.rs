@@ -349,7 +349,7 @@ impl LyricsFinder {
         }
         // A miss lapses as it does on disk; a long-running server asks again.
         r.lapses_at
-            .map_or(true, |at| Instant::now() < at)
+            .is_none_or(|at| Instant::now() < at)
             .then_some(r.found)
     }
 

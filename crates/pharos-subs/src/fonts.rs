@@ -104,7 +104,7 @@ impl FontDb {
         for (i, f) in self.fonts.iter().enumerate() {
             if f.names.contains(&want) {
                 let score = u8::from(f.bold == bold) * 2 + u8::from(f.italic == italic);
-                if best.map_or(true, |(_, s)| score > s) {
+                if best.is_none_or(|(_, s)| score > s) {
                     best = Some((i, score));
                 }
             }

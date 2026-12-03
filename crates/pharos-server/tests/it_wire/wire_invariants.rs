@@ -245,7 +245,7 @@ async fn direct_play_omits_transcoding_sub_protocol() {
          via hls.js) and never null (kotlin SDK requires the field): {src:?}"
     );
     assert!(
-        src.get("TranscodingUrl").map_or(true, |t| t.is_null()),
+        src.get("TranscodingUrl").is_none_or(|t| t.is_null()),
         "DirectPlay must not advertise a TranscodingUrl: {src:?}"
     );
 }

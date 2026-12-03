@@ -359,7 +359,7 @@ impl QuickConnectRegistry {
                             if let Some(entry) = by_secret.get_mut(&secret) {
                                 // First authorizer wins: a second user must not
                                 // redirect an already-vouched request to themselves.
-                                if entry.authorized_by.map_or(true, |first| first == by) {
+                                if entry.authorized_by.is_none_or(|first| first == by) {
                                     entry.authorized_by = Some(by);
                                     ok = true;
                                 }
