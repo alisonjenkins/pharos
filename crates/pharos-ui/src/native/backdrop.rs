@@ -211,7 +211,7 @@ mod animate {
                     return;
                 }
                 count = count.wrapping_add(1);
-                if count % DRAW_EVERY == 0 {
+                if count.is_multiple_of(DRAW_EVERY) {
                     let start = *start_ms.get_or_insert(now_ms);
                     let frame = Frame {
                         time_s: Frame::clock(now_ms, start),

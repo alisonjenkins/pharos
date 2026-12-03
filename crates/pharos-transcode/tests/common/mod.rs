@@ -44,7 +44,7 @@ pub fn parse_fixture(raw: &str) -> Vec<FixtureRow> {
 /// Decode a hex-encoded little-endian `u32` sequence. `None` when the input is
 /// not a whole number of 4-byte points or contains a non-hex digit.
 fn decode_points(hex: &str) -> Option<Vec<u32>> {
-    if hex.len() % 8 != 0 {
+    if !hex.len().is_multiple_of(8) {
         return None;
     }
     hex.as_bytes()

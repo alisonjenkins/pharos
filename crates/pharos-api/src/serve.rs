@@ -15,8 +15,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 use capnp_rpc::{Disconnector, RpcSystem};
 
@@ -56,13 +55,8 @@ impl<VatId: 'static> Drop for DisconnectOnDrop<VatId> {
         // one poll is all there is. On a connection that already ended it is a
         // no-op.
         let mut disconnector = Box::pin(disconnector);
-        let waker = Waker::from(Arc::new(NoopWake));
-        let _ = disconnector.as_mut().poll(&mut Context::from_waker(&waker));
+        let _ = disconnector
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
     }
-}
-
-struct NoopWake;
-
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
 }

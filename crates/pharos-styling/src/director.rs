@@ -700,7 +700,7 @@ fn laugh_beats(w: &str) -> Option<usize> {
     let w = w.strip_prefix('a').unwrap_or(w);
     let w = w.strip_suffix('h').filter(|r| !r.is_empty()).unwrap_or(w);
     let b = w.as_bytes();
-    if b.is_empty() || b.len() % 2 != 0 {
+    if b.is_empty() || !b.len().is_multiple_of(2) {
         return None;
     }
     let mut n = 0;

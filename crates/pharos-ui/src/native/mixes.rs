@@ -699,7 +699,7 @@ fn rule_text(r: &Rule) -> String {
 
 /// A song length as a tile says it: whole minutes as "4 min", else m:ss.
 fn length(secs: u32) -> String {
-    if secs % 60 == 0 {
+    if secs.is_multiple_of(60) {
         format!("{} min", secs / 60)
     } else {
         format!("{}:{:02}", secs / 60, secs % 60)

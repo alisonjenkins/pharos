@@ -95,7 +95,13 @@ pub fn forced_align(emission: &Emission<'_>, targets: &[u32]) -> Result<Alignmen
         });
     }
     let s = 2 * l + 1;
-    let label = |i: usize| if i % 2 == 0 { BLANK } else { targets[i / 2] };
+    let label = |i: usize| {
+        if i.is_multiple_of(2) {
+            BLANK
+        } else {
+            targets[i / 2]
+        }
+    };
     // An index past the targets reads as "differs"; torchaudio's bounds keep
     // it from happening, and this keeps the port from reading out of range.
     let differs = |a: usize, b: usize| targets.get(a) != targets.get(b);

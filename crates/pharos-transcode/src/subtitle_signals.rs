@@ -308,7 +308,7 @@ impl SignalAnalyser {
             self.cur.n += 1;
             let d0 = self.dec_lp[0].process(x);
             let d = self.dec_lp[1].process(d0);
-            if self.samples % DECIM as u64 == 0 {
+            if self.samples.is_multiple_of(DECIM as u64) {
                 self.dec.push(d as f32);
             }
             self.samples += 1;

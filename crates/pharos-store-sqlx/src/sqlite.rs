@@ -72,7 +72,7 @@ pub(crate) async fn backfill_sort_names(pool: &SqlitePool) -> Result<u64, sqlx::
         tx.commit().await?;
         filled = filled.saturating_add(u64::try_from(rows.len()).unwrap_or(0));
         after = last;
-        if filled % SORT_NAME_BACKFILL_PROGRESS_EVERY == 0 {
+        if filled.is_multiple_of(SORT_NAME_BACKFILL_PROGRESS_EVERY) {
             tracing::info!(rows = filled, "sort_name backfill progress");
         }
     }
