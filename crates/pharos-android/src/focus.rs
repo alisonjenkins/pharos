@@ -306,7 +306,9 @@ fn set_volume(env: &mut Env, v: f32) -> R<()> {
         )
         .map_err(jerr("setVolume"))?;
     }
-    Ok(())
+    // The chained song starts on its own when this one completes, so it
+    // must already be at the new level (B1545).
+    crate::gapless::set_volume_next(env, v)
 }
 
 pub(crate) fn is_playing(env: &mut Env) -> R<bool> {

@@ -137,6 +137,23 @@ pub(crate) fn unlink_next(env: &mut Env, why: &str) -> R<()> {
     Ok(())
 }
 
+/// Sets `v` as is on the chained player, for a focus duck or unduck.
+pub(crate) fn set_volume_next(env: &mut Env, v: f32) -> R<()> {
+    let player = next_lock()?.as_ref().map(|c| c.player.clone());
+    match player {
+        Some(p) => env
+            .call_method(
+                p.as_obj(),
+                jni::jni_str!("setVolume"),
+                jni::jni_sig!("(FF)V"),
+                &[JValue::Float(v), JValue::Float(v)],
+            )
+            .map(|_| ())
+            .map_err(jerr("setVolume next")),
+        None => Ok(()),
+    }
+}
+
 /// Sets the volume on the chained player too, so it starts at the level
 /// the current one plays at.
 pub(crate) fn apply_volume_next(env: &mut Env) -> R<()> {
