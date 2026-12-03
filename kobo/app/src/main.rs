@@ -139,6 +139,18 @@ struct Playing {
     /// Its end was handled, so a later poll of the finished player does
     /// not handle it again.
     ended: bool,
+    /// The track queued to follow on the open stream, as it was when
+    /// queued: the reports of a hand-over name it, whatever album is open
+    /// by then.
+    queued: Option<Queued>,
+}
+
+/// A track queued behind the playing one (ADR 0162).
+struct Queued {
+    id: String,
+    index: usize,
+    /// Where the playing track ends, for its stopped report.
+    after_ends_ms: u64,
 }
 
 /// Where a track ends, for the report that it stopped: its length when
@@ -967,20 +979,33 @@ impl Pharos {
     }
 
     /// Queues the track after the playing one on the player, so it follows
-    /// with no gap (ADR 0162); nothing when none follows.
+    /// with no gap (ADR 0162); nothing when none follows or one is queued
+    /// already. Called as a track starts and as more of its album loads.
     fn queue_following(&mut self, context: &mut Context) {
         let Some(playing) = self.playing.as_ref() else {
             return;
         };
-        let (index, album) = (playing.index, playing.album.clone());
-        let open = self.album.as_ref().is_some_and(|open| open.id == album.id);
-        let verdict = after_track(open, index, self.tracks.entries.len(), self.tracks.total);
-        let AfterTrack::Next(next) = verdict else {
+        if playing.queued.is_some() {
             return;
+        }
+        let (index, album, track) = (playing.index, playing.album.clone(), playing.track.clone());
+        let open = self.album.as_ref().is_some_and(|open| open.id == album.id);
+        let loaded = self.tracks.entries.len();
+        let verdict = after_track(open, index, loaded, self.tracks.total);
+        let skipped = |context: &mut Context, reason: &str| {
+            context.log(
+                LogLevel::Info,
+                format!("pharos: gapless not queued track={track} reason={reason} loaded={loaded}"),
+            );
+        };
+        let next = match verdict {
+            AfterTrack::Next(next) => next,
+            AfterTrack::Stop(reason) => return skipped(context, reason),
         };
         let Some((url, _, metadata, id)) = self.track_source(&album, next) else {
-            return;
+            return skipped(context, "no_source");
         };
+        let after_ends_ms = entry_end_ms(self.tracks.entries.get(index));
         if let Some(playing) = self.playing.as_mut() {
             playing
                 .player
@@ -989,24 +1014,33 @@ impl Pharos {
                 LogLevel::Info,
                 format!("pharos: gapless queued track={id} after={}", playing.track),
             );
+            playing.queued = Some(Queued {
+                id,
+                index: next,
+                after_ends_ms,
+            });
         }
     }
 
     /// The queued track took over from the one that ended: the server hears
     /// that one stopped and this one started, and the one after is queued.
+    /// The tracks are the ones recorded when it was queued, not whatever
+    /// album is open now.
     fn advanced(&mut self, context: &mut Context) {
         let Some(playing) = self.playing.as_mut() else {
             return;
         };
         let ended = playing.track.clone();
-        let next = playing.index + 1;
-        let Some(entry) = self.tracks.entries.get(next) else {
+        let Some(queued) = playing.queued.take() else {
+            context.log(
+                LogLevel::Warn,
+                format!("pharos: gapless hand-over with nothing queued track={ended}"),
+            );
             return;
         };
-        let position_ms = entry_end_ms(self.tracks.entries.get(playing.index));
-        let body = api::report_body(&ended, position_ms, false);
-        playing.track.clone_from(&entry.id);
-        playing.index = next;
+        let body = api::report_body(&ended, queued.after_ends_ms, false);
+        playing.track = queued.id;
+        playing.index = queued.index;
         playing.ended = false;
         context.log(
             LogLevel::Info,
@@ -1056,6 +1090,7 @@ impl Pharos {
             index,
             sound_reported: false,
             ended: false,
+            queued: None,
         });
         self.report(context, Report::Started);
         self.report_timer = self.sleep(context, REPORT_SECONDS, Work::ReportTimer);
@@ -1145,6 +1180,11 @@ impl Pharos {
                         // An album is small: fetch the rest straight away.
                         let loaded = self.tracks.entries.len();
                         let more = got > 0 && loaded < self.tracks.total;
+                        // The track after the playing one may have just
+                        // arrived (a track started on the last loaded row).
+                        if self.playing.as_ref().is_some_and(|p| p.album.id == album) {
+                            self.queue_following(context);
+                        }
                         if more {
                             self.load_tracks(context, album, loaded);
                         }
