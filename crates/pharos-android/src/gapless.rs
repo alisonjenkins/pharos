@@ -157,38 +157,98 @@ fn keep_on_queue_change(linked: bool, playing: bool) -> bool {
 
 /// The queue was replaced: unlink and drop the chained song, unless
 /// Android already started it. Call with the state lock held.
+///
+/// The link is cut first, so Android can no longer start the song on its
+/// own; only then is it asked whether it plays. A song that started before
+/// the cut stays (it is still the linked one its promotion expects), and
+/// one that did not is released, with no window in which it could start
+/// between the check and the release.
 pub(crate) fn unlink_unless_started(env: &mut Env) -> R<()> {
-    let started = {
-        let next = next_lock()?;
-        match next.as_ref() {
-            Some(c) if c.linked => {
-                let playing = env
-                    .call_method(
-                        c.player.as_obj(),
-                        jni::jni_str!("isPlaying"),
-                        jni::jni_sig!("()Z"),
-                        &[],
-                    )
-                    .and_then(|v| v.z());
-                let playing = match playing {
-                    Ok(p) => p,
-                    Err(_) => {
-                        let _ = take_exception(env);
-                        false
-                    }
-                };
-                keep_on_queue_change(c.linked, playing).then(|| c.item.id.clone())
-            }
-            _ => None,
-        }
+    let mut next = next_lock()?;
+    let Some(c) = next.as_ref() else {
+        return Ok(());
     };
-    if let Some(id) = started {
+    let kept = cancel_chain(&mut JniChain {
+        env: &mut *env,
+        chained: c,
+    });
+    if kept {
         log(&format!(
-            "gapless kept id={id} reason=already_started queue=new"
+            "gapless kept id={} reason=already_started queue=new",
+            c.item.id
         ));
         return Ok(());
     }
-    unlink_next(env, "queue_changed")
+    let Some(c) = next.take() else {
+        return Ok(());
+    };
+    drop(next);
+    release(env, &c.player);
+    log(&format!(
+        "gapless dropped id={} reason=queue_changed",
+        c.item.id
+    ));
+    Ok(())
+}
+
+/// The two calls a queue change makes on a chained song, so their order
+/// can be tested without Android.
+trait Chain {
+    fn linked(&self) -> bool;
+    /// Cuts `after.setNextMediaPlayer`: Android can no longer start it.
+    fn unlink(&mut self);
+    fn is_playing(&mut self) -> bool;
+}
+
+/// Unlinks first, then asks: true when the song started before the cut
+/// and must stay; false when it may be released.
+fn cancel_chain(chain: &mut impl Chain) -> bool {
+    if !chain.linked() {
+        return false;
+    }
+    chain.unlink();
+    let playing = chain.is_playing();
+    keep_on_queue_change(true, playing)
+}
+
+struct JniChain<'a, 'e> {
+    env: &'a mut Env<'e>,
+    chained: &'a Chained,
+}
+
+impl Chain for JniChain<'_, '_> {
+    fn linked(&self) -> bool {
+        self.chained.linked
+    }
+
+    fn unlink(&mut self) {
+        let _ = self.env.call_method(
+            self.chained.after.as_obj(),
+            jni::jni_str!("setNextMediaPlayer"),
+            jni::jni_sig!("(Landroid/media/MediaPlayer;)V"),
+            &[JValue::Object(&JObject::null())],
+        );
+        let _ = take_exception(self.env);
+    }
+
+    fn is_playing(&mut self) -> bool {
+        let playing = self
+            .env
+            .call_method(
+                self.chained.player.as_obj(),
+                jni::jni_str!("isPlaying"),
+                jni::jni_sig!("()Z"),
+                &[],
+            )
+            .and_then(|v| v.z());
+        match playing {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = take_exception(self.env);
+                false
+            }
+        }
+    }
 }
 
 /// Sets `v` as is on the chained player, for a focus duck or unduck.
@@ -631,5 +691,73 @@ mod tests {
         );
         assert!(!keep_on_queue_change(true, false));
         assert!(!keep_on_queue_change(false, false));
+    }
+
+    /// A fake whose song Android starts natively at a chosen call, unless
+    /// it was unlinked by then.
+    struct FakeChain {
+        linked: bool,
+        unlinked: bool,
+        playing: bool,
+        /// Android's completion lands just before this many calls have run.
+        starts_at_call: usize,
+        calls: usize,
+    }
+
+    impl FakeChain {
+        fn tick(&mut self) {
+            self.calls += 1;
+            if self.calls == self.starts_at_call && self.linked && !self.unlinked {
+                self.playing = true;
+            }
+        }
+    }
+
+    impl Chain for FakeChain {
+        fn linked(&self) -> bool {
+            self.linked
+        }
+        fn unlink(&mut self) {
+            self.tick();
+            self.unlinked = true;
+        }
+        fn is_playing(&mut self) -> bool {
+            self.tick();
+            self.playing
+        }
+    }
+
+    fn fake(starts_at_call: usize) -> FakeChain {
+        FakeChain {
+            linked: true,
+            unlinked: false,
+            playing: false,
+            starts_at_call,
+            calls: 0,
+        }
+    }
+
+    #[test]
+    fn a_queue_change_never_releases_a_song_android_started() {
+        // Started before the cut: it stays.
+        let mut chain = fake(1);
+        assert!(
+            cancel_chain(&mut chain),
+            "started at the first call, it stays"
+        );
+        // A start that would land after the cut cannot happen, so a song
+        // reported not playing is never playing when it is released.
+        for at in 2..5 {
+            let mut chain = fake(at);
+            let kept = cancel_chain(&mut chain);
+            assert!(!kept);
+            assert!(
+                !chain.playing,
+                "no native start after the unlink (call {at})"
+            );
+        }
+        let mut unlinked = fake(1);
+        unlinked.linked = false;
+        assert!(!cancel_chain(&mut unlinked));
     }
 }
