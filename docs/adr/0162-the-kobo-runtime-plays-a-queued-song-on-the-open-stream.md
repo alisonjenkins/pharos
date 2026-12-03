@@ -48,8 +48,11 @@ open Bluetooth stream when the loaded one runs out.
 
 ## Consequences
 
-- The gap between songs on the Kobo shrinks from a download and a Bluetooth
-  restart to the time between two decoder reads.
+- When the queued song has been fetched by the time the playing one ends,
+  the gap between songs on the Kobo shrinks from a download and a Bluetooth
+  restart to the time between two decoder reads. When it has not (a slow
+  network, a song shorter than its successor's download), the runtime drops
+  it and the app starts the next track on a fresh player, with the old gap.
 - Two songs sit in memory at once while one plays (the playing one and the
   queued one): a few tens of MB for lossless files, within the reader's
   512 MB.
