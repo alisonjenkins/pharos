@@ -313,7 +313,12 @@ impl OnDemand {
         self.inner.wake.notify_one();
     }
 
-    fn pop(&self) -> Option<MediaId> {
+    /// Waits until a request arrives (or one arrived since the last wait).
+    pub(crate) async fn notified(&self) {
+        self.inner.wake.notified().await;
+    }
+
+    pub(crate) fn pop(&self) -> Option<MediaId> {
         self.inner
             .queue
             .lock()
