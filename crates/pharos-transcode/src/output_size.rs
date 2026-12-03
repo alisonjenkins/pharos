@@ -60,7 +60,7 @@ impl TryFrom<RawSize> for OutputSize {
 impl OutputSize {
     /// `None` unless both edges are even and within the sane range.
     pub fn new(width: u32, height: u32) -> Option<Self> {
-        let ok = |e: u32| (MIN_OUTPUT_EDGE..=MAX_BOUND_EDGE).contains(&e) && e % 2 == 0;
+        let ok = |e: u32| (MIN_OUTPUT_EDGE..=MAX_BOUND_EDGE).contains(&e) && e.is_multiple_of(2);
         (ok(width) && ok(height)).then_some(Self { width, height })
     }
 

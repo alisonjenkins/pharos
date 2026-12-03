@@ -171,7 +171,7 @@ fn note_if_playing(env: &mut Env) -> R<()> {
     }
     let pos = position(env, &n.player)?;
     n.ticks += 1;
-    if n.ticks % REPORT_EVERY_TICKS == 0 {
+    if n.ticks.is_multiple_of(REPORT_EVERY_TICKS) {
         tell_server(n, pos, Progress::Playing);
     }
     record(n, pos, "tick")

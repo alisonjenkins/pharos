@@ -55,7 +55,7 @@ pub const KEEP_LAST_N: &str = "pharos-keep-last-n";
 pub const KEEP_BUDGET: &str = "pharos-keep-budget";
 
 fn budget_label(mib: u32) -> String {
-    if mib >= 1024 && mib % 1024 == 0 {
+    if mib >= 1024 && mib.is_multiple_of(1024) {
         format!("{} GiB", mib / 1024)
     } else {
         format!("{mib} MiB")

@@ -41,7 +41,7 @@ pub fn median(scores: &[f32]) -> f32 {
     v.sort_by(f32::total_cmp);
     let mid = v.len() / 2;
     let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
-    if v.len() % 2 == 0 {
+    if v.len().is_multiple_of(2) {
         (at(mid - 1) + at(mid)) / 2.0
     } else {
         at(mid)

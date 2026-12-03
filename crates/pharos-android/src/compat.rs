@@ -490,7 +490,7 @@ mod tests {
                 self.0.extend_from_slice(&u.to_le_bytes());
             }
             self.0.extend_from_slice(&[0, 0]);
-            while self.0.len() % 4 != 0 {
+            while !self.0.len().is_multiple_of(4) {
                 self.0.push(0);
             }
             self

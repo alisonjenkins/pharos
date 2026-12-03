@@ -261,7 +261,7 @@ fn tempo(onset: &[f32]) -> Option<(f32, f32)> {
     // lines a kick up with a hat, but its half lines up nothing, which is what
     // keeps 174 BPM from reading as 116.
     let half = |lag: usize| -> f32 {
-        if lag % 2 == 0 {
+        if lag.is_multiple_of(2) {
             r[lag / 2]
         } else {
             0.5 * (r[lag / 2] + r[lag / 2 + 1])

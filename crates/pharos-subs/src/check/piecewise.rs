@@ -495,7 +495,7 @@ mod tests {
                 Some(last) if merge => last.1 = b.max(last.1),
                 _ => out.push((a, b.max(a + 100))),
             }
-            merge = !merge && (seed >> 60) % 3 == 0;
+            merge = !merge && (seed >> 60).is_multiple_of(3);
         }
         out.sort_unstable();
         out

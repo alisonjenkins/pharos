@@ -153,8 +153,7 @@ impl UserDataStore for SqliteStore {
             // sqlx's macro `query!` can't bind a variadic IN — build the
             // placeholder list dynamically. Inputs are u64s, no SQL
             // injection risk.
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
+            let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(

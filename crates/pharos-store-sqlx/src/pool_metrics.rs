@@ -309,12 +309,7 @@ mod tests {
     #[test]
     fn leaked_waiters_starve_the_pool_with_every_connection_idle() {
         use std::future::Future;
-        use std::task::{Context, Wake, Waker};
-
-        struct Noop;
-        impl Wake for Noop {
-            fn wake(self: std::sync::Arc<Self>) {}
-        }
+        use std::task::{Context, Waker};
 
         let recorder = DebuggingRecorder::new();
         let snapshotter = pharos_test_metrics::snapshotter(&recorder);
@@ -333,12 +328,12 @@ mod tests {
                 for _ in 0..8 {
                     held.push(pool.acquire().await.unwrap());
                 }
-                let waker = Waker::from(std::sync::Arc::new(Noop));
+                let waker = Waker::noop();
                 for _ in 0..8 {
                     let mut waiter = Box::pin(pool.acquire());
                     assert!(waiter
                         .as_mut()
-                        .poll(&mut Context::from_waker(&waker))
+                        .poll(&mut Context::from_waker(waker))
                         .is_pending());
                     std::mem::forget(waiter);
                 }
