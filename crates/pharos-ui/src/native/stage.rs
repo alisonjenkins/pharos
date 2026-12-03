@@ -251,6 +251,10 @@ pub struct Stage {
     /// The song handing over to the next one, kept mounted until the next
     /// is ready and, with a crossfade, until it has faded out.
     pub handoff: Option<Handoff>,
+    /// The song that follows the playing one, mounted ahead of its end so it
+    /// is negotiated and loaded, paused, when the playing one ends (gapless,
+    /// ADR 0161).
+    pub next: Option<Next>,
     /// Whether the item playing is a film or an episode, as its player
     /// reported on mounting: on the TV, leaving its full view stops it.
     pub video: bool,
@@ -269,6 +273,7 @@ impl Default for Stage {
             width: None,
             play: 0,
             handoff: None,
+            next: None,
             video: false,
             lift: false,
         }
@@ -288,6 +293,17 @@ pub struct Handoff {
     /// The next song's playback is negotiated: its screen shows, the
     /// handing-over one is hidden.
     pub ready: bool,
+}
+
+/// A song mounted ahead of the playing one's end (ADR 0161).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Next {
+    pub id: ItemRef,
+    /// The [`Stage::play`] it takes when it starts: one past the playing
+    /// one's, so its player keeps its key as it becomes the playing one.
+    pub play: u32,
+    /// Its playback is negotiated: it can start at once.
+    pub negotiated: bool,
 }
 
 impl Stage {
@@ -410,6 +426,7 @@ impl Stage {
     pub fn start_over(&mut self, id: ItemRef) {
         if self.item == Some(id) {
             self.handoff = None;
+            self.next = None;
             self.play = self.play.wrapping_add(1);
         }
     }
@@ -429,7 +446,54 @@ impl Stage {
             self.handoff = None;
         }
         self.item = Some(id);
-        self.play = self.play.wrapping_add(1);
+        // The song mounted ahead becomes the playing one under the same key,
+        // so its loaded player carries on; any other item drops it.
+        match self.next.take() {
+            Some(next) if next.id == id => {
+                self.play = next.play;
+                if next.negotiated {
+                    self.ready(self.play);
+                }
+            }
+            _ => self.play = self.play.wrapping_add(1),
+        }
+    }
+
+    /// Mount `id` ahead of the end of `from`, the song playing, so it is
+    /// ready the moment `from` ends. Refused (false) unless `from` plays and
+    /// nothing hands over; asking again for the same song keeps its player.
+    pub fn prepare(&mut self, from: ItemRef, id: ItemRef) -> bool {
+        if self.item != Some(from) || id == from || self.handoff.is_some() {
+            return false;
+        }
+        if self.next.is_some_and(|n| n.id == id) {
+            return true;
+        }
+        self.next = Some(Next {
+            id,
+            play: self.play.wrapping_add(1),
+            negotiated: false,
+        });
+        true
+    }
+
+    /// Unmount the song mounted ahead: the queue moved on, or the listener
+    /// skipped or seeked away from the end.
+    pub fn drop_next(&mut self) -> Option<ItemRef> {
+        self.next.take().map(|n| n.id)
+    }
+
+    /// The song mounted ahead as `play` has its playback negotiated.
+    pub fn next_negotiated(&mut self, play: u32) {
+        if let Some(n) = self.next.as_mut().filter(|n| n.play == play) {
+            n.negotiated = true;
+        }
+    }
+
+    /// The song mounted ahead, with the key its player mounts under: the
+    /// key it keeps as the playing one.
+    pub fn upcoming(&self) -> Option<(Next, String)> {
+        self.next.map(|n| (n, format!("{}:{}", n.id, n.play)))
     }
 
     /// The key the playing item's player mounts under: one per play.
@@ -526,6 +590,7 @@ impl Stage {
         self.item = None;
         self.view = View::Full;
         self.handoff = None;
+        self.next = None;
     }
 }
 
@@ -1137,6 +1202,7 @@ const ICON_CLOSE: &str = "M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
     use super::*;
     use crate::native::queue::{Queue, Track};
 
@@ -1512,6 +1578,92 @@ mod tests {
         assert!(stage.outgoing().is_some_and(|(h, _)| h.ready));
         stage.faded(from_play);
         assert_eq!(stage.handoff, None);
+    }
+
+    // ADR 0161 / V1544: the song mounted ahead keeps its player, under the
+    // same key, as it becomes the playing one.
+    #[test]
+    fn a_song_mounted_ahead_becomes_the_playing_one_under_its_key() {
+        let mut stage = playing_full(7);
+        assert!(stage.prepare(ItemRef::Real(7), ItemRef::Real(8)));
+        let (next, key) = stage.upcoming().expect("8 is mounted ahead");
+        assert_eq!(next.id, ItemRef::Real(8));
+        assert_ne!(stage.key(), Some(key.clone()), "two players, two keys");
+        stage.next_negotiated(next.play);
+        stage.hand_off(ItemRef::Real(7), 0);
+        stage.follow(&Route::Watch(ItemRef::Real(8)));
+        assert_eq!(stage.key(), Some(key), "the loaded player carries on");
+        assert_eq!(stage.upcoming(), None);
+        assert_eq!(
+            stage.handoff, None,
+            "a negotiated song is ready at once: the ended one goes"
+        );
+    }
+
+    #[test]
+    fn a_song_mounted_ahead_still_negotiating_waits_like_a_cut() {
+        let mut stage = playing_full(7);
+        stage.prepare(ItemRef::Real(7), ItemRef::Real(8));
+        let key = stage.upcoming().map(|(_, k)| k);
+        stage.hand_off(ItemRef::Real(7), 0);
+        stage.follow(&Route::Watch(ItemRef::Real(8)));
+        assert_eq!(stage.key(), key);
+        assert!(
+            stage.outgoing().is_some_and(|(h, _)| !h.ready),
+            "7 shows until 8 is negotiated"
+        );
+        stage.ready(stage.play);
+        assert_eq!(stage.handoff, None);
+    }
+
+    #[test]
+    fn another_song_or_a_close_drops_the_song_mounted_ahead() {
+        let mut stage = playing_full(7);
+        stage.prepare(ItemRef::Real(7), ItemRef::Real(8));
+        let ahead = stage.upcoming().map(|(_, k)| k);
+        stage.follow(&Route::Watch(ItemRef::Real(9)));
+        assert_eq!(stage.upcoming(), None, "the listener picked another");
+        assert_ne!(stage.key(), ahead, "9 is a player of its own");
+        stage.prepare(ItemRef::Real(9), ItemRef::Real(10));
+        stage.close();
+        assert_eq!(stage.upcoming(), None);
+        let mut stage = playing_full(7);
+        stage.prepare(ItemRef::Real(7), ItemRef::Real(8));
+        stage.start_over(ItemRef::Real(7));
+        assert_eq!(stage.upcoming(), None, "a start over plays 7 again");
+    }
+
+    #[test]
+    fn only_the_playing_song_mounts_another_ahead_and_only_once() {
+        let mut stage = playing_full(7);
+        assert!(
+            !stage.prepare(ItemRef::Real(9), ItemRef::Real(8)),
+            "9 is not playing"
+        );
+        assert!(
+            !stage.prepare(ItemRef::Real(7), ItemRef::Real(7)),
+            "a repeat plays in place"
+        );
+        stage.hand_off(ItemRef::Real(7), 0);
+        assert!(
+            !stage.prepare(ItemRef::Real(7), ItemRef::Real(8)),
+            "already handing over"
+        );
+        let mut stage = playing_full(7);
+        stage.prepare(ItemRef::Real(7), ItemRef::Real(8));
+        stage.next_negotiated(stage.play.wrapping_add(1));
+        let first = stage.upcoming();
+        assert!(stage.prepare(ItemRef::Real(7), ItemRef::Real(8)));
+        assert_eq!(stage.upcoming(), first, "asking again keeps it, negotiated");
+        stage.prepare(ItemRef::Real(7), ItemRef::Real(9));
+        assert!(
+            stage
+                .upcoming()
+                .is_some_and(|(n, _)| n.id == ItemRef::Real(9) && !n.negotiated),
+            "the queue changed: 9 replaces 8"
+        );
+        assert_eq!(stage.drop_next(), Some(ItemRef::Real(9)));
+        assert_eq!(stage.drop_next(), None);
     }
 
     #[test]
