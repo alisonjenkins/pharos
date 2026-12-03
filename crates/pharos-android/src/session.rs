@@ -206,6 +206,7 @@ pub(crate) fn transport_with(env: &mut Env, method: &str, state: i32, explicit: 
         return Ok(());
     };
     if method == "stop" {
+        gapless::drop_next(env, "stop")?;
         let prepared = st.prepared;
         st.player = None;
         st.prepared = false;
@@ -465,6 +466,7 @@ pub(crate) fn prepare_at(env: &mut Env, item: Item, mut queue: Vec<Item>, gen: u
             return Ok(());
         }
         let st = guard.as_mut().ok_or("prepare before onCreate")?;
+        gapless::drop_next(env, "track_change")?;
         if let Some(old) = st.player.take() {
             resume::leave(env, "track_change")?;
             let _ = env.call_method(
