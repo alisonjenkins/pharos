@@ -173,6 +173,12 @@ Play's own error message when Play refuses the bundle.
 An internal test holds up to 100 testers. For more, use a closed test
 track and set `PHAROS_PLAY_TRACK` to its name.
 
+Changing `PHAROS_PLAY_TRACK` moves only later uploads, not testers.
+Someone who joined the internal test keeps getting internal builds until
+they leave it. Add them to the closed track's testers, send them its
+opt-in link, and have each one leave the internal test and join the
+closed one.
+
 ### Versions
 
 Each run takes one moment in UTC, the time the run started. A re-run keeps
