@@ -133,7 +133,36 @@ struct Playing {
     /// The album the track belongs to, whose cover the player shows.
     album: Entry,
     track: String,
+    /// Where the track is in the album's tracks, for the one after it.
+    index: usize,
     sound_reported: bool,
+    /// Its end was handled, so a later poll of the finished player does
+    /// not handle it again.
+    ended: bool,
+}
+
+/// What follows a track that played to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterTrack {
+    /// Play the album's track at this index.
+    Next(usize),
+    /// Stop: the reason, stable for log queries.
+    Stop(&'static str),
+}
+
+/// The track after `index` when the album it came from is still the one
+/// whose tracks are loaded (`open`) and has one; `loaded` tracks of `total`.
+fn after_track(open: bool, index: usize, loaded: usize, total: usize) -> AfterTrack {
+    let next = index + 1;
+    if !open {
+        AfterTrack::Stop("album_closed")
+    } else if next < loaded {
+        AfterTrack::Next(next)
+    } else if next < total {
+        AfterTrack::Stop("not_loaded")
+    } else {
+        AfterTrack::Stop("last_track")
+    }
 }
 
 #[allow(clippy::struct_excessive_bools)] // independent flags, each documented
@@ -874,9 +903,45 @@ impl Pharos {
 
     /// Plays the track at `index`, from `at` when carrying on.
     fn play_from(&mut self, context: &mut Context, index: usize, at: Option<u64>) {
-        let (Some(entry), Some(account), View::Album(album)) =
-            (self.tracks.entries.get(index), &self.account, &self.view)
-        else {
+        let View::Album(album) = &self.view else {
+            return;
+        };
+        let album = album.clone();
+        self.play_track(context, &album, index, at);
+        self.view = View::Player;
+    }
+
+    /// The track that played to its end hands over to the album's next one,
+    /// leaving the screen as it is; or playback stops there, as before.
+    fn track_ended(&mut self, context: &mut Context) {
+        let Some(playing) = self.playing.as_mut() else {
+            return;
+        };
+        if playing.ended {
+            return;
+        }
+        playing.ended = true;
+        let (track, index, album) = (playing.track.clone(), playing.index, playing.album.clone());
+        let open = self.album.as_ref().is_some_and(|open| open.id == album.id);
+        let verdict = after_track(open, index, self.tracks.entries.len(), self.tracks.total);
+        match verdict {
+            AfterTrack::Next(next) => {
+                context.log(
+                    LogLevel::Info,
+                    format!("pharos: track ended track={track} verdict=next index={next}"),
+                );
+                self.play_track(context, &album, next, None);
+            }
+            AfterTrack::Stop(reason) => context.log(
+                LogLevel::Info,
+                format!("pharos: track ended track={track} verdict=stop reason={reason}"),
+            ),
+        }
+    }
+
+    /// Starts the track at `index` of `album`, whose tracks are loaded.
+    fn play_track(&mut self, context: &mut Context, album: &Entry, index: usize, at: Option<u64>) {
+        let (Some(entry), Some(account)) = (self.tracks.entries.get(index), &self.account) else {
             return;
         };
         let url = api::stream_url(SERVER, account, &entry.id);
@@ -909,9 +974,10 @@ impl Pharos {
             player,
             album,
             track,
+            index,
             sound_reported: false,
+            ended: false,
         });
-        self.view = View::Player;
         self.report(context, Report::Started);
         self.report_timer = self.sleep(context, REPORT_SECONDS, Work::ReportTimer);
     }
@@ -1904,6 +1970,13 @@ impl KoboApp for Pharos {
                 // started one went before the stream had loaded.
                 if playing.player.is_playing() && !playing.sound_reported {
                     self.report(context, Report::Progress);
+                }
+                if self
+                    .playing
+                    .as_ref()
+                    .is_some_and(|playing| playing.player.is_finished())
+                {
+                    self.track_ended(context);
                 }
                 if matches!(self.view, View::Player) {
                     self.show(context);
