@@ -85,6 +85,10 @@ struct Chained {
     linked: bool,
     /// The queue revision it was chosen from.
     queue_gen: u64,
+    /// Kept through a queue change without knowing whether Android started
+    /// it: its link could not be cut, or its play state could not be read.
+    /// Promotion checks whether it plays before trusting the link.
+    unsure: bool,
 }
 
 static NEXT: Mutex<Option<Chained>> = Mutex::new(None);
@@ -165,14 +169,22 @@ fn keep_on_queue_change(linked: bool, playing: bool) -> bool {
 /// between the check and the release.
 pub(crate) fn unlink_unless_started(env: &mut Env) -> R<()> {
     let mut next = next_lock()?;
-    let Some(c) = next.as_ref() else {
+    let Some(c) = next.as_mut() else {
         return Ok(());
     };
     let verdict = cancel_chain(&mut JniChain {
         env: &mut *env,
         chained: c,
     });
-    if let Cancel::Keep(why) = verdict {
+    let why = match verdict {
+        Cancel::Release => None,
+        Cancel::Started => Some("already_started"),
+        Cancel::Unsure(why) => {
+            c.unsure = true;
+            Some(why)
+        }
+    };
+    if let Some(why) = why {
         log(&format!(
             "gapless kept id={} reason={why} queue=new",
             c.item.id
@@ -206,10 +218,34 @@ trait Chain {
 enum Cancel {
     /// Not started and no longer linked: safe to release.
     Release,
-    /// Keep it, for the reason given. A song whose link or play state is
-    /// unknown is kept, because releasing a player Android may still
-    /// start, or already plays, would cut the music off.
-    Keep(&'static str),
+    /// Android started it before the cut: keep it.
+    Started,
+    /// Its link or play state is unknown, for the reason given. It is kept,
+    /// because releasing a player Android may still start, or already
+    /// plays, would cut the music off; [`at_end`] settles it.
+    Unsure(&'static str),
+}
+
+/// What promotion does with an [`Cancel::Unsure`] song once the song
+/// before it completes, from whether it plays then.
+#[derive(Debug, PartialEq, Eq)]
+enum AtEnd {
+    /// It plays: Android started it, so it becomes the current song.
+    Promote,
+    /// It does not play: the cut held, so it is let go and the new queue
+    /// moves on as usual.
+    Drop,
+    /// Still unknown: start it (a no-op if it already plays), so the music
+    /// goes on and the app's state matches the player.
+    Start,
+}
+
+fn at_end(playing: Result<bool, ()>) -> AtEnd {
+    match playing {
+        Ok(true) => AtEnd::Promote,
+        Ok(false) => AtEnd::Drop,
+        Err(()) => AtEnd::Start,
+    }
 }
 
 /// Unlinks first, then asks whether the song started before the cut.
@@ -218,12 +254,12 @@ fn cancel_chain(chain: &mut impl Chain) -> Cancel {
         return Cancel::Release;
     }
     if chain.unlink().is_err() {
-        return Cancel::Keep("unlink_failed");
+        return Cancel::Unsure("unlink_failed");
     }
     match chain.is_playing() {
-        Ok(playing) if keep_on_queue_change(true, playing) => Cancel::Keep("already_started"),
+        Ok(playing) if keep_on_queue_change(true, playing) => Cancel::Started,
         Ok(_) => Cancel::Release,
-        Err(()) => Cancel::Keep("playing_unknown"),
+        Err(()) => Cancel::Unsure("playing_unknown"),
     }
 }
 
@@ -406,6 +442,7 @@ fn prepare_next(
         after: after_player,
         linked: false,
         queue_gen,
+        unsure: false,
     });
     drop(next);
     drop(guard);
@@ -529,6 +566,35 @@ pub(crate) fn on_error(env: &mut Env, mp: &JObject, what: i32, extra: i32) -> R<
     Ok(ours)
 }
 
+/// For a song kept through a queue change in an unknown state: true when
+/// it plays now (or was started here), false when it should be let go.
+fn settle_unsure(env: &mut Env, c: &Chained) -> R<bool> {
+    let playing = JniChain {
+        env: &mut *env,
+        chained: c,
+    }
+    .is_playing();
+    match at_end(playing) {
+        AtEnd::Promote => Ok(true),
+        AtEnd::Drop => Ok(false),
+        AtEnd::Start => {
+            let started = env.call_method(
+                c.player.as_obj(),
+                jni::jni_str!("start"),
+                jni::jni_sig!("()V"),
+                &[],
+            );
+            let thrown = take_exception(env);
+            let ok = started.is_ok() && thrown.is_empty();
+            log(&format!(
+                "gapless start id={} reason=playing_unknown ok={ok}",
+                c.item.id
+            ));
+            Ok(ok)
+        }
+    }
+}
+
 /// What `onCompletion` hands on after a gapless start.
 pub(crate) struct Promoted {
     pub(crate) old: GlobalRef,
@@ -562,6 +628,15 @@ pub(crate) fn promote(env: &mut Env, mp: &JObject) -> R<Option<Promoted>> {
         release(env, &c.player);
         log(&format!(
             "gapless dropped id={} reason=not_linked_at_end",
+            c.item.id
+        ));
+        return Ok(None);
+    }
+    if c.unsure && !settle_unsure(env, &c)? {
+        drop(guard);
+        release(env, &c.player);
+        log(&format!(
+            "gapless dropped id={} reason=not_started_after_queue_change",
             c.item.id
         ));
         return Ok(None);
@@ -773,7 +848,7 @@ mod tests {
         let mut chain = fake(1);
         assert_eq!(
             cancel_chain(&mut chain),
-            Cancel::Keep("already_started"),
+            Cancel::Started,
             "started at the first call, it stays"
         );
         // A start that would land after the cut cannot happen, so a song
@@ -797,18 +872,37 @@ mod tests {
         // it could stop the music. It stays, and is not asked about.
         let mut chain = fake(usize::MAX);
         chain.unlink_fails = true;
-        assert_eq!(cancel_chain(&mut chain), Cancel::Keep("unlink_failed"));
+        assert_eq!(cancel_chain(&mut chain), Cancel::Unsure("unlink_failed"));
         assert_eq!(chain.calls, 1, "no play check after a failed cut");
 
         // The play check failed: it may already play, so it stays.
         let mut chain = fake(usize::MAX);
         chain.playing_fails = true;
-        assert_eq!(cancel_chain(&mut chain), Cancel::Keep("playing_unknown"));
+        assert_eq!(cancel_chain(&mut chain), Cancel::Unsure("playing_unknown"));
 
         // Both fail: the first unknown wins.
         let mut chain = fake(usize::MAX);
         chain.unlink_fails = true;
         chain.playing_fails = true;
-        assert_eq!(cancel_chain(&mut chain), Cancel::Keep("unlink_failed"));
+        assert_eq!(cancel_chain(&mut chain), Cancel::Unsure("unlink_failed"));
+    }
+
+    #[test]
+    fn an_unsure_song_is_promoted_only_if_it_plays_at_the_end() {
+        // The cut held, then the play check failed: the song is kept, but
+        // Android can no longer start it.
+        let mut chain = fake(3);
+        chain.playing_fails = true;
+        assert_eq!(cancel_chain(&mut chain), Cancel::Unsure("playing_unknown"));
+        // The song before it completes. It never started, so it is let go
+        // rather than promoted as playing.
+        chain.playing_fails = false;
+        assert_eq!(at_end(chain.is_playing()), AtEnd::Drop);
+        assert!(!chain.playing, "no native start after the cut");
+
+        // It plays at the end: Android started it, so it is promoted.
+        assert_eq!(at_end(Ok(true)), AtEnd::Promote);
+        // Still unknown: started by hand, never reported as playing idle.
+        assert_eq!(at_end(Err(())), AtEnd::Start);
     }
 }
