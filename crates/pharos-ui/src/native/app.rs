@@ -8546,7 +8546,7 @@ fn Player(
                     port.stop();
                 }
             }
-            let media_id = media_now.get();
+            let media_now = Rc::clone(&media_now);
             spawn(async move {
                 let on_fatal: OnFatal = Rc::new(move |reason: Fatal| {
                     let line = format!("pharos: playback fatal after the player closed item={playing_id} reason={}", reason.reason);
@@ -8579,8 +8579,10 @@ fn Player(
                 };
 
                 let attached = match platform::engine(p.engine).await {
+                    // The element is named after the wait: a song mounted
+                    // ahead may have been promoted while the engine loaded.
                     Ok(mut e) => e
-                        .attach(media_id, &p.url, p.start_ms, on_fatal, on_fragment)
+                        .attach(media_now.get(), &p.url, p.start_ms, on_fatal, on_fragment)
                         .map(|()| e),
                     Err(e) => Err(e),
                 };
@@ -8927,6 +8929,7 @@ fn Player(
         // A song mounted ahead waits, paused, for the playing one to end.
         let autoplays = autoplay_after(grouped, start_paused) && !slot.is_next();
         let autoplay_checked = Rc::clone(&autoplay_checked);
+        let media_now = Rc::clone(&media_now);
         move |event: MediaEvent| {
             if p.is_retired(retiring.get()) {
                 return;
@@ -9217,12 +9220,15 @@ fn Player(
                     *subtitle.peek()
                 };
                 let id = shown.map(text_track_id);
+                // This slot's own element: a song mounted ahead must not
+                // touch the playing song's tracks or position.
+                let media_id = media_now.get();
                 match (id, track_mode(*rust_state.peek())) {
-                    (Some(id), TrackMode::Hidden) => platform::hide_text_track(VIDEO_ID, &id),
-                    (id, _) => platform::show_text_track(VIDEO_ID, id.as_deref()),
+                    (Some(id), TrackMode::Hidden) => platform::hide_text_track(media_id, &id),
+                    (id, _) => platform::show_text_track(media_id, id.as_deref()),
                 }
             }
-            let at = io.read().position_ms(VIDEO_ID);
+            let at = io.read().position_ms(media_now.get());
             if at > 0 {
                 last_ms.set(at);
             }
