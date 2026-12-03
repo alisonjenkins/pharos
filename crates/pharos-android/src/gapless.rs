@@ -148,6 +148,49 @@ pub(crate) fn unlink_next(env: &mut Env, why: &str) -> R<()> {
     Ok(())
 }
 
+/// Whether a chained song must stay when the queue changes: Android
+/// already started it (the one before completed natively), so releasing
+/// it would cut it off; its promotion then keeps the new queue.
+fn keep_on_queue_change(linked: bool, playing: bool) -> bool {
+    linked && playing
+}
+
+/// The queue was replaced: unlink and drop the chained song, unless
+/// Android already started it. Call with the state lock held.
+pub(crate) fn unlink_unless_started(env: &mut Env) -> R<()> {
+    let started = {
+        let next = next_lock()?;
+        match next.as_ref() {
+            Some(c) if c.linked => {
+                let playing = env
+                    .call_method(
+                        c.player.as_obj(),
+                        jni::jni_str!("isPlaying"),
+                        jni::jni_sig!("()Z"),
+                        &[],
+                    )
+                    .and_then(|v| v.z());
+                let playing = match playing {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = take_exception(env);
+                        false
+                    }
+                };
+                keep_on_queue_change(c.linked, playing).then(|| c.item.id.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(id) = started {
+        log(&format!(
+            "gapless kept id={id} reason=already_started queue=new"
+        ));
+        return Ok(());
+    }
+    unlink_next(env, "queue_changed")
+}
+
 /// Sets `v` as is on the chained player, for a focus duck or unduck.
 pub(crate) fn set_volume_next(env: &mut Env, v: f32) -> R<()> {
     let player = next_lock()?.as_ref().map(|c| c.player.clone());
@@ -578,5 +621,15 @@ mod tests {
         let (queue, kept) = promoted_queue(old, 2, &new, 2);
         assert!(!kept);
         assert_eq!(ids(&queue), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_chained_song_already_playing_survives_a_queue_change() {
+        assert!(
+            keep_on_queue_change(true, true),
+            "cutting it off would stop the music"
+        );
+        assert!(!keep_on_queue_change(true, false));
+        assert!(!keep_on_queue_change(false, false));
     }
 }
