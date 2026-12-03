@@ -618,17 +618,15 @@ impl Measured {
 }
 
 impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L> {
-    /// One pass over the library.
-    /// FR-029: the tracks of `item` due for a check, given its rows.
+    /// FR-029: the tracks of `item` due for a check, given its rows; `None`
+    /// when the video itself cannot be read, as opposed to nothing due.
     async fn due_tracks(
         &self,
         item: &MediaItem,
         row_of: impl Fn(&str) -> Option<SubtitleCheckRow>,
         now: i64,
-    ) -> Vec<(SubtitleCandidate, Sigs, Due)> {
-        let Some(video) = signature(&item.path).await else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<(SubtitleCandidate, Sigs, Due)>> {
+        let video = signature(&item.path).await?;
         let mut out = Vec::new();
         for c in candidates_for(item)
             .await
@@ -648,7 +646,7 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                 d => out.push((c, sigs, d)),
             }
         }
-        out
+        Some(out)
     }
 
     /// FR-029: check every queued on-demand item (a video a viewer just
@@ -688,14 +686,20 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                     continue;
                 }
             };
-            done.insert(id);
-            let tracks = self
+            let Some(tracks) = self
                 .due_tracks(
                     &item,
                     |key| rows.iter().find(|r| r.source_key == key).cloned(),
                     now_secs(),
                 )
-                .await;
+                .await
+            else {
+                tracing::warn!(item_id = id, "subtitle check: on-demand video unreadable");
+                metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
+                    .increment(1);
+                continue;
+            };
+            done.insert(id);
             tracing::info!(
                 item_id = id,
                 tracks = tracks.len(),
@@ -736,7 +740,7 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         let mut work: Vec<(&MediaItem, SubtitleCandidate, Sigs, Due)> = Vec::new();
         for item in backfill_order(&items) {
             let row_of = |key: &str| index.get(&(item.id, key.to_owned())).cloned();
-            for (c, sigs, d) in self.due_tracks(item, row_of, now).await {
+            for (c, sigs, d) in self.due_tracks(item, row_of, now).await.unwrap_or_default() {
                 work.push((item, c, sigs, d));
             }
         }
@@ -2066,6 +2070,47 @@ mod tests {
             .collect();
         seen.sort();
         assert_eq!(seen, [("checked".to_owned(), 1), ("current".to_owned(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn an_opened_video_that_cannot_be_read_is_left_to_the_pass() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        let text = srt();
+        let lib = library(&[(1, "a.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
+        let fake = Fake::new(900, 250);
+        let checker = job(&lib, &fake);
+        let path = lib.store.get(1).await.unwrap().path;
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let opened = OnDemand::default();
+        let mut done = std::collections::HashSet::new();
+        opened.request(1);
+        checker.drain_on_demand(&opened, &mut done).await;
+        assert!(done.is_empty(), "an unreadable video is not marked done");
+        assert!(fake.calls().is_empty());
+        // Readable again: a later open in the same pass checks it.
+        std::fs::write(&path, bytes).unwrap();
+        opened.request(1);
+        checker.drain_on_demand(&opened, &mut done).await;
+        assert!(done.contains(&1));
+        assert!(!fake.calls().is_empty());
+        let mut seen: Vec<(String, u64)> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_check_on_demand_total")
+            .map(|(ck, _, _, v)| {
+                let DebugValue::Counter(c) = v else { panic!() };
+                (ck.key().labels().map(|l| l.value().to_owned()).collect(), c)
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [("checked".to_owned(), 1), ("unreadable".to_owned(), 1)]
+        );
     }
 
     #[test]
