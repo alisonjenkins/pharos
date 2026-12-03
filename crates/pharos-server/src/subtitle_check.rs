@@ -2026,8 +2026,8 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&rec);
         let text = srt();
         let lib = library(&[
-            (1, "a.mkv", MediaKind::Movie, "jpn", Some(&text)),
-            (2, "b.mkv", MediaKind::Movie, "jpn", Some(&text)),
+            (1, "a.mkv", MediaKind::Movie, "eng", Some(&text)),
+            (2, "b.mkv", MediaKind::Movie, "eng", Some(&text)),
         ])
         .await;
         let fake = Fake::new(900, 250);
@@ -2039,6 +2039,13 @@ mod tests {
         assert_eq!(
             sum.items, 1,
             "item 2 went first, not again in order: {sum:?}"
+        );
+        let order: Vec<String> = fake.calls().into_iter().map(|(n, _)| n).collect();
+        let first_a = order.iter().position(|n| n == "a.mkv");
+        let last_b = order.iter().rposition(|n| n == "b.mkv");
+        assert!(
+            matches!((last_b, first_a), (Some(b), Some(a)) if b < a),
+            "the opened film is checked before the backfill: {order:?}"
         );
         assert_eq!(lib.store.subtitle_checks(1).await.unwrap().len(), 1);
         assert_eq!(lib.store.subtitle_checks(2).await.unwrap().len(), 1);
