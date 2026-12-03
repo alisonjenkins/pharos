@@ -202,9 +202,12 @@ jobs:
           fi
           printf 'event=android_release status=published tag=%s\n' "$tag" >&2
 
+  # After publish: its run/commit check refuses a second run in the same
+  # minute, which would share this versionCode and have Play keep the
+  # other run's bundle.
   play:
     name: upload the TV bundle to Google Play
-    needs: [version, build]
+    needs: [version, build, publish]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
