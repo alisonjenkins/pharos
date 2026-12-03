@@ -556,6 +556,13 @@ impl server::library::Handler for Library {
                 queue.request(item.id);
             }
         }
+        // Spec 040 FR-029 — and its subtitle timing checked ahead of the
+        // library pass, so a correction is ready by the next play.
+        if let Some(queue) = state.subtitle_check.as_ref() {
+            if matches!(item.kind, MediaKind::Movie | MediaKind::Episode) {
+                queue.request(item.id);
+            }
+        }
         let dto = BaseItemDto::from_domain_with_user_data(&item, &state.server_id, user_data);
         let read = match &item.book {
             Some(_) => match state.stores.get_read_position(user.id, item.id).await {

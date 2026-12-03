@@ -2038,7 +2038,7 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
     // Spec 040 — check each text subtitle track against its video with the
     // aligner, after karaoke and viewers' transcodes; log and store only
     // until `[subtitle_check].apply`.
-    pharos_server::subtitle_check::spawn(
+    if let Some(queue) = pharos_server::subtitle_check::spawn(
         state.stores.clone(),
         state.is_bg_leader.clone(),
         state.bg_io.clone(),
@@ -2046,7 +2046,9 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
         state.transcode_scheduler.clone(),
         state.lyrics.aligner(),
         &cfg.subtitle_check,
-    );
+    ) {
+        state = state.with_subtitle_check(queue);
+    }
     // T81 — resolve real cast portraits from TMDB when a key is configured.
     // Gated on the key: with none, this library's people rows keep their
     // legacy (unreachable) thumb paths and the /Persons image route 404s to a
