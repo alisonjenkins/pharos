@@ -19,6 +19,7 @@ mod compat;
 
 mod debug;
 mod fixture;
+mod gapless;
 
 mod focus;
 

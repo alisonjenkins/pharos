@@ -11,7 +11,10 @@ grid of covers. An album opens on its cover, artist, year and length above
 its tracks. An audiobook shows the first lines of its description under
 that; when there is more, **About** in the top bar opens the whole text on
 pages of its own. Playing a track sends it to Bluetooth headphones through Cobalt's
-player, which shows the same cover, and tells Pharos where you are. Books is
+player, which shows the same cover, and tells Pharos where you are. The
+album then plays through: while a track plays, the next one is fetched and,
+once fetched, follows it with no gap (ADR 0162); one not fetched in time
+starts the old way, after a short gap. Books is
 a placeholder: reading ebooks on the Kobo is not built yet.
 
 The home screen starts with what you were last doing, as the other Pharos

@@ -133,7 +133,54 @@ struct Playing {
     /// The album the track belongs to, whose cover the player shows.
     album: Entry,
     track: String,
+    /// Where the track is in the album's tracks, for the one after it.
+    index: usize,
     sound_reported: bool,
+    /// Its end was handled, so a later poll of the finished player does
+    /// not handle it again.
+    ended: bool,
+    /// The track queued to follow on the open stream, as it was when
+    /// queued: the reports of a hand-over name it, whatever album is open
+    /// by then.
+    queued: Option<Queued>,
+}
+
+/// A track queued behind the playing one (ADR 0162).
+struct Queued {
+    id: String,
+    index: usize,
+    /// Where the playing track ends, for its stopped report.
+    after_ends_ms: u64,
+}
+
+/// Where a track ends, for the report that it stopped: its length when
+/// known.
+fn entry_end_ms(entry: Option<&Entry>) -> u64 {
+    entry.and_then(|entry| entry.runtime_ms).unwrap_or(0)
+}
+
+/// What follows a track that played to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterTrack {
+    /// Play the album's track at this index.
+    Next(usize),
+    /// Stop: the reason, stable for log queries.
+    Stop(&'static str),
+}
+
+/// The track after `index` when the album it came from is still the one
+/// whose tracks are loaded (`open`) and has one; `loaded` tracks of `total`.
+fn after_track(open: bool, index: usize, loaded: usize, total: usize) -> AfterTrack {
+    let next = index + 1;
+    if !open {
+        AfterTrack::Stop("album_closed")
+    } else if next < loaded {
+        AfterTrack::Next(next)
+    } else if next < total {
+        AfterTrack::Stop("not_loaded")
+    } else {
+        AfterTrack::Stop("last_track")
+    }
 }
 
 #[allow(clippy::struct_excessive_bools)] // independent flags, each documented
@@ -874,11 +921,50 @@ impl Pharos {
 
     /// Plays the track at `index`, from `at` when carrying on.
     fn play_from(&mut self, context: &mut Context, index: usize, at: Option<u64>) {
-        let (Some(entry), Some(account), View::Album(album)) =
-            (self.tracks.entries.get(index), &self.account, &self.view)
-        else {
+        let View::Album(album) = &self.view else {
             return;
         };
+        let album = album.clone();
+        self.play_track(context, &album, index, at);
+        self.view = View::Player;
+    }
+
+    /// The track that played to its end hands over to the album's next one,
+    /// leaving the screen as it is; or playback stops there, as before.
+    fn track_ended(&mut self, context: &mut Context) {
+        let Some(playing) = self.playing.as_mut() else {
+            return;
+        };
+        if playing.ended {
+            return;
+        }
+        playing.ended = true;
+        let (track, index, album) = (playing.track.clone(), playing.index, playing.album.clone());
+        let open = self.album.as_ref().is_some_and(|open| open.id == album.id);
+        let verdict = after_track(open, index, self.tracks.entries.len(), self.tracks.total);
+        match verdict {
+            AfterTrack::Next(next) => {
+                context.log(
+                    LogLevel::Info,
+                    format!("pharos: track ended track={track} verdict=next index={next}"),
+                );
+                self.play_track(context, &album, next, None);
+            }
+            AfterTrack::Stop(reason) => context.log(
+                LogLevel::Info,
+                format!("pharos: track ended track={track} verdict=stop reason={reason}"),
+            ),
+        }
+    }
+
+    /// The stream, title and metadata of the track at `index` of `album`,
+    /// whose tracks are loaded, with its id.
+    fn track_source(
+        &self,
+        album: &Entry,
+        index: usize,
+    ) -> Option<(String, String, AudioMetadata, String)> {
+        let (entry, account) = (self.tracks.entries.get(index)?, self.account.as_ref()?);
         let url = api::stream_url(SERVER, account, &entry.id);
         let by = if entry.by.is_empty() {
             &album.by
@@ -889,7 +975,99 @@ impl Pharos {
         if !by.is_empty() {
             metadata = metadata.author(by);
         }
-        let mut player = AudioPlayer::stream(url, &entry.name)
+        Some((url, entry.name.clone(), metadata, entry.id.clone()))
+    }
+
+    /// Queues the track after the playing one on the player, so it follows
+    /// with no gap (ADR 0162); nothing when none follows or one is queued
+    /// already. Called as a track starts and as more of its album loads.
+    fn queue_following(&mut self, context: &mut Context) {
+        let Some(playing) = self.playing.as_ref() else {
+            return;
+        };
+        if playing.queued.is_some() {
+            return;
+        }
+        let (index, album, track) = (playing.index, playing.album.clone(), playing.track.clone());
+        let open = self.album.as_ref().is_some_and(|open| open.id == album.id);
+        let loaded = self.tracks.entries.len();
+        let verdict = after_track(open, index, loaded, self.tracks.total);
+        let skipped = |context: &mut Context, reason: &str| {
+            context.log(
+                LogLevel::Info,
+                format!("pharos: gapless not queued track={track} reason={reason} loaded={loaded}"),
+            );
+        };
+        let next = match verdict {
+            AfterTrack::Next(next) => next,
+            AfterTrack::Stop(reason) => return skipped(context, reason),
+        };
+        let Some((url, _, metadata, id)) = self.track_source(&album, next) else {
+            return skipped(context, "no_source");
+        };
+        let after_ends_ms = entry_end_ms(self.tracks.entries.get(index));
+        if let Some(playing) = self.playing.as_mut() {
+            playing
+                .player
+                .queue_next(context, AudioSource::Stream(url), metadata);
+            context.log(
+                LogLevel::Info,
+                format!("pharos: gapless queued track={id} after={}", playing.track),
+            );
+            playing.queued = Some(Queued {
+                id,
+                index: next,
+                after_ends_ms,
+            });
+        }
+    }
+
+    /// The queued track took over from the one that ended: the server hears
+    /// that one stopped and this one started, and the one after is queued.
+    /// The tracks are the ones recorded when it was queued, not whatever
+    /// album is open now.
+    fn advanced(&mut self, context: &mut Context) {
+        let Some(playing) = self.playing.as_mut() else {
+            return;
+        };
+        let ended = playing.track.clone();
+        let Some(queued) = playing.queued.take() else {
+            context.log(
+                LogLevel::Warn,
+                format!("pharos: gapless hand-over with nothing queued track={ended}"),
+            );
+            return;
+        };
+        let body = api::report_body(&ended, queued.after_ends_ms, false);
+        playing.track = queued.id;
+        playing.index = queued.index;
+        playing.ended = false;
+        context.log(
+            LogLevel::Info,
+            format!(
+                "pharos: track ended track={ended} verdict=gapless next={}",
+                playing.track
+            ),
+        );
+        self.post(
+            context,
+            Report::Stopped.url(SERVER),
+            body,
+            Work::Report(Report::Stopped),
+        );
+        self.report(context, Report::Started);
+        self.queue_following(context);
+    }
+
+    /// Starts the track at `index` of `album`, whose tracks are loaded.
+    fn play_track(&mut self, context: &mut Context, album: &Entry, index: usize, at: Option<u64>) {
+        let Some((url, name, metadata, _)) = self.track_source(album, index) else {
+            return;
+        };
+        let Some(entry) = self.tracks.entries.get(index) else {
+            return;
+        };
+        let mut player = AudioPlayer::stream(url, &name)
             .metadata(metadata)
             .owns_back(true);
         if let Some(ms) = at {
@@ -909,11 +1087,14 @@ impl Pharos {
             player,
             album,
             track,
+            index,
             sound_reported: false,
+            ended: false,
+            queued: None,
         });
-        self.view = View::Player;
         self.report(context, Report::Started);
         self.report_timer = self.sleep(context, REPORT_SECONDS, Work::ReportTimer);
+        self.queue_following(context);
     }
 
     fn stop_playing(&mut self, context: &mut Context) {
@@ -999,6 +1180,11 @@ impl Pharos {
                         // An album is small: fetch the rest straight away.
                         let loaded = self.tracks.entries.len();
                         let more = got > 0 && loaded < self.tracks.total;
+                        // The track after the playing one may have just
+                        // arrived (a track started on the last loaded row).
+                        if self.playing.as_ref().is_some_and(|p| p.album.id == album) {
+                            self.queue_following(context);
+                        }
                         if more {
                             self.load_tracks(context, album, loaded);
                         }
@@ -1904,6 +2090,20 @@ impl KoboApp for Pharos {
                 // started one went before the stream had loaded.
                 if playing.player.is_playing() && !playing.sound_reported {
                     self.report(context, Report::Progress);
+                }
+                if self
+                    .playing
+                    .as_mut()
+                    .is_some_and(|playing| playing.player.take_advanced())
+                {
+                    self.advanced(context);
+                }
+                if self
+                    .playing
+                    .as_ref()
+                    .is_some_and(|playing| playing.player.is_finished())
+                {
+                    self.track_ended(context);
                 }
                 if matches!(self.view, View::Player) {
                     self.show(context);

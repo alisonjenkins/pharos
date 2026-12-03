@@ -674,6 +674,7 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosMediaService_nat
         noisy::unregister(env)?;
         resume::leave(env, "destroy")?;
         resume::close();
+        gapless::drop_next(env, "destroy")?;
         if let Some(p) = st.player {
             env.call_method(
                 p.as_obj(),

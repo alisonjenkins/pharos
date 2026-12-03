@@ -94,7 +94,7 @@ use super::views::{
 };
 use super::watch_view::{
     split_position, text_track_id, total_ms, Control, Controls, Skip, UpNextCard, VideoQueueView,
-    WatchView, OUTGOING_ID, SEEK_ID, VIDEO_ID,
+    WatchView, NEXT_ID, OUTGOING_ID, SEEK_ID, VIDEO_ID,
 };
 use super::whats_new::{self, Close, Gate, GateInputs, Pick, Unseen, WhatsNewBadge, WhatsNewView};
 use crate::theme::editor::{Draft, EffectField};
@@ -649,16 +649,16 @@ fn last_volume() -> Option<(f64, bool, &'static str)> {
 }
 
 /// Set the new media element to `last`, the viewer's last volume.
-fn restore_volume(last: Option<(f64, bool, &'static str)>) {
+fn restore_volume(media_id: &str, last: Option<(f64, bool, &'static str)>) {
     let last = if platform::owns_volume() {
         last
     } else {
         Some((1.0, false, "device"))
     };
     if let Some((volume, muted, from)) = last {
-        platform::set_volume(VIDEO_ID, volume, muted);
+        platform::set_volume(media_id, volume, muted);
         platform::info(&format!(
-            "pharos: volume restored volume={volume:.3} muted={muted} from={from}"
+            "pharos: volume restored volume={volume:.3} muted={muted} from={from} media={media_id}"
         ));
     }
 }
@@ -3331,6 +3331,10 @@ enum Slot {
     Current { play: u32, waiting: bool },
     /// The song handing over to it.
     Outgoing(Handoff),
+    /// The song after the playing one, mounted ahead so it loads paused and
+    /// starts the moment the playing one ends (ADR 0161). `play` is the
+    /// [`Stage::play`] it takes then.
+    Next { play: u32 },
 }
 
 impl Slot {
@@ -3342,6 +3346,8 @@ impl Slot {
             Slot::Outgoing(Handoff { ready: true, .. }) => {
                 "pharos-stage-slot is-outgoing is-retired"
             }
+            // Out of sight like a song still waiting on its playback.
+            Slot::Next { .. } => "pharos-stage-slot is-waiting is-next",
         }
     }
 
@@ -3354,14 +3360,21 @@ impl Slot {
         match self {
             Slot::Current { .. } => VIDEO_ID,
             Slot::Outgoing(_) => OUTGOING_ID,
+            Slot::Next { .. } => NEXT_ID,
         }
     }
 
     /// Negotiates its playback again on a new connection. A song handing over
     /// is going: a new grant for it would supersede the playing item's
-    /// session on the same device (B1536).
+    /// session on the same device (B1536). The song mounted ahead is coming:
+    /// it negotiates as the playing one does.
     fn negotiates_on_reconnect(self) -> bool {
-        matches!(self, Slot::Current { .. })
+        !matches!(self, Slot::Outgoing(_))
+    }
+
+    /// The song mounted ahead of the playing one's end (ADR 0161).
+    fn is_next(self) -> bool {
+        matches!(self, Slot::Next { .. })
     }
 }
 
@@ -3382,6 +3395,118 @@ fn ended_holds(handed_off: bool, book_stop: &super::audiobook::StopAtEnd) -> Opt
         return Some(SLEEP_TIMER_HOLD);
     }
     None
+}
+
+/// What [`gapless_ahead`] decides on, from the playing song's handler.
+struct GaplessAhead<'a, F: FnOnce() -> Option<ItemRef>> {
+    playing_id: ItemRef,
+    context: super::gapless::Context,
+    state: MediaState,
+    /// The song the queue plays after this one, asked only near the end.
+    next: F,
+    /// The refusal last told, so each is logged once per song.
+    told: &'a Cell<Option<super::gapless::Refusal>>,
+    stage: Signal<Stage>,
+}
+
+/// Mount the next song ahead of the playing one's end, or let a mounted one
+/// go (ADR 0161, V1544). Called on every clock tick, so it only reads the
+/// stage unless something changes.
+fn gapless_ahead<F: FnOnce() -> Option<ItemRef>>(a: GaplessAhead<'_, F>) {
+    use super::gapless::{refusal, window, Refusal, Window};
+    let GaplessAhead {
+        playing_id,
+        context,
+        state,
+        next,
+        told,
+        mut stage,
+    } = a;
+    let drop = |mut stage: Signal<Stage>, reason: &str| {
+        if stage.peek().next.is_none() {
+            return;
+        }
+        if let Some(next) = stage.write().drop_next() {
+            platform::info(&format!(
+                "pharos: gapless dropped item={playing_id} next={next} reason={reason}"
+            ));
+        }
+    };
+    if let Some(why) = refusal(context) {
+        if why != Refusal::NotQueuedSong && told.replace(Some(why)) != Some(why) {
+            platform::info(&format!(
+                "pharos: gapless skipped item={playing_id} reason={}",
+                why.label()
+            ));
+        }
+        drop(stage, why.label());
+        return;
+    }
+    match window(state.position_ms, state.duration_ms) {
+        Window::Unknown | Window::Near => {}
+        Window::Far => drop(stage, "seek_back"),
+        Window::Ahead => {
+            let to = match next() {
+                Some(to) if to != playing_id => to,
+                // The end of the queue, or the same song again: it plays
+                // out and `Ended` decides, as before.
+                _ => return drop(stage, "no_next"),
+            };
+            let mounted = stage.peek().next.map(|n| n.id);
+            if mounted == Some(to) {
+                return;
+            }
+            if stage.write().prepare(playing_id, to) {
+                platform::info(&format!(
+                    "pharos: gapless prepare item={playing_id} next={to} at_ms={} duration_ms={} replaced={}",
+                    state.position_ms,
+                    state.duration_ms,
+                    mounted.map_or_else(|| "none".to_owned(), |m| m.to_string())
+                ));
+            }
+        }
+    }
+}
+
+/// The playing song ended and the queue plays `to`: start the song mounted
+/// ahead at once when it is `to` and its playback is negotiated, with the
+/// ended song's volume. Says how the hand-over went for the gap report.
+fn gapless_start(
+    playing_id: ItemRef,
+    to: ItemRef,
+    mut stage: Signal<Stage>,
+    ended: MediaState,
+) -> super::song_gap::Path {
+    use super::song_gap::Path;
+    let next = stage.peek().next;
+    match next {
+        Some(n) if n.id == to && n.negotiated => {
+            platform::set_volume(NEXT_ID, ended.volume, ended.muted);
+            platform::play(NEXT_ID);
+            platform::info(&format!(
+                "pharos: gapless start item={playing_id} next={to} verdict=started"
+            ));
+            Path::Gapless
+        }
+        // Still negotiating: it keeps its player and starts once it is the
+        // playing one.
+        Some(n) if n.id == to => {
+            platform::info(&format!(
+                "pharos: gapless start item={playing_id} next={to} verdict=not_ready"
+            ));
+            Path::Cut
+        }
+        Some(n) => {
+            if let Some(dropped) = stage.write().drop_next() {
+                platform::info(&format!(
+                    "pharos: gapless dropped item={playing_id} next={dropped} reason=queue_changed now={to} was={}",
+                    n.id
+                ));
+            }
+            Path::Cut
+        }
+        None => Path::Cut,
+    }
 }
 
 /// The player's media handler, for `timeupdate`s that arrive outside
@@ -3416,6 +3541,9 @@ fn StageView() -> Element {
     )];
     if let Some((handoff, key)) = outgoing {
         slots.push((key, handoff.from, Slot::Outgoing(handoff)));
+    }
+    if let Some((next, key)) = s.upcoming() {
+        slots.push((key, next.id, Slot::Next { play: next.play }));
     }
     let class = format!("pharos-stage is-{}", s.view.label());
     let mut style = format!(
@@ -6442,7 +6570,21 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
     let started_over = use_hook(|| Rc::new(Cell::new(None::<ItemRef>)));
     let mix_ctx = try_use_context::<MixCtx>();
     let mut seeded = use_signal(|| false);
+    // Whether this is the song mounted ahead of the playing one's end, kept
+    // as a signal so what waits for it to start runs as it does.
+    let mut ahead = use_signal(|| slot.is_next());
+    let is_ahead = slot.is_next();
+    use_effect(use_reactive!(|(is_ahead,)| {
+        if *ahead.peek() != is_ahead {
+            ahead.set(is_ahead);
+        }
+    }));
     use_effect(move || {
+        // A song mounted ahead joins the queue as it starts, not before:
+        // the playing song's end still asks the queue what follows it.
+        if ahead() {
+            return;
+        }
         let read = near.read();
         // Still loading.
         let Some(looked_up) = read.as_ref() else {
@@ -6945,6 +7087,12 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
     // to it can go: the screen shows this one from here on.
     use_effect(move || {
         if !playing.read().as_ref().is_some_and(Option::is_some) {
+            return;
+        }
+        // A song mounted ahead is ready to start the moment the playing one
+        // ends (ADR 0161). The hook keeps the slot it mounted as.
+        if let Slot::Next { play } = slot {
+            ctx_stage.write().next_negotiated(play);
             return;
         }
         let Slot::Current { play, .. } = slot else {
@@ -7501,6 +7649,8 @@ fn Player(
     let decided = use_hook(|| Rc::new(Cell::new(false)));
     // The crossfade into the next song has begun (or there is none to make).
     let crossfading = use_hook(|| Rc::new(Cell::new(false)));
+    // Why this song does not hand over gaplessly, once told (ADR 0161).
+    let gapless_told = use_hook(|| Rc::new(Cell::new(None::<super::gapless::Refusal>)));
     // This song has handed the stage to the next under a crossfade: it plays
     // out until the next is ready, but its end no longer moves the queue.
     let handed_off = use_hook(|| Rc::new(Cell::new(false)));
@@ -8334,7 +8484,8 @@ fn Player(
                 music.set_volume(volume, muted);
             }
         } else {
-            restore_volume(saved_volume);
+            // A song mounted ahead sets its own element, not the playing one's.
+            restore_volume(slot.media_id(), saved_volume);
         }
     });
     use_effect({
@@ -8352,7 +8503,13 @@ fn Player(
         }
     });
     let restarted = use_hook(|| Rc::new(Cell::new(false)));
+    // The element this slot plays in now: a song mounted ahead attaches to
+    // its own, never the playing song's, and keeps the playing id once it
+    // takes over (ADR 0161). Read when the effect runs, not when it was made.
+    let media_now = use_hook(|| Rc::new(Cell::new(slot.media_id())));
+    media_now.set(slot.media_id());
     use_effect({
+        let media_now = Rc::clone(&media_now);
         let (p, engine) = (Rc::clone(&p), Rc::clone(&engine));
         let (watch, assess) = (watch.clone(), Rc::clone(&assess));
         let (retiring, decided) = (Rc::clone(&retiring), Rc::clone(&decided));
@@ -8389,6 +8546,7 @@ fn Player(
                     port.stop();
                 }
             }
+            let media_now = Rc::clone(&media_now);
             spawn(async move {
                 let on_fatal: OnFatal = Rc::new(move |reason: Fatal| {
                     let line = format!("pharos: playback fatal after the player closed item={playing_id} reason={}", reason.reason);
@@ -8419,9 +8577,12 @@ fn Player(
                         assess();
                     })
                 };
+
                 let attached = match platform::engine(p.engine).await {
+                    // The element is named after the wait: a song mounted
+                    // ahead may have been promoted while the engine loaded.
                     Ok(mut e) => e
-                        .attach(VIDEO_ID, &p.url, p.start_ms, on_fatal, on_fragment)
+                        .attach(media_now.get(), &p.url, p.start_ms, on_fatal, on_fragment)
                         .map(|()| e),
                     Err(e) => Err(e),
                 };
@@ -8758,14 +8919,17 @@ fn Player(
         );
         let session = session.clone();
         let (retiring, crossfading) = (Rc::clone(&retiring), Rc::clone(&crossfading));
+        let gapless_told = Rc::clone(&gapless_told);
         let handed_off = Rc::clone(&handed_off);
         let book_stop = book_stop.clone();
         let (watch, assess) = (watch.clone(), Rc::clone(&assess));
         let resume = Rc::clone(&resume);
         let music = p.kind == ItemKind::Audio;
         let was_paused = was_paused.clone();
-        let autoplays = autoplay_after(grouped, start_paused);
+        // A song mounted ahead waits, paused, for the playing one to end.
+        let autoplays = autoplay_after(grouped, start_paused) && !slot.is_next();
         let autoplay_checked = Rc::clone(&autoplay_checked);
+        let media_now = Rc::clone(&media_now);
         move |event: MediaEvent| {
             if p.is_retired(retiring.get()) {
                 return;
@@ -8849,6 +9013,26 @@ fn Player(
             if let Some(session) = session() {
                 session.on_media(event);
             }
+            // Near the end, the next song mounts ahead, negotiated and loaded
+            // paused, to start the moment this one ends (ADR 0161, V1544).
+            if matches!(event, MediaEvent::TimeUpdate | MediaEvent::Seeked)
+                && matches!(slot, Slot::Current { waiting: false, .. })
+            {
+                gapless_ahead(GaplessAhead {
+                    playing_id,
+                    context: super::gapless::Context {
+                        queued_song: queued,
+                        crossfade: crossfade_seconds() > 0,
+                        grouped,
+                        host: io.read().music().is_some(),
+                        sleep_timer: book_stop.armed(),
+                    },
+                    state: io.read().state(VIDEO_ID),
+                    next: || queue.peek().advance(playing_id, near.next).0,
+                    told: &gapless_told,
+                    stage,
+                });
+            }
             // Near the end, with a crossfade chosen, the next song starts
             // under this one as it fades.
             // The host's engine has one stream, so a song there cuts over.
@@ -8907,6 +9091,19 @@ fn Player(
                 platform::info(&format!(
                     "pharos: queue advance skipped item={playing_id} reason={reason}"
                 ));
+                // Nothing moves on: a song mounted ahead goes.
+                let mut stage = stage;
+                let mounted = stage.peek().next.is_some();
+                let dropped = if mounted {
+                    stage.write().drop_next()
+                } else {
+                    None
+                };
+                if let Some(next) = dropped {
+                    platform::info(&format!(
+                        "pharos: gapless dropped item={playing_id} next={next} reason={reason}"
+                    ));
+                }
             } else if event == MediaEvent::Ended && queued {
                 let (to, line) = queue.peek().advance(playing_id, near.next);
                 platform::info(&line);
@@ -8914,15 +9111,27 @@ fn Player(
                     // Timed to the next song's `playing` (B1543); a song on
                     // the phone's own player is handed over there.
                     if music && io.read().music().is_none() {
+                        // The song mounted ahead starts here, before the
+                        // stage moves on, so no render stands in its way.
+                        let path = gapless_start(playing_id, to, stage, io.read().state(VIDEO_ID));
                         super::song_gap::ended(
                             playing_id,
                             to,
-                            super::song_gap::Path::Cut,
+                            path,
                             platform::now_ms(),
                             platform::info,
                         );
                     }
                     go(to);
+                } else {
+                    // Nothing follows after all: let a mounted song go.
+                    let mut stage = stage;
+                    let dropped = stage.write().drop_next();
+                    if let Some(next) = dropped {
+                        platform::info(&format!(
+                            "pharos: gapless dropped item={playing_id} next={next} reason=no_next"
+                        ));
+                    }
                 }
             }
             let state = io.read().state(VIDEO_ID);
@@ -9011,12 +9220,15 @@ fn Player(
                     *subtitle.peek()
                 };
                 let id = shown.map(text_track_id);
+                // This slot's own element: a song mounted ahead must not
+                // touch the playing song's tracks or position.
+                let media_id = media_now.get();
                 match (id, track_mode(*rust_state.peek())) {
-                    (Some(id), TrackMode::Hidden) => platform::hide_text_track(VIDEO_ID, &id),
-                    (id, _) => platform::show_text_track(VIDEO_ID, id.as_deref()),
+                    (Some(id), TrackMode::Hidden) => platform::hide_text_track(media_id, &id),
+                    (id, _) => platform::show_text_track(media_id, id.as_deref()),
                 }
             }
-            let at = io.read().position_ms(VIDEO_ID);
+            let at = io.read().position_ms(media_now.get());
             if at > 0 {
                 last_ms.set(at);
             }
@@ -9079,6 +9291,30 @@ fn Player(
     // the next one by then.
     let following = use_hook(|| Rc::new(Cell::new(true)));
     following.set(current);
+    // A song mounted ahead that has become the playing one starts, if the
+    // end of the song before did not start it already: its playback was
+    // still negotiating then, or the listener skipped to it (ADR 0161).
+    let was_next = use_hook(|| Rc::new(Cell::new(slot.is_next())));
+    if was_next.get() && !slot.is_next() {
+        was_next.set(false);
+        spawn(async move {
+            // After the render that hands this element the playing id, so
+            // the ended song's element is gone and never replayed.
+            platform::sleep_ms(0).await;
+            let state = io.peek().state(VIDEO_ID);
+            let start = state.paused && state.position_ms == 0;
+            platform::info(&format!(
+                "pharos: gapless promoted item={playing_id} paused={} at_ms={} start={start}",
+                state.paused, state.position_ms
+            ));
+            if start {
+                // Mounted ahead with the volume of that moment; the listener
+                // may have changed it since (a natural end copies it over).
+                restore_volume(VIDEO_ID, last_volume());
+                io.peek().play(VIDEO_ID);
+            }
+        });
+    }
     use_future({
         let (ticks, following) = (Rc::clone(&ticks), Rc::clone(&following));
         move || {
@@ -10005,7 +10241,11 @@ fn Player(
         if p.kind == ItemKind::Audio {
             ListenView {
                 // A retired song's screen is hidden; it draws no visualiser.
-                compact: compact || matches!(slot, Slot::Outgoing(Handoff { ready: true, .. })),
+                // A song mounted ahead draws nothing: the shared canvas is
+                // the playing song's until it is promoted (ADR 0161).
+                compact: compact
+                    || slot.is_next()
+                    || matches!(slot, Slot::Outgoing(Handoff { ready: true, .. })),
                 in_sight,
                 media_id: slot.media_id(),
                 on_host: io.read().music().is_some(),
@@ -10067,7 +10307,7 @@ fn Player(
                     .collect::<Vec<_>>(),
                 seen: seen::rows(&watch_seen, p.detail.item.id),
                 on_leave,
-                autoplay: autoplay_after(grouped, start_paused),
+                autoplay: autoplay_after(grouped, start_paused) && !slot.is_next(),
                 can_start_together: can_watch_together(p.kind) && !compact,
                 invite,
                 invite_open,
@@ -10157,6 +10397,9 @@ mod tests {
             };
             assert!(!Slot::Outgoing(handoff).negotiates_on_reconnect());
         }
+        // The song mounted ahead is coming, not going (ADR 0161).
+        assert!(Slot::Next { play: 3 }.negotiates_on_reconnect());
+        assert!(Slot::Next { play: 3 }.hidden());
     }
 
     /// CR review 6018104500 (app.rs:2166): a standing whose device library

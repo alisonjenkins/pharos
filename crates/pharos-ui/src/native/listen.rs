@@ -490,7 +490,9 @@ pub fn ListenView(
                         audio {
                             id: media_id,
                             class: "pharos-audio",
-                            autoplay: true,
+                            // A song mounted ahead waits, paused, for the
+                            // playing one to end (ADR 0161).
+                            autoplay: media_id != super::watch_view::NEXT_ID,
                             onplaying: {
                                 let tap = tap.clone();
                                 move |_| {

@@ -219,9 +219,14 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
                 return Ok(());
             }
             st.queue = car.iter().map(|id| item_for(id)).collect();
-            drop(guard);
+            // A worker still preparing from the old queue is told so, and
+            // a song already chained from it is unlinked before the lock
+            // goes, so a completion cannot promote it into the old queue.
+            gapless::queue_changed();
+            gapless::unlink_unless_started(env)?;
             snapshot::note_queue(&car, index);
-            Ok(())
+            drop(guard);
+            gapless::prepare_after()
         }
         Command::Volume => {
             let level = volume();
@@ -231,7 +236,10 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
                 player.is_some()
             ));
             match player {
-                Some(p) => apply_volume(env, p.as_obj()),
+                Some(p) => {
+                    apply_volume(env, p.as_obj())?;
+                    gapless::apply_volume_next(env)
+                }
                 None => Ok(()),
             }
         }

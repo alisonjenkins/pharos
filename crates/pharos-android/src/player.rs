@@ -74,6 +74,7 @@ pub(crate) fn play(
         return Ok(());
     }
     let st = guard.as_mut().ok_or("play before onCreate")?;
+    gapless::drop_next(env, "track_change")?;
     if let Some(old) = st.player.take() {
         resume::leave(env, "track_change")?;
         let _ = env.call_method(
@@ -87,7 +88,39 @@ pub(crate) fn play(
     st.started = false;
     st.from_start = asked_from_start(gen);
     want_start();
-    let classes = CLASSES.get().ok_or("play before onCreate")?;
+    st.player = Some(new_player(env, &item.id, source)?);
+    if !queue.iter().any(|i| i.id == item.id) {
+        queue = vec![item.clone()];
+    }
+    snapshot::note_track(&item.id, &ids(&queue), item.duration_ms);
+    st.current = Some(item.clone());
+    st.queue = queue;
+    let session = st.session.clone();
+    drop(guard);
+    set_metadata(env, session.as_obj(), &item, item.duration_ms)?;
+    set_playback_state(env, session.as_obj(), STATE_BUFFERING, 0)?;
+    log(&format!(
+        "preparing id={} source={}",
+        item.id,
+        art::redact(source)
+    ));
+    Ok(())
+}
+
+/// A `MediaPlayer` for `source` with this app's listener, volume and audio
+/// attributes, preparing asynchronously: `PharosPlayerListener.onPrepared`
+/// follows. `id` names it in the log.
+pub(crate) fn new_player(env: &mut Env, id: &str, source: &str) -> R<GlobalRef> {
+    let player = unprepared_player(env, id, source)?;
+    prepare_async(env, player.as_obj())?;
+    Ok(player)
+}
+
+/// A player with its listeners, volume and source set, not yet preparing:
+/// a caller that must record it before its `onPrepared` can run starts
+/// [`prepare_async`] after.
+pub(crate) fn unprepared_player(env: &mut Env, id: &str, source: &str) -> R<GlobalRef> {
+    let classes = CLASSES.get().ok_or("player before onCreate")?;
     let player = env
         .new_object(
             jni::jni_str!("android/media/MediaPlayer"),
@@ -120,10 +153,10 @@ pub(crate) fn play(
     )
     .map_err(jerr("setOnCompletionListener"))?;
     if let Err(e) = apply_volume(env, &player) {
-        log(&format!("play id={}: volume not set: {e}", item.id));
+        log(&format!("play id={}: volume not set: {e}", id));
     }
     if let Err(e) = focus::apply(env, &player) {
-        log(&format!("play id={}: no audio attributes: {e}", item.id));
+        log(&format!("play id={}: no audio attributes: {e}", id));
     }
     let src = JObject::from(env.new_string(source).map_err(jerr("source"))?);
     env.call_method(
@@ -133,30 +166,18 @@ pub(crate) fn play(
         &[JValue::Object(&src)],
     )
     .map_err(jerr("setDataSource"))?;
+    GlobalRef::new(env, &player).map_err(jerr("global player"))
+}
+
+pub(crate) fn prepare_async(env: &mut Env, player: &JObject) -> R<()> {
     env.call_method(
-        &player,
+        player,
         jni::jni_str!("prepareAsync"),
         jni::jni_sig!("()V"),
         &[],
     )
-    .map_err(jerr("prepareAsync"))?;
-    st.player = Some(GlobalRef::new(env, &player).map_err(jerr("global player"))?);
-    if !queue.iter().any(|i| i.id == item.id) {
-        queue = vec![item.clone()];
-    }
-    snapshot::note_track(&item.id, &ids(&queue), item.duration_ms);
-    st.current = Some(item.clone());
-    st.queue = queue;
-    let session = st.session.clone();
-    drop(guard);
-    set_metadata(env, session.as_obj(), &item, item.duration_ms)?;
-    set_playback_state(env, session.as_obj(), STATE_BUFFERING, 0)?;
-    log(&format!(
-        "preparing id={} source={}",
-        item.id,
-        art::redact(source)
-    ));
-    Ok(())
+    .map(|_| ())
+    .map_err(jerr("prepareAsync"))
 }
 
 /// `id` as listed in `queue` when it is a book's part: the listing carries
@@ -173,7 +194,7 @@ fn book_part(queue: &[Item], id: &str) -> Option<Item> {
 /// or titled row, else `lookup`'s node, else whatever the queue holds for
 /// it, else a bare row. The file plays whatever the metadata, so an offline
 /// library must not stop it.
-fn cached_item(queue: &[Item], id: &str, lookup: impl FnOnce() -> Option<Item>) -> Item {
+pub(crate) fn cached_item(queue: &[Item], id: &str, lookup: impl FnOnce() -> Option<Item>) -> Item {
     book_part(queue, id)
         .or_else(|| {
             queue
@@ -417,6 +438,9 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
     mp: JObject<'l>,
 ) {
     guarded_native(&mut env, "onPrepared", (), |env| {
+        if gapless::on_prepared(env, &mp)? {
+            return Ok(());
+        }
         let ready = while_current(env, &mp, |env, st, player, entry| {
             let duration = env
                 .call_method(
@@ -458,6 +482,7 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
             return Ok(());
         };
         set_metadata(env, session.as_obj(), &entry, length)?;
+        gapless::prepare_after()?;
         if !wanted {
             set_playback_state(env, session.as_obj(), STATE_PAUSED, at)?;
             log(&format!(
@@ -502,6 +527,9 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
     extra: jni::sys::jint,
 ) -> jni::sys::jboolean {
     guarded_native(&mut env, "onError", (), |env| {
+        if gapless::on_error(env, &mp, what, extra)? {
+            return Ok(());
+        }
         let gone = while_current(env, &mp, |_, st, _, entry| {
             st.player = None;
             st.prepared = false;
@@ -516,6 +544,7 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
             return Ok(());
         };
         let _ = env.call_method(&mp, jni::jni_str!("release"), jni::jni_sig!("()V"), &[]);
+        gapless::drop_next(env, "current_error")?;
         set_playback_state(env, session.as_obj(), STATE_ERROR, 0)?;
         snapshot::note_error(&format!("player error what={what} extra={extra}"));
         log(&format!(
@@ -535,6 +564,9 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
     mp: JObject<'l>,
 ) {
     guarded_native(&mut env, "onCompletion", (), |env| {
+        if let Some(p) = gapless::promote(env, &mp)? {
+            return gapless_started(env, p);
+        }
         let done = while_current(env, &mp, |_, _, _, entry| {
             resume::drop_current(true)?;
             Ok(entry)
@@ -549,6 +581,67 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
         ));
         skip(env, 1, false)
     })
+}
+
+/// The chained song started on its own as `p.old` completed: finish the
+/// hand-over `onCompletion` would otherwise do with a fresh player.
+fn gapless_started(env: &mut Env, p: gapless::Promoted) -> R<()> {
+    resume::drop_current(true)?;
+    let _ = env.call_method(
+        p.old.as_obj(),
+        jni::jni_str!("release"),
+        jni::jni_sig!("()V"),
+        &[],
+    );
+    let _ = take_exception(env);
+    let duration = env
+        .call_method(
+            p.player.as_obj(),
+            jni::jni_str!("getDuration"),
+            jni::jni_sig!("()I"),
+            &[],
+        )
+        .and_then(|v| v.i())
+        .map_err(jerr("getDuration"))?;
+    let (length, _) = track_length(duration, p.item.duration_ms);
+    resume::prepared(
+        env,
+        &p.item.id,
+        u64::try_from(length).unwrap_or(0),
+        0,
+        false,
+        false,
+        &p.player,
+    )?;
+    {
+        // Under the state lock, with the queue as it is now: a queue the
+        // listener set since the promotion is the one the snapshot shows
+        // (SetQueue publishes under the same lock).
+        let guard = state_lock()?;
+        let queue = guard
+            .as_ref()
+            .map_or_else(|| ids(&p.queue), |s| ids(&s.queue));
+        snapshot::note_track(&p.item.id, &queue, length);
+    }
+    snapshot::note_duration(length);
+    if let Err(e) = apply_volume(env, p.player.as_obj()) {
+        log(&format!("gapless id={}: volume not set: {e}", p.item.id));
+    }
+    set_metadata(env, p.session.as_obj(), &p.item, length)?;
+    set_playback_state(env, p.session.as_obj(), STATE_PLAYING, 0)?;
+    log(&format!(
+        "player onCompletion id={}: gapless verdict=started next={} duration_ms={length}",
+        p.from.id, p.item.id
+    ));
+    let id = p.item.id.clone();
+    on_worker("prefetch", move |_| {
+        if let Some(lib) = LIBRARY.get() {
+            let ahead = prefetch_ahead(lib, &id);
+            log(&format!("gapless id={id} prefetch_queued={ahead}"));
+        }
+        Ok(())
+    })?;
+    gapless::prepare_after()
 }
 
 #[cfg(test)]
