@@ -194,6 +194,9 @@ pub struct AppState {
     /// subtitle styling backfill. `None` where the job is not spawned (no
     /// `ffmpeg-lib`, tests).
     pub subtitle_styling: Option<crate::subtitle_styling::OnDemand>,
+    /// Spec 040 FR-029 — queue of the video a viewer just opened, ahead of
+    /// the subtitle check backfill. `None` where the job is not spawned.
+    pub subtitle_check: Option<crate::subtitle_styling::OnDemand>,
     /// Spec 040 FR-027 — which subtitle check corrections delivery applies.
     /// Off where nothing set it (tests); `main` sets it from
     /// `[subtitle_check]`.
@@ -797,6 +800,7 @@ impl AppState {
             integrity_sweep: None,
             integrity_deep: None,
             subtitle_styling: None,
+            subtitle_check: None,
             subtitle_corrections: Default::default(),
             transcode_scheduler: None,
             remote: None,
@@ -949,6 +953,7 @@ impl AppState {
             integrity_sweep: None,
             integrity_deep: None,
             subtitle_styling: None,
+            subtitle_check: None,
             subtitle_corrections: Default::default(),
             transcode_scheduler: None,
             remote: None,
@@ -1262,6 +1267,11 @@ impl AppState {
 
     pub fn with_subtitle_corrections(mut self, policy: crate::subtitle_correction::Policy) -> Self {
         self.subtitle_corrections = policy;
+        self
+    }
+
+    pub fn with_subtitle_check(mut self, queue: crate::subtitle_styling::OnDemand) -> Self {
+        self.subtitle_check = Some(queue);
         self
     }
 
