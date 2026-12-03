@@ -111,6 +111,15 @@ pub(crate) fn play(
 /// attributes, preparing asynchronously: `PharosPlayerListener.onPrepared`
 /// follows. `id` names it in the log.
 pub(crate) fn new_player(env: &mut Env, id: &str, source: &str) -> R<GlobalRef> {
+    let player = unprepared_player(env, id, source)?;
+    prepare_async(env, player.as_obj())?;
+    Ok(player)
+}
+
+/// A player with its listeners, volume and source set, not yet preparing:
+/// a caller that must record it before its `onPrepared` can run starts
+/// [`prepare_async`] after.
+pub(crate) fn unprepared_player(env: &mut Env, id: &str, source: &str) -> R<GlobalRef> {
     let classes = CLASSES.get().ok_or("player before onCreate")?;
     let player = env
         .new_object(
@@ -157,14 +166,18 @@ pub(crate) fn new_player(env: &mut Env, id: &str, source: &str) -> R<GlobalRef> 
         &[JValue::Object(&src)],
     )
     .map_err(jerr("setDataSource"))?;
+    GlobalRef::new(env, &player).map_err(jerr("global player"))
+}
+
+pub(crate) fn prepare_async(env: &mut Env, player: &JObject) -> R<()> {
     env.call_method(
-        &player,
+        player,
         jni::jni_str!("prepareAsync"),
         jni::jni_sig!("()V"),
         &[],
     )
-    .map_err(jerr("prepareAsync"))?;
-    GlobalRef::new(env, &player).map_err(jerr("global player"))
+    .map(|_| ())
+    .map_err(jerr("prepareAsync"))
 }
 
 /// `id` as listed in `queue` when it is a book's part: the listing carries
