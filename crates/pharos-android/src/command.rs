@@ -221,7 +221,9 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
             st.queue = car.iter().map(|id| item_for(id)).collect();
             drop(guard);
             snapshot::note_queue(&car, index);
-            Ok(())
+            // The song after this one may have changed.
+            gapless::unlink_next(env, "queue_changed")?;
+            gapless::prepare_after()
         }
         Command::Volume => {
             let level = volume();
@@ -231,7 +233,10 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
                 player.is_some()
             ));
             match player {
-                Some(p) => apply_volume(env, p.as_obj()),
+                Some(p) => {
+                    apply_volume(env, p.as_obj())?;
+                    gapless::apply_volume_next(env)
+                }
                 None => Ok(()),
             }
         }
