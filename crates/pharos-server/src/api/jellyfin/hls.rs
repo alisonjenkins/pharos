@@ -8502,8 +8502,9 @@ mod prewarm_edition_tests {
         let mut names = Vec::new();
         // Only finished segments count: an encode in flight is a
         // `{name}.{n}.ts.tmp` until its rename, and a slow runner can show
-        // `want` of those before any segment lands.
-        for _ in 0..polls {
+        // `want` of those before any segment lands. The read after the last
+        // sleep counts too, so a segment landing in the final interval does.
+        for poll in 0..=polls {
             names = std::fs::read_dir(root.join("7"))
                 .map(|d| {
                     d.filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -8511,7 +8512,7 @@ mod prewarm_edition_tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            if names.len() >= want {
+            if names.len() >= want || poll == polls {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
