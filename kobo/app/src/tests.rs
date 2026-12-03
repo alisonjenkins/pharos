@@ -350,6 +350,71 @@ fn the_albums_last_track_ending_plays_nothing_more() {
     assert!(!started_report_for(&commands, "tr2"));
 }
 
+fn queue(advanced: u32, queued: bool) -> DeviceResult {
+    DeviceResult::AudioQueue { advanced, queued }
+}
+
+/// The first track plays with the next one queued behind it; the runtime
+/// then says the queued one took over. `played` is what starting the first
+/// track led to; every task it and the answers began is finished, as the
+/// runtime would. Returns what the hand-over led to.
+fn hand_over_gaplessly(runner: &mut AppRunner<Pharos>, played: Vec<Command>) -> Vec<Command> {
+    let headphones = DeviceResult::Bluetooth {
+        available: true,
+        enabled: true,
+        devices: vec![BluetoothDevice {
+            address: "00:11:22:33:44:55".into(),
+            name: "Headphones".into(),
+            kind: BluetoothDeviceKind::Audio,
+            paired: true,
+            connected: true,
+        }],
+        restart_on_exit: false,
+    };
+    let mut seen = played;
+    seen.extend(runner.device_result(audio(AudioPlaybackState::Idle)));
+    seen.extend(runner.device_result(headphones));
+    // Answers in whatever order the player asked: each kind of answer is
+    // ignored by a request of the other kind.
+    for _ in 0..3 {
+        seen.extend(runner.device_result(audio(AudioPlaybackState::Playing)));
+        seen.extend(runner.device_result(queue(0, true)));
+    }
+    let mut out = Vec::new();
+    for (task, _) in spawns(&seen) {
+        out.extend(runner.task_outcome(task, ok("")));
+    }
+    for _ in 0..3 {
+        out.extend(runner.device_result(queue(1, false)));
+        out.extend(runner.device_result(audio(AudioPlaybackState::Playing)));
+    }
+    out
+}
+
+#[test]
+fn the_next_track_is_queued_and_its_taking_over_is_followed() {
+    let (mut runner, _) = shelf();
+    let commands = runner.action(action_id("tile-0"));
+    let (tracks, _) = asked(&commands, "ParentId=al1").expect("tracks");
+    let _ = runner.task_outcome(tracks, ok(TRACKS));
+    let played = runner.action(action_id("row-0"));
+    assert!(
+        played
+            .iter()
+            .all(|command| !matches!(command, Command::Device(DeviceRequest::QueueAudio { .. }))),
+        "nothing is queued before the track has loaded"
+    );
+    let commands = hand_over_gaplessly(&mut runner, played);
+    assert!(
+        started_report_for(&commands, "tr2"),
+        "the track that took over is reported started"
+    );
+    assert!(
+        asked(&commands, "/Sessions/Playing/Stopped").is_some(),
+        "the one that ended is reported stopped"
+    );
+}
+
 #[test]
 fn what_follows_a_track_is_the_next_loaded_one_of_the_open_album() {
     assert_eq!(after_track(true, 0, 2, 2), AfterTrack::Next(1));
