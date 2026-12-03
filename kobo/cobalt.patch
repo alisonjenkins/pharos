@@ -4105,6 +4105,230 @@ index dbea710..73542f4 100644
      #[test]
      fn known_damage_does_not_hide_changes_elsewhere() {
          let (mut planner, mut frame) = started(32, 32);
+diff --git a/crates/kobo-hal/src/audio.rs b/crates/kobo-hal/src/audio.rs
+index 9f5ad70..a51bdad 100644
+--- a/crates/kobo-hal/src/audio.rs
++++ b/crates/kobo-hal/src/audio.rs
+@@ -150,6 +150,12 @@ struct State {
+     sink: Option<SinkEvidence>,
+     /// What the loaded book says about itself.
+     description: Option<Arc<Description>>,
++    /// How many times a queued book took over from one that finished
++    /// without a gap. Counts up, so a reader can tell each hand-over from
++    /// the last.
++    advanced: u32,
++    /// A book is queued to follow the loaded one.
++    queued: bool,
+ }
+ 
+ impl Default for State {
+@@ -163,13 +169,19 @@ impl Default for State {
+             error: None,
+             sink: None,
+             description: None,
++            advanced: 0,
++            queued: false,
+         }
+     }
+ }
+ 
+ enum Command {
+     Load(Source),
+-    Play { restart: bool },
++    /// The book to play straight after the loaded one finishes, or none.
++    Queue(Option<Source>),
++    Play {
++        restart: bool,
++    },
+     Pause,
+     Seek(u32),
+     Stop,
+@@ -283,6 +295,25 @@ impl Audio {
+         )
+     }
+ 
++    /// How many queued books took over without a gap, and whether one is
++    /// queued now.
++    #[must_use]
++    pub fn queue_state(&self) -> (u32, bool) {
++        let state = locked(&self.state);
++        (state.advanced, state.queued)
++    }
++
++    /// Queues `source` to play straight after the loaded book finishes,
++    /// keeping the headphones' stream open between them; `None` clears the
++    /// queue. The queued book is fetched and opened in the background while
++    /// the loaded one plays. One that is not ready when the loaded book
++    /// finishes is dropped, and the book finishes as before.
++    #[must_use]
++    pub fn queue(&self, source: Option<Source>) -> DeviceResult {
++        locked(&self.state).queued = source.is_some();
++        self.send(Command::Queue(source))
++    }
++
+     #[must_use]
+     pub fn load(&self, source: Source) -> DeviceResult {
+         {
+@@ -497,6 +528,19 @@ impl Media {
+     }
+ }
+ 
++/// The queued book, when it opened in time; the queue is empty after.
++fn take_next(
++    next: &mut Option<mpsc::Receiver<Result<Book, DeviceError>>>,
++    state: &Mutex<State>,
++) -> Option<Book> {
++    let next = next.take();
++    locked(state).queued = false;
++    match next?.try_recv() {
++        Ok(Ok(book)) => Some(book),
++        _ => None,
++    }
++}
++
+ fn fault_error(fault: Fault) -> DeviceError {
+     match fault {
+         Fault::Unreadable => DeviceError::NotFound,
+@@ -529,6 +573,8 @@ struct Worker<'a> {
+     /// When the book was paused, while the stream is kept alive.
+     paused_at: Option<Instant>,
+     chunk: Vec<i16>,
++    /// The book queued to follow, opening on its own thread.
++    next: Option<mpsc::Receiver<Result<Book, DeviceError>>>,
+ }
+ 
+ fn run(
+@@ -549,6 +595,7 @@ fn run(
+         next_write: Instant::now(),
+         paused_at: None,
+         chunk: Vec::new(),
++        next: None,
+     };
+     loop {
+         let playback = locked(state).playback;
+@@ -580,6 +627,7 @@ impl Worker<'_> {
+     fn handle(&mut self, command: Command) {
+         match command {
+             Command::Load(source) => self.load(source),
++            Command::Queue(source) => self.queue(source),
+             Command::Play { restart } => self.play(restart),
+             Command::Pause => {
+                 let mut observed = locked(self.state);
+@@ -592,6 +640,7 @@ impl Worker<'_> {
+             }
+             Command::Seek(position_ms) => self.seek(position_ms),
+             Command::Stop => {
++                self.clear_queue();
+                 stop_sink(&mut self.sink);
+                 self.waiting = None;
+                 self.paused_at = None;
+@@ -624,7 +673,31 @@ impl Worker<'_> {
+         }
+     }
+ 
++    fn queue(&mut self, source: Option<Source>) {
++        self.next = None;
++        let Some(source) = source else {
++            return;
++        };
++        let (sender, receiver) = mpsc::channel();
++        let fetcher = self.fetcher.cloned();
++        let spawned = thread::Builder::new()
++            .name("audio-queue".into())
++            .spawn(move || {
++                let _ = sender.send(open_source(source, fetcher.as_ref()));
++            });
++        match spawned {
++            Ok(_) => self.next = Some(receiver),
++            Err(_) => locked(self.state).queued = false,
++        }
++    }
++
++    fn clear_queue(&mut self) {
++        self.next = None;
++        locked(self.state).queued = false;
++    }
++
+     fn load(&mut self, source: Source) {
++        self.clear_queue();
+         stop_sink(&mut self.sink);
+         self.waiting = None;
+         self.paused_at = None;
+@@ -766,7 +839,26 @@ impl Worker<'_> {
+         let sink = self.sink.as_mut().ok_or(DeviceError::Unreachable)?;
+         let media = self.media.as_mut().ok_or(DeviceError::NotFound)?;
+         let frames = sink.frames_in_ms(CHUNK_MS);
+-        if !media.fill(frames)? {
++        let mut ready = media.fill(frames)?;
++        if !ready {
++            if let Some(book) = take_next(&mut self.next, self.state) {
++                // The queued book takes over at the sink's rate and the
++                // chosen speed, and the stream stays open: no lead-in, no gap.
++                let speed = media.stretcher.speed_percent();
++                let description = Arc::new(book.description().clone());
++                let duration_ms = book.duration_ms();
++                *media = Media::new(book, media.sink_rate, speed);
++                {
++                    let mut observed = locked(self.state);
++                    observed.position_ms = 0;
++                    observed.duration_ms = duration_ms;
++                    observed.description = Some(description);
++                    observed.advanced = observed.advanced.wrapping_add(1);
++                }
++                ready = media.fill(frames)?;
++            }
++        }
++        if !ready {
+             let mut observed = locked(self.state);
+             observed.position_ms = observed.duration_ms;
+             observed.playback = AudioPlaybackState::Finished;
+@@ -1338,6 +1430,46 @@ mod tests {
+         assert!(audio.is_playing());
+     }
+ 
++    /// A queued book takes over from one that finishes on the same open
++    /// stream: no second start of the sink, no finish in between, and the
++    /// hand-over is counted so the application learns of it.
++    #[test]
++    fn a_queued_book_follows_on_the_open_stream_when_one_finishes() {
++        let stack = FakeStack::listen("queued", 0, 48_000, 2);
++        let audio = Audio::simulated_with(stack.sockets.clone(), Duration::from_secs(3));
++        let _ = audio.load(Source::File(fixture("pcm.wav")));
++        settled(&audio);
++        let _ = audio.queue(Some(Source::File(fixture("lossless.flac"))));
++        assert_eq!(audio.queue_state(), (0, true));
++        let _ = audio.play();
++        assert!(
++            wait_for(|| audio.queue_state().0 == 1, Duration::from_secs(6)),
++            "the queued book took over"
++        );
++        assert!(audio.is_playing(), "it plays on with no finish between");
++        assert_eq!(audio.queue_state(), (1, false), "the queue is spent");
++        assert_eq!(
++            stack.starts.load(Ordering::SeqCst),
++            1,
++            "the stream was not reopened"
++        );
++    }
++
++    /// A load drops whatever was queued behind the book it replaces.
++    #[test]
++    fn a_load_clears_the_queue() {
++        let audio = Audio::simulated();
++        let _ = audio.load(Source::File(fixture("pcm.wav")));
++        settled(&audio);
++        let _ = audio.queue(Some(Source::File(fixture("lossless.flac"))));
++        let _ = audio.load(Source::File(fixture("pcm.wav")));
++        settled(&audio);
++        assert!(wait_for(
++            || audio.queue_state() == (0, false),
++            Duration::from_secs(2)
++        ));
++    }
++
+     /// The patience is finite. A stack that never becomes ready is the
+     /// headphones being gone, and the book is paused where it is.
+     #[test]
 diff --git a/crates/kobo-image/src/lib.rs b/crates/kobo-image/src/lib.rs
 index 94c0621..57437f8 100644
 --- a/crates/kobo-image/src/lib.rs
@@ -4218,6 +4442,149 @@ index 94c0621..57437f8 100644
      #[test]
      fn something_that_is_not_a_picture_is_refused_rather_than_guessed_at() {
          let error = decode(b"<!doctype html><title>not a picture</title>").expect_err("refused");
+diff --git a/crates/kobo-policy/src/services.rs b/crates/kobo-policy/src/services.rs
+index e2d51fa..df0ee3b 100644
+--- a/crates/kobo-policy/src/services.rs
++++ b/crates/kobo-policy/src/services.rs
+@@ -123,6 +123,10 @@ pub struct DeviceServices {
+     /// When playing began and where, so the position moves with the clock
+     /// the way a reader's does.
+     audio_started: Option<(Instant, u32)>,
++    /// The source queued to follow the loaded one, and how many queued
++    /// sources took over so far.
++    audio_queued: Option<AudioSource>,
++    audio_advanced: u32,
+     /// How the simulator opens a real file for its length and description.
+     /// Without one, every source is a half-hour book that says nothing.
+     audio_opener: Option<AudioOpener>,
+@@ -214,6 +218,8 @@ impl DeviceServices {
+             audio_speed_percent: 100,
+             audio_detail: None,
+             audio_started: None,
++            audio_queued: None,
++            audio_advanced: 0,
+             audio_opener: None,
+             dictionaries: kobo_dict::Index::default(),
+             library_roots: None,
+@@ -378,6 +384,8 @@ impl DeviceServices {
+             }
+             request @ (DeviceRequest::ReadAudio
+             | DeviceRequest::LoadAudio { .. }
++            | DeviceRequest::QueueAudio { .. }
++            | DeviceRequest::ReadAudioQueue
+             | DeviceRequest::PlayAudio
+             | DeviceRequest::PauseAudio
+             | DeviceRequest::SeekAudio { .. }
+@@ -717,6 +725,19 @@ impl DeviceServices {
+         let moved = elapsed.saturating_mul(u64::from(self.audio_speed_percent)) / 100;
+         let position = u64::from(from_ms).saturating_add(moved);
+         if position >= u64::from(self.audio_duration_ms) {
++            let queued = self.audio_queued.take();
++            if let Some(Ok(())) = queued.map(|source| self.open_audio(&source)) {
++                // The queued source carries on from the end, as the runtime
++                // hands over on the open stream.
++                let over = position - u64::from(self.audio_duration_ms);
++                self.audio_advanced = self.audio_advanced.wrapping_add(1);
++                let at = u32::try_from(over)
++                    .unwrap_or(u32::MAX)
++                    .min(self.audio_duration_ms);
++                self.audio_position_ms = at;
++                self.audio_started = Some((Instant::now(), at));
++                return;
++            }
+             self.audio_position_ms = self.audio_duration_ms;
+             self.audio_state = AudioPlaybackState::Finished;
+             self.audio_started = None;
+@@ -725,6 +746,36 @@ impl DeviceServices {
+         }
+     }
+ 
++    /// Takes `source` as the loaded book: its length and description.
++    fn open_audio(&mut self, source: &AudioSource) -> Result<(), DeviceError> {
++        let opened = self
++            .audio_opener
++            .as_ref()
++            .and_then(|opener| (opener.0)(source));
++        match opened {
++            Some(Ok(book)) => {
++                self.audio_duration_ms = book.duration_ms;
++                self.audio_detail = Some(book.detail);
++            }
++            Some(Err(error)) => return Err(error),
++            None => {
++                self.audio_duration_ms = 30 * 60 * 1_000;
++                self.audio_detail = Some(AudioDetail {
++                    duration_ms: self.audio_duration_ms,
++                    ..AudioDetail::default()
++                });
++            }
++        }
++        Ok(())
++    }
++
++    fn audio_queue(&self) -> DeviceResult {
++        DeviceResult::AudioQueue {
++            advanced: self.audio_advanced,
++            queued: self.audio_queued.is_some(),
++        }
++    }
++
+     fn handle_audio(&mut self, request: &DeviceRequest) -> DeviceResult {
+         if let Some(reason) = self.refusal(Capability::BluetoothAudio) {
+             return DeviceResult::Denied(reason);
+@@ -738,32 +789,21 @@ impl DeviceServices {
+             DeviceRequest::ReadAudio => {}
+             DeviceRequest::LoadAudio { source } => {
+                 self.audio_started = None;
+-                let opened = self
+-                    .audio_opener
+-                    .as_ref()
+-                    .and_then(|opener| (opener.0)(source));
+-                match opened {
+-                    Some(Ok(book)) => {
+-                        self.audio_duration_ms = book.duration_ms;
+-                        self.audio_detail = Some(book.detail);
+-                    }
+-                    Some(Err(error)) => {
+-                        self.audio_state = AudioPlaybackState::Idle;
+-                        self.audio_duration_ms = 0;
+-                        self.audio_detail = None;
+-                        return DeviceResult::Failed(error);
+-                    }
+-                    None => {
+-                        self.audio_duration_ms = 30 * 60 * 1_000;
+-                        self.audio_detail = Some(AudioDetail {
+-                            duration_ms: self.audio_duration_ms,
+-                            ..AudioDetail::default()
+-                        });
+-                    }
++                self.audio_queued = None;
++                if let Err(error) = self.open_audio(source) {
++                    self.audio_state = AudioPlaybackState::Idle;
++                    self.audio_duration_ms = 0;
++                    self.audio_detail = None;
++                    return DeviceResult::Failed(error);
+                 }
+                 self.audio_state = AudioPlaybackState::Ready;
+                 self.audio_position_ms = 0;
+             }
++            DeviceRequest::QueueAudio { source } => {
++                self.audio_queued.clone_from(source);
++                return self.audio_queue();
++            }
++            DeviceRequest::ReadAudioQueue => return self.audio_queue(),
+             DeviceRequest::PlayAudio
+             | DeviceRequest::SeekAudio { .. }
+             | DeviceRequest::ReadAudioDetail
+@@ -926,6 +966,8 @@ pub fn request_capability(request: &DeviceRequest) -> Option<Capability> {
+         | DeviceRequest::DisconnectWifi => Capability::WifiControl,
+         DeviceRequest::ReadAudio
+         | DeviceRequest::LoadAudio { .. }
++        | DeviceRequest::QueueAudio { .. }
++        | DeviceRequest::ReadAudioQueue
+         | DeviceRequest::PlayAudio
+         | DeviceRequest::PauseAudio
+         | DeviceRequest::SeekAudio { .. }
 diff --git a/crates/kobo-policy/src/shelf.rs b/crates/kobo-policy/src/shelf.rs
 index 0742b92..14965f5 100644
 --- a/crates/kobo-policy/src/shelf.rs
@@ -4278,10 +4645,23 @@ index 0742b92..14965f5 100644
      fn the_list_is_sorted_and_carries_sizes() {
          let shelf = Shelf::new(temporary_root());
 diff --git a/crates/kobo-protocol/src/lib.rs b/crates/kobo-protocol/src/lib.rs
-index cfd97b2..a39a823 100644
+index cfd97b2..f57092e 100644
 --- a/crates/kobo-protocol/src/lib.rs
 +++ b/crates/kobo-protocol/src/lib.rs
-@@ -409,7 +409,16 @@ pub const MAX_LISTED_KEYS: usize = MAX_STORE_KEYS + MAX_CACHE_KEYS;
+@@ -212,6 +212,12 @@ pub const TIME_ZONE_VERSION: u8 = 18;
+ /// `America/Argentina/Buenos_Aires`.
+ pub const MAX_TIME_ZONE_LEN: usize = 64;
+ 
++/// The protocol an application must speak to queue a book behind the
++/// loaded one ([`DeviceRequest::QueueAudio`], [`DeviceRequest::ReadAudioQueue`],
++/// answered with [`DeviceResult::AudioQueue`]). On tags of their own, so an
++/// older runtime refuses the frame and the version did not move.
++pub const AUDIO_QUEUE_VERSION: u8 = 18;
++
+ pub const VERSION: u8 = 18;
+ /// Version introducing server-bound account records.
+ pub const SERVER_ACCOUNT_VERSION: u8 = 14;
+@@ -409,7 +415,16 @@ pub const MAX_LISTED_KEYS: usize = MAX_STORE_KEYS + MAX_CACHE_KEYS;
  pub const MAX_SHELF_CHUNK: usize = 256 * 1024;
  
  /// The most bytes one application may keep on the shelf.
@@ -4299,7 +4679,7 @@ index cfd97b2..a39a823 100644
  
  /// The most blobs one application may keep.
  pub const MAX_SHELF_BLOBS: usize = 4_096;
-@@ -421,10 +430,10 @@ pub const MAX_DICTIONARY_DEFINITION_BYTES: usize = 4_096;
+@@ -421,10 +436,10 @@ pub const MAX_DICTIONARY_DEFINITION_BYTES: usize = 4_096;
  ///
  /// `KoboReader.sqlite` shares this partition, and it is the stock reader's
  /// entire library. A database with nowhere to write is a library that comes
@@ -4314,6 +4694,194 @@ index cfd97b2..a39a823 100644
  
  /// A handle to work the runtime is carrying out on an application's behalf.
  #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+@@ -1425,6 +1440,14 @@ pub enum DeviceRequest {
+     ReadAudio,
+     /// Prepare a shelf file or HTTPS stream for playback.
+     LoadAudio { source: AudioSource },
++    /// Queue `source` to play straight after the loaded source finishes, on
++    /// the same open stream; `None` clears the queue. The runtime fetches it
++    /// while the loaded source plays. Answered with
++    /// [`DeviceResult::AudioQueue`]. Requires [`AUDIO_QUEUE_VERSION`].
++    QueueAudio { source: Option<AudioSource> },
++    /// Report the queue, answered with [`DeviceResult::AudioQueue`].
++    /// Requires [`AUDIO_QUEUE_VERSION`].
++    ReadAudioQueue,
+     /// Start or resume the prepared source.
+     PlayAudio,
+     /// Pause without discarding the prepared source or position.
+@@ -1979,6 +2002,10 @@ pub enum DeviceResult {
+     Denied(DenyReason),
+     /// Which published update stream the runtime follows.
+     UpdateChannel(UpdateChannel),
++    /// How many queued sources took over from a finished one without a gap
++    /// (counting up), and whether one is queued now. Requires
++    /// [`AUDIO_QUEUE_VERSION`].
++    AudioQueue { advanced: u32, queued: bool },
+     /// The time zone the owner picked, or `None` when none has been, and
+     /// the minutes east of UTC the reader's clock is at now. Requires
+     /// [`TIME_ZONE_VERSION`].
+@@ -3439,6 +3466,33 @@ fn encode_device_request(
+             return Err(ProtocolError::UnsupportedVersion(version));
+         }
+         DeviceRequest::ReadTimeZone => output.push(61),
++        DeviceRequest::QueueAudio { .. } | DeviceRequest::ReadAudioQueue
++            if version < AUDIO_QUEUE_VERSION =>
++        {
++            return Err(ProtocolError::UnsupportedVersion(version));
++        }
++        DeviceRequest::QueueAudio { source } => {
++            output.push(63);
++            match source {
++                None => output.push(0),
++                Some(AudioSource::Shelf(name)) if is_valid_key(name) => {
++                    output.push(1);
++                    push_string(output, name)?;
++                }
++                Some(AudioSource::Stream(url))
++                    if url.starts_with("https://") && url.len() <= MAX_URL_LEN =>
++                {
++                    output.push(2);
++                    push_string(output, url)?;
++                }
++                Some(AudioSource::Library(id)) if valid_library_id(id) => {
++                    output.push(3);
++                    push_string(output, id)?;
++                }
++                Some(_) => return Err(ProtocolError::InvalidValue("audio source")),
++            }
++        }
++        DeviceRequest::ReadAudioQueue => output.push(64),
+         DeviceRequest::SetTimeZone { zone } if zone.is_empty() || valid_time_zone(zone) => {
+             output.push(62);
+             push_string(output, zone)?;
+@@ -3958,6 +4012,35 @@ fn decode_device_request(
+         57 if version >= NOTICES_VERSION => Ok(DeviceRequest::MarkNoticesRead),
+         58 if version >= NOTICES_VERSION => Ok(DeviceRequest::ClearNotices),
+         59 if version >= NOTICES_VERSION => Ok(DeviceRequest::OpenNotice { id: reader.u64()? }),
++        63 if version >= AUDIO_QUEUE_VERSION => {
++            let source = match reader.u8()? {
++                0 => None,
++                1 => {
++                    let name = reader.string()?;
++                    if !is_valid_key(&name) {
++                        return Err(ProtocolError::InvalidValue("audio source"));
++                    }
++                    Some(AudioSource::Shelf(name))
++                }
++                2 => {
++                    let url = reader.string()?;
++                    if !url.starts_with("https://") || url.len() > MAX_URL_LEN {
++                        return Err(ProtocolError::InvalidValue("audio source"));
++                    }
++                    Some(AudioSource::Stream(url))
++                }
++                3 => {
++                    let id = reader.string()?;
++                    if !valid_library_id(&id) {
++                        return Err(ProtocolError::InvalidValue("audio source"));
++                    }
++                    Some(AudioSource::Library(id))
++                }
++                _ => return Err(ProtocolError::InvalidValue("audio source")),
++            };
++            Ok(DeviceRequest::QueueAudio { source })
++        }
++        64 if version >= AUDIO_QUEUE_VERSION => Ok(DeviceRequest::ReadAudioQueue),
+         60 if version >= ARTICLES_VERSION => {
+             let id = reader.string()?;
+             if !valid_library_id(&id) {
+@@ -4209,6 +4292,11 @@ fn encode_device_result(
+             output.extend_from_slice(&[17, radio_flags(*cobalt, *apps)]);
+         }
+         DeviceResult::UpdateChannel(channel) => output.extend_from_slice(&[18, channel.wire()]),
++        DeviceResult::AudioQueue { advanced, queued } => {
++            output.push(26);
++            push_u32(output, *advanced);
++            output.push(u8::from(*queued));
++        }
+         DeviceResult::TimeZone {
+             zone,
+             offset_minutes,
+@@ -4552,6 +4640,7 @@ fn decode_device_result(
+         20 => decode_library_document(reader),
+         23 if version >= AUDIOBOOK_VERSION => decode_audio_library(reader),
+         24 if version >= AUDIOBOOK_VERSION => decode_audio_detail(reader),
++        26 if version >= AUDIO_QUEUE_VERSION => decode_audio_queue(reader),
+         25 if version >= TIME_ZONE_VERSION => {
+             let zone = reader.string()?;
+             let offset_minutes = i16::from_be_bytes(reader.u16()?.to_be_bytes());
+@@ -4672,6 +4761,16 @@ fn decode_audio_library(reader: &mut Reader<'_>) -> Result<DeviceResult, Protoco
+     Ok(DeviceResult::AudioLibrary { entries, truncated })
+ }
+ 
++fn decode_audio_queue(reader: &mut Reader<'_>) -> Result<DeviceResult, ProtocolError> {
++    let advanced = reader.u32()?;
++    let queued = match reader.u8()? {
++        0 => false,
++        1 => true,
++        _ => return Err(ProtocolError::InvalidValue("audio queue")),
++    };
++    Ok(DeviceResult::AudioQueue { advanced, queued })
++}
++
+ fn decode_audio_detail(reader: &mut Reader<'_>) -> Result<DeviceResult, ProtocolError> {
+     let title = reader.string()?;
+     let author = reader.string()?;
+diff --git a/crates/kobo-protocol/src/tests.rs b/crates/kobo-protocol/src/tests.rs
+index 97eefa2..3de9c97 100644
+--- a/crates/kobo-protocol/src/tests.rs
++++ b/crates/kobo-protocol/src/tests.rs
+@@ -575,6 +575,50 @@ fn a_time_zone_travels_both_ways_and_nothing_that_is_not_one_does() {
+     assert!(encode(&old).is_err());
+ }
+ 
++#[test]
++fn an_audio_queue_travels_both_ways_and_a_bad_source_does_not() {
++    for message in [
++        Message::DeviceRequest(DeviceRequest::QueueAudio { source: None }),
++        Message::DeviceRequest(DeviceRequest::QueueAudio {
++            source: Some(AudioSource::Stream("https://example.test/a.flac".to_owned())),
++        }),
++        Message::DeviceRequest(DeviceRequest::QueueAudio {
++            source: Some(AudioSource::Shelf("next".to_owned())),
++        }),
++        Message::DeviceRequest(DeviceRequest::ReadAudioQueue),
++        Message::DeviceResult(DeviceResult::AudioQueue {
++            advanced: 3,
++            queued: true,
++        }),
++        Message::DeviceResult(DeviceResult::AudioQueue {
++            advanced: u32::MAX,
++            queued: false,
++        }),
++    ] {
++        let frame = Frame {
++            version: VERSION,
++            request_id: 9,
++            message,
++        };
++        let bytes = encode(&frame).expect("encode");
++        assert_eq!(decode(&bytes).expect("decode"), frame);
++    }
++    let plain = Frame {
++        version: VERSION,
++        request_id: 9,
++        message: Message::DeviceRequest(DeviceRequest::QueueAudio {
++            source: Some(AudioSource::Stream("http://example.test/a.flac".to_owned())),
++        }),
++    };
++    assert!(encode(&plain).is_err(), "only https streams");
++    let old = Frame {
++        version: AUDIO_QUEUE_VERSION - 1,
++        request_id: 9,
++        message: Message::DeviceRequest(DeviceRequest::ReadAudioQueue),
++    };
++    assert!(encode(&old).is_err());
++}
++
+ #[test]
+ fn update_channel_variants_round_trip() {
+     for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
 diff --git a/crates/kobo-read/src/lib.rs b/crates/kobo-read/src/lib.rs
 index b6e6ed5..811a2e3 100644
 --- a/crates/kobo-read/src/lib.rs
@@ -4351,6 +4919,137 @@ index b6e6ed5..811a2e3 100644
      /// Every picture the page being read refers to, in the order it does.
      ///
      /// The subset of [`Self::pictures_wanted`] that is actually on screen, and
+diff --git a/crates/kobo-sdk/src/audio.rs b/crates/kobo-sdk/src/audio.rs
+index fa08894..484b4ca 100644
+--- a/crates/kobo-sdk/src/audio.rs
++++ b/crates/kobo-sdk/src/audio.rs
+@@ -281,6 +281,13 @@ pub struct AudioPlayer {
+     /// says another. A listing names a book by its file; a book made by
+     /// the application itself has a name its files do not carry.
+     keep_title: bool,
++    /// What plays next on the open stream once this source finishes, as
++    /// the application queued it.
++    queued: Option<(AudioSource, AudioMetadata)>,
++    /// The runtime's count of queued sources that took over, as last read.
++    advanced_seen: Option<u32>,
++    /// The queued source took over and the application has not asked yet.
++    took_next: bool,
+ }
+ 
+ impl AudioPlayer {
+@@ -325,6 +332,67 @@ impl AudioPlayer {
+             secondary_action: None,
+             owns_back: false,
+             keep_title: false,
++            queued: None,
++            advanced_seen: None,
++            took_next: false,
++        }
++    }
++
++    /// Queues `source` to play straight after this one finishes, with no
++    /// gap: the runtime fetches it while this one plays and keeps the
++    /// headphones' stream open between them. When it takes over, the player
++    /// shows `metadata` and [`Self::take_advanced`] says so once. A queued
++    /// source that is not ready in time is dropped and this one finishes
++    /// as usual.
++    ///
++    /// Queued before this source has loaded, it is passed on once the load
++    /// is answered, since a load clears the runtime's queue.
++    pub fn queue_next(
++        &mut self,
++        context: &mut Context,
++        source: AudioSource,
++        metadata: AudioMetadata,
++    ) {
++        if self.loaded == LoadState::Loaded {
++            context.device().queue_audio(Some(source.clone()));
++        }
++        self.queued = Some((source, metadata));
++    }
++
++    /// Drops whatever was queued.
++    pub fn clear_next(&mut self, context: &mut Context) {
++        if self.queued.take().is_some() {
++            context.device().queue_audio(None);
++        }
++    }
++
++    /// Whether the queued source took over since the last ask.
++    pub fn take_advanced(&mut self) -> bool {
++        std::mem::take(&mut self.took_next)
++    }
++
++    /// The runtime's answer about the queue. A count that moved means the
++    /// queued source is now the one playing.
++    fn queue_result(&mut self, context: &mut Context, result: &DeviceResult) {
++        let DeviceResult::AudioQueue { advanced, queued } = result else {
++            return;
++        };
++        let moved = self.advanced_seen.is_some_and(|seen| seen != *advanced);
++        self.advanced_seen = Some(*advanced);
++        if moved {
++            if let Some((source, metadata)) = self.queued.take() {
++                self.source = source;
++                self.metadata = metadata;
++                self.detail = None;
++                self.detail_asked = false;
++                self.cover_bytes = None;
++                self.position_ms = 0;
++                self.took_next = true;
++                context.device().read_audio();
++            }
++        } else if !*queued && self.queued.is_some() {
++            // The runtime let it go: it was not ready, or a load replaced it.
++            self.queued = None;
+         }
+     }
+ 
+@@ -1474,6 +1542,13 @@ impl AudioPlayer {
+         request: &DeviceRequest,
+         result: &DeviceResult,
+     ) -> bool {
++        if matches!(
++            request,
++            DeviceRequest::QueueAudio { .. } | DeviceRequest::ReadAudioQueue
++        ) {
++            self.queue_result(context, result);
++            return true;
++        }
+         if is_audio_request(request) {
+             self.audio_result(context, request, result);
+             return true;
+@@ -1522,6 +1597,11 @@ impl AudioPlayer {
+                     } else {
+                         LoadState::Loaded
+                     };
++                    if self.loaded == LoadState::Loaded {
++                        if let Some((source, _)) = &self.queued {
++                            context.device().queue_audio(Some(source.clone()));
++                        }
++                    }
+                     self.pending_ready = self.loaded == LoadState::Loaded;
+                     self.detail_asked = false;
+                 }
+@@ -1727,6 +1807,9 @@ impl AudioPlayer {
+         if self.poll == Some(task) {
+             self.poll = None;
+             if poll_worthy(self.playback) {
++                if self.queued.is_some() {
++                    context.device().read_audio_queue();
++                }
+                 context.device().read_audio();
+             }
+             return true;
+@@ -1880,6 +1963,8 @@ fn is_audio_request(request: &DeviceRequest) -> bool {
+         request,
+         DeviceRequest::ReadAudio
+             | DeviceRequest::LoadAudio { .. }
++            | DeviceRequest::QueueAudio { .. }
++            | DeviceRequest::ReadAudioQueue
+             | DeviceRequest::PlayAudio
+             | DeviceRequest::PauseAudio
+             | DeviceRequest::SeekAudio { .. }
 diff --git a/crates/kobo-sdk/src/builder.rs b/crates/kobo-sdk/src/builder.rs
 index d2e8c26..ec846f0 100644
 --- a/crates/kobo-sdk/src/builder.rs
@@ -4411,7 +5110,7 @@ index d2e8c26..ec846f0 100644
      ///
      /// The height is a physical measurement rather than a pixel count so that
 diff --git a/crates/kobo-sdk/src/lib.rs b/crates/kobo-sdk/src/lib.rs
-index 7d672a0..3fb78c4 100644
+index 7d672a0..7170e5f 100644
 --- a/crates/kobo-sdk/src/lib.rs
 +++ b/crates/kobo-sdk/src/lib.rs
 @@ -31,8 +31,8 @@ pub use kobo_protocol::{
@@ -4446,6 +5145,27 @@ index 7d672a0..3fb78c4 100644
  
  /// How a transfer answered the last result it was shown.
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -2817,6 +2819,20 @@ impl Device<'_> {
+         self.load_audio(AudioSource::Library(id.into()));
+     }
+ 
++    /// Queues `source` to play straight after the prepared one finishes,
++    /// on the same open stream, or clears the queue with `None`. Answered
++    /// with [`DeviceResult::AudioQueue`]. Needs a runtime that speaks
++    /// [`kobo_protocol::AUDIO_QUEUE_VERSION`].
++    pub fn queue_audio(&mut self, source: Option<AudioSource>) {
++        self.request(DeviceRequest::QueueAudio { source });
++    }
++
++    /// Asks how many queued sources took over so far and whether one is
++    /// queued, answered with [`DeviceResult::AudioQueue`].
++    pub fn read_audio_queue(&mut self) {
++        self.request(DeviceRequest::ReadAudioQueue);
++    }
++
+     /// Asks what the prepared source says about itself, answered with
+     /// [`DeviceResult::AudioDetail`] once a load has finished.
+     pub fn read_audio_detail(&mut self) {
 diff --git a/crates/kobo-ui/src/lib.rs b/crates/kobo-ui/src/lib.rs
 index b834cea..cefd140 100644
 --- a/crates/kobo-ui/src/lib.rs
@@ -4493,6 +5213,89 @@ index fb5d866..8c4a7ae 100644
      BuiltinApp {
          id: "sidekick",
          title: "Sidekick",
+diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
+index 3328b02..8be4c76 100644
+--- a/crates/kobod/src/device.rs
++++ b/crates/kobod/src/device.rs
+@@ -3822,6 +3822,78 @@ fn host_applications(
+                                             },
+                                         )
+                                     }
++                                    kobo_protocol::DeviceRequest::ReadAudioQueue => {
++                                        audio.as_ref().map_or(
++                                            kobo_protocol::DeviceResult::Denied(
++                                                kobo_protocol::DenyReason::Unsupported,
++                                            ),
++                                            |audio| {
++                                                let (advanced, queued) = audio.queue_state();
++                                                kobo_protocol::DeviceResult::AudioQueue {
++                                                    advanced,
++                                                    queued,
++                                                }
++                                            },
++                                        )
++                                    }
++                                    kobo_protocol::DeviceRequest::QueueAudio { source } => {
++                                        audio.as_ref().map_or(
++                                            kobo_protocol::DeviceResult::Denied(
++                                                kobo_protocol::DenyReason::Unsupported,
++                                            ),
++                                            |audio| {
++                                                // The same sources and permissions as a load.
++                                                let source = match source {
++                                                    None => Ok(None),
++                                                    Some(kobo_protocol::AudioSource::Shelf(name)) => {
++                                                        apps[index]
++                                                            .shelf
++                                                            .published_path(name)
++                                                            .map(|path| {
++                                                                Some(kobo_hal::audio::Source::File(path))
++                                                            })
++                                                            .ok_or(kobo_protocol::DeviceResult::Failed(
++                                                                kobo_protocol::DeviceError::NotFound,
++                                                            ))
++                                                    }
++                                                    Some(kobo_protocol::AudioSource::Stream(url)) => {
++                                                        if apps[index]
++                                                            .declared
++                                                            .holds(Capability::Network)
++                                                            && services.may(Capability::Network)
++                                                        {
++                                                            Ok(Some(kobo_hal::audio::Source::Stream(
++                                                                url.clone(),
++                                                            )))
++                                                        } else {
++                                                            Err(kobo_protocol::DeviceResult::Denied(
++                                                                kobo_protocol::DenyReason::NotDeclared,
++                                                            ))
++                                                        }
++                                                    }
++                                                    Some(kobo_protocol::AudioSource::Library(id)) => {
++                                                        audio_library_source(id).map(Some).ok_or(
++                                                            kobo_protocol::DeviceResult::Failed(
++                                                                kobo_protocol::DeviceError::NotFound,
++                                                            ),
++                                                        )
++                                                    }
++                                                };
++                                                match source {
++                                                    Ok(source) => {
++                                                        if let failed @ kobo_protocol::DeviceResult::Failed(_) =
++                                                            audio.queue(source)
++                                                        {
++                                                            return failed;
++                                                        }
++                                                        let (advanced, queued) = audio.queue_state();
++                                                        kobo_protocol::DeviceResult::AudioQueue { advanced, queued }
++                                                    }
++                                                    Err(refused) => refused,
++                                                }
++                                            },
++                                        )
++                                    }
+                                     kobo_protocol::DeviceRequest::ReadAudioDetail => {
+                                         audio.as_ref().map_or(
+                                             kobo_protocol::DeviceResult::Denied(
 diff --git a/crates/kobod/src/update.rs b/crates/kobod/src/update.rs
 index f136bcf..bf8710d 100644
 --- a/crates/kobod/src/update.rs
@@ -4524,3 +5327,15 @@ index f136bcf..bf8710d 100644
      // Traced before it is returned, because the reply an owner sees is one of
      // seven shared codes and several failures here map to the same one. An
      // update that could not be downloaded and an update whose archive would
+diff --git a/examples/settings/src/main.rs b/examples/settings/src/main.rs
+index 2caa63a..5ad39e2 100644
+--- a/examples/settings/src/main.rs
++++ b/examples/settings/src/main.rs
+@@ -2375,6 +2375,7 @@ impl KoboApp for Settings {
+             | DeviceResult::LibraryDocument { .. }
+             | DeviceResult::AudioLibrary { .. }
+             | DeviceResult::AudioDetail(_)
++            | DeviceResult::AudioQueue { .. }
+             | DeviceResult::Secrets { .. }
+             // Answered above, before anything else looks at it.
+             | DeviceResult::TimeZone { .. }
