@@ -219,6 +219,8 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
                 return Ok(());
             }
             st.queue = car.iter().map(|id| item_for(id)).collect();
+            // A worker still preparing from the old queue is told so.
+            gapless::queue_changed();
             drop(guard);
             snapshot::note_queue(&car, index);
             // The song after this one may have changed.

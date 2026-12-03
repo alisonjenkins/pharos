@@ -87,6 +87,15 @@ struct Chained {
 
 static NEXT: Mutex<Option<Chained>> = Mutex::new(None);
 
+/// Bumped, under the state lock, whenever the queue is replaced: a worker
+/// that read an older queue must not chain a song from it.
+static QUEUE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The queue was replaced. Call with the state lock held.
+pub(crate) fn queue_changed() {
+    QUEUE_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
 fn next_lock() -> R<MutexGuard<'static, Option<Chained>>> {
     NEXT.lock().map_err(|_| "gapless mutex poisoned".to_owned())
 }
@@ -173,11 +182,11 @@ pub(crate) fn prepare_after() -> R<()> {
             return Ok(());
         };
         match (st.player.clone(), st.current.clone()) {
-            (Some(p), Some(c)) => Some((p, c, st.queue.clone())),
+            (Some(p), Some(c)) => Some((p, c, st.queue.clone(), QUEUE_GEN.load(Ordering::SeqCst))),
             _ => None,
         }
     };
-    let Some((after_player, current, queue)) = ahead else {
+    let Some((after_player, current, queue, queue_gen)) = ahead else {
         return Ok(());
     };
     if next_lock()?.is_some() {
@@ -185,7 +194,7 @@ pub(crate) fn prepare_after() -> R<()> {
     }
     let gen = PLAY_GEN.load(Ordering::SeqCst);
     on_worker("gapless", move |env| {
-        prepare_next(env, after_player, current, queue, gen)
+        prepare_next(env, after_player, current, queue, (gen, queue_gen))
     })
 }
 
@@ -194,7 +203,7 @@ fn prepare_next(
     after_player: GlobalRef,
     current: Item,
     queue: Vec<Item>,
-    gen: u64,
+    (gen, queue_gen): (u64, u64),
 ) -> R<()> {
     let refused = |why: Refusal| {
         log(&format!(
@@ -243,20 +252,22 @@ fn prepare_next(
         ));
         return Ok(());
     }
-    let player = new_player(env, &item.id, &source)?;
+    // Recorded before it prepares: `onPrepared` only links the player
+    // `NEXT` holds, and it may run as soon as preparing starts.
+    let player = unprepared_player(env, &item.id, &source)?;
     let guard = state_lock()?;
-    let still = match guard.as_ref().and_then(|s| s.player.clone()) {
+    let player_same = match guard.as_ref().and_then(|s| s.player.clone()) {
         Some(p) => same(env, &p, after_player.as_obj())? && is_current(gen),
         None => false,
     };
+    let queue_same = QUEUE_GEN.load(Ordering::SeqCst) == queue_gen;
     let mut next = next_lock()?;
-    if !still || next.is_some() {
+    let stale = stale_reason(player_same, queue_same, next.is_some());
+    if let Some(why) = stale {
         drop(next);
         drop(guard);
         release(env, &player);
-        log(&format!(
-            "gapless dropped id={id} reason=replaced while preparing"
-        ));
+        log(&format!("gapless dropped id={id} reason={why}"));
         return Ok(());
     }
     log(&format!(
@@ -264,14 +275,46 @@ fn prepare_next(
         current.id,
         !source.starts_with("http")
     ));
+    let id = item.id.clone();
     *next = Some(Chained {
         item,
         queue,
-        player,
+        player: player.clone(),
         after: after_player,
         linked: false,
     });
+    drop(next);
+    drop(guard);
+    if let Err(e) = prepare_async(env, player.as_obj()) {
+        let mut next = next_lock()?;
+        let ours = match next.as_ref() {
+            Some(c) => same(env, &c.player, player.as_obj())?,
+            None => false,
+        };
+        if ours {
+            next.take();
+        }
+        drop(next);
+        release(env, &player);
+        log(&format!("gapless dropped id={id} reason=prepare_failed"));
+        return Err(e);
+    }
     Ok(())
+}
+
+/// Why a prepared song may not be chained after all, checked under the
+/// state lock: the player it follows changed, the queue it came from was
+/// replaced, or another song got there first.
+fn stale_reason(player_same: bool, queue_same: bool, occupied: bool) -> Option<&'static str> {
+    if !player_same {
+        Some("replaced while preparing")
+    } else if !queue_same {
+        Some("queue_changed while preparing")
+    } else if occupied {
+        Some("another already chained")
+    } else {
+        None
+    }
 }
 
 /// `onPrepared` for the chained player: link it to the current one.
@@ -469,5 +512,22 @@ mod tests {
         ];
         let labels: std::collections::BTreeSet<_> = all.iter().map(|r| r.label()).collect();
         assert_eq!(labels.len(), all.len());
+    }
+
+    #[test]
+    fn a_song_from_a_replaced_queue_is_not_chained() {
+        assert_eq!(stale_reason(true, true, false), None);
+        assert_eq!(
+            stale_reason(true, false, false),
+            Some("queue_changed while preparing")
+        );
+        assert_eq!(
+            stale_reason(false, true, false),
+            Some("replaced while preparing")
+        );
+        assert_eq!(
+            stale_reason(true, true, true),
+            Some("another already chained")
+        );
     }
 }
