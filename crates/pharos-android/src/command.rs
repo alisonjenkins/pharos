@@ -223,9 +223,9 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
             // a song already chained from it is unlinked before the lock
             // goes, so a completion cannot promote it into the old queue.
             gapless::queue_changed();
-            gapless::unlink_next(env, "queue_changed")?;
-            drop(guard);
+            gapless::unlink_unless_started(env)?;
             snapshot::note_queue(&car, index);
+            drop(guard);
             gapless::prepare_after()
         }
         Command::Volume => {
