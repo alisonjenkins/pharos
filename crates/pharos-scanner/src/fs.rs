@@ -5011,7 +5011,7 @@ pub fn has_nxnn_token(name: &str) -> bool {
                 let end = x + 1 + episode;
                 let stands_alone = b
                     .get(end)
-                    .map_or(true, |c| separator(c) || c.eq_ignore_ascii_case(&b'x'));
+                    .is_none_or(|c| separator(c) || c.eq_ignore_ascii_case(&b'x'));
                 let titled = season == 1 || b[end..].starts_with(b" - ");
                 if (2..=3).contains(&episode) && stands_alone && titled {
                     return true;

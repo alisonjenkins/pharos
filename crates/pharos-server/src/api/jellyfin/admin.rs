@@ -443,10 +443,10 @@ async fn list_users(
     let mut tags = crate::avatar::tags(&state.stores).await;
     let dtos: Vec<UserDto> = users
         .into_iter()
-        .filter(|u| q.is_hidden.map_or(true, |want| u.policy.is_hidden == want))
+        .filter(|u| q.is_hidden.is_none_or(|want| u.policy.is_hidden == want))
         .filter(|u| {
             q.is_disabled
-                .map_or(true, |want| u.policy.is_disabled == want)
+                .is_none_or(|want| u.policy.is_disabled == want)
         })
         .map(|u| {
             let user = u.into_user();

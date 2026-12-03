@@ -1920,7 +1920,7 @@ fn on_fetch_failed(
                     let mut s = session.borrow_mut();
                     if s.dead
                         || s.track_mut(track)
-                            .map_or(true, |t| t.generation != generation)
+                            .is_none_or(|t| t.generation != generation)
                     {
                         return;
                     }
@@ -2192,7 +2192,7 @@ fn maybe_end_of_stream(session: &Rc<RefCell<Session>>) {
             return;
         }
         let track_idle = |t: Option<&TrackRunner>| {
-            t.map_or(true, |r| {
+            t.is_none_or(|r| {
                 r.running.is_none()
                     && r.queue.is_empty()
                     && r.parked.is_none()

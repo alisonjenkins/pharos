@@ -2218,7 +2218,7 @@ impl Inner {
             }
             let now = Instant::now();
             let due = force
-                || st.last_saved.map_or(true, |t| {
+                || st.last_saved.is_none_or(|t| {
                     progress_due(0.0, now.duration_since(t).as_secs_f64() * 1_000.0)
                 });
             if due {
@@ -5184,11 +5184,10 @@ impl Inner {
         let own_dir = own.map(|(u, i, _)| self.item_dir(u, i));
         let idle = |st: &State, d: &Path| {
             let owned_by_others = st.runs.iter().any(|((u, i), r)| {
-                st.dir_of(u, i) == *d && own.map_or(true, |(ou, oi, or)| (ou, oi, or) != (u, i, *r))
+                st.dir_of(u, i) == *d && own.is_none_or(|(ou, oi, or)| (ou, oi, or) != (u, i, *r))
             });
-            let own_still = own.map_or(true, |(u, i, r)| {
-                st.runs.get(&(u.to_owned(), i.to_owned())) == Some(&r)
-            });
+            let own_still =
+                own.is_none_or(|(u, i, r)| st.runs.get(&(u.to_owned(), i.to_owned())) == Some(&r));
             !st.writing(d) && !owned_by_others && own_still && !st.removing.iter().any(|r| r == d)
         };
         let dirs: Vec<(PathBuf, u64)> = {
@@ -5196,7 +5195,7 @@ impl Inner {
             let picked: Vec<(PathBuf, u64)> = st
                 .remeasure
                 .iter()
-                .filter(|d| own_dir.as_ref().map_or(true, |o| o == *d))
+                .filter(|d| own_dir.as_ref().is_none_or(|o| o == *d))
                 .filter(|d| idle(&st, d) && !st.remeasuring.iter().any(|(r, _)| r == *d))
                 .map(|d| (d.clone(), st.epoch(d)))
                 .collect();
@@ -5667,7 +5666,7 @@ impl VideoStore for DiskVideoStore {
             let mut st = lock(&self.inner.state);
             let mut parked = Vec::new();
             st.runs.retain(|(user, item), run| {
-                let ours = owner.map_or(true, |o| o == user);
+                let ours = owner.is_none_or(|o| o == user);
                 if ours {
                     parked.push((user.clone(), item.clone(), *run));
                 }

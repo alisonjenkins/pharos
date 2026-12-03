@@ -671,7 +671,7 @@ fn chapter_warm_targets(item: &MediaItem) -> Vec<(u32, u64)> {
         .chapters
         .iter()
         .enumerate()
-        .filter(|(_, c)| end.map_or(true, |d| c.start_ms < d))
+        .filter(|(_, c)| end.is_none_or(|d| c.start_ms < d))
         .map(|(i, c)| (i as u32, c.start_ms))
         .take(CHAPTER_WARM_MAX)
         .collect()

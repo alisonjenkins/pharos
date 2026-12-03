@@ -25,7 +25,7 @@ pub fn ready_copy(videos: &[KeptVideo], item: &str, wanted: Option<&str>) -> Opt
     videos
         .iter()
         .find(|v| {
-            v.item == item && v.ready() && wanted.map_or(true, |w| w.is_empty() || w == v.version)
+            v.item == item && v.ready() && wanted.is_none_or(|w| w.is_empty() || w == v.version)
         })
         .cloned()
 }

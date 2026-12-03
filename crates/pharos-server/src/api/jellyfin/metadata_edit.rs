@@ -458,12 +458,12 @@ fn jellyfin_fields(
         let Some(raw) = body.get(key) else { continue };
         // pharos sends no ForcedSortName, so an empty one is the editor's
         // empty box, not a request to clear the sort title.
-        if f == EditableField::SortName && raw.as_str().map_or(true, |t| t.trim().is_empty()) {
+        if f == EditableField::SortName && raw.as_str().is_none_or(|t| t.trim().is_empty()) {
             continue;
         }
         let v = from_jellyfin(f, raw);
         let locked = lock_name.is_some_and(|n| locks.iter().any(|l| l.eq_ignore_ascii_case(n)));
-        let changed = current.get(f.wire()).map_or(true, |c| !same(c, &v));
+        let changed = current.get(f.wire()).is_none_or(|c| !same(c, &v));
         if changed || locked {
             out.insert(f.wire().to_owned(), v);
         }

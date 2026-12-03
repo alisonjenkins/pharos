@@ -2591,7 +2591,7 @@ impl Drop for ModalHold {
                 .as_ref()
                 .is_some_and(|root| root.contains(Some(el)))
         };
-        let stranded = focused().map_or(true, |now| inside(&now));
+        let stranded = focused().is_none_or(|now| inside(&now));
         if let Some(opener) = self.opener.take().filter(|o| o.is_connected()) {
             if stranded {
                 focus_element(&opener, false);
@@ -4652,7 +4652,7 @@ pub fn user_activated() -> bool {
         .ok()
         .filter(|a| !a.is_undefined())
         .and_then(|a| js_sys::Reflect::get(&a, &"hasBeenActive".into()).ok())
-        .map_or(true, |active| active.is_truthy())
+        .is_none_or(|active| active.is_truthy())
 }
 
 /// The page's `--px-color-bg`, `-accent` and `-fg`, as the theme set them.

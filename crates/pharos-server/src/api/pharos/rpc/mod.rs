@@ -284,7 +284,7 @@ impl ConnectionCtx {
         self.resumed
             .borrow()
             .iter()
-            .filter(|(_, u)| user.map_or(true, |user| *u == user))
+            .filter(|(_, u)| user.is_none_or(|user| *u == user))
             .map(|(t, _)| t.clone())
             .collect()
     }

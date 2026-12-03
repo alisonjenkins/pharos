@@ -169,7 +169,7 @@ fn word_progress(line: &LyricLine, end: u64, position_ms: u64) -> f64 {
         return 100.0;
     }
     let mut points = Vec::with_capacity(line.words.len() + 2);
-    if line.words.first().map_or(true, |w| w.at != 0) {
+    if line.words.first().is_none_or(|w| w.at != 0) {
         // The server may start a line after its first word so the line above
         // stays selectable; the fill still follows the word.
         let first = line.words.first().map_or(line.start_ms, |w| w.start_ms);

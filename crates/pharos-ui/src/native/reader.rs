@@ -296,7 +296,7 @@ impl SaveGate {
         forced
             || self
                 .last_sent_at
-                .map_or(true, |at| now_ms - at >= SAVE_EVERY_MS)
+                .is_none_or(|at| now_ms - at >= SAVE_EVERY_MS)
     }
 
     pub fn sent(&mut self, locator: &str, now_ms: f64) {

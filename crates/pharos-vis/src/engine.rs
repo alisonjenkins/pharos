@@ -301,7 +301,7 @@ fn run(shared: &Shared, opener: &dyn Opener, retry: Duration) {
     let mut pipe: Option<(String, Pipeline)> = None;
     let mut failed: Option<Failed> = None;
     while let Some(snap) = next_job(shared, &mut pipe, &mut failed) {
-        if pipe.as_ref().map_or(true, |(t, _)| *t != snap.track) {
+        if pipe.as_ref().is_none_or(|(t, _)| *t != snap.track) {
             pipe = None;
             lock(&shared.ring).clear();
             match open(shared, opener, &snap.track) {
