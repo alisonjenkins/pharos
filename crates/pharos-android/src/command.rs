@@ -219,12 +219,13 @@ pub(crate) fn apply(env: &mut Env, command: Command, source: Source) -> R<()> {
                 return Ok(());
             }
             st.queue = car.iter().map(|id| item_for(id)).collect();
-            // A worker still preparing from the old queue is told so.
+            // A worker still preparing from the old queue is told so, and
+            // a song already chained from it is unlinked before the lock
+            // goes, so a completion cannot promote it into the old queue.
             gapless::queue_changed();
+            gapless::unlink_next(env, "queue_changed")?;
             drop(guard);
             snapshot::note_queue(&car, index);
-            // The song after this one may have changed.
-            gapless::unlink_next(env, "queue_changed")?;
             gapless::prepare_after()
         }
         Command::Volume => {
