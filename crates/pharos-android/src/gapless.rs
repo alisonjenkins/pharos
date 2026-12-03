@@ -83,6 +83,8 @@ struct Chained {
     after: GlobalRef,
     /// Prepared and passed to `after.setNextMediaPlayer`.
     linked: bool,
+    /// The queue revision it was chosen from.
+    queue_gen: u64,
 }
 
 static NEXT: Mutex<Option<Chained>> = Mutex::new(None);
@@ -282,6 +284,7 @@ fn prepare_next(
         player: player.clone(),
         after: after_player,
         linked: false,
+        queue_gen,
     });
     drop(next);
     drop(guard);
@@ -300,6 +303,22 @@ fn prepare_next(
         return Err(e);
     }
     Ok(())
+}
+
+/// The queue to hold once a chained song plays: the one it was chosen
+/// from, unless the queue was replaced since, which then stays. The flag
+/// says the replaced queue was kept.
+fn promoted_queue(
+    chained: Vec<Item>,
+    chained_gen: u64,
+    current: &[Item],
+    now_gen: u64,
+) -> (Vec<Item>, bool) {
+    if chained_gen == now_gen {
+        (chained, false)
+    } else {
+        (current.to_vec(), true)
+    }
 }
 
 /// Why a prepared song may not be chained after all, checked under the
@@ -436,12 +455,26 @@ pub(crate) fn promote(env: &mut Env, mp: &JObject) -> R<Option<Promoted>> {
     st.prepared = true;
     st.started = true;
     st.from_start = false;
-    st.queue = c.queue.clone();
+    let (queue, kept) = promoted_queue(
+        c.queue,
+        c.queue_gen,
+        &st.queue,
+        QUEUE_GEN.load(Ordering::SeqCst),
+    );
+    if kept {
+        // Android started it before the new queue could unlink it: it
+        // plays, but the queue the listener set stays.
+        log(&format!(
+            "gapless promoted id={} queue=kept reason=queue_changed after linking",
+            c.item.id
+        ));
+    }
+    st.queue.clone_from(&queue);
     Ok(Some(Promoted {
         old,
         from,
         item: c.item,
-        queue: c.queue,
+        queue,
         player: c.player,
         session: st.session.clone(),
     }))
@@ -529,5 +562,21 @@ mod tests {
             stale_reason(true, true, true),
             Some("another already chained")
         );
+    }
+
+    #[test]
+    fn a_song_started_after_the_queue_changed_keeps_the_new_queue() {
+        let old = vec![row("a", ""), row("b", "")];
+        let new = vec![row("a", ""), row("c", "")];
+        let (queue, kept) = promoted_queue(old.clone(), 1, &new, 2);
+        assert!(kept);
+        assert_eq!(
+            ids(&queue),
+            ["a", "c"],
+            "the replaced queue is not restored"
+        );
+        let (queue, kept) = promoted_queue(old, 2, &new, 2);
+        assert!(!kept);
+        assert_eq!(ids(&queue), ["a", "b"]);
     }
 }
