@@ -41,7 +41,7 @@
 use crate::bg_io::BgPermit;
 use crate::services::lyrics::align::{Aligned, Aligner};
 use crate::subtitle_styling::{
-    candidates_for, read_source, signature, SubtitleCandidate, TranscodeQueue,
+    candidates_for, read_source, signature, OnDemand, SubtitleCandidate, TranscodeQueue,
 };
 use pharos_cache::SubtitleCache;
 use pharos_core::{
@@ -368,17 +368,18 @@ pub fn spawn<S, Q>(
     queue: Q,
     aligner: Option<Arc<Aligner>>,
     cfg: &crate::config::SubtitleCheckConfig,
-) where
+) -> Option<OnDemand>
+where
     S: CheckStore + 'static,
     Q: TranscodeQueue + 'static,
 {
     let Some(aligner) = aligner else {
         tracing::info!("subtitle check: off, no [lyrics].aligner_url");
-        return;
+        return None;
     };
     if !cfg.enabled {
         tracing::info!("subtitle check: off, [subtitle_check].enabled = false");
-        return;
+        return None;
     }
     let thresholds = cfg.thresholds();
     tracing::info!(
@@ -401,16 +402,27 @@ pub fn spawn<S, Q>(
         busy_poll: BUSY_POLL,
         health_poll: HEALTH_POLL,
     };
+    let on_demand = OnDemand::default();
+    let queue = on_demand.clone();
     tokio::spawn(async move {
         tokio::time::sleep(WARMUP).await;
         while !bg_leader.load(std::sync::atomic::Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         loop {
-            job.run_pass().await;
-            tokio::time::sleep(PASS_INTERVAL).await;
+            job.run_pass(&queue).await;
+            let due = tokio::time::Instant::now() + PASS_INTERVAL;
+            loop {
+                job.drain_on_demand(&queue, &mut std::collections::HashSet::new())
+                    .await;
+                tokio::select! {
+                    () = tokio::time::sleep_until(due) => break,
+                    () = queue.notified() => {}
+                }
+            }
         }
     });
+    Some(on_demand)
 }
 
 fn now_secs() -> i64 {
@@ -607,7 +619,93 @@ impl Measured {
 
 impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L> {
     /// One pass over the library.
-    pub async fn run_pass(&self) -> PassSummary {
+    /// FR-029: the tracks of `item` due for a check, given its rows.
+    async fn due_tracks(
+        &self,
+        item: &MediaItem,
+        row_of: impl Fn(&str) -> Option<SubtitleCheckRow>,
+        now: i64,
+    ) -> Vec<(SubtitleCandidate, Sigs, Due)> {
+        let Some(video) = signature(&item.path).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for c in candidates_for(item)
+            .await
+            .into_iter()
+            .filter(|c| c.is_text())
+        {
+            let sidecar = match c.sidecar.as_deref() {
+                Some(p) => match signature(p).await {
+                    Some(s) => Some(s),
+                    None => continue,
+                },
+                None => None,
+            };
+            let sigs = Sigs { video, sidecar };
+            match due(row_of(&source_key(&c)).as_ref(), &sigs, now) {
+                Due::No => {}
+                d => out.push((c, sigs, d)),
+            }
+        }
+        out
+    }
+
+    /// FR-029: check every queued on-demand item (a video a viewer just
+    /// opened) that has tracks due, ahead of the backfill. `done` collects
+    /// the items checked, so the pass skips them.
+    async fn drain_on_demand(
+        &self,
+        on_demand: &OnDemand,
+        done: &mut std::collections::HashSet<u64>,
+    ) {
+        while let Some(id) = on_demand.pop() {
+            if !done.insert(id) {
+                continue;
+            }
+            let item = match self.store.get(id).await {
+                Ok(item) => item,
+                Err(e) => {
+                    tracing::debug!(item_id = id, error = %e, "subtitle check: on-demand item unreadable");
+                    continue;
+                }
+            };
+            if !matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
+                || item.origin().local().is_none()
+            {
+                continue;
+            }
+            let rows = match self.store.subtitle_checks(id).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand rows unreadable");
+                    continue;
+                }
+            };
+            let tracks = self
+                .due_tracks(
+                    &item,
+                    |key| rows.iter().find(|r| r.source_key == key).cloned(),
+                    now_secs(),
+                )
+                .await;
+            tracing::info!(
+                item_id = id,
+                tracks = tracks.len(),
+                "subtitle check: on-demand item"
+            );
+            metrics::counter!(
+                "pharos_subtitle_check_on_demand_total",
+                "outcome" => if tracks.is_empty() { "current" } else { "checked" },
+            )
+            .increment(1);
+            for (c, sigs, d) in tracks {
+                self.check_track(&item, &c, sigs, d).await;
+            }
+        }
+    }
+
+    pub async fn run_pass(&self, on_demand: &OnDemand) -> PassSummary {
         let mut sum = PassSummary::default();
         let items = match self.store.list().await {
             Ok(items) => items,
@@ -630,27 +728,9 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         let now = now_secs();
         let mut work: Vec<(&MediaItem, SubtitleCandidate, Sigs, Due)> = Vec::new();
         for item in backfill_order(&items) {
-            let Some(video) = signature(&item.path).await else {
-                continue;
-            };
-            for c in candidates_for(item)
-                .await
-                .into_iter()
-                .filter(|c| c.is_text())
-            {
-                let sidecar = match c.sidecar.as_deref() {
-                    Some(p) => match signature(p).await {
-                        Some(s) => Some(s),
-                        None => continue,
-                    },
-                    None => None,
-                };
-                let sigs = Sigs { video, sidecar };
-                let row = index.get(&(item.id, source_key(&c)));
-                match due(row, &sigs, now) {
-                    Due::No => {}
-                    d => work.push((item, c, sigs, d)),
-                }
+            let row_of = |key: &str| index.get(&(item.id, key.to_owned())).cloned();
+            for (c, sigs, d) in self.due_tracks(item, row_of, now).await {
+                work.push((item, c, sigs, d));
             }
         }
         metrics::gauge!("pharos_subtitle_check_pending").set(work.len() as f64);
@@ -659,7 +739,12 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         }
         tracing::info!(pending = work.len(), "subtitle check: pass starting");
         let mut last_item = None;
+        let mut done = std::collections::HashSet::new();
         for (item, c, sigs, d) in work {
+            self.drain_on_demand(on_demand, &mut done).await;
+            if done.contains(&item.id) {
+                continue;
+            }
             if last_item != Some(item.id) {
                 sum.items += 1;
                 last_item = Some(item.id);
@@ -1528,7 +1613,7 @@ mod tests {
         let text = srt();
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(900, 250);
-        let sum = job(&lib, &fake).run_pass().await;
+        let sum = job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(sum.verdicts.get("fits"), Some(&1), "{sum:?}");
         // One probe request and one decoy request, twelve lines each.
         assert_eq!(
@@ -1544,7 +1629,7 @@ mod tests {
         assert!(r.scores_json.unwrap().contains("\"decoys\""));
         assert_eq!(counts(&snap), [("fits,fits,1".to_owned(), 1)]);
 
-        let again = job(&lib, &fake).run_pass().await;
+        let again = job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(again.tracks, 0);
         assert_eq!(fake.calls().len(), 2, "a finished track is not asked again");
     }
@@ -1555,7 +1640,7 @@ mod tests {
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let mut fake = Fake::new(900, 250);
         fake.offset_ms = -3_000;
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("retimed"));
         assert_eq!((r.offset_ms, r.ratio), (Some(-3_000), Some(1.0)));
@@ -1596,7 +1681,7 @@ mod tests {
         let mut fake = Fake::new(900, 250);
         fake.truth = Some((20_000, 1.0));
         let checker = job_hearing(&lib, &fake, Ears::hearing(Ok(spoken(20_000, 1.0))));
-        checker.run_pass().await;
+        checker.run_pass(&OnDemand::default()).await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("retimed"), "{}", r.reason);
         assert_eq!((r.offset_ms, r.ratio), (Some(20_000), Some(1.0)));
@@ -1619,7 +1704,7 @@ mod tests {
         // The first cue would start before the file at this timing.
         fake.truth = Some((-20_000, 1.0));
         job_hearing(&lib, &fake, Ears::hearing(Ok(spoken(-20_000, 1.0))))
-            .run_pass()
+            .run_pass(&OnDemand::default())
             .await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("retimed"), "{}", r.reason);
@@ -1643,7 +1728,7 @@ mod tests {
         lib.store.put(item).await.unwrap();
         let fake = Fake::new(900, 250);
         let checker = job(&lib, &fake);
-        checker.run_pass().await;
+        checker.run_pass(&OnDemand::default()).await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("unknown"));
         assert!(
@@ -1683,7 +1768,7 @@ mod tests {
             &fake,
             Ears::hearing(Ok(spoken_with(start, 650, -8_000))),
         )
-        .run_pass()
+        .run_pass(&OnDemand::default())
         .await;
         let r = row(&lib, 1).await;
         assert_eq!(
@@ -1707,7 +1792,7 @@ mod tests {
         let mut fake = Fake::new(900, 250);
         fake.truth = Some((1_500, ratio));
         job_hearing(&lib, &fake, Ears::hearing(Ok(spoken(1_500, ratio))))
-            .run_pass()
+            .run_pass(&OnDemand::default())
             .await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("retimed"), "{}", r.reason);
@@ -1725,7 +1810,7 @@ mod tests {
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(270, 250);
         job_hearing(&lib, &fake, Ears::hearing(Ok(spoken(30_000, 1.0))))
-            .run_pass()
+            .run_pass(&OnDemand::default())
             .await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("wrong_video"), "{}", r.reason);
@@ -1737,7 +1822,7 @@ mod tests {
         let text = srt();
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(270, 250);
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("unknown"));
         assert!(
@@ -1754,7 +1839,9 @@ mod tests {
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(270, 250);
         let ears = Ears::hearing(Err("ffmpeg exit status: 1: no audio".into()));
-        job_hearing(&lib, &fake, ears).run_pass().await;
+        job_hearing(&lib, &fake, ears)
+            .run_pass(&OnDemand::default())
+            .await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict.as_deref(), Some("unknown"));
         assert!(
@@ -1776,7 +1863,7 @@ mod tests {
         ])
         .await;
         let fake = Fake::new(900, 250);
-        let sum = job(&lib, &fake).run_pass().await;
+        let sum = job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(sum.verdicts.get("unknown"), Some(&2));
         assert!(fake.calls().is_empty());
         // FR-023: the gate's track is placed by timing, and with no speech
@@ -1841,7 +1928,9 @@ mod tests {
         let lib = library(&[(1, "anime.mkv", MediaKind::Episode, "jpn", Some(&text))]).await;
         let fake = Fake::new(900, 250);
         let ears = Ears::hearing(Ok(Speech::from_frames(on)));
-        let sum = job_hearing(&lib, &fake, ears).run_pass().await;
+        let sum = job_hearing(&lib, &fake, ears)
+            .run_pass(&OnDemand::default())
+            .await;
         assert_eq!(sum.verdicts.get("retimed"), Some(&1), "{sum:?}");
         assert!(fake.calls().is_empty(), "no aligner request");
         let r = row(&lib, 1).await;
@@ -1879,7 +1968,9 @@ mod tests {
         let lib = library(&[(1, "anime.mkv", MediaKind::Episode, "jpn", Some(&text))]).await;
         let fake = Fake::new(900, 250);
         let ears = Ears::hearing(Err("ffmpeg exited 1".into()));
-        job_hearing(&lib, &fake, ears).run_pass().await;
+        job_hearing(&lib, &fake, ears)
+            .run_pass(&OnDemand::default())
+            .await;
         let r = row(&lib, 1).await;
         assert_eq!(r.verdict, None, "{r:?}");
         assert!(r.retry_at.is_some(), "{r:?}");
@@ -1916,6 +2007,51 @@ mod tests {
         // Equal counts: the lower index, so the choice is stable.
         let tie = vec![(5, at(1_000, 60)), (3, at(2_000, 60))];
         assert_eq!(pick_reference(&item, tie).unwrap().0, 3);
+    }
+
+    /// FR-029: a video a viewer opens is checked ahead of the library pass,
+    /// once. Disarm check: without the drain in `run_pass`, item 2 is checked
+    /// in library order and the first assertion fails.
+    #[tokio::test]
+    async fn a_video_a_viewer_opens_is_checked_first() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        let text = srt();
+        let lib = library(&[
+            (1, "a.mkv", MediaKind::Movie, "jpn", Some(&text)),
+            (2, "b.mkv", MediaKind::Movie, "jpn", Some(&text)),
+        ])
+        .await;
+        let fake = Fake::new(900, 250);
+        let checker = job(&lib, &fake);
+        let opened = OnDemand::default();
+        opened.request(2);
+        opened.request(2);
+        let sum = checker.run_pass(&opened).await;
+        assert_eq!(
+            sum.items, 1,
+            "item 2 went first, not again in order: {sum:?}"
+        );
+        assert_eq!(lib.store.subtitle_checks(1).await.unwrap().len(), 1);
+        assert_eq!(lib.store.subtitle_checks(2).await.unwrap().len(), 1);
+        // Opened again once checked: nothing is due.
+        opened.request(2);
+        checker
+            .drain_on_demand(&opened, &mut std::collections::HashSet::new())
+            .await;
+        let mut seen: Vec<(String, u64)> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_check_on_demand_total")
+            .map(|(ck, _, _, v)| {
+                let DebugValue::Counter(c) = v else { panic!() };
+                (ck.key().labels().map(|l| l.value().to_owned()).collect(), c)
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(seen, [("checked".to_owned(), 1), ("current".to_owned(), 1)]);
     }
 
     #[test]
@@ -1960,7 +2096,7 @@ mod tests {
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(900, 250);
         fake.fail.store(10, Ordering::SeqCst);
-        let sum = job(&lib, &fake).run_pass().await;
+        let sum = job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(sum.retries, 1);
         let r = row(&lib, 1).await;
         assert_eq!((r.verdict.as_deref(), r.attempts), (None, 1));
@@ -1968,7 +2104,7 @@ mod tests {
         assert_eq!(r.reason, "request: connection refused");
 
         // Not due yet: no request.
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(fake.calls().len(), 1);
 
         for attempts in [2, 3] {
@@ -1980,7 +2116,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            job(&lib, &fake).run_pass().await;
+            job(&lib, &fake).run_pass(&OnDemand::default()).await;
             let r = row(&lib, 1).await;
             assert_eq!(r.attempts, if attempts < 3 { attempts } else { 0 });
         }
@@ -1994,7 +2130,7 @@ mod tests {
         let text = srt();
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(900, 250);
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         let starts = fake.starts.lock().unwrap().clone();
         // Every cue starts one second into its minute: no start padding.
         assert!(starts.iter().all(|s| s % 60_000 == 1_000), "{starts:?}");
@@ -2006,7 +2142,7 @@ mod tests {
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let mut fake = Fake::new(900, 250);
         fake.fail_call = Some(1);
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         let r = row(&lib, 1).await;
         assert_eq!((r.verdict.as_deref(), r.attempts), (None, 1));
         let scores = r.scores_json.unwrap();
@@ -2034,7 +2170,7 @@ mod tests {
             busy_poll: Duration::from_millis(1),
             health_poll: Duration::from_millis(1),
         };
-        checker.run_pass().await;
+        checker.run_pass(&OnDemand::default()).await;
         assert_eq!(
             queued.busy.load(Ordering::SeqCst),
             0,
@@ -2051,7 +2187,7 @@ mod tests {
         // Idle at the first look, then a song arrives before the request.
         fake.busy_skip.store(1, Ordering::SeqCst);
         fake.busy.store(2, Ordering::SeqCst);
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(
             *fake.busy_at_send.lock().unwrap(),
             [0, 0],
@@ -2066,7 +2202,7 @@ mod tests {
         let lib = library(&[(1, "film.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
         let fake = Fake::new(900, 250);
         fake.busy.store(3, Ordering::SeqCst);
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         assert_eq!(
             fake.busy.load(Ordering::SeqCst),
             0,
@@ -2085,7 +2221,7 @@ mod tests {
         ])
         .await;
         let fake = Fake::new(900, 250);
-        job(&lib, &fake).run_pass().await;
+        job(&lib, &fake).run_pass(&OnDemand::default()).await;
         let order: Vec<String> = fake.calls().into_iter().map(|(n, _)| n).collect();
         assert_eq!(
             order,
