@@ -328,6 +328,16 @@ fn started_report_for(commands: &[Command], id: &str) -> bool {
     })
 }
 
+fn stopped_report_for(commands: &[Command], id: &str) -> bool {
+    spawns(commands).into_iter().any(|(_, task)| match task {
+        Task::Post { url, body, .. } => {
+            url.ends_with("/Sessions/Playing/Stopped")
+                && body.contains(&format!("\"ItemId\":\"{id}\""))
+        }
+        _ => false,
+    })
+}
+
 #[test]
 fn a_track_that_ends_hands_over_to_the_albums_next_one() {
     let (mut runner, _) = shelf();
@@ -410,8 +420,64 @@ fn the_next_track_is_queued_and_its_taking_over_is_followed() {
         "the track that took over is reported started"
     );
     assert!(
-        asked(&commands, "/Sessions/Playing/Stopped").is_some(),
+        stopped_report_for(&commands, "tr1"),
         "the one that ended is reported stopped"
+    );
+}
+
+/// The hand-over names the tracks that were queued, even after the
+/// listener opened another album whose tracks have loaded.
+#[test]
+fn a_hand_over_after_opening_another_album_reports_the_queued_tracks() {
+    let (mut runner, _) = shelf();
+    let commands = runner.action(action_id("tile-0"));
+    let (tracks, _) = asked(&commands, "ParentId=al1").expect("tracks");
+    let _ = runner.task_outcome(tracks, ok(TRACKS));
+    let played = runner.action(action_id("row-0"));
+    let _ = runner.action(ActionId::BACK);
+    let _ = runner.action(ActionId::BACK);
+    let commands = runner.action(action_id("tile-1"));
+    let (second, _) = asked(&commands, "ParentId=al2").expect("second album's tracks");
+    let _ = runner.task_outcome(
+        second,
+        ok(r#"{"Items":[{"Id":"b1","Name":"One"},{"Id":"b2","Name":"Two"}],"TotalRecordCount":2}"#),
+    );
+    let commands = hand_over_gaplessly(&mut runner, played);
+    assert!(
+        started_report_for(&commands, "tr2"),
+        "the queued track started"
+    );
+    assert!(
+        stopped_report_for(&commands, "tr1"),
+        "the ended track stopped"
+    );
+    assert!(
+        !started_report_for(&commands, "b2"),
+        "nothing of the album open now"
+    );
+}
+
+/// A track started on the last loaded row queues the next one once the
+/// rest of its album arrives.
+#[test]
+fn the_next_track_is_queued_when_its_page_arrives_during_play() {
+    let (mut runner, _) = shelf();
+    let commands = runner.action(action_id("tile-0"));
+    let (tracks, _) = asked(&commands, "ParentId=al1").expect("tracks");
+    let commands = runner.task_outcome(
+        tracks,
+        ok(r#"{"Items":[{"Id":"tr1","Name":"Opening","RunTimeTicks":1870000000}],"TotalRecordCount":2}"#),
+    );
+    let (rest, _) = asked(&commands, "StartIndex=1").expect("the rest of the album");
+    let played = runner.action(action_id("row-0"));
+    let _ = runner.task_outcome(
+        rest,
+        ok(r#"{"Items":[{"Id":"tr2","Name":"Closing","RunTimeTicks":2400000000}],"TotalRecordCount":2}"#),
+    );
+    let commands = hand_over_gaplessly(&mut runner, played);
+    assert!(
+        started_report_for(&commands, "tr2"),
+        "the track that arrived later was queued and took over"
     );
 }
 
