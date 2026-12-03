@@ -8481,12 +8481,30 @@ mod prewarm_edition_tests {
 
     /// Segment filenames under item 7 once `want` of them have landed, or
     /// whatever is there after the timeout.
+    ///
+    /// The deadline is 30 s (V1554). `seed_with` points the cache at a shell
+    /// stub that prints fixed boxes, so the wait is not encode time: it is
+    /// three stub spawns plus the prewarm task's scheduling, which a busy CI
+    /// runner stretched past the old 5 s (B1551).
+    /// A pass still returns as soon as `want` segments land.
     async fn warmed(root: &Path, want: usize) -> Vec<String> {
+        warmed_within(root, want, WARMED_POLLS).await
+    }
+
+    /// 1200 polls of 25 ms: the 30 s a positive wait allows.
+    const WARMED_POLLS: usize = 1200;
+    /// 200 polls of 25 ms: how long a check that no extra segment appears
+    /// watches. It waits out its whole window on a pass, so it keeps the
+    /// old 5 s rather than the positive deadline.
+    const NO_EXTRA_POLLS: usize = 200;
+
+    async fn warmed_within(root: &Path, want: usize, polls: usize) -> Vec<String> {
         let mut names = Vec::new();
         // Only finished segments count: an encode in flight is a
         // `{name}.{n}.ts.tmp` until its rename, and a slow runner can show
-        // `want` of those before any segment lands.
-        for _ in 0..200 {
+        // `want` of those before any segment lands. The read after the last
+        // sleep counts too, so a segment landing in the final interval does.
+        for poll in 0..=polls {
             names = std::fs::read_dir(root.join("7"))
                 .map(|d| {
                     d.filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -8494,7 +8512,7 @@ mod prewarm_edition_tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            if names.len() >= want {
+            if names.len() >= want || poll == polls {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -8629,7 +8647,7 @@ mod prewarm_edition_tests {
             .await
             .unwrap();
         assert_eq!(
-            warmed(&root, want + 1).await.len(),
+            warmed_within(&root, want + 1, NO_EXTRA_POLLS).await.len(),
             want,
             "the request read a prewarmed file instead of encoding its own"
         );
@@ -9067,7 +9085,7 @@ mod prewarm_edition_tests {
             .await
             .unwrap();
         assert_eq!(
-            warmed(&root, want + 1).await.len(),
+            warmed_within(&root, want + 1, NO_EXTRA_POLLS).await.len(),
             want,
             "the first request read a prewarmed file instead of encoding its own"
         );
