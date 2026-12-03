@@ -4106,7 +4106,7 @@ index dbea710..73542f4 100644
      fn known_damage_does_not_hide_changes_elsewhere() {
          let (mut planner, mut frame) = started(32, 32);
 diff --git a/crates/kobo-hal/src/audio.rs b/crates/kobo-hal/src/audio.rs
-index 9f5ad70..a51bdad 100644
+index 9f5ad70..b5a5020 100644
 --- a/crates/kobo-hal/src/audio.rs
 +++ b/crates/kobo-hal/src/audio.rs
 @@ -150,6 +150,12 @@ struct State {
@@ -4143,7 +4143,7 @@ index 9f5ad70..a51bdad 100644
      Pause,
      Seek(u32),
      Stop,
-@@ -283,6 +295,25 @@ impl Audio {
+@@ -283,6 +295,40 @@ impl Audio {
          )
      }
  
@@ -4160,27 +4160,39 @@ index 9f5ad70..a51bdad 100644
 +    /// queue. The queued book is fetched and opened in the background while
 +    /// the loaded one plays. One that is not ready when the loaded book
 +    /// finishes is dropped, and the book finishes as before.
-+    #[must_use]
-+    pub fn queue(&self, source: Option<Source>) -> DeviceResult {
-+        locked(&self.state).queued = source.is_some();
-+        self.send(Command::Queue(source))
++    ///
++    /// Answers the hand-over count as it stood when the queue was taken,
++    /// read under the same lock that marks it queued: a count above it
++    /// later means this source took over, even if that happened before the
++    /// caller first read the queue's state.
++    ///
++    /// # Errors
++    ///
++    /// The worker is gone.
++    pub fn queue(&self, source: Option<Source>) -> Result<u32, DeviceError> {
++        let baseline = {
++            let mut state = locked(&self.state);
++            state.queued = source.is_some();
++            state.advanced
++        };
++        match self.send(Command::Queue(source)) {
++            DeviceResult::Failed(error) => Err(error),
++            _ => Ok(baseline),
++        }
 +    }
 +
      #[must_use]
      pub fn load(&self, source: Source) -> DeviceResult {
          {
-@@ -497,6 +528,19 @@ impl Media {
+@@ -497,6 +543,16 @@ impl Media {
      }
  }
  
-+/// The queued book, when it opened in time; the queue is empty after.
-+fn take_next(
-+    next: &mut Option<mpsc::Receiver<Result<Book, DeviceError>>>,
-+    state: &Mutex<State>,
-+) -> Option<Book> {
-+    let next = next.take();
-+    locked(state).queued = false;
-+    match next?.try_recv() {
++/// The queued book, when it opened in time. The caller publishes the empty
++/// queue, in the same state update as the hand-over when there is one, so
++/// a reader never sees the queue gone before the advance.
++fn take_next(next: &mut Option<mpsc::Receiver<Result<Book, DeviceError>>>) -> Option<Book> {
++    match next.take()?.try_recv() {
 +        Ok(Ok(book)) => Some(book),
 +        _ => None,
 +    }
@@ -4189,7 +4201,7 @@ index 9f5ad70..a51bdad 100644
  fn fault_error(fault: Fault) -> DeviceError {
      match fault {
          Fault::Unreadable => DeviceError::NotFound,
-@@ -529,6 +573,8 @@ struct Worker<'a> {
+@@ -529,6 +585,8 @@ struct Worker<'a> {
      /// When the book was paused, while the stream is kept alive.
      paused_at: Option<Instant>,
      chunk: Vec<i16>,
@@ -4198,7 +4210,7 @@ index 9f5ad70..a51bdad 100644
  }
  
  fn run(
-@@ -549,6 +595,7 @@ fn run(
+@@ -549,6 +607,7 @@ fn run(
          next_write: Instant::now(),
          paused_at: None,
          chunk: Vec::new(),
@@ -4206,7 +4218,7 @@ index 9f5ad70..a51bdad 100644
      };
      loop {
          let playback = locked(state).playback;
-@@ -580,6 +627,7 @@ impl Worker<'_> {
+@@ -580,6 +639,7 @@ impl Worker<'_> {
      fn handle(&mut self, command: Command) {
          match command {
              Command::Load(source) => self.load(source),
@@ -4214,7 +4226,7 @@ index 9f5ad70..a51bdad 100644
              Command::Play { restart } => self.play(restart),
              Command::Pause => {
                  let mut observed = locked(self.state);
-@@ -592,6 +640,7 @@ impl Worker<'_> {
+@@ -592,6 +652,7 @@ impl Worker<'_> {
              }
              Command::Seek(position_ms) => self.seek(position_ms),
              Command::Stop => {
@@ -4222,7 +4234,7 @@ index 9f5ad70..a51bdad 100644
                  stop_sink(&mut self.sink);
                  self.waiting = None;
                  self.paused_at = None;
-@@ -624,7 +673,31 @@ impl Worker<'_> {
+@@ -624,7 +685,31 @@ impl Worker<'_> {
          }
      }
  
@@ -4254,14 +4266,18 @@ index 9f5ad70..a51bdad 100644
          stop_sink(&mut self.sink);
          self.waiting = None;
          self.paused_at = None;
-@@ -766,7 +839,26 @@ impl Worker<'_> {
+@@ -766,7 +851,31 @@ impl Worker<'_> {
          let sink = self.sink.as_mut().ok_or(DeviceError::Unreachable)?;
          let media = self.media.as_mut().ok_or(DeviceError::NotFound)?;
          let frames = sink.frames_in_ms(CHUNK_MS);
 -        if !media.fill(frames)? {
 +        let mut ready = media.fill(frames)?;
 +        if !ready {
-+            if let Some(book) = take_next(&mut self.next, self.state) {
++            let taken = take_next(&mut self.next);
++            if taken.is_none() {
++                locked(self.state).queued = false;
++            }
++            if let Some(book) = taken {
 +                // The queued book takes over at the sink's rate and the
 +                // chosen speed, and the stream stays open: no lead-in, no gap.
 +                let speed = media.stretcher.speed_percent();
@@ -4273,6 +4289,7 @@ index 9f5ad70..a51bdad 100644
 +                    observed.position_ms = 0;
 +                    observed.duration_ms = duration_ms;
 +                    observed.description = Some(description);
++                    observed.queued = false;
 +                    observed.advanced = observed.advanced.wrapping_add(1);
 +                }
 +                ready = media.fill(frames)?;
@@ -4282,7 +4299,7 @@ index 9f5ad70..a51bdad 100644
              let mut observed = locked(self.state);
              observed.position_ms = observed.duration_ms;
              observed.playback = AudioPlaybackState::Finished;
-@@ -1338,6 +1430,46 @@ mod tests {
+@@ -1338,6 +1447,52 @@ mod tests {
          assert!(audio.is_playing());
      }
  
@@ -4295,7 +4312,13 @@ index 9f5ad70..a51bdad 100644
 +        let audio = Audio::simulated_with(stack.sockets.clone(), Duration::from_secs(3));
 +        let _ = audio.load(Source::File(fixture("pcm.wav")));
 +        settled(&audio);
-+        let _ = audio.queue(Some(Source::File(fixture("lossless.flac"))));
++        assert_eq!(
++            audio
++                .queue(Some(Source::File(fixture("lossless.flac"))))
++                .ok(),
++            Some(0),
++            "the count as the queue was taken"
++        );
 +        assert_eq!(audio.queue_state(), (0, true));
 +        let _ = audio.play();
 +        assert!(
@@ -4443,7 +4466,7 @@ index 94c0621..57437f8 100644
      fn something_that_is_not_a_picture_is_refused_rather_than_guessed_at() {
          let error = decode(b"<!doctype html><title>not a picture</title>").expect_err("refused");
 diff --git a/crates/kobo-policy/src/services.rs b/crates/kobo-policy/src/services.rs
-index e2d51fa..df0ee3b 100644
+index e2d51fa..b7bac4d 100644
 --- a/crates/kobo-policy/src/services.rs
 +++ b/crates/kobo-policy/src/services.rs
 @@ -123,6 +123,10 @@ pub struct DeviceServices {
@@ -4475,15 +4498,17 @@ index e2d51fa..df0ee3b 100644
              | DeviceRequest::PlayAudio
              | DeviceRequest::PauseAudio
              | DeviceRequest::SeekAudio { .. }
-@@ -717,6 +725,19 @@ impl DeviceServices {
+@@ -717,6 +725,21 @@ impl DeviceServices {
          let moved = elapsed.saturating_mul(u64::from(self.audio_speed_percent)) / 100;
          let position = u64::from(from_ms).saturating_add(moved);
          if position >= u64::from(self.audio_duration_ms) {
++            // The track that ended, before the queued one replaces it.
++            let ended_ms = u64::from(self.audio_duration_ms);
 +            let queued = self.audio_queued.take();
 +            if let Some(Ok(())) = queued.map(|source| self.open_audio(&source)) {
 +                // The queued source carries on from the end, as the runtime
 +                // hands over on the open stream.
-+                let over = position - u64::from(self.audio_duration_ms);
++                let over = position - ended_ms;
 +                self.audio_advanced = self.audio_advanced.wrapping_add(1);
 +                let at = u32::try_from(over)
 +                    .unwrap_or(u32::MAX)
@@ -4495,7 +4520,7 @@ index e2d51fa..df0ee3b 100644
              self.audio_position_ms = self.audio_duration_ms;
              self.audio_state = AudioPlaybackState::Finished;
              self.audio_started = None;
-@@ -725,6 +746,36 @@ impl DeviceServices {
+@@ -725,6 +748,36 @@ impl DeviceServices {
          }
      }
  
@@ -4532,7 +4557,7 @@ index e2d51fa..df0ee3b 100644
      fn handle_audio(&mut self, request: &DeviceRequest) -> DeviceResult {
          if let Some(reason) = self.refusal(Capability::BluetoothAudio) {
              return DeviceResult::Denied(reason);
-@@ -738,32 +789,21 @@ impl DeviceServices {
+@@ -738,32 +791,21 @@ impl DeviceServices {
              DeviceRequest::ReadAudio => {}
              DeviceRequest::LoadAudio { source } => {
                  self.audio_started = None;
@@ -4576,7 +4601,7 @@ index e2d51fa..df0ee3b 100644
              DeviceRequest::PlayAudio
              | DeviceRequest::SeekAudio { .. }
              | DeviceRequest::ReadAudioDetail
-@@ -926,6 +966,8 @@ pub fn request_capability(request: &DeviceRequest) -> Option<Capability> {
+@@ -926,6 +968,8 @@ pub fn request_capability(request: &DeviceRequest) -> Option<Capability> {
          | DeviceRequest::DisconnectWifi => Capability::WifiControl,
          DeviceRequest::ReadAudio
          | DeviceRequest::LoadAudio { .. }
@@ -4585,6 +4610,42 @@ index e2d51fa..df0ee3b 100644
          | DeviceRequest::PlayAudio
          | DeviceRequest::PauseAudio
          | DeviceRequest::SeekAudio { .. }
+@@ -990,6 +1034,35 @@ mod tests {
+     use crate::{Capability, Declared, PowerPolicy};
+     use kobo_protocol::{DenyReason, DeviceRequest, DeviceResult, UpdateChannel};
+ 
++    /// A queued track longer than the one that ended starts past the end
++    /// of the ended one by the overshoot, measured against the ended one.
++    #[test]
++    fn a_queued_track_starts_at_the_overshoot_of_the_one_that_ended() {
++        use kobo_protocol::{AudioDetail, AudioPlaybackState, AudioSource};
++        let opener = super::AudioOpener(std::sync::Arc::new(|_: &AudioSource| {
++            Some(Ok(super::SimulatedBook {
++                duration_ms: 2_000,
++                detail: AudioDetail::default(),
++            }))
++        }));
++        let mut services = DeviceServices::simulated().with_audio_opener(opener);
++        services.audio_duration_ms = 1_000;
++        services.audio_state = AudioPlaybackState::Playing;
++        services.audio_queued = Some(AudioSource::Stream("next".into()));
++        let since = std::time::Instant::now()
++            .checked_sub(std::time::Duration::from_millis(1_100))
++            .expect("a clock past 1.1 s");
++        services.audio_started = Some((since, 0));
++        services.refresh_audio();
++        assert_eq!(services.audio_advanced, 1);
++        assert_eq!(services.audio_duration_ms, 2_000);
++        assert!(
++            (100..1_000).contains(&services.audio_position_ms),
++            "the overshoot past 1 s, not the end of the new track: {}",
++            services.audio_position_ms
++        );
++    }
++
+     fn seconds_of(duration: std::time::Duration) -> u32 {
+         u32::try_from(duration.as_secs()).expect("policy fits in u32")
+     }
 diff --git a/crates/kobo-policy/src/shelf.rs b/crates/kobo-policy/src/shelf.rs
 index 0742b92..14965f5 100644
 --- a/crates/kobo-policy/src/shelf.rs
@@ -4828,10 +4889,10 @@ index cfd97b2..f57092e 100644
      let title = reader.string()?;
      let author = reader.string()?;
 diff --git a/crates/kobo-protocol/src/tests.rs b/crates/kobo-protocol/src/tests.rs
-index 97eefa2..3de9c97 100644
+index 97eefa2..f2def7a 100644
 --- a/crates/kobo-protocol/src/tests.rs
 +++ b/crates/kobo-protocol/src/tests.rs
-@@ -575,6 +575,50 @@ fn a_time_zone_travels_both_ways_and_nothing_that_is_not_one_does() {
+@@ -575,6 +575,52 @@ fn a_time_zone_travels_both_ways_and_nothing_that_is_not_one_does() {
      assert!(encode(&old).is_err());
  }
  
@@ -4840,7 +4901,9 @@ index 97eefa2..3de9c97 100644
 +    for message in [
 +        Message::DeviceRequest(DeviceRequest::QueueAudio { source: None }),
 +        Message::DeviceRequest(DeviceRequest::QueueAudio {
-+            source: Some(AudioSource::Stream("https://example.test/a.flac".to_owned())),
++            source: Some(AudioSource::Stream(
++                "https://example.test/a.flac".to_owned(),
++            )),
 +        }),
 +        Message::DeviceRequest(DeviceRequest::QueueAudio {
 +            source: Some(AudioSource::Shelf("next".to_owned())),
@@ -5214,10 +5277,10 @@ index fb5d866..8c4a7ae 100644
          id: "sidekick",
          title: "Sidekick",
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 3328b02..8be4c76 100644
+index 3328b02..a5adfad 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
-@@ -3822,6 +3822,78 @@ fn host_applications(
+@@ -3822,6 +3822,82 @@ fn host_applications(
                                              },
                                          )
                                      }
@@ -5280,13 +5343,17 @@ index 3328b02..8be4c76 100644
 +                                                };
 +                                                match source {
 +                                                    Ok(source) => {
-+                                                        if let failed @ kobo_protocol::DeviceResult::Failed(_) =
-+                                                            audio.queue(source)
-+                                                        {
-+                                                            return failed;
++                                                        // The count as the queue was taken, and
++                                                        // the queue as asked: a hand-over that
++                                                        // already happened shows on the next read.
++                                                        let queued = source.is_some();
++                                                        match audio.queue(source) {
++                                                            Ok(advanced) => kobo_protocol::DeviceResult::AudioQueue {
++                                                                advanced,
++                                                                queued,
++                                                            },
++                                                            Err(error) => kobo_protocol::DeviceResult::Failed(error),
 +                                                        }
-+                                                        let (advanced, queued) = audio.queue_state();
-+                                                        kobo_protocol::DeviceResult::AudioQueue { advanced, queued }
 +                                                    }
 +                                                    Err(refused) => refused,
 +                                                }
