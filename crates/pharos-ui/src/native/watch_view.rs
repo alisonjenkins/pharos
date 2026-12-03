@@ -46,6 +46,9 @@ pub const VIDEO_ID: &str = "pharos-video";
 /// The `<audio>` of a song handing over to the next, which takes
 /// [`VIDEO_ID`].
 pub const OUTGOING_ID: &str = "pharos-video-out";
+/// The `<audio>` of the song mounted ahead of the playing one's end, which
+/// takes [`VIDEO_ID`] as it starts (ADR 0161).
+pub const NEXT_ID: &str = "pharos-video-next";
 /// The element that goes fullscreen: the video with its controls.
 pub const PLAYER_ID: &str = "pharos-player";
 /// The skip intro/credits button, and Up Next's Play now: on a TV each
