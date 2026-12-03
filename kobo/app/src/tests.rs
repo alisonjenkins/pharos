@@ -287,6 +287,80 @@ fn playing_a_track_tells_pharos_where_the_listener_is() {
     );
 }
 
+fn audio(state: AudioPlaybackState) -> DeviceResult {
+    DeviceResult::Audio {
+        available: true,
+        state,
+        position_ms: 240_000,
+        duration_ms: 240_000,
+        volume: 50,
+    }
+}
+
+/// Answers the player's device requests as the runtime would: audio idle,
+/// headphones connected, then the load answered by a track already at its
+/// end. Returns what that led to.
+fn finish_track(runner: &mut AppRunner<Pharos>) -> Vec<Command> {
+    let headphones = DeviceResult::Bluetooth {
+        available: true,
+        enabled: true,
+        devices: vec![BluetoothDevice {
+            address: "00:11:22:33:44:55".into(),
+            name: "Headphones".into(),
+            kind: BluetoothDeviceKind::Audio,
+            paired: true,
+            connected: true,
+        }],
+        restart_on_exit: false,
+    };
+    let mut out = runner.device_result(audio(AudioPlaybackState::Idle));
+    out.extend(runner.device_result(headphones));
+    out.extend(runner.device_result(audio(AudioPlaybackState::Finished)));
+    out
+}
+
+fn started_report_for(commands: &[Command], id: &str) -> bool {
+    spawns(commands).into_iter().any(|(_, task)| match task {
+        Task::Post { url, body, .. } => {
+            url.ends_with("/Sessions/Playing") && body.contains(&format!("\"ItemId\":\"{id}\""))
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn a_track_that_ends_hands_over_to_the_albums_next_one() {
+    let (mut runner, _) = shelf();
+    let commands = runner.action(action_id("tile-0"));
+    let (tracks, _) = asked(&commands, "ParentId=al1").expect("tracks");
+    let _ = runner.task_outcome(tracks, ok(TRACKS));
+    let _ = runner.action(action_id("row-0"));
+    let commands = finish_track(&mut runner);
+    assert!(
+        started_report_for(&commands, "tr2"),
+        "the next track starts and is reported"
+    );
+}
+
+#[test]
+fn the_albums_last_track_ending_plays_nothing_more() {
+    let (mut runner, _) = playing();
+    let commands = finish_track(&mut runner);
+    assert!(!started_report_for(&commands, "tr1"));
+    assert!(!started_report_for(&commands, "tr2"));
+}
+
+#[test]
+fn what_follows_a_track_is_the_next_loaded_one_of_the_open_album() {
+    assert_eq!(after_track(true, 0, 2, 2), AfterTrack::Next(1));
+    assert_eq!(after_track(true, 1, 2, 2), AfterTrack::Stop("last_track"));
+    assert_eq!(after_track(true, 1, 2, 5), AfterTrack::Stop("not_loaded"));
+    assert_eq!(
+        after_track(false, 0, 2, 2),
+        AfterTrack::Stop("album_closed")
+    );
+}
+
 #[test]
 fn leaving_the_player_keeps_playing_and_backs_out_to_the_album() {
     let (mut runner, _) = playing();
