@@ -87,7 +87,30 @@ pub(crate) fn play(
     st.started = false;
     st.from_start = asked_from_start(gen);
     want_start();
-    let classes = CLASSES.get().ok_or("play before onCreate")?;
+    st.player = Some(new_player(env, &item.id, source)?);
+    if !queue.iter().any(|i| i.id == item.id) {
+        queue = vec![item.clone()];
+    }
+    snapshot::note_track(&item.id, &ids(&queue), item.duration_ms);
+    st.current = Some(item.clone());
+    st.queue = queue;
+    let session = st.session.clone();
+    drop(guard);
+    set_metadata(env, session.as_obj(), &item, item.duration_ms)?;
+    set_playback_state(env, session.as_obj(), STATE_BUFFERING, 0)?;
+    log(&format!(
+        "preparing id={} source={}",
+        item.id,
+        art::redact(source)
+    ));
+    Ok(())
+}
+
+/// A `MediaPlayer` for `source` with this app's listener, volume and audio
+/// attributes, preparing asynchronously: `PharosPlayerListener.onPrepared`
+/// follows. `id` names it in the log.
+pub(crate) fn new_player(env: &mut Env, id: &str, source: &str) -> R<GlobalRef> {
+    let classes = CLASSES.get().ok_or("player before onCreate")?;
     let player = env
         .new_object(
             jni::jni_str!("android/media/MediaPlayer"),
@@ -120,10 +143,10 @@ pub(crate) fn play(
     )
     .map_err(jerr("setOnCompletionListener"))?;
     if let Err(e) = apply_volume(env, &player) {
-        log(&format!("play id={}: volume not set: {e}", item.id));
+        log(&format!("play id={}: volume not set: {e}", id));
     }
     if let Err(e) = focus::apply(env, &player) {
-        log(&format!("play id={}: no audio attributes: {e}", item.id));
+        log(&format!("play id={}: no audio attributes: {e}", id));
     }
     let src = JObject::from(env.new_string(source).map_err(jerr("source"))?);
     env.call_method(
@@ -140,23 +163,7 @@ pub(crate) fn play(
         &[],
     )
     .map_err(jerr("prepareAsync"))?;
-    st.player = Some(GlobalRef::new(env, &player).map_err(jerr("global player"))?);
-    if !queue.iter().any(|i| i.id == item.id) {
-        queue = vec![item.clone()];
-    }
-    snapshot::note_track(&item.id, &ids(&queue), item.duration_ms);
-    st.current = Some(item.clone());
-    st.queue = queue;
-    let session = st.session.clone();
-    drop(guard);
-    set_metadata(env, session.as_obj(), &item, item.duration_ms)?;
-    set_playback_state(env, session.as_obj(), STATE_BUFFERING, 0)?;
-    log(&format!(
-        "preparing id={} source={}",
-        item.id,
-        art::redact(source)
-    ));
-    Ok(())
+    GlobalRef::new(env, &player).map_err(jerr("global player"))
 }
 
 /// `id` as listed in `queue` when it is a book's part: the listing carries
