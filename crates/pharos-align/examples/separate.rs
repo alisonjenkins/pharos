@@ -57,7 +57,7 @@ fn write(path: &str, audio: &Stereo) -> Result<(), Error> {
 
 fn main() -> Result<(), Error> {
     let pairs: Vec<String> = std::env::args().skip(1).collect();
-    if pairs.is_empty() || pairs.len() % 2 != 0 {
+    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
         return Err(USAGE.into());
     }
     let ffmpeg = std::env::var("PHAROS_ALIGNER_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
