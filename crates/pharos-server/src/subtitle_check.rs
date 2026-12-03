@@ -660,13 +660,17 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         done: &mut std::collections::HashSet<u64>,
     ) {
         while let Some(id) = on_demand.pop() {
-            if !done.insert(id) {
+            if done.contains(&id) {
                 continue;
             }
+            // A failed read leaves `id` out of `done`, so the backfill (or a
+            // later open) still checks the item.
             let item = match self.store.get(id).await {
                 Ok(item) => item,
                 Err(e) => {
-                    tracing::debug!(item_id = id, error = %e, "subtitle check: on-demand item unreadable");
+                    tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand item unreadable");
+                    metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
+                        .increment(1);
                     continue;
                 }
             };
@@ -679,9 +683,12 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
                 Ok(rows) => rows,
                 Err(e) => {
                     tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand rows unreadable");
+                    metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
+                        .increment(1);
                     continue;
                 }
             };
+            done.insert(id);
             let tracks = self
                 .due_tracks(
                     &item,
