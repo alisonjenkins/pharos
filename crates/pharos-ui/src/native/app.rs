@@ -10241,7 +10241,11 @@ fn Player(
         if p.kind == ItemKind::Audio {
             ListenView {
                 // A retired song's screen is hidden; it draws no visualiser.
-                compact: compact || matches!(slot, Slot::Outgoing(Handoff { ready: true, .. })),
+                // A song mounted ahead draws nothing: the shared canvas is
+                // the playing song's until it is promoted (ADR 0161).
+                compact: compact
+                    || slot.is_next()
+                    || matches!(slot, Slot::Outgoing(Handoff { ready: true, .. })),
                 in_sight,
                 media_id: slot.media_id(),
                 on_host: io.read().music().is_some(),
