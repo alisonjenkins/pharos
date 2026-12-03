@@ -177,7 +177,7 @@ pub async fn lookup<S: SubtitleCheckStore>(
     let stored = row.sidecar_mtime.zip(row.sidecar_size);
     let current = video == Some((row.source_mtime, row.source_size))
         && sidecar == stored
-        && ask.made_from.map_or(true, |from| stored == Some(from));
+        && ask.made_from.is_none_or(|from| stored == Some(from));
     if !current {
         return (Err(Outcome::Stale), Some(key));
     }
