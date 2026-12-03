@@ -30,7 +30,7 @@ fn read_f32(path: &str) -> Result<Vec<f32>, Error> {
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (model, pairs) = args.split_first().ok_or(USAGE)?;
-    if pairs.is_empty() || pairs.len() % 2 != 0 {
+    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
         return Err(USAGE.into());
     }
     let r = Recogniser::load(Path::new(model), std::env::var_os("CPU").is_none())?;
