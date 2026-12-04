@@ -108,7 +108,7 @@ fn stored_pieces(json: &str) -> Option<Vec<(i64, i64)>> {
 /// What identifies one stored check: its time and a hash of what it
 /// decided, so two checks stamped in the same second that store different
 /// corrections still differ (spec 040 FR-034).
-fn row_stamp(row: &SubtitleCheckRow) -> String {
+fn row_stamp(row: &SubtitleCheckRow) -> RowStamp {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for b in bytes {
@@ -121,7 +121,17 @@ fn row_stamp(row: &SubtitleCheckRow) -> String {
     eat(row.pieces_json.as_deref().unwrap_or("").as_bytes());
     eat(&row.offset_ms.unwrap_or(0).to_le_bytes());
     eat(&row.ratio.unwrap_or(1.0).to_bits().to_le_bytes());
-    format!("{}-{h:08x}", row.checked_at)
+    RowStamp {
+        text: format!("{}-{h:08x}", row.checked_at),
+        pending: row.verdict.is_none(),
+    }
+}
+
+/// [`row_stamp`]'s text, and whether the row holds no verdict yet (a retry
+/// is waiting), which the timing state does not call checked.
+struct RowStamp {
+    text: String,
+    pending: bool,
 }
 
 /// The correction a current row asks for, if the policy serves it.
@@ -175,7 +185,11 @@ async fn lookup_row<S: SubtitleCheckStore>(
     stream_index: u32,
     ask: Ask<'_>,
     read_off: bool,
-) -> (Result<Correction, Outcome>, Option<String>, Option<String>) {
+) -> (
+    Result<Correction, Outcome>,
+    Option<String>,
+    Option<RowStamp>,
+) {
     if ask.raw {
         return (Err(Outcome::Raw), None, None);
     }
@@ -344,9 +358,11 @@ pub async fn timing_states<S: SubtitleCheckStore>(
     for c in candidates_for(item).await.iter().filter(|c| c.is_text()) {
         let (found, _, stamp) =
             lookup_row(store, policy, item, c.index, Ask::default(), true).await;
+        // A row with no verdict is a retry waiting, not a result.
+        let pending = stamp.as_ref().is_some_and(|s| s.pending);
         let state = match found {
             Ok(_) => Timing::Retimed,
-            Err(Outcome::NoCorrection | Outcome::NotTrusted) => Timing::Checked,
+            Err(Outcome::NoCorrection | Outcome::NotTrusted) if !pending => Timing::Checked,
             Err(_) if checking => Timing::Checking,
             Err(_) => Timing::Unchecked,
         };
@@ -355,7 +371,7 @@ pub async fn timing_states<S: SubtitleCheckStore>(
             state,
             generation: format!(
                 "{TIMING_GENERATION}.{}",
-                stamp.unwrap_or_else(|| "0".into())
+                stamp.map_or_else(|| "0".into(), |s| s.text)
             ),
         });
     }
@@ -764,6 +780,16 @@ mod tests {
         s.store.put_subtitle_check(row).await.unwrap();
         assert_eq!(now(false).await[0].state, Timing::Unchecked);
         assert_eq!(now(true).await[0].state, Timing::Checking);
+        // A retry waiting (no verdict yet) is no result.
+        let mut waiting = s.store.subtitle_checks(1).await.unwrap().remove(0);
+        waiting.check_version = crate::subtitle_check::CHECK_VERSION;
+        waiting.verdict = None;
+        s.store.put_subtitle_check(waiting.clone()).await.unwrap();
+        assert_eq!(now(true).await[0].state, Timing::Checking);
+        assert_eq!(now(false).await[0].state, Timing::Unchecked);
+        waiting.check_version = 1;
+        waiting.verdict = Some("fits".into());
+        s.store.put_subtitle_check(waiting).await.unwrap();
         // The policy serving nothing at all shows nothing either.
         // A current row the policy leaves off is still checked, and a track
         // with no current row is unchecked.
