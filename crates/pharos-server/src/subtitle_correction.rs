@@ -180,6 +180,7 @@ pub async fn lookup<S: SubtitleCheckStore>(
             check_version = row.check_version,
             accepted_versions = ?ACCEPTED_VERSIONS,
             reason = not_current_reason(&row),
+            stored_reason = row.reason,
             verdict = row.verdict.as_deref().unwrap_or(""),
             "subtitle correction: row is not current, not used"
         );
@@ -518,7 +519,8 @@ mod tests {
         let mut old = s.store.subtitle_checks(1).await.unwrap().remove(0);
         old.check_version = 1;
         old.verdict = Some("fits".into());
-        s.store.put_subtitle_check(old).await.unwrap();
+        old.reason = "median=0.90".into();
+        s.store.put_subtitle_check(old.clone()).await.unwrap();
         let buf = LogBuf::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(buf.clone())
@@ -526,7 +528,6 @@ mod tests {
             .finish();
         let _logs = tracing::subscriber::set_default(sub);
         assert_eq!(served(&s, DEFAULT).await, SRT);
-        assert_eq!(outcomes(&snap), [("not_checked,vtt".to_owned(), 1)]);
         let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         let line = log
             .lines()
@@ -537,9 +538,29 @@ mod tests {
             "accepted_versions=[3, 2]",
             "reason=\"older_version\"",
             "verdict=\"fits\"",
+            "stored_reason=\"median=0.90\"",
         ] {
             assert!(line.contains(want), "missing {want} in {line}");
         }
+        // A kept version the gate ended is rejected too, and says which gate.
+        old.check_version = 2;
+        old.verdict = Some("unknown".into());
+        old.reason = "language_mismatch:en/ja".into();
+        s.store.put_subtitle_check(old).await.unwrap();
+        assert_eq!(served(&s, DEFAULT).await, SRT);
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line = log
+            .lines()
+            .rfind(|l| l.contains("row is not current"))
+            .unwrap();
+        for want in [
+            "check_version=2",
+            "reason=\"stopped_at_gate\"",
+            "stored_reason=\"language_mismatch:en/ja\"",
+        ] {
+            assert!(line.contains(want), "missing {want} in {line}");
+        }
+        assert_eq!(outcomes(&snap), [("not_checked,vtt".to_owned(), 2)]);
     }
 
     #[derive(Clone, Default)]
