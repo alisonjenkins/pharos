@@ -5,7 +5,7 @@
 //! default), or speech and aligner corrections (`[subtitle_check].apply`,
 //! off until calibrated, FR-014).
 
-use crate::subtitle_check::{is_current_version, source_key};
+use crate::subtitle_check::{is_current_version, source_key, CHECK_VERSION};
 use crate::subtitle_styling::{candidates_for, signature};
 use pharos_core::{MediaItem, SubtitleCheckRow, SubtitleCheckStore};
 use pharos_subs::check::serve::Correction;
@@ -168,12 +168,20 @@ pub async fn lookup<S: SubtitleCheckStore>(
     };
     // A row an older checker left is not this checker's verdict: the check
     // redoes it, and until then it says nothing about the track.
-    let Some(row) = rows
-        .into_iter()
-        .find(|r| r.source_key == key && is_current_version(r))
-    else {
+    let Some(row) = rows.into_iter().find(|r| r.source_key == key) else {
         return (Err(Outcome::NotChecked), Some(key));
     };
+    if !is_current_version(&row) {
+        tracing::debug!(
+            media.id = item.id,
+            key,
+            check_version = row.check_version,
+            current_version = CHECK_VERSION,
+            verdict = row.verdict.as_deref().unwrap_or(""),
+            "subtitle correction: row is from an older checker, not used"
+        );
+        return (Err(Outcome::NotChecked), Some(key));
+    }
     let video = signature(&item.path).await;
     let sidecar = match c.sidecar.as_deref() {
         Some(p) => signature(p).await,
