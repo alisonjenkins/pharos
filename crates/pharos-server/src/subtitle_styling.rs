@@ -348,7 +348,7 @@ impl OnDemand {
     }
 
     /// The consumer is done with `item`, whatever the outcome.
-    pub(crate) fn finish(&self, item: MediaId) {
+    pub fn finish(&self, item: MediaId) {
         self.inner
             .active
             .lock()

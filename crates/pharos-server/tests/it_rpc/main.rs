@@ -41,6 +41,7 @@ mod revocation;
 mod revocation_sites;
 mod session;
 mod styled_track;
+mod subtitle_timing;
 mod telemetry;
 mod traffic;
 mod user_data;

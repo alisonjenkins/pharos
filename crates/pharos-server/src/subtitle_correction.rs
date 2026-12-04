@@ -331,6 +331,19 @@ pub async fn timing_states<S: SubtitleCheckStore>(
     out
 }
 
+/// Counts one poll of an item's timing states in
+/// `pharos_subtitle_timing_poll_total{state}` under the worst state it saw,
+/// so a poll with a track still checking reads as checking (FR-031).
+pub fn count_poll(states: impl IntoIterator<Item = Timing>) -> Timing {
+    let seen: Vec<Timing> = states.into_iter().collect();
+    let worst = [Timing::Checking, Timing::Retimed, Timing::Checked]
+        .into_iter()
+        .find(|w| seen.contains(w))
+        .unwrap_or(Timing::Unchecked);
+    metrics::counter!("pharos_subtitle_timing_poll_total", "state" => worst.label()).increment(1);
+    worst
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -586,6 +599,39 @@ mod tests {
                 ("stale,ass".to_owned(), 1),
                 ("stale,styled".to_owned(), 1),
                 ("stale,vtt".to_owned(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_poll_counts_under_the_worst_state_it_saw() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        use Timing::*;
+        assert_eq!(count_poll([Retimed, Checking, Checked]), Checking);
+        assert_eq!(count_poll([Checked, Retimed]), Retimed);
+        assert_eq!(count_poll([Unchecked, Checked]), Checked);
+        assert_eq!(count_poll([]), Unchecked);
+        assert_eq!(count_poll([Retimed]), Retimed);
+        let mut seen: Vec<(String, u64)> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_timing_poll_total")
+            .map(|(ck, _, _, v)| {
+                let DebugValue::Counter(c) = v else { panic!() };
+                (ck.key().labels().map(|l| l.value().to_owned()).collect(), c)
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("checked".to_owned(), 1),
+                ("checking".to_owned(), 1),
+                ("retimed".to_owned(), 2),
+                ("unchecked".to_owned(), 1),
             ]
         );
     }
