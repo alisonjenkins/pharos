@@ -102,6 +102,17 @@ impl PharosApi for Library {
         }
     }
 
+    async fn subtitle_timing(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+    ) -> Result<Vec<(u32, pharos_client::api::TrackTiming)>, ClientError> {
+        match self {
+            Self::Server(api) => api.subtitle_timing(call, id).await,
+            Self::Device(_) => Ok(Vec::new()),
+        }
+    }
+
     async fn lyrics(
         &self,
         call: &CallInfo,
