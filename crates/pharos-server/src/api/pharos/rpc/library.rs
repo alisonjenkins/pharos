@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use pharos_api::pharos_capnp::{
     credit, home_result, item_detail, item_id, item_summary, items_result, library as wire,
-    person_credit, person_result, track, user_state, version, CreditKind, Kind,
-    LibraryKind as WireKind, SegmentKind, Stereo3d, StereoFilter, SubtitleDelivery,
+    person_credit, person_result, track, track_timing, user_state, version, CreditKind, Kind,
+    LibraryKind as WireKind, SegmentKind, Stereo3d, StereoFilter, SubtitleDelivery, TimingState,
     UnreadableFilter,
 };
 use pharos_api::{server, Denial};
@@ -29,6 +29,7 @@ use crate::services::search::Hit;
 use crate::services::user_data::FolderMarks;
 use crate::services::{lyrics, mix, segments, watch};
 use crate::state::AppState;
+use crate::subtitle_correction::{count_poll, timing_states, Timing, TrackTiming};
 
 pub(super) struct Library {
     session: Rc<Session>,
@@ -626,13 +627,16 @@ impl server::library::Handler for Library {
             None
         };
         let tracks = watch::tracks(&item, draws_images, styling.as_ref()).await;
+        let timing = timing_of_tracks(state, &item, &tracks, styling.as_ref()).await;
         write_tracks(
             out.reborrow().init_audio_tracks(len(&tracks.audio)),
             &tracks.audio,
+            &[],
         );
         write_tracks(
             out.reborrow().init_subtitle_tracks(len(&tracks.subtitles)),
             &tracks.subtitles,
+            &timing,
         );
         let trickplay = watch::trickplay(state, &item);
         let mut sets = out.reborrow().init_trickplay(len(&trickplay));
@@ -699,6 +703,51 @@ impl server::library::Handler for Library {
             cast = cast.len(),
             "native detail: player facts"
         );
+        Ok(())
+    }
+
+    async fn subtitle_timing(
+        self: Rc<Self>,
+        params: wire::SubtitleTimingParams,
+        results: &mut wire::SubtitleTimingResults,
+    ) -> Result<(), capnp::Error> {
+        let id = read_item_id(params.get()?.get_id()?)?;
+        let user = match self.session.current_user().await {
+            Ok(user) => user,
+            Err(denial) => {
+                denial.write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let state = &self.session.state;
+        // Only a stored film or episode is checked.
+        let WireId::Real(id) = id else {
+            results.get().init_result().init_tracks(0);
+            return Ok(());
+        };
+        let item = match library::detail(state, &user, id).await {
+            Ok((item, _)) => item,
+            Err(e) => {
+                item_denial(id, &e, "subtitle_timing")
+                    .write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let out = results.get().init_result();
+        if !matches!(item.kind, MediaKind::Movie | MediaKind::Episode) || item.edition.is_some() {
+            out.init_tracks(0);
+            return Ok(());
+        }
+        let styling = crate::styled_track::current(&state.stores, &item).await;
+        let tracks = watch::tracks(&item, false, styling.as_ref()).await;
+        let timing = timing_of_tracks(state, &item, &tracks, styling.as_ref()).await;
+        count_poll(timing.iter().map(|(_, t)| t.state));
+        let mut list = out.init_tracks(len(&timing));
+        for (i, (index, t)) in (0..).zip(&timing) {
+            let mut w = list.reborrow().get(i);
+            w.set_index(*index);
+            write_timing(w.init_timing(), t);
+        }
         Ok(())
     }
 
@@ -2177,7 +2226,48 @@ fn len<T>(v: &[T]) -> u32 {
 /// `Playback.negotiate` ignores the image codecs it declares.
 pub(super) const IMAGE_DELIVERY_SCHEMA_VERSION: u32 = 16;
 
-fn write_tracks(mut out: capnp::struct_list::Builder<'_, track::Owned>, tracks: &[watch::Track]) {
+/// The subtitle-check state of each text track a player lists, by the index
+/// it lists it under (spec 040 FR-030): a track's own, and for the styled
+/// track the state of the track it is made from, as that is what it serves.
+async fn timing_of_tracks(
+    state: &AppState,
+    item: &MediaItem,
+    tracks: &watch::Tracks,
+    styling: Option<&pharos_core::SubtitleStyling>,
+) -> Vec<(u32, TrackTiming)> {
+    if !watch::is_video(item) {
+        return Vec::new();
+    }
+    let checking = state
+        .subtitle_check
+        .as_ref()
+        .is_some_and(|queue| queue.is_active(item.id));
+    let found = timing_states(&state.stores, state.subtitle_corrections, item, checking).await;
+    let mut out: Vec<(u32, TrackTiming)> = found.iter().map(|t| (t.index, t.clone())).collect();
+    let styled = tracks.subtitles.iter().find(|t| t.styled.is_some());
+    if let (Some(styled), Some(row)) = (styled, styling) {
+        if let Some(source) = found.iter().find(|t| t.index == row.source_index) {
+            out.push((styled.index, source.clone()));
+        }
+    }
+    out
+}
+
+fn write_timing(mut out: track_timing::Builder<'_>, t: &TrackTiming) {
+    out.set_state(match t.state {
+        Timing::Unchecked => TimingState::Unchecked,
+        Timing::Checking => TimingState::Checking,
+        Timing::Checked => TimingState::Checked,
+        Timing::Retimed => TimingState::Retimed,
+    });
+    out.set_generation(t.generation.as_str());
+}
+
+fn write_tracks(
+    mut out: capnp::struct_list::Builder<'_, track::Owned>,
+    tracks: &[watch::Track],
+    timing: &[(u32, TrackTiming)],
+) {
     for (i, t) in (0..).zip(tracks) {
         let mut w = out.reborrow().get(i);
         w.set_index(t.index);
@@ -2192,6 +2282,9 @@ fn write_tracks(mut out: capnp::struct_list::Builder<'_, track::Owned>, tracks: 
                 .map_or(0, |c| u16::try_from(c).unwrap_or(u16::MAX)),
         );
         w.set_styled_url(t.styled.as_deref().unwrap_or_default());
+        if let Some((_, found)) = timing.iter().find(|(i, _)| *i == t.index) {
+            write_timing(w.reborrow().init_timing(), found);
+        }
         match &t.drawn {
             Some(watch::Drawn::Vtt(url)) => {
                 w.set_delivery(SubtitleDelivery::External);
