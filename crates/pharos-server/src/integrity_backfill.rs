@@ -231,6 +231,10 @@ async fn scan_one(ctx: &Ctx, it: &MediaItem) -> Result<Outcome, String> {
 async fn run_pass(ctx: &Ctx, items: &[MediaItem]) {
     let mut scanned = 0usize;
     let mut damaged_this_pass = 0usize;
+    // Set when a sound check could not even start (no ffmpeg): that holds
+    // for every file, so the rest of the pass neither retries it nor lets
+    // failed retries use up the pass cap ahead of files still unread.
+    let mut sound_down = false;
 
     let queued = ctx.sweep.queued_ids();
     // A requested id that is no longer in the library has nothing to read.
@@ -267,21 +271,31 @@ async fn run_pass(ctx: &Ctx, items: &[MediaItem]) {
         // The container verdict stands; only the sound is new (V1557). One
         // decode, no second demux.
         if !requested && container_current && sound_due {
+            if sound_down {
+                continue;
+            }
             let Some(mut report) = ctx.memo.get(it.id, sig).map(|e| e.report) else {
                 continue;
             };
             scanned += 1;
-            if let Some(sound) = listen(ctx, it).await {
-                if sound.is_damaged() {
-                    damaged_this_pass += 1;
+            match listen(ctx, it).await {
+                Some(sound) => {
+                    if sound.is_damaged() {
+                        damaged_this_pass += 1;
+                    }
+                    report.attach_sound(sound);
+                    count_verdict(report.label(), it.kind);
+                    ctx.sweep
+                        .settle(&ctx.memo, it.id, sig, Found::Report(report));
                 }
-                report.attach_sound(sound);
-                count_verdict(report.label(), it.kind);
-                ctx.sweep
-                    .settle(&ctx.memo, it.id, sig, Found::Report(report));
+                None => sound_down = true,
             }
             continue;
         }
+        // The sound this file had in this state, kept if this visit's sound
+        // check gives no answer, so a re-check that cannot listen does not
+        // turn a damaged-sound verdict clean.
+        let prior_sound = ctx.memo.get(it.id, sig).and_then(|e| e.report.sound);
 
         let started = Instant::now();
         // Hold the gate only for the read itself. This is a whole-file demux
@@ -311,7 +325,13 @@ async fn run_pass(ctx: &Ctx, items: &[MediaItem]) {
             }
             Ok(Outcome::Report(mut report)) => {
                 if wants_sound_check(it, &report) {
-                    if let Some(sound) = listen(ctx, it).await {
+                    let heard = if sound_down {
+                        None
+                    } else {
+                        listen(ctx, it).await
+                    };
+                    sound_down |= heard.is_none();
+                    if let Some(sound) = heard.or(prior_sound.map(|b| *b)) {
                         report.attach_sound(sound);
                     }
                 }
