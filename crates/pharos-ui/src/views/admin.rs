@@ -2324,6 +2324,9 @@ fn DamagedRow(
             if let Some(fault) = file.first_fault.as_deref() {
                 p { class: "pharos-admin-integrity-fault", "{fault}" }
             }
+            if let Some(heard) = sound_counts(file.sound_gaps, file.sound_clicks) {
+                p { class: "pharos-admin-integrity-sound", "{heard}" }
+            }
             match file.path.as_deref() {
                 Some(path) => rsx! { p { class: "pharos-admin-integrity-path", "{path}" } },
                 None => rsx! {
@@ -3030,8 +3033,26 @@ fn verdict_words(verdict: &str) -> &'static str {
         "unreadable" => "Can't be read",
         // B1162: plays fine, but every seek reads the file from the start.
         "unindexed" => "No seek index: remux to fix slow seeks",
+        // Spec 050: the file is fine, the sound in it is not (a rip from a
+        // scratched disc). Replace it with a good copy.
+        "damaged_sound" => "Damaged sound: gaps or clicks in the audio",
         _ => "Damaged",
     }
+}
+
+/// "2 gaps, 1 click" for a file whose sound was found damaged; `None` when
+/// the sound check heard nothing (or never listened).
+fn sound_counts(gaps: u64, clicks: u64) -> Option<String> {
+    let part = |n: u64, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {many}")),
+    };
+    let parts: Vec<String> = [part(gaps, "gap", "gaps"), part(clicks, "click", "clicks")]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| format!("Heard {}", parts.join(", ")))
 }
 
 /// `h:mm:ss`, hours unpadded.
@@ -4858,6 +4879,13 @@ mod tests {
             "No seek index: remux to fix slow seeks"
         );
         assert_eq!(verdict_words("surprise"), "Damaged");
+        assert_eq!(
+            verdict_words("damaged_sound"),
+            "Damaged sound: gaps or clicks in the audio"
+        );
+        assert_eq!(sound_counts(0, 0), None);
+        assert_eq!(sound_counts(2, 1).as_deref(), Some("Heard 2 gaps, 1 click"));
+        assert_eq!(sound_counts(0, 3).as_deref(), Some("Heard 3 clicks"));
         assert_eq!(kind_label(Some("audio")), "Audio");
         assert_eq!(kind_label(None), "File");
         assert_eq!(thousands(0), "0");

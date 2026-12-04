@@ -990,6 +990,10 @@ struct DamagedFileDto {
     declared_ms: Option<u64>,
     /// Where in the media the damage is, merged into spans.
     ranges: Vec<DamageRangeDto>,
+    /// Gaps and clicks the sound check heard in a song or audiobook (spec
+    /// 050); 0 for anything else.
+    sound_gaps: u64,
+    sound_clicks: u64,
     /// Unix seconds. `None` for a verdict recorded before the memo kept it.
     checked_at: Option<i64>,
     /// An admin asked for a re-read and the new verdict is not in yet.
@@ -1082,6 +1086,8 @@ async fn damaged_files(
             read_errors: r.read_errors,
             scanned_ms: r.scanned_ms,
             declared_ms: r.declared_ms,
+            sound_gaps: r.sound.as_ref().map_or(0, |s| s.gaps),
+            sound_clicks: r.sound.as_ref().map_or(0, |s| s.clicks),
             ranges: r
                 .damage_ranges()
                 .into_iter()
