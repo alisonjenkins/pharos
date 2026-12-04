@@ -8691,21 +8691,22 @@ fn Player(
     use_future({
         let p = Rc::clone(&p);
         move || {
-            let api = ctx.api.read().clone();
             let p = Rc::clone(&p);
             async move {
                 let (id, kind) = (p.detail.item.id, p.kind);
                 if !video_kind(kind) || !timing_needs_poll(&timing.peek()) {
                     return;
                 }
-                let Some(api) = api else {
-                    return;
-                };
                 let mut waited = 0_u64;
                 while timing_needs_poll(&timing.peek()) {
                     let delay = timing_poll_delay_ms(waited);
                     platform::sleep_ms(delay).await;
                     waited += u64::from(delay);
+                    // The client is read per ask: a reconnect replaces it
+                    // while this player stays mounted.
+                    let Some(api) = ctx.api.peek().clone() else {
+                        continue;
+                    };
                     let latest = match api
                         .subtitle_timing(&call("watch", "subtitle timing"), id)
                         .await
@@ -9940,7 +9941,16 @@ fn Player(
         preview: preview_set(&p.detail.trickplay).cloned(),
         hover_ms: hover_ms(),
         audio: p.detail.audio_tracks.clone(),
-        subtitles: offered_subtitles(&p.detail.subtitle_tracks, effects()),
+        // A retimed track's URL carries its generation, so the browser's own
+        // `<track>` (drawn if the Rust renderer fails) fetches it again too.
+        subtitles: offered_subtitles(&p.detail.subtitle_tracks, effects())
+            .into_iter()
+            .map(|mut t| {
+                let generation = shown_generation(&timing.read(), Some(t.index));
+                t.vtt_url = t.vtt_url.map(|u| with_generation(&u, &generation));
+                t
+            })
+            .collect(),
         audio_pick: p.audio,
         subtitle_pick: subtitle(),
         subtitle_timing: timing_state(),
