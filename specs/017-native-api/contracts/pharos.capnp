@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 49;
+const schemaVersion :UInt32 = 50;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -260,6 +260,11 @@ interface Library {
   mix @10 (ctx :CallContext, spec :MixSpec, recent :List(ItemId), count :UInt32) -> (result :MixResult);
   # Someone in a cast, and what they appear in that the viewer may see. Since schemaVersion 28.
   person @11 (ctx :CallContext, id :ItemId) -> (result :PersonResult);
+  # The subtitle-check state of each text subtitle track of a film or episode
+  # (spec 040 FR-031), polled while a track is `checking`. A track the
+  # styled track is made from reports under the styled track's index too.
+  # Since schemaVersion 50.
+  subtitleTiming @12 (ctx :CallContext, id :ItemId) -> (result :TimingResult);
 }
 struct ItemDetail {
   summary @0 :ItemSummary; overview @1 :Text; genres @2 :List(Text); chapters @3 :List(Chapter);
@@ -354,7 +359,18 @@ struct Track {
   url @8 :Text;                     # WebVTT for `external`, the PNG manifest for `image` (HTTP, 017 §Scope), else empty
   styledUrl @9 :Text;               # the generated Pharos-styled ASS script (spec 028), fetched with ?tier=&effects=; empty for every other track
   channels @10 :UInt16;             # audio only; 0 = unknown. Since schemaVersion 26.
+  timing @11 :TrackTiming;          # a text subtitle's subtitle-check state (spec 040); `unchecked` and an empty generation for any other track. Since schemaVersion 50.
 }
+# Where a text subtitle stands with the subtitle check (spec 040 FR-030).
+# `checking`: the video's check is queued or running and the track has no
+# current result; `checked`: checked, nothing to apply; `retimed`: its
+# corrected timings are served. `generation` changes when the check is redone
+# or the server raises its timing generation (FR-034): a player that fetched
+# the track under another generation fetches it again.
+enum TimingState { unchecked @0; checking @1; checked @2; retimed @3; }
+struct TrackTiming { state @0 :TimingState; generation @1 :Text; }
+struct TrackTimingAt { index @0 :UInt32; timing @1 :TrackTiming; }
+struct TimingResult { union { tracks @0 :List(TrackTimingAt); error @1 :Error; } }
 # `external`: the player renders the WebVTT at Track.url itself. `burn`: an
 # image subtitle the server draws into the video, so choosing it renegotiates.
 # `image`: an image subtitle the player draws from the timed PNG manifest at
