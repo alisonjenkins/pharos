@@ -72,6 +72,14 @@ pub struct IntegrityReport {
     /// field names, so a field left out would shift every one after it.
     #[serde(default)]
     pub seek_index: Option<bool>,
+    /// What listening to a song or audiobook found (spec 050, ADR-0164).
+    /// The demux above cannot see damage the encoder was given as sound, such
+    /// as a rip from a scratched CD. `None` for a video or a book, and for an
+    /// audio verdict recorded before the sound check existed or under another
+    /// [`SOUND_CHECK_VERSION`](crate::sound_check::SOUND_CHECK_VERSION): the
+    /// sweep checks those again (V1557). Always written, for bincode, as above.
+    #[serde(default)]
+    pub sound: Option<Box<crate::sound_check::SoundReport>>,
 }
 
 /// One span of damaged media, in ms. A fault the demuxer could place no more
@@ -204,16 +212,46 @@ impl IntegrityReport {
     /// index, which plays through and only seeks slowly. Library badges say
     /// "Damaged" from this, so an unindexed file is not called damaged there.
     pub fn breaks_playback(&self) -> bool {
-        self.is_damaged() && self.label() != "unindexed"
+        self.container_damaged() && self.label() != "unindexed"
+    }
+
+    /// Whether anything was wrong with the file: its container, or the sound
+    /// in it.
+    pub fn is_damaged(&self) -> bool {
+        self.container_damaged() || self.sound_damaged()
     }
 
     /// Whether anything was wrong with the container.
-    pub fn is_damaged(&self) -> bool {
+    pub fn container_damaged(&self) -> bool {
         self.corrupt_packets > 0
             || self.read_errors > 0
             || self.demux_errors > 0
             || self.is_short()
             || self.is_unindexed()
+    }
+
+    /// Whether the sound check found damage in the sound itself. Such a file
+    /// plays through (the clicks and gaps are part of it), so it does not
+    /// break playback and gets no "Damaged" badge; admins see it listed.
+    pub fn sound_damaged(&self) -> bool {
+        self.sound.as_ref().is_some_and(|s| s.is_damaged())
+    }
+
+    /// Attach a sound check's answer. Its findings become this verdict's
+    /// damage spans and, where the container named no fault, its first fault.
+    pub fn attach_sound(&mut self, sound: crate::sound_check::SoundReport) {
+        if sound.is_damaged() && !self.container_damaged() {
+            if let Some(first) = sound.findings.first() {
+                self.first_fault_ms = Some(first.start_ms);
+                self.first_fault = Some(first.detail.clone());
+            }
+            self.ranges = Some(Vec::new());
+            for f in &sound.findings {
+                self.note_range(f.start_ms);
+                self.close_range(f.start_ms + f.len_ms);
+            }
+        }
+        self.sound = Some(Box::new(sound));
     }
 
     /// Bounded, stable metric label. A dashboard contract — renaming one of
@@ -227,8 +265,10 @@ impl IntegrityReport {
             "damaged"
         } else if self.is_short() {
             "short"
-        } else {
+        } else if self.is_unindexed() {
             "unindexed"
+        } else {
+            "damaged_sound"
         }
     }
 
@@ -242,6 +282,12 @@ impl IntegrityReport {
                 "unindexed: no seek index, so every seek reads the file from the start; \
                  remux it (e.g. `ffmpeg -i in.avi -c copy out.mkv`) to fix ({} packets, {} ms)",
                 self.packets, self.scanned_ms,
+            );
+        }
+        if self.label() == "damaged_sound" {
+            return format!(
+                "damaged_sound: {}",
+                self.sound.as_ref().map(|s| s.summary()).unwrap_or_default()
             );
         }
         if self.label() == "short" {
@@ -315,12 +361,91 @@ mod tests {
             unreadable.label(),
             short.label(),
             unindexed.label(),
+            sound_damaged().label(),
         ];
         assert_eq!(
             labels,
-            ["clean", "damaged", "unreadable", "short", "unindexed"],
+            [
+                "clean",
+                "damaged",
+                "unreadable",
+                "short",
+                "unindexed",
+                "damaged_sound"
+            ],
             "metric labels are a dashboard contract"
         );
+    }
+
+    fn sound_damaged() -> IntegrityReport {
+        use crate::sound_check::{SoundFinding, SoundReport, SoundShape};
+        let mut r = IntegrityReport {
+            packets: 900,
+            scanned_ms: 277_000,
+            complete: true,
+            ranges: Some(Vec::new()),
+            ..Default::default()
+        };
+        r.attach_sound(SoundReport {
+            version: crate::sound_check::SOUND_CHECK_VERSION,
+            decoded_ms: 277_000,
+            gaps: 2,
+            clicks: 1,
+            findings: vec![
+                SoundFinding {
+                    shape: SoundShape::Gap,
+                    start_ms: 43_764,
+                    len_ms: 151,
+                    detail: "sound cuts out for 151 ms".into(),
+                },
+                SoundFinding {
+                    shape: SoundShape::Click,
+                    start_ms: 47_507,
+                    len_ms: 0,
+                    detail: "click".into(),
+                },
+            ],
+            error: None,
+        });
+        r
+    }
+
+    /// Spec 050: a valid file whose sound is damaged is listed, with where,
+    /// but plays through, so it is not badged as breaking playback (V1556).
+    #[test]
+    fn damaged_sound_is_damage_that_does_not_break_playback() {
+        let r = sound_damaged();
+        assert!(r.is_damaged());
+        assert!(!r.container_damaged());
+        assert!(!r.breaks_playback());
+        assert_eq!(r.first_fault_ms, Some(43_764));
+        assert_eq!(
+            r.damage_ranges(),
+            vec![
+                DamageRange {
+                    start_ms: 43_764,
+                    end_ms: 43_915
+                },
+                DamageRange {
+                    start_ms: 47_507,
+                    end_ms: 47_507
+                }
+            ]
+        );
+        assert!(r
+            .summary()
+            .starts_with("damaged_sound: 2 gap(s), 1 click(s)"));
+    }
+
+    #[test]
+    fn clean_sound_leaves_a_clean_verdict_clean() {
+        let mut r = IntegrityReport {
+            complete: true,
+            ..Default::default()
+        };
+        r.attach_sound(crate::sound_check::SoundReport::default());
+        assert_eq!(r.label(), "clean");
+        assert!(r.sound.is_some());
     }
 
     /// The failure shape libav reports as success: zero the packets of a 20 s
