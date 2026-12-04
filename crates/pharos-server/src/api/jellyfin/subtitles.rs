@@ -556,6 +556,15 @@ async fn stream_ass(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, msid, stream_index) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
+    note_generation(
+        &state,
+        &id,
+        Some(&msid),
+        stream_index,
+        req.query_string(),
+        "ass",
+    )
+    .await;
     deliver_ass(&state, &id, Some(&msid), stream_index, req.query_string()).await
 }
 
@@ -566,6 +575,7 @@ async fn stream_ass_short(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, stream_index) = path.into_inner();
     bearer(&state, &req, &id, "subtitle").await?;
+    note_generation(&state, &id, None, stream_index, req.query_string(), "ass").await;
     deliver_ass(&state, &id, None, stream_index, req.query_string()).await
 }
 
@@ -1646,6 +1656,15 @@ async fn stream_vtt(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, msid, stream_index) = path.into_inner();
     let user = bearer(&state, &req, &id, "subtitle").await?;
+    note_generation(
+        &state,
+        &id,
+        Some(&msid),
+        stream_index,
+        req.query_string(),
+        "vtt",
+    )
+    .await;
     let forced_only = parse_forced_only(req.query_string());
     let style = subtitle_style_for(&state, user.id).await;
     let raw = parse_raw(req.query_string());
@@ -1668,10 +1687,48 @@ async fn stream_vtt_short(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (id, stream_index) = path.into_inner();
     let user = bearer(&state, &req, &id, "subtitle").await?;
+    note_generation(&state, &id, None, stream_index, req.query_string(), "vtt").await;
     let forced_only = parse_forced_only(req.query_string());
     let style = subtitle_style_for(&state, user.id).await;
     let raw = parse_raw(req.query_string());
     deliver_vtt(&state, &id, None, stream_index, forced_only, raw, style).await
+}
+
+/// Counts a request whose `g` is not the track's current timing generation
+/// (spec 040 FR-034). Only a request that carries one costs a lookup.
+async fn note_generation(
+    state: &AppState,
+    id_str: &str,
+    media_source_id: Option<&str>,
+    stream_index: u32,
+    qs: &str,
+    route: &'static str,
+) {
+    let Some(requested) = query_param(qs, "g") else {
+        return;
+    };
+    let Some(id) = pharos_jellyfin_api::dto::parse_item_id(id_str) else {
+        return;
+    };
+    let Ok(item) = super::media_source::load_named(
+        state,
+        super::media_source::Route::Subtitles,
+        id,
+        media_source_id,
+    )
+    .await
+    else {
+        return;
+    };
+    crate::subtitle_correction::note_generation(
+        &state.stores,
+        state.subtitle_corrections,
+        &item,
+        stream_index,
+        Some(requested),
+        route,
+    )
+    .await;
 }
 
 fn parse_forced_only(qs: &str) -> bool {
