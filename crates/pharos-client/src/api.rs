@@ -525,6 +525,29 @@ pub struct Track {
     /// The generated Pharos-styled ASS script (spec 028), fetched with
     /// `?tier=&effects=`; `None` for every other track.
     pub styled_url: Option<String>,
+    /// Where the track stands with the subtitle check (spec 040 FR-030).
+    pub timing: TrackTiming,
+}
+
+/// A text subtitle's subtitle-check state; `Unchecked` for anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimingState {
+    #[default]
+    Unchecked,
+    /// The video's check is queued or running; the track has no result yet.
+    Checking,
+    /// Checked; nothing to apply.
+    Checked,
+    /// Checked; the corrected timings are served.
+    Retimed,
+}
+
+/// A track's check state and the generation it was served under. A player
+/// that fetched the track under another generation fetches it again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackTiming {
+    pub state: TimingState,
+    pub generation: String,
 }
 
 /// Trickplay sprites: `tile_url` with `{tile}` replaced fetches tile n, a
@@ -686,6 +709,16 @@ pub trait PharosApi {
     ) -> Result<Detail, ClientError> {
         let _ = version;
         self.detail(call, id).await
+    }
+    /// Each text subtitle's current check state, by track index (spec 040
+    /// FR-030). A source that cannot say reports none.
+    async fn subtitle_timing(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+    ) -> Result<Vec<(u32, TrackTiming)>, ClientError> {
+        let _ = (call, id);
+        Ok(Vec::new())
     }
     async fn lyrics(
         &self,
@@ -1892,6 +1925,34 @@ impl PharosApi for NativeApi {
         }
     }
 
+    async fn subtitle_timing(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+    ) -> Result<Vec<(u32, TrackTiming)>, ClientError> {
+        use pharos_api::pharos_capnp::timing_result;
+        let mut req = self.library.subtitle_timing_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            timing_result::Tracks(list) => list?
+                .iter()
+                .map(|t| Ok((t.get_index(), read_timing(t.get_timing()?)?)))
+                .collect::<Result<_, capnp::Error>>()
+                .map_err(ClientError::from),
+            timing_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
     async fn lyrics(
         &self,
         call: &CallInfo,
@@ -2124,9 +2185,27 @@ fn read_tracks(
                     SubtitleDelivery::External | SubtitleDelivery::Burn => None,
                 },
                 styled_url: Some(text(t.get_styled_url())?).filter(|u| !u.is_empty()),
+                timing: read_timing(t.get_timing()?)?,
             })
         })
         .collect()
+}
+
+/// A state newer than this build reads as `Unchecked`: the player keeps what
+/// it has.
+fn read_timing(
+    t: pharos_api::pharos_capnp::track_timing::Reader<'_>,
+) -> Result<TrackTiming, capnp::Error> {
+    use pharos_api::pharos_capnp::TimingState as Wire;
+    Ok(TrackTiming {
+        state: match t.get_state() {
+            Ok(Wire::Checking) => TimingState::Checking,
+            Ok(Wire::Checked) => TimingState::Checked,
+            Ok(Wire::Retimed) => TimingState::Retimed,
+            Ok(Wire::Unchecked) | Err(_) => TimingState::Unchecked,
+        },
+        generation: text(t.get_generation())?,
+    })
 }
 
 pub(crate) fn text(t: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, capnp::Error> {
@@ -2604,6 +2683,27 @@ mod tests {
             Some("/videos/1/subtitles/2/stream.vtt")
         );
         assert_eq!(tracks[1].styled_url, None);
+    }
+
+    #[test]
+    fn a_track_reads_its_subtitle_check_state_and_generation() {
+        use pharos_api::pharos_capnp::TimingState as Wire;
+        let mut message = capnp::message::Builder::new_default();
+        {
+            let root: capnp::any_pointer::Builder<'_> = message.init_root();
+            let mut list = root.initn_as::<capnp::struct_list::Builder<'_, track::Owned>>(2);
+            let mut t = list.reborrow().get(0).init_timing();
+            t.set_state(Wire::Retimed);
+            t.set_generation("1.1700000100");
+        }
+        let reader = message
+            .get_root_as_reader::<capnp::any_pointer::Reader<'_>>()
+            .unwrap();
+        let tracks = read_tracks(reader.get_as().unwrap()).unwrap();
+        assert_eq!(tracks[0].timing.state, TimingState::Retimed);
+        assert_eq!(tracks[0].timing.generation, "1.1700000100");
+        // A track the server says nothing about is unchecked, never an error.
+        assert_eq!(tracks[1].timing, TrackTiming::default());
     }
 
     #[test]

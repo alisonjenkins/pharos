@@ -174,6 +174,7 @@ pub fn offline_detail(v: &KeptVideo) -> Option<Detail> {
                 vtt_url: Some(s.url.clone()),
                 images_url: None,
                 styled_url: None,
+                timing: Default::default(),
             })
             .collect(),
         trickplay: Vec::new(),
@@ -3417,6 +3418,7 @@ pub(crate) mod tests {
             vtt_url: Some("/videos/8/subtitles/2/stream.vtt".into()),
             images_url: None,
             styled_url: None,
+            timing: Default::default(),
         };
         let image = Track {
             index: 4,
