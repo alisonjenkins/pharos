@@ -2162,6 +2162,20 @@ mod tests {
     }
 
     #[test]
+    fn a_request_made_during_an_attempt_keeps_the_item_active() {
+        let opened = OnDemand::tracked();
+        opened.request(2);
+        assert_eq!(opened.pop(), Some(2));
+        // A second open while the first attempt runs queues it again.
+        opened.request(2);
+        opened.finish(2);
+        assert!(opened.is_active(2), "the retry is still queued");
+        assert_eq!(opened.pop(), Some(2));
+        opened.finish(2);
+        assert!(!opened.is_active(2));
+    }
+
+    #[test]
     fn rows_the_gate_ended_before_the_timing_check_are_checked_again() {
         let sigs = Sigs {
             video: (1, 2),

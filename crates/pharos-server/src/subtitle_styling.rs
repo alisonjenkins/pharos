@@ -349,6 +349,16 @@ impl OnDemand {
 
     /// The consumer is done with `item`, whatever the outcome.
     pub fn finish(&self, item: MediaId) {
+        // A request made while this attempt ran is queued again and keeps the
+        // item active until its own attempt finishes.
+        let queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.contains(&item) {
+            return;
+        }
         self.inner
             .active
             .lock()
@@ -361,7 +371,8 @@ impl OnDemand {
         self.inner.wake.notified().await;
     }
 
-    pub(crate) fn pop(&self) -> Option<MediaId> {
+    /// The next requested item, for the consumer (and tests that stand in for it).
+    pub fn pop(&self) -> Option<MediaId> {
         self.inner
             .queue
             .lock()
