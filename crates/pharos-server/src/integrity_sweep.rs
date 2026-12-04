@@ -191,6 +191,34 @@ pub fn needs_seek_index_check(
         })
 }
 
+/// Whether a song or audiobook still needs its sound listened to (spec 050).
+///
+/// Only a file whose container verdict is recorded, for this exact state,
+/// and clean: a file that does not demux cleanly is the container check's
+/// (FR-007), and one with no verdict yet gets both checks in the same read.
+/// A verdict whose sound check ran under another
+/// [`SOUND_CHECK_VERSION`](pharos_transcode::sound_check::SOUND_CHECK_VERSION),
+/// or never, needs one (V1557): this re-reads only audio, never the videos
+/// and books the container memo already holds.
+pub fn needs_sound_check(
+    memo: &crate::integrity_memo::IntegrityMemo,
+    it: &MediaItem,
+    sig: Option<(i64, u64)>,
+) -> bool {
+    it.kind == MediaKind::Audio
+        && memo.get(it.id, sig).is_some_and(|e| {
+            !e.report.container_damaged()
+                && e.report.sound.as_ref().map(|s| s.version)
+                    != Some(pharos_transcode::sound_check::SOUND_CHECK_VERSION)
+        })
+}
+
+/// Whether a fresh container verdict for this item should be followed by a
+/// sound check in the same visit.
+pub fn wants_sound_check(it: &MediaItem, report: &IntegrityReport) -> bool {
+    it.kind == MediaKind::Audio && !report.container_damaged()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reader {
     Libav,
@@ -431,6 +459,71 @@ mod tests {
             !needs_seek_index_check(&memo, &avi, sig),
             "checked once is enough"
         );
+    }
+
+    /// Spec 050, V1557: only a song or audiobook with a clean container
+    /// verdict and no sound check at this version is listened to again; a
+    /// video, a book and a container-damaged song never are.
+    #[test]
+    fn only_audio_without_a_current_sound_check_is_listened_to() {
+        use pharos_transcode::sound_check::{SoundReport, SOUND_CHECK_VERSION};
+        let memo = crate::integrity_memo::IntegrityMemo::load("/nonexistent/m.json", 1);
+        let sig = Some((1, 2));
+        let song = MediaItem {
+            kind: MediaKind::Audio,
+            ..local("/music/a/01.mp3")
+        };
+        let film = local("/movies/Film/Film.mkv");
+        assert!(
+            !needs_sound_check(&memo, &song, sig),
+            "no verdict: both checks run in one visit"
+        );
+        memo.record(1, sig, report(0));
+        assert!(needs_sound_check(&memo, &song, sig));
+        assert!(
+            !needs_sound_check(&memo, &film, sig),
+            "videos are never re-read"
+        );
+        assert!(!needs_sound_check(
+            &memo,
+            &MediaItem {
+                kind: MediaKind::Book,
+                ..song.clone()
+            },
+            sig
+        ));
+        assert!(
+            !needs_sound_check(&memo, &song, Some((9, 9))),
+            "a changed file is read whole again anyway"
+        );
+
+        let mut old = report(0);
+        old.sound = Some(Box::new(SoundReport {
+            version: SOUND_CHECK_VERSION - 1,
+            ..Default::default()
+        }));
+        memo.record(1, sig, old.clone());
+        assert!(
+            needs_sound_check(&memo, &song, sig),
+            "an older check is redone"
+        );
+
+        let mut current = report(0);
+        current.attach_sound(SoundReport {
+            version: SOUND_CHECK_VERSION,
+            ..Default::default()
+        });
+        memo.record(1, sig, current);
+        assert!(!needs_sound_check(&memo, &song, sig));
+
+        memo.record(1, sig, report(3));
+        assert!(
+            !needs_sound_check(&memo, &song, sig),
+            "a container-damaged song is the container check's"
+        );
+        assert!(!wants_sound_check(&song, &report(3)));
+        assert!(wants_sound_check(&song, &report(0)));
+        assert!(!wants_sound_check(&film, &report(0)));
     }
 
     fn report(read_errors: u64) -> IntegrityReport {
