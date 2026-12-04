@@ -3,7 +3,7 @@
 **Created**: 2026-11-12T19:15:00Z
 **Status**: Draft, for review. Nothing built.
 **Scope**: A background job that checks each text subtitle track against its video's audio with the aligner (spec 039, ADR-0116). It says whether the track belongs to the video, measures a constant offset or a speed ratio, and Pharos applies that correction when it serves the track. The media files are never written.
-**Decision record**: ADR-0122, ADR-0163 (timing without the language). **Bugs reserved**: B1376-B1385. **Verification**: V1346-V1355, V1548-V1553, V1514. **Bugs**: B1548 (a translated track timed for another cut is not checked).
+**Decision record**: ADR-0122, ADR-0163 (timing without the language). **Bugs reserved**: B1376-B1385. **Verification**: V1346-V1355, V1548-V1553, V1514, V1555. **Bugs**: B1548 (a translated track timed for another cut is not checked), B1549 (a row from an older checker stood in for the verdict).
 
 ---
 
