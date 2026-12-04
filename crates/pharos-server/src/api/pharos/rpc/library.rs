@@ -2235,7 +2235,7 @@ async fn timing_of_tracks(
     tracks: &watch::Tracks,
     styling: Option<&pharos_core::SubtitleStyling>,
 ) -> Vec<(u32, TrackTiming)> {
-    if !watch::is_video(item) {
+    if !watch::is_video(item) || item.edition.is_some() {
         return Vec::new();
     }
     let checking = state
