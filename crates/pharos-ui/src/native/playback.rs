@@ -4,8 +4,8 @@
 //! tested on the host.
 
 use pharos_client::api::{
-    Capabilities, ClientEvent, ClientEventKind, ClientLevel, Font, Segment, SegmentKind, Track,
-    Trickplay,
+    Capabilities, ClientEvent, ClientEventKind, ClientLevel, Font, Segment, SegmentKind,
+    TimingState, Track, TrackTiming, Trickplay,
 };
 
 /// Something that turns a stream URL into playback on the page's `<video>`
@@ -3491,6 +3491,63 @@ pub fn shown_font_urls(fonts: &[Font], tracks: &[Track], shown: u32) -> Vec<Stri
         .unwrap_or_default()
 }
 
+/// `url` with the track's timing `generation` as `g=` (spec 040 FR-034): the
+/// server ignores it, but a URL that changes when the check is redone makes
+/// the player and any cache fetch the track again (V1561). An empty
+/// generation (a server that sends none) leaves the URL as it was.
+pub fn with_generation(url: &str, generation: &str) -> String {
+    if generation.is_empty() {
+        return url.to_owned();
+    }
+    let joint = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{joint}g={generation}")
+}
+
+/// The generation `g=` the track `shown` is fetched under: its own while it
+/// is `Retimed`, and none otherwise, so a check that ends with nothing to
+/// apply (`Checking` to `Checked`) does not reload a track that reads the
+/// same, while a retime, a redone retime or a retime withdrawn does.
+pub fn shown_generation(timing: &[(u32, TrackTiming)], shown: Option<u32>) -> String {
+    shown
+        .and_then(|i| timing.iter().find(|(t, _)| *t == i))
+        .filter(|(_, t)| t.state == TimingState::Retimed)
+        .map(|(_, t)| t.generation.clone())
+        .unwrap_or_default()
+}
+
+/// Whether the player keeps asking: while any text track is still `Checking`.
+pub fn timing_needs_poll(timing: &[(u32, TrackTiming)]) -> bool {
+    timing.iter().any(|(_, t)| t.state == TimingState::Checking)
+}
+
+/// How long to wait before the next ask after `waited_ms` of asking: every 2 s
+/// for the first 30 s, every 10 s after (spec 040 FR-031).
+pub fn timing_poll_delay_ms(waited_ms: u64) -> u32 {
+    if waited_ms < 30_000 {
+        2_000
+    } else {
+        10_000
+    }
+}
+
+/// The line the Subtitles menu shows for the shown track's check state:
+/// nothing while the track was never checked (spec 040 FR-032).
+pub fn timing_label(state: TimingState) -> Option<&'static str> {
+    match state {
+        TimingState::Unchecked => None,
+        TimingState::Checking => Some("Checking timing…"),
+        TimingState::Checked => Some("Timing checked"),
+        TimingState::Retimed => Some("Timing checked · retimed"),
+    }
+}
+
+/// The state the menu line names for the shown track.
+pub fn shown_timing_state(timing: &[(u32, TrackTiming)], shown: Option<u32>) -> TimingState {
+    shown
+        .and_then(|i| timing.iter().find(|(t, _)| *t == i))
+        .map_or(TimingState::Unchecked, |(_, t)| t.state)
+}
+
 /// The WebVTT URL of a plain text subtitle the Rust renderer draws (spec
 /// 026): SRT-family tracks the server serves as WebVTT. ASS/SSA keep their
 /// own renderer this slice ([`styled_subtitle_url`]); image subtitles are
@@ -3509,6 +3566,65 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::super::shell::Shell;
     use super::*;
+
+    fn timing(state: TimingState, generation: &str) -> TrackTiming {
+        TrackTiming {
+            state,
+            generation: generation.into(),
+        }
+    }
+
+    #[test]
+    fn a_generation_joins_the_url_with_the_right_separator() {
+        assert_eq!(
+            with_generation("/videos/7/subtitles/3/stream.vtt", "1.5"),
+            "/videos/7/subtitles/3/stream.vtt?g=1.5"
+        );
+        assert_eq!(
+            with_generation("/videos/7/subtitles/4/stream.ass?tier=a&effects=b", "1.5"),
+            "/videos/7/subtitles/4/stream.ass?tier=a&effects=b&g=1.5"
+        );
+        assert_eq!(with_generation("/x.vtt", ""), "/x.vtt");
+    }
+
+    #[test]
+    fn the_shown_track_decides_the_generation_and_the_menu_line() {
+        let all = [
+            (2, timing(TimingState::Checked, "1.9")),
+            (3, timing(TimingState::Retimed, "1.12")),
+        ];
+        assert_eq!(shown_generation(&all, Some(3)), "1.12");
+        // Only a retimed track is fetched under its generation (FR-032).
+        assert_eq!(shown_generation(&all, Some(2)), "");
+        assert_eq!(shown_generation(&all, Some(9)), "");
+        assert_eq!(shown_generation(&all, None), "");
+        assert_eq!(shown_timing_state(&all, Some(2)), TimingState::Checked);
+        assert_eq!(shown_timing_state(&all, None), TimingState::Unchecked);
+        assert_eq!(timing_label(TimingState::Unchecked), None);
+        assert_eq!(
+            timing_label(TimingState::Checking),
+            Some("Checking timing…")
+        );
+        assert_eq!(timing_label(TimingState::Checked), Some("Timing checked"));
+        assert_eq!(
+            timing_label(TimingState::Retimed),
+            Some("Timing checked · retimed")
+        );
+    }
+
+    #[test]
+    fn the_player_asks_while_checking_and_backs_off_after_30_seconds() {
+        let done = [(2, timing(TimingState::Checked, "1.9"))];
+        let busy = [
+            (2, timing(TimingState::Checked, "1.9")),
+            (3, timing(TimingState::Checking, "1.0")),
+        ];
+        assert!(!timing_needs_poll(&done));
+        assert!(timing_needs_poll(&busy));
+        assert_eq!(timing_poll_delay_ms(0), 2_000);
+        assert_eq!(timing_poll_delay_ms(29_999), 2_000);
+        assert_eq!(timing_poll_delay_ms(30_000), 10_000);
+    }
 
     #[test]
     fn hls_xhr_setup_sends_the_token_only_without_a_play_session() {

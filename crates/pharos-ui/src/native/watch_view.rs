@@ -134,6 +134,8 @@ pub struct Controls {
     pub audio_pick: Option<u32>,
     /// The subtitle on screen, rendered or burned; `None` is off.
     pub subtitle_pick: Option<u32>,
+    /// The shown text subtitle's subtitle-check state (spec 040 FR-032).
+    pub subtitle_timing: pharos_client::api::TimingState,
     /// The episodes before and after this one, when it is an episode.
     pub previous: Option<ItemRef>,
     pub next: Option<ItemRef>,
@@ -1260,6 +1262,7 @@ pub fn WatchView(
                             caption: true,
                             on_pick: move |p| on_control.call(Control::Subtitle(p)),
                         }
+                        SubtitleTimingNote { state: c.subtitle_timing, shown: c.subtitle_pick.is_some() }
                         SubtitleSizePicker {
                             show: !c.subtitles.is_empty(),
                             size: c.subtitle_size,
@@ -2130,6 +2133,25 @@ fn SheetRow(caption: &'static str, #[props(default)] inline: bool, children: Ele
     }
 }
 
+/// A quiet line under the Subtitles menu saying whether the shown subtitle's
+/// timing has been checked (spec 040 FR-032). Not focusable, and it keeps its
+/// height while empty so nothing moves when the state changes.
+#[component]
+fn SubtitleTimingNote(state: pharos_client::api::TimingState, shown: bool) -> Element {
+    if !shown {
+        return rsx! {};
+    }
+    let line = super::playback::timing_label(state).unwrap_or_default();
+    rsx! {
+        div {
+            class: "pharos-timing-note",
+            role: "status",
+            aria_live: "polite",
+            "{line}"
+        }
+    }
+}
+
 /// The subtitle size menu, beside the Subtitles menu: the sizes the Playback
 /// page offers.
 #[component]
@@ -2959,6 +2981,7 @@ mod tests {
             subtitles: vec![english, signs],
             audio_pick: Some(2),
             subtitle_pick: Some(3),
+            subtitle_timing: Default::default(),
             ..Controls::default()
         }
     }
