@@ -1145,6 +1145,91 @@ async fn the_damaged_file_list_is_ordered_by_media_id() {
     assert_eq!(ids, sorted, "listing must be ordered by media id");
 }
 
+/// Spec 050 (V1556): a song whose file is valid but whose sound is damaged
+/// (a rip from a scratched disc) is listed beside damaged videos, saying
+/// where and how many gaps and clicks were heard.
+#[actix_web::test]
+async fn a_song_with_damaged_sound_is_listed_with_where_and_what_was_heard() {
+    use pharos_server::integrity_memo::{IntegrityMemo, INTEGRITY_SCAN_VERSION};
+    use pharos_transcode::integrity::IntegrityReport;
+    use pharos_transcode::sound_check::{
+        SoundFinding, SoundReport, SoundShape, SOUND_CHECK_VERSION,
+    };
+
+    let (state, token, _uid) = seed(true).await;
+    let memo = IntegrityMemo::load("/nonexistent/integrity.json", INTEGRITY_SCAN_VERSION);
+    let mut report = IntegrityReport {
+        packets: 10_600,
+        scanned_ms: 277_000,
+        complete: true,
+        ranges: Some(Vec::new()),
+        ..Default::default()
+    };
+    report.attach_sound(SoundReport {
+        version: SOUND_CHECK_VERSION,
+        decoded_ms: 277_000,
+        gaps: 2,
+        clicks: 1,
+        findings: vec![
+            SoundFinding {
+                shape: SoundShape::Gap,
+                start_ms: 43_763,
+                len_ms: 151,
+                detail: "sound cuts out for 151 ms".into(),
+            },
+            SoundFinding {
+                shape: SoundShape::Click,
+                start_ms: 47_506,
+                len_ms: 0,
+                detail: "click".into(),
+            },
+        ],
+        error: None,
+    });
+    memo.record(42, Some((1, 1)), report);
+    // A clean song is not listed.
+    let mut clean = IntegrityReport {
+        complete: true,
+        ..Default::default()
+    };
+    clean.attach_sound(SoundReport {
+        version: SOUND_CHECK_VERSION,
+        ..Default::default()
+    });
+    memo.record(43, Some((1, 1)), clean);
+
+    let state = web::Data::new(
+        AppState::new(state.stores.clone(), "t".into())
+            .with_integrity_memo(std::sync::Arc::new(memo)),
+    );
+    let app = test::init_service(build_app(state)).await;
+    let body = test::call_and_read_body(
+        &app,
+        test::TestRequest::get()
+            .uri("/admin/integrity/damaged")
+            .insert_header(("X-Emby-Token", token.as_str()))
+            .to_request(),
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let arr = v.as_array().expect("array response");
+    assert_eq!(arr.len(), 1, "only the damaged song: {v}");
+    let song = &arr[0];
+    assert_eq!(song["Verdict"], "damaged_sound");
+    assert_eq!(song["FirstFaultMs"], 43_763);
+    assert_eq!(song["FirstFault"], "sound cuts out for 151 ms");
+    assert_eq!(song["SoundGaps"], 2);
+    assert_eq!(song["SoundClicks"], 1);
+    assert_eq!(
+        song["Ranges"],
+        serde_json::json!([
+            {"StartMs": 43_763, "EndMs": 43_914},
+            {"StartMs": 47_506, "EndMs": 47_506}
+        ]),
+        "{v}"
+    );
+}
+
 #[actix_web::test]
 async fn a_non_admin_cannot_list_damaged_files() {
     let (state, token, _uid) = seed(false).await;
