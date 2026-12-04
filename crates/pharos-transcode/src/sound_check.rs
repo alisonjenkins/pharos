@@ -70,7 +70,7 @@ pub const EDGE_DB: f64 = -28.0;
 pub const CLICK_RATIO: f64 = 4_000.0;
 /// How many times the click must exceed the block's
 /// [`ISOLATION_RANK`]-th largest step.
-pub const CLICK_ISOLATION: f64 = 4.0;
+pub const CLICK_ISOLATION: f64 = 3.0;
 /// Rank of the step a click is compared with for isolation.
 pub const ISOLATION_RANK: usize = 16;
 /// The smallest step (second difference, full scale 1.0) that is a click.
@@ -548,9 +548,15 @@ pub async fn check_sound(
     let (read, status, err_text) = joined.map_err(|e| SoundError::Thread(e.to_string()))?;
     let mut report = match read {
         Ok(r) => r,
+        // No sound at all usually means ffmpeg refused the file; its own
+        // words say why, where ours would only say the stream was empty.
         Err(e) => SoundReport {
             version: SOUND_CHECK_VERSION,
-            error: Some(e),
+            error: Some(if err_text.is_empty() {
+                e
+            } else {
+                err_text.clone()
+            }),
             ..Default::default()
         },
     };
