@@ -279,12 +279,17 @@ struct Sigs {
 
 impl Sigs {
     fn matches(&self, row: &SubtitleCheckRow) -> bool {
-        let current = row.check_version == CHECK_VERSION
-            || (row.check_version == KEPT_VERSION && !stopped_at_gate(row));
-        current
+        is_current_version(row)
             && (row.source_mtime, row.source_size) == self.video
             && row.sidecar_mtime.zip(row.sidecar_size) == self.sidecar
     }
+}
+
+/// Whether `row` is a result of the checker as it is now: this version's, or
+/// an older version's that the current checker would not redo.
+pub(crate) fn is_current_version(row: &SubtitleCheckRow) -> bool {
+    row.check_version == CHECK_VERSION
+        || (row.check_version == KEPT_VERSION && !stopped_at_gate(row))
 }
 
 /// A row the gate ended (FR-002 to FR-004), which FR-023 now checks by

@@ -5,7 +5,7 @@
 //! default), or speech and aligner corrections (`[subtitle_check].apply`,
 //! off until calibrated, FR-014).
 
-use crate::subtitle_check::source_key;
+use crate::subtitle_check::{is_current_version, source_key};
 use crate::subtitle_styling::{candidates_for, signature};
 use pharos_core::{MediaItem, SubtitleCheckRow, SubtitleCheckStore};
 use pharos_subs::check::serve::Correction;
@@ -166,7 +166,12 @@ pub async fn lookup<S: SubtitleCheckStore>(
             return (Err(Outcome::StoreError), Some(key));
         }
     };
-    let Some(row) = rows.into_iter().find(|r| r.source_key == key) else {
+    // A row an older checker left is not this checker's verdict: the check
+    // redoes it, and until then it says nothing about the track.
+    let Some(row) = rows
+        .into_iter()
+        .find(|r| r.source_key == key && is_current_version(r))
+    else {
         return (Err(Outcome::NotChecked), Some(key));
     };
     let video = signature(&item.path).await;
@@ -491,6 +496,20 @@ mod tests {
                 ("stale,vtt".to_owned(), 1),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_row_from_an_older_checker_is_not_a_verdict() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        let s = shelf(REF).await;
+        let mut old = s.store.subtitle_checks(1).await.unwrap().remove(0);
+        old.check_version = 1;
+        old.verdict = Some("fits".into());
+        s.store.put_subtitle_check(old).await.unwrap();
+        assert_eq!(served(&s, DEFAULT).await, SRT);
+        assert_eq!(outcomes(&snap), [("not_checked,vtt".to_owned(), 1)]);
     }
 
     #[test]
