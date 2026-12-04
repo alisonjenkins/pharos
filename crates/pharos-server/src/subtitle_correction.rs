@@ -105,6 +105,25 @@ fn stored_pieces(json: &str) -> Option<Vec<(i64, i64)>> {
         .collect()
 }
 
+/// What identifies one stored check: its time and a hash of what it
+/// decided, so two checks stamped in the same second that store different
+/// corrections still differ (spec 040 FR-034).
+fn row_stamp(row: &SubtitleCheckRow) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+    };
+    eat(row.verdict.as_deref().unwrap_or("").as_bytes());
+    eat(row.pieces_json.as_deref().unwrap_or("").as_bytes());
+    eat(&row.offset_ms.unwrap_or(0).to_le_bytes());
+    eat(&row.ratio.unwrap_or(1.0).to_bits().to_le_bytes());
+    format!("{}-{h:08x}", row.checked_at)
+}
+
 /// The correction a current row asks for, if the policy serves it.
 pub fn correction_of(row: &SubtitleCheckRow, policy: Policy) -> Result<Correction, Outcome> {
     if row.verdict.as_deref() != Some("retimed") {
@@ -141,23 +160,26 @@ pub async fn lookup<S: SubtitleCheckStore>(
     stream_index: u32,
     ask: Ask<'_>,
 ) -> (Result<Correction, Outcome>, Option<String>) {
-    let (found, key, _) = lookup_row(store, policy, item, stream_index, ask).await;
+    let (found, key, _) = lookup_row(store, policy, item, stream_index, ask, false).await;
     (found, key)
 }
 
-/// [`lookup`], with the `checked_at` of the current row it decided on, when
-/// it reached one.
+/// [`lookup`], with the stamp of the current row it decided on, when it
+/// reached one. `read_off` reads the row even when the policy serves nothing
+/// (the result is still `Off`-free only if a row says otherwise), for the
+/// timing state, which says "checked" about a row the policy leaves off.
 async fn lookup_row<S: SubtitleCheckStore>(
     store: &S,
     policy: Policy,
     item: &MediaItem,
     stream_index: u32,
     ask: Ask<'_>,
-) -> (Result<Correction, Outcome>, Option<String>, Option<i64>) {
+    read_off: bool,
+) -> (Result<Correction, Outcome>, Option<String>, Option<String>) {
     if ask.raw {
         return (Err(Outcome::Raw), None, None);
     }
-    if policy == Policy::default() {
+    if policy == Policy::default() && !read_off {
         return (Err(Outcome::Off), None, None);
     }
     let candidates = candidates_for(item).await;
@@ -211,7 +233,11 @@ async fn lookup_row<S: SubtitleCheckStore>(
     if !current {
         return (Err(Outcome::Stale), Some(key), None);
     }
-    (correction_of(&row, policy), Some(key), Some(row.checked_at))
+    (
+        correction_of(&row, policy),
+        Some(key),
+        Some(row_stamp(&row)),
+    )
 }
 
 /// The body to serve for `stream_index`: corrected when a current, trusted
@@ -299,8 +325,9 @@ impl Timing {
 pub struct TrackTiming {
     pub index: u32,
     pub state: Timing,
-    /// `<TIMING_GENERATION>.<checked_at>`: changes when the check redoes the
-    /// track or the code's generation is raised.
+    /// `<TIMING_GENERATION>.<checked_at>-<hash>`: changes when the check
+    /// redoes the track, stores another correction, or the code's generation
+    /// is raised.
     pub generation: String,
 }
 
@@ -315,7 +342,8 @@ pub async fn timing_states<S: SubtitleCheckStore>(
 ) -> Vec<TrackTiming> {
     let mut out = Vec::new();
     for c in candidates_for(item).await.iter().filter(|c| c.is_text()) {
-        let (found, _, checked_at) = lookup_row(store, policy, item, c.index, Ask::default()).await;
+        let (found, _, stamp) =
+            lookup_row(store, policy, item, c.index, Ask::default(), true).await;
         let state = match found {
             Ok(_) => Timing::Retimed,
             Err(Outcome::NoCorrection | Outcome::NotTrusted) => Timing::Checked,
@@ -325,7 +353,10 @@ pub async fn timing_states<S: SubtitleCheckStore>(
         out.push(TrackTiming {
             index: c.index,
             state,
-            generation: format!("{TIMING_GENERATION}.{}", checked_at.unwrap_or(0)),
+            generation: format!(
+                "{TIMING_GENERATION}.{}",
+                stamp.unwrap_or_else(|| "0".into())
+            ),
         });
     }
     out
@@ -679,8 +710,8 @@ mod tests {
         let snap = pharos_test_metrics::snapshotter(&rec);
         let _guard = metrics::set_default_local_recorder(&rec);
         let s = shelf(REF).await;
-        let current = format!("{TIMING_GENERATION}.0");
-        let index = timing_states(&s.store, DEFAULT, &s.item, false).await[0].index;
+        let now = timing_states(&s.store, DEFAULT, &s.item, false).await;
+        let (index, current) = (now[0].index, now[0].generation.clone());
         async fn note(s: &Shelf, index: u32, g: Option<&str>) -> bool {
             note_generation(&s.store, DEFAULT, &s.item, index, g, "vtt").await
         }
@@ -710,7 +741,8 @@ mod tests {
         let t = now(false).await;
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].state, Timing::Retimed);
-        assert_eq!(t[0].generation, format!("{TIMING_GENERATION}.0"));
+        let retimed_generation = t[0].generation.clone();
+        assert!(retimed_generation.starts_with(&format!("{TIMING_GENERATION}.0-")));
         // A speech correction the policy leaves off is checked, not retimed.
         let speech = shelf(SPEECH).await;
         let t = timing_states(&speech.store, DEFAULT, &speech.item, false).await;
@@ -722,15 +754,29 @@ mod tests {
         s.store.put_subtitle_check(row.clone()).await.unwrap();
         let t = now(false).await;
         assert_eq!(t[0].state, Timing::Checked);
-        assert_eq!(t[0].generation, format!("{TIMING_GENERATION}.1234"));
+        assert!(t[0]
+            .generation
+            .starts_with(&format!("{TIMING_GENERATION}.1234-")));
+        // Another correction stored in the same second is another generation.
+        assert_ne!(t[0].generation, retimed_generation);
         // An older checker's row says nothing: checking while a check runs.
         row.check_version = 1;
         s.store.put_subtitle_check(row).await.unwrap();
         assert_eq!(now(false).await[0].state, Timing::Unchecked);
         assert_eq!(now(true).await[0].state, Timing::Checking);
         // The policy serving nothing at all shows nothing either.
+        // A current row the policy leaves off is still checked, and a track
+        // with no current row is unchecked.
         let off = timing_states(&s.store, Policy::default(), &s.item, false).await;
         assert_eq!(off[0].state, Timing::Unchecked);
+        let mut current = s.store.subtitle_checks(1).await.unwrap().remove(0);
+        current.check_version = crate::subtitle_check::CHECK_VERSION;
+        s.store.put_subtitle_check(current).await.unwrap();
+        let off = timing_states(&s.store, Policy::default(), &s.item, true).await;
+        assert_eq!(off[0].state, Timing::Checked);
+        assert!(off[0]
+            .generation
+            .starts_with(&format!("{TIMING_GENERATION}.1234-")));
         assert_eq!(
             [
                 Timing::Unchecked,
