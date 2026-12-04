@@ -148,9 +148,14 @@ async fn a_track_says_checking_then_retimed_then_checked() {
         .put_subtitle_check(row_for(&item, "retimed", reason, 1_700_000_000))
         .await
         .unwrap();
-    let gen1 = format!("{TIMING_GENERATION}.1700000000");
+    let landed = polled(&session, 501).await;
+    let gen1 = landed[0].2.clone();
+    assert!(
+        gen1.starts_with(&format!("{TIMING_GENERATION}.1700000000-")),
+        "{gen1}"
+    );
     assert_eq!(
-        polled(&session, 501).await,
+        landed,
         [(2, "retimed", gen1.clone()), (3, "checking", gen0.clone())]
     );
 
@@ -169,10 +174,16 @@ async fn a_track_says_checking_then_retimed_then_checked() {
         .put_subtitle_check(row_for(&item, "fits", "median=0.90", 1_700_000_500))
         .await
         .unwrap();
-    let gen2 = format!("{TIMING_GENERATION}.1700000500");
-    assert_eq!(polled(&session, 501).await[0], (2, "checked", gen2));
+    let redone = polled(&session, 501).await[0].clone();
+    assert_eq!((redone.0, redone.1), (2, "checked"));
+    assert!(redone
+        .2
+        .starts_with(&format!("{TIMING_GENERATION}.1700000500-")));
+    assert_ne!(redone.2, gen1);
 
     // Once the job ends the video, nothing is checking any more.
+    // (the job took the request off the queue before it ran).
+    assert_eq!(queue.pop(), Some(501));
     queue.finish(501);
     assert_eq!(polled(&session, 501).await[1], (3, "unchecked", gen0));
 }
