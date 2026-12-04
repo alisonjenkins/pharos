@@ -43,12 +43,13 @@ use super::playback::{
     crossfade_ms, device_class, fade_volume, format_tier_drop, max_bitrate_label,
     offered_subtitles, parse_crossfade, parse_max_bitrate, parse_tier_drop, parse_volume_setting,
     pick_mse_engine, position_at, preview_set, resolve_engine, restart_styled, rust_subtitle_url,
-    shown_font_urls, source_of_styled, start_ms, starting_tier, starting_tier_line,
-    styled_subtitle_signals, styled_subtitle_url, styled_track_url, subtitle_switch,
-    tier_drop_line, tier_drop_report, tier_spared_line, up_next_at, up_next_pill, volume_setting,
-    DeviceClass, EffectsDetail, EffectsLevel, Engine, EngineReason, FailureKind, Fatal,
-    FragmentEvent, LibraryTransition, MediaEvent, MediaState, MseEngine, OnFatal, OnFragment,
-    Outgoing, OverlayEffect, PlaybackEngine, RendererFrames, ReportClock, SubtitleSize,
+    shown_font_urls, shown_generation, shown_timing_state, source_of_styled, start_ms,
+    starting_tier, starting_tier_line, styled_subtitle_signals, styled_subtitle_url,
+    styled_track_url, subtitle_switch, tier_drop_line, tier_drop_report, tier_spared_line,
+    timing_needs_poll, timing_poll_delay_ms, up_next_at, up_next_pill, volume_setting,
+    with_generation, DeviceClass, EffectsDetail, EffectsLevel, Engine, EngineReason, FailureKind,
+    Fatal, FragmentEvent, LibraryTransition, MediaEvent, MediaState, MseEngine, OnFatal,
+    OnFragment, Outgoing, OverlayEffect, PlaybackEngine, RendererFrames, ReportClock, SubtitleSize,
     SubtitleSwitch, Tier, TierDrop, TierVerdict, UpNext, UpNextStep, CROSSFADE_KEY,
     EFFECTS_DETAIL_KEY, EFFECTS_LEVEL_KEY, LIBRARY_TRANSITION_KEY, MAX_BITRATE_KEY, MSE_ENGINE_KEY,
     OVERLAY_EFFECT_KEY, SPEAKER_COLOURS_KEY, SUBTITLE_SIZE_KEY, TIER_DROP_KEY, VOLUME_KEY,
@@ -8658,6 +8659,92 @@ fn Player(
             }))
         }
     });
+    // Each text subtitle's subtitle-check state (spec 040 FR-030): a video
+    // opened before its check finished lists its tracks as `Checking`, and
+    // the player asks until none is, then draws the corrected track in place
+    // (FR-031). The shown track's generation rides on its URLs (FR-034), so a
+    // changed generation reloads it with no restart of playback.
+    let mut timing = use_signal({
+        let p = Rc::clone(&p);
+        move || {
+            p.detail
+                .subtitle_tracks
+                .iter()
+                .map(|t| (t.index, t.timing.clone()))
+                .collect::<Vec<_>>()
+        }
+    });
+    let shown_gen = use_memo(move || {
+        if burned {
+            String::new()
+        } else {
+            shown_generation(&timing.read(), subtitle())
+        }
+    });
+    let timing_state = use_memo(move || {
+        if burned {
+            pharos_client::api::TimingState::Unchecked
+        } else {
+            shown_timing_state(&timing.read(), subtitle())
+        }
+    });
+    use_future({
+        let p = Rc::clone(&p);
+        move || {
+            let api = ctx.api.read().clone();
+            let p = Rc::clone(&p);
+            async move {
+                let (id, kind) = (p.detail.item.id, p.kind);
+                if !video_kind(kind) || !timing_needs_poll(&timing.peek()) {
+                    return;
+                }
+                let Some(api) = api else {
+                    return;
+                };
+                let mut waited = 0_u64;
+                while timing_needs_poll(&timing.peek()) {
+                    let delay = timing_poll_delay_ms(waited);
+                    platform::sleep_ms(delay).await;
+                    waited += u64::from(delay);
+                    let latest = match api
+                        .subtitle_timing(&call("watch", "subtitle timing"), id)
+                        .await
+                    {
+                        Ok(latest) => latest,
+                        Err(e) => {
+                            platform::warn(&format!("pharos: subtitle timing poll failed: {e}"));
+                            continue;
+                        }
+                    };
+                    let mut next = timing.peek().clone();
+                    for (index, now) in latest {
+                        let before = next.iter().position(|(i, _)| *i == index);
+                        let was = before.map(|at| next[at].1.clone());
+                        if was.as_ref() == Some(&now) {
+                            continue;
+                        }
+                        platform::info(&format!(
+                            "pharos: subtitle timing track={index} state={:?} generation={}",
+                            now.state, now.generation
+                        ));
+                        if now.state == pharos_client::api::TimingState::Retimed
+                            && was.as_ref().map(|w| &w.generation) != Some(&now.generation)
+                        {
+                            platform::info(&format!(
+                                "pharos: subtitle retimed track={index} generation={}",
+                                now.generation
+                            ));
+                        }
+                        match before {
+                            Some(at) => next[at].1 = now,
+                            None => next.push((index, now)),
+                        }
+                    }
+                    timing.set(next);
+                }
+            }
+        }
+    });
     use_effect({
         let (p, styled, styled_for, styled_url_for) = (
             Rc::clone(&p),
@@ -8671,6 +8758,7 @@ fn Player(
             // size change reloads the script in place.
             let (tier_now, level_now, size_now) = (tier(), effects(), sub_size());
             let speakers_now = speakers();
+            let generation = shown_gen();
             let track = shown.and_then(|i| p.detail.subtitle_tracks.iter().find(|t| t.index == i));
             let generated = track
                 .and_then(|t| styled_track_url(t, tier_now, level_now, size_now, speakers_now));
@@ -8681,6 +8769,8 @@ fn Player(
                     .filter(|t| t.styled_url.is_none())
                     .and_then(styled_subtitle_url)
             });
+            let script = script.map(|u| with_generation(&u, &generation));
+            let generated = generated.map(|u| with_generation(&u, &generation));
             if !restart_styled(styled_url_for.borrow().as_deref(), script.as_deref()) {
                 return;
             }
@@ -8819,12 +8909,14 @@ fn Player(
         let (p, rust, rust_for) = (Rc::clone(&p), Rc::clone(&rust), Rc::clone(&rust_for));
         move || {
             let shown = if burned { None } else { subtitle() };
+            let generation = shown_gen();
             let pick = rust_for.get().wrapping_add(1);
             rust_for.set(pick);
             rust.borrow_mut().take();
             let url = shown
                 .and_then(|i| p.detail.subtitle_tracks.iter().find(|t| t.index == i))
-                .and_then(rust_subtitle_url);
+                .and_then(rust_subtitle_url)
+                .map(|u| with_generation(&u, &generation));
             let Some(url) = url else {
                 rust_state.set(RustState::Off);
                 return;
@@ -9851,6 +9943,7 @@ fn Player(
         subtitles: offered_subtitles(&p.detail.subtitle_tracks, effects()),
         audio_pick: p.audio,
         subtitle_pick: subtitle(),
+        subtitle_timing: timing_state(),
         previous: near.previous,
         next,
         seek_card: seek_wait()

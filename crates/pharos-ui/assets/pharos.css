@@ -2968,6 +2968,16 @@ body:has(.pharos-stage.is-full .pharos-stage-slot:not([inert]) .pharos-connectio
   font-size: 0.85rem;
   opacity: 0.75;
 }
+/* Spec 040 FR-032: the shown subtitle's timing check, quiet and always as
+   tall as one line so a state change moves nothing. */
+.pharos-timing-note {
+  min-height: 1.2em;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  opacity: 0.65;
+  white-space: nowrap;
+  pointer-events: none;
+}
 .pharos-sheet-caption.is-inline {
   display: inline;
 }
