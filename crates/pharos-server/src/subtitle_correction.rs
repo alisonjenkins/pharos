@@ -5,7 +5,9 @@
 //! default), or speech and aligner corrections (`[subtitle_check].apply`,
 //! off until calibrated, FR-014).
 
-use crate::subtitle_check::{is_current_version, source_key, CHECK_VERSION};
+use crate::subtitle_check::{
+    is_current_version, not_current_reason, source_key, ACCEPTED_VERSIONS,
+};
 use crate::subtitle_styling::{candidates_for, signature};
 use pharos_core::{MediaItem, SubtitleCheckRow, SubtitleCheckStore};
 use pharos_subs::check::serve::Correction;
@@ -172,13 +174,14 @@ pub async fn lookup<S: SubtitleCheckStore>(
         return (Err(Outcome::NotChecked), Some(key));
     };
     if !is_current_version(&row) {
-        tracing::debug!(
+        tracing::info!(
             media.id = item.id,
             key,
             check_version = row.check_version,
-            current_version = CHECK_VERSION,
+            accepted_versions = ?ACCEPTED_VERSIONS,
+            reason = not_current_reason(&row),
             verdict = row.verdict.as_deref().unwrap_or(""),
-            "subtitle correction: row is from an older checker, not used"
+            "subtitle correction: row is not current, not used"
         );
         return (Err(Outcome::NotChecked), Some(key));
     }
@@ -516,8 +519,45 @@ mod tests {
         old.check_version = 1;
         old.verdict = Some("fits".into());
         s.store.put_subtitle_check(old).await.unwrap();
+        let buf = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let _logs = tracing::subscriber::set_default(sub);
         assert_eq!(served(&s, DEFAULT).await, SRT);
         assert_eq!(outcomes(&snap), [("not_checked,vtt".to_owned(), 1)]);
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("row is not current"))
+            .unwrap_or_else(|| panic!("no rejection line in {log}"));
+        for want in [
+            "check_version=1",
+            "accepted_versions=[3, 2]",
+            "reason=\"older_version\"",
+            "verdict=\"fits\"",
+        ] {
+            assert!(line.contains(want), "missing {want} in {line}");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
     }
 
     #[test]

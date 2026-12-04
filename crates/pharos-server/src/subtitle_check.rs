@@ -292,6 +292,20 @@ pub(crate) fn is_current_version(row: &SubtitleCheckRow) -> bool {
         || (row.check_version == KEPT_VERSION && !stopped_at_gate(row))
 }
 
+/// Why `row` is not current when it is not: an older version the checker
+/// redoes, or a kept version whose verdict the gate ended.
+pub(crate) fn not_current_reason(row: &SubtitleCheckRow) -> &'static str {
+    if row.check_version == KEPT_VERSION && stopped_at_gate(row) {
+        "stopped_at_gate"
+    } else {
+        "older_version"
+    }
+}
+
+/// The checker versions whose rows can be current: this one, and the one
+/// whose rows are kept unless the gate ended them.
+pub(crate) const ACCEPTED_VERSIONS: [u32; 2] = [CHECK_VERSION, KEPT_VERSION];
+
 /// A row the gate ended (FR-002 to FR-004), which FR-023 now checks by
 /// timing.
 fn stopped_at_gate(row: &SubtitleCheckRow) -> bool {
