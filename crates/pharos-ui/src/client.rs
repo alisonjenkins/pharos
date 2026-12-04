@@ -871,7 +871,7 @@ pub fn parse_duplicate_films_response(bytes: &[u8]) -> Result<Vec<DuplicateFilm>
 pub struct DamagedFile {
     pub media_id: String,
     pub path: Option<String>,
-    /// `damaged`, `short` or `unreadable`.
+    /// `damaged`, `short`, `unreadable`, `unindexed` or `damaged_sound`.
     pub verdict: String,
     pub first_fault: Option<String>,
     pub first_fault_ms: Option<u64>,
@@ -882,6 +882,9 @@ pub struct DamagedFile {
     pub declared_ms: Option<u64>,
     /// Where in the media the damage is; empty for a book.
     pub ranges: Vec<DamageRange>,
+    /// Gaps and clicks heard in a song or audiobook's sound (spec 050).
+    pub sound_gaps: u64,
+    pub sound_clicks: u64,
     /// `movie`, `episode`, `audio` or `book`.
     pub kind: Option<String>,
     pub name: Option<String>,

@@ -50,6 +50,14 @@ pub fn warning_line(damage: &Damage) -> String {
         ("unindexed", _) => {
             "This file has no seek index. Skipping ahead can take up to a minute.".to_owned()
         }
+        // Spec 050: the file plays through; the damage is in the sound
+        // itself, as on a rip from a scratched disc.
+        ("damaged_sound", true) => {
+            "The sound in this file is damaged: you may hear it cut out or click.".to_owned()
+        }
+        ("damaged_sound", false) => {
+            format!("The sound in this file is damaged at {at}: you may hear it cut out or click.")
+        }
         (_, true) => "This file is damaged. Playback may skip or stop.".to_owned(),
         (_, false) => format!("This file is damaged at {at}. Playback may skip or stop there."),
     }
@@ -343,6 +351,15 @@ mod tests {
         assert_eq!(
             warning_line(&unindexed),
             "This file has no seek index. Skipping ahead can take up to a minute."
+        );
+        let sound = Damage {
+            verdict: "damaged_sound".into(),
+            ranges: vec![span(43_763, 43_914), span(47_506, 47_506)],
+            ..Damage::default()
+        };
+        assert_eq!(
+            warning_line(&sound),
+            "The sound in this file is damaged at 0:43 and 0:47: you may hear it cut out or click."
         );
     }
 
