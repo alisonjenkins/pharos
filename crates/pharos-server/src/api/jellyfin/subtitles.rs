@@ -1720,6 +1720,15 @@ async fn note_generation(
     else {
         return;
     };
+    // The styled track mirrors the state of the track it is made from.
+    let stream_index = if crate::styled_track::is_styled_index(&item, stream_index).await {
+        match crate::styled_track::current(&state.stores, &item).await {
+            Some(row) => row.source_index,
+            None => return,
+        }
+    } else {
+        stream_index
+    };
     crate::subtitle_correction::note_generation(
         &state.stores,
         state.subtitle_corrections,
