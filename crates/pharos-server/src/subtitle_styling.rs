@@ -285,11 +285,18 @@ impl TranscodeQueue for Option<TranscodeScheduler> {
 #[derive(Clone, Default)]
 pub struct OnDemand {
     inner: Arc<OnDemandInner>,
+    /// Whether the queue also tracks the items it holds or a consumer is
+    /// working on ([`OnDemand::is_active`]), for a caller that tells viewers
+    /// a job is running (spec 040 FR-030). The consumer ends each item with
+    /// [`OnDemand::finish`].
+    tracked: bool,
 }
 
 #[derive(Default)]
 struct OnDemandInner {
     queue: std::sync::Mutex<VecDeque<MediaId>>,
+    /// Items requested and not yet finished; used only when `tracked`.
+    active: std::sync::Mutex<std::collections::HashSet<MediaId>>,
     wake: Notify,
 }
 
@@ -297,6 +304,14 @@ struct OnDemandInner {
 const ON_DEMAND_CAP: usize = 256;
 
 impl OnDemand {
+    /// A queue that also tracks which items are requested and unfinished.
+    pub fn tracked() -> Self {
+        Self {
+            tracked: true,
+            ..Self::default()
+        }
+    }
+
     /// Ask for `item` to be styled next. Never blocks.
     pub fn request(&self, item: MediaId) {
         {
@@ -309,8 +324,36 @@ impl OnDemand {
                 return;
             }
             q.push_back(item);
+            if self.tracked {
+                self.inner
+                    .active
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(item);
+            }
         }
         self.inner.wake.notify_one();
+    }
+
+    /// Whether `item` was requested and its consumer has not finished it:
+    /// always false on a queue that is not [`OnDemand::tracked`].
+    pub fn is_active(&self, item: MediaId) -> bool {
+        self.tracked
+            && self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&item)
+    }
+
+    /// The consumer is done with `item`, whatever the outcome.
+    pub(crate) fn finish(&self, item: MediaId) {
+        self.inner
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&item);
     }
 
     /// Waits until a request arrives (or one arrived since the last wait).

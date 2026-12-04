@@ -421,7 +421,7 @@ where
         busy_poll: BUSY_POLL,
         health_poll: HEALTH_POLL,
     };
-    let on_demand = OnDemand::default();
+    let on_demand = OnDemand::tracked();
     let queue = on_demand.clone();
     tokio::spawn(async move {
         tokio::time::sleep(WARMUP).await;
@@ -677,61 +677,68 @@ impl<S: CheckStore, A: Scorer, Q: TranscodeQueue, L: Listen> Checker<S, A, Q, L>
         done: &mut std::collections::HashSet<u64>,
     ) {
         while let Some(id) = on_demand.pop() {
-            if done.contains(&id) {
-                continue;
+            if !done.contains(&id) {
+                self.check_opened(id, done).await;
             }
-            // A failed read leaves `id` out of `done`, so the backfill (or a
-            // later open) still checks the item.
-            let item = match self.store.get(id).await {
-                Ok(item) => item,
-                Err(e) => {
-                    tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand item unreadable");
-                    metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
-                        .increment(1);
-                    continue;
-                }
-            };
-            if !matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
-                || item.origin().local().is_none()
-            {
-                continue;
-            }
-            let rows = match self.store.subtitle_checks(id).await {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand rows unreadable");
-                    metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
-                        .increment(1);
-                    continue;
-                }
-            };
-            let Some(tracks) = self
-                .due_tracks(
-                    &item,
-                    |key| rows.iter().find(|r| r.source_key == key).cloned(),
-                    now_secs(),
-                )
-                .await
-            else {
-                tracing::warn!(item_id = id, "subtitle check: on-demand video unreadable");
+            // However it ended, the item is no longer being checked for a
+            // viewer (FR-030); an unreadable one is retried by the pass.
+            on_demand.finish(id);
+        }
+    }
+
+    /// One queued on-demand item: its due tracks, checked now.
+    async fn check_opened(&self, id: u64, done: &mut std::collections::HashSet<u64>) {
+        // A failed read leaves `id` out of `done`, so the backfill (or a
+        // later open) still checks the item.
+        let item = match self.store.get(id).await {
+            Ok(item) => item,
+            Err(e) => {
+                tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand item unreadable");
                 metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
                     .increment(1);
-                continue;
-            };
-            done.insert(id);
-            tracing::info!(
-                item_id = id,
-                tracks = tracks.len(),
-                "subtitle check: on-demand item"
-            );
-            metrics::counter!(
-                "pharos_subtitle_check_on_demand_total",
-                "outcome" => if tracks.is_empty() { "current" } else { "checked" },
-            )
-            .increment(1);
-            for (c, sigs, d) in tracks {
-                self.check_track(&item, &c, sigs, d).await;
+                return;
             }
+        };
+        if !matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
+            || item.origin().local().is_none()
+        {
+            return;
+        }
+        let rows = match self.store.subtitle_checks(id).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(item_id = id, error = %e, "subtitle check: on-demand rows unreadable");
+                metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
+                    .increment(1);
+                return;
+            }
+        };
+        let Some(tracks) = self
+            .due_tracks(
+                &item,
+                |key| rows.iter().find(|r| r.source_key == key).cloned(),
+                now_secs(),
+            )
+            .await
+        else {
+            tracing::warn!(item_id = id, "subtitle check: on-demand video unreadable");
+            metrics::counter!("pharos_subtitle_check_on_demand_total", "outcome" => "unreadable")
+                .increment(1);
+            return;
+        };
+        done.insert(id);
+        tracing::info!(
+            item_id = id,
+            tracks = tracks.len(),
+            "subtitle check: on-demand item"
+        );
+        metrics::counter!(
+            "pharos_subtitle_check_on_demand_total",
+            "outcome" => if tracks.is_empty() { "current" } else { "checked" },
+        )
+        .increment(1);
+        for (c, sigs, d) in tracks {
+            self.check_track(&item, &c, sigs, d).await;
         }
     }
 
@@ -2130,6 +2137,28 @@ mod tests {
             seen,
             [("checked".to_owned(), 1), ("unreadable".to_owned(), 1)]
         );
+    }
+
+    #[tokio::test]
+    async fn an_opened_video_is_active_until_its_check_ends() {
+        let text = srt();
+        let lib = library(&[(2, "b.mkv", MediaKind::Movie, "eng", Some(&text))]).await;
+        let fake = Fake::new(900, 250);
+        let checker = job(&lib, &fake);
+        let opened = OnDemand::tracked();
+        assert!(!opened.is_active(2));
+        opened.request(2);
+        opened.request(99);
+        assert!(opened.is_active(2), "queued counts");
+        assert!(opened.is_active(99));
+        checker
+            .drain_on_demand(&opened, &mut std::collections::HashSet::new())
+            .await;
+        assert!(!opened.is_active(2), "checked");
+        assert!(!opened.is_active(99), "an unreadable item ends too");
+        let plain = OnDemand::default();
+        plain.request(2);
+        assert!(!plain.is_active(2), "an untracked queue reports nothing");
     }
 
     #[test]
