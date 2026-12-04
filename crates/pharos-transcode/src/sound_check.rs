@@ -351,7 +351,7 @@ impl Analyser {
     fn click_block(&mut self) {
         let mut best: Option<(usize, f32, f64, f64)> = None;
         let mut on = [false; 2];
-        for c in 0..2 {
+        for (c, on_c) in on.iter_mut().enumerate() {
             let steps = &self.steps[c];
             // A click needs sound around it to stand out from. In a block
             // that is partly digital silence the median step is nothing, so
@@ -392,7 +392,7 @@ impl Analyser {
                 && isolation > CLICK_ISOLATION
                 && !clipped
             {
-                on[c] = true;
+                *on_c = true;
                 if best.is_none_or(|b| ratio > b.2) {
                     best = Some((at, peak, ratio, isolation));
                 }
