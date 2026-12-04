@@ -331,7 +331,7 @@ async fn run_pass(ctx: &Ctx, items: &[MediaItem]) {
                         listen(ctx, it).await
                     };
                     sound_down |= heard.is_none();
-                    if let Some(sound) = heard.or(prior_sound.map(|b| *b)) {
+                    if let Some(sound) = heard.or(prior_sound.map(|b| still_due(*b))) {
                         report.attach_sound(sound);
                     }
                 }
@@ -412,6 +412,15 @@ async fn run_pass(ctx: &Ctx, items: &[MediaItem]) {
         total_recorded = ctx.memo.len(),
         "integrity sweep: pass complete",
     );
+}
+
+/// A sound report kept because this visit's check gave no answer: it still
+/// says what was heard (a damaged verdict stays listed), but carries no
+/// current version, so `needs_sound_check` keeps it due and the next pass
+/// listens again.
+fn still_due(mut kept: SoundReport) -> SoundReport {
+    kept.version = 0;
+    kept
 }
 
 /// Listen to one song or audiobook (spec 050) behind the background-I/O gate.
@@ -541,6 +550,45 @@ mod sound_signal_tests {
     use super::*;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use pharos_transcode::sound_check::{SoundFinding, SoundShape};
+
+    /// CodeRabbit on #1584: a re-check whose sound check gave no answer
+    /// keeps the damaged verdict it had, and the file stays due, even when
+    /// the kept report was at the current version.
+    #[test]
+    fn a_failed_recheck_keeps_damaged_sound_and_stays_due() {
+        use crate::integrity_memo::IntegrityMemo;
+        let memo = IntegrityMemo::load("/nonexistent/m.json", 1);
+        let sig = Some((1, 2));
+        let song = MediaItem {
+            id: 1,
+            kind: pharos_core::MediaKind::Audio,
+            path: "/music/a/01.mp3".into(),
+            ..Default::default()
+        };
+        let heard = SoundReport {
+            version: SOUND_CHECK_VERSION,
+            gaps: 1,
+            findings: vec![SoundFinding {
+                shape: SoundShape::Gap,
+                start_ms: 43_763,
+                len_ms: 151,
+                detail: "sound cuts out for 151 ms".into(),
+            }],
+            ..Default::default()
+        };
+        let mut report = IntegrityReport {
+            complete: true,
+            ..Default::default()
+        };
+        report.attach_sound(still_due(heard));
+        memo.record(1, sig, report);
+        let entry = memo.get(1, sig).unwrap();
+        assert_eq!(entry.report.label(), "damaged_sound", "still listed");
+        assert!(
+            crate::integrity_sweep::needs_sound_check(&memo, &song, sig),
+            "and listened to again next pass"
+        );
+    }
 
     /// Spec 050 FR-008: every sound check is counted under its outcome and
     /// each finding under its shape, clean ones included (ODD symmetry).
