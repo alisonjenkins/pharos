@@ -141,37 +141,50 @@ pub async fn lookup<S: SubtitleCheckStore>(
     stream_index: u32,
     ask: Ask<'_>,
 ) -> (Result<Correction, Outcome>, Option<String>) {
+    let (found, key, _) = lookup_row(store, policy, item, stream_index, ask).await;
+    (found, key)
+}
+
+/// [`lookup`], with the `checked_at` of the current row it decided on, when
+/// it reached one.
+async fn lookup_row<S: SubtitleCheckStore>(
+    store: &S,
+    policy: Policy,
+    item: &MediaItem,
+    stream_index: u32,
+    ask: Ask<'_>,
+) -> (Result<Correction, Outcome>, Option<String>, Option<i64>) {
     if ask.raw {
-        return (Err(Outcome::Raw), None);
+        return (Err(Outcome::Raw), None, None);
     }
     if policy == Policy::default() {
-        return (Err(Outcome::Off), None);
+        return (Err(Outcome::Off), None, None);
     }
     let candidates = candidates_for(item).await;
     let Some(c) = candidates.iter().find(|c| c.index == stream_index) else {
-        return (Err(Outcome::NotChecked), None);
+        return (Err(Outcome::NotChecked), None, None);
     };
     let key = source_key(c);
     if shares_key(&candidates, &key) {
-        return (Err(Outcome::Ambiguous), Some(key));
+        return (Err(Outcome::Ambiguous), Some(key), None);
     }
     if ask
         .read
         .is_some_and(|read| c.sidecar.as_deref() != Some(read))
     {
-        return (Err(Outcome::Stale), Some(key));
+        return (Err(Outcome::Stale), Some(key), None);
     }
     let rows = match store.subtitle_checks(item.id).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(media.id = item.id, key, error = %e, "subtitle correction: check rows unreadable");
-            return (Err(Outcome::StoreError), Some(key));
+            return (Err(Outcome::StoreError), Some(key), None);
         }
     };
     // A row an older checker left is not this checker's verdict: the check
     // redoes it, and until then it says nothing about the track.
     let Some(row) = rows.into_iter().find(|r| r.source_key == key) else {
-        return (Err(Outcome::NotChecked), Some(key));
+        return (Err(Outcome::NotChecked), Some(key), None);
     };
     if !is_current_version(&row) {
         tracing::info!(
@@ -184,7 +197,7 @@ pub async fn lookup<S: SubtitleCheckStore>(
             verdict = row.verdict.as_deref().unwrap_or(""),
             "subtitle correction: row is not current, not used"
         );
-        return (Err(Outcome::NotChecked), Some(key));
+        return (Err(Outcome::NotChecked), Some(key), None);
     }
     let video = signature(&item.path).await;
     let sidecar = match c.sidecar.as_deref() {
@@ -196,9 +209,9 @@ pub async fn lookup<S: SubtitleCheckStore>(
         && sidecar == stored
         && ask.made_from.is_none_or(|from| stored == Some(from));
     if !current {
-        return (Err(Outcome::Stale), Some(key));
+        return (Err(Outcome::Stale), Some(key), None);
     }
-    (correction_of(&row, policy), Some(key))
+    (correction_of(&row, policy), Some(key), Some(row.checked_at))
 }
 
 /// The body to serve for `stream_index`: corrected when a current, trusted
@@ -249,6 +262,73 @@ pub async fn correct<S: SubtitleCheckStore>(
     )
     .increment(1);
     body
+}
+
+/// Raised by one whenever a change to how subtitles are retimed should make
+/// every player fetch every track again (spec 040 FR-034).
+pub const TIMING_GENERATION: u32 = 1;
+
+/// Where a text track stands with the subtitle check (FR-030).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Timing {
+    /// No check to show: none ran, or the track cannot be checked.
+    Unchecked,
+    /// The video is queued or being checked and the track has no current
+    /// row yet.
+    Checking,
+    /// A current row with nothing to apply.
+    Checked,
+    /// A current row whose correction is served.
+    Retimed,
+}
+
+impl Timing {
+    /// The `state` label of `pharos_subtitle_timing_poll_total`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unchecked => "unchecked",
+            Self::Checking => "checking",
+            Self::Checked => "checked",
+            Self::Retimed => "retimed",
+        }
+    }
+}
+
+/// One text track's timing state and generation (FR-030, FR-034).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackTiming {
+    pub index: u32,
+    pub state: Timing,
+    /// `<TIMING_GENERATION>.<checked_at>`: changes when the check redoes the
+    /// track or the code's generation is raised.
+    pub generation: String,
+}
+
+/// The timing state of each of `item`'s text tracks, from the same lookup
+/// that serves the correction, so the state says what is served. `checking`
+/// is whether a check for the item is queued or running.
+pub async fn timing_states<S: SubtitleCheckStore>(
+    store: &S,
+    policy: Policy,
+    item: &MediaItem,
+    checking: bool,
+) -> Vec<TrackTiming> {
+    let mut out = Vec::new();
+    for c in candidates_for(item).await.iter().filter(|c| c.is_text()) {
+        let (found, _, checked_at) = lookup_row(store, policy, item, c.index, Ask::default()).await;
+        let state = match found {
+            Ok(_) => Timing::Retimed,
+            Err(Outcome::NoCorrection | Outcome::NotTrusted) => Timing::Checked,
+            Err(_) if checking => Timing::Checking,
+            Err(_) => Timing::Unchecked,
+        };
+        out.push(TrackTiming {
+            index: c.index,
+            state,
+            generation: format!("{TIMING_GENERATION}.{}", checked_at.unwrap_or(0)),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -507,6 +587,46 @@ mod tests {
                 ("stale,styled".to_owned(), 1),
                 ("stale,vtt".to_owned(), 1),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn each_text_track_says_where_its_check_stands() {
+        let s = shelf(REF).await;
+        let now = |checking| timing_states(&s.store, DEFAULT, &s.item, checking);
+        let t = now(false).await;
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].state, Timing::Retimed);
+        assert_eq!(t[0].generation, format!("{TIMING_GENERATION}.0"));
+        // A speech correction the policy leaves off is checked, not retimed.
+        let speech = shelf(SPEECH).await;
+        let t = timing_states(&speech.store, DEFAULT, &speech.item, false).await;
+        assert_eq!(t[0].state, Timing::Checked);
+        // Nothing to move.
+        let mut row = s.store.subtitle_checks(1).await.unwrap().remove(0);
+        row.verdict = Some("fits".into());
+        row.checked_at = 1_234;
+        s.store.put_subtitle_check(row.clone()).await.unwrap();
+        let t = now(false).await;
+        assert_eq!(t[0].state, Timing::Checked);
+        assert_eq!(t[0].generation, format!("{TIMING_GENERATION}.1234"));
+        // An older checker's row says nothing: checking while a check runs.
+        row.check_version = 1;
+        s.store.put_subtitle_check(row).await.unwrap();
+        assert_eq!(now(false).await[0].state, Timing::Unchecked);
+        assert_eq!(now(true).await[0].state, Timing::Checking);
+        // The policy serving nothing at all shows nothing either.
+        let off = timing_states(&s.store, Policy::default(), &s.item, false).await;
+        assert_eq!(off[0].state, Timing::Unchecked);
+        assert_eq!(
+            [
+                Timing::Unchecked,
+                Timing::Checking,
+                Timing::Checked,
+                Timing::Retimed
+            ]
+            .map(Timing::label),
+            ["unchecked", "checking", "checked", "retimed"]
         );
     }
 
