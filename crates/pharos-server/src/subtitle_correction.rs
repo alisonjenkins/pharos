@@ -331,6 +331,43 @@ pub async fn timing_states<S: SubtitleCheckStore>(
     out
 }
 
+/// Counts a track request whose `g` (the timing generation its URL carried)
+/// is not the track's current one, as
+/// `pharos_subtitle_timing_stale_request_total{route}` (spec 040 FR-034): a
+/// player still holding an old fetch after a retime, which a generation
+/// bump must have replaced. Logs the requested and current values. Returns
+/// whether the request was stale; a request with no `g`, or for a track with
+/// no timing state, is neither.
+pub async fn note_generation<S: SubtitleCheckStore>(
+    store: &S,
+    policy: Policy,
+    item: &MediaItem,
+    stream_index: u32,
+    requested: Option<&str>,
+    route: &'static str,
+) -> bool {
+    let Some(requested) = requested else {
+        return false;
+    };
+    let states = timing_states(store, policy, item, false).await;
+    let Some(now) = states.iter().find(|t| t.index == stream_index) else {
+        return false;
+    };
+    if now.generation == requested {
+        return false;
+    }
+    metrics::counter!("pharos_subtitle_timing_stale_request_total", "route" => route).increment(1);
+    tracing::info!(
+        media.id = item.id,
+        stream_index,
+        route,
+        requested,
+        current = %now.generation,
+        "subtitle requested under an old timing generation"
+    );
+    true
+}
+
 /// Counts one poll of an item's timing states in
 /// `pharos_subtitle_timing_poll_total{state}` under the worst state it saw,
 /// so a poll with a track still checking reads as checking (FR-031).
@@ -634,6 +671,36 @@ mod tests {
                 ("unchecked".to_owned(), 1),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_under_an_old_generation_is_counted_stale() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        let s = shelf(REF).await;
+        let current = format!("{TIMING_GENERATION}.0");
+        let index = timing_states(&s.store, DEFAULT, &s.item, false).await[0].index;
+        async fn note(s: &Shelf, index: u32, g: Option<&str>) -> bool {
+            note_generation(&s.store, DEFAULT, &s.item, index, g, "vtt").await
+        }
+        assert!(!note(&s, index, None).await, "no g is no claim");
+        assert!(
+            !note(&s, index, Some(&current)).await,
+            "the current generation"
+        );
+        assert!(note(&s, index, Some("0.0")).await, "an old generation");
+        let stale: Vec<u64> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_timing_stale_request_total")
+            .map(|(.., v)| {
+                let DebugValue::Counter(c) = v else { panic!() };
+                c
+            })
+            .collect();
+        assert_eq!(stale, [1]);
     }
 
     #[tokio::test]
