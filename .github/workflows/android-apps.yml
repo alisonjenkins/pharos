@@ -2,8 +2,10 @@ name: android apps
 
 # Builds the phone and TV APKs, signs them with the one Pharos key, and
 # publishes them as a GitHub Release tagged apps-v<versionName>, which
-# Obtainium watches (docs/android-apps.md). Run it by hand from the Actions
-# tab, or release-please.yml calls it after each server release.
+# Obtainium watches (docs/android-apps.md). It also builds the TV app as an
+# App Bundle from the same build and uploads it to a Google Play test track
+# (ADR-0160). Run it by hand from the Actions tab, or release-please.yml
+# calls it after each server release.
 
 on:
   workflow_dispatch:
@@ -84,12 +86,13 @@ jobs:
             echo "PHAROS_ANDROID_KEY_ALIAS=$KEY_ALIAS"
           } >>"$GITHUB_ENV"
 
-      - name: Build the TV APK
+      - name: Build the TV APK and Play bundle
         env:
           PHAROS_ANDROID_VERSION_CODE: ${{ needs.version.outputs.code }}
           PHAROS_ANDROID_VERSION_NAME: ${{ needs.version.outputs.name }}
           PHAROS_ANDROID_APK_OUT: ${{ runner.temp }}/apks/pharos-tv-${{ needs.version.outputs.name }}.apk
-        run: nix run .#android-apk -- --release
+          PHAROS_ANDROID_AAB_OUT: ${{ runner.temp }}/bundles/pharos-tv-${{ needs.version.outputs.name }}.aab
+        run: nix run .#android-apk -- --release --bundle
 
       - name: Build the phone APK
         env:
@@ -99,8 +102,8 @@ jobs:
         run: nix run .#android-phone-apk -- --release
 
       # A different key would make every installed copy's update fail to install, so
-      # refuse to publish unless both APKs carry the expected certificate.
-      - name: Check both APKs carry the Pharos key
+      # refuse to publish unless both APKs and the bundle carry the expected certificate.
+      - name: Check the APKs and bundle carry the Pharos key
         env:
           EXPECTED_SHA256: ${{ vars.PHAROS_ANDROID_CERT_SHA256 }}
         run: |
@@ -124,6 +127,17 @@ jobs:
               status=1
             fi
           done
+          for aab in "$RUNNER_TEMP"/bundles/*.aab; do
+            actual=$(nix develop .#android -c keytool -printcert -jarfile "$aab" \
+              | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 | tr -d ': ' | tr 'A-F' 'a-f')
+            if [ "$actual" = "$expected" ]; then
+              printf 'event=aab_cert status=ok aab=%q sha256=%s\n' "$(basename "$aab")" "$actual" >&2
+            else
+              printf 'event=aab_cert status=mismatch aab=%q sha256=%q expected=%s\n' "$(basename "$aab")" "$actual" "$expected" >&2
+              echo "::error::$(basename "$aab") is signed with ${actual:-no certificate}, expected $expected"
+              status=1
+            fi
+          done
           exit "$status"
 
       - name: Remove the signing key
@@ -134,6 +148,15 @@ jobs:
         with:
           name: android-apks-${{ needs.version.outputs.name }}
           path: ${{ runner.temp }}/apks/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      # The first bundle of a new Play app is uploaded in the Play Console by
+      # hand (docs/android-apps.md); this artifact is that file.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-tv-bundle-${{ needs.version.outputs.name }}
+          path: ${{ runner.temp }}/bundles/*.aab
           if-no-files-found: error
           retention-days: 7
 
@@ -178,3 +201,39 @@ jobs:
               --title "Pharos apps $NAME" --notes "$notes" --latest=false
           fi
           printf 'event=android_release status=published tag=%s\n' "$tag" >&2
+
+  # After publish: its run/commit check refuses a second run in the same
+  # minute, which would share this versionCode and have Play keep the
+  # other run's bundle.
+  play:
+    name: upload the TV bundle to Google Play
+    needs: [version, build, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: android-tv-bundle-${{ needs.version.outputs.name }}
+          path: bundles
+
+      # Until the Play app exists and its service account key is a secret,
+      # say so and pass: the GitHub Release still ships.
+      - name: Upload to the Play track
+        env:
+          SERVICE_ACCOUNT: ${{ secrets.PHAROS_PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_PACKAGE: com.alisonjenkins.pharos.tv
+          PLAY_TRACK: ${{ vars.PHAROS_PLAY_TRACK || 'internal' }}
+          NAME: ${{ needs.version.outputs.name }}
+          CODE: ${{ needs.version.outputs.code }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SERVICE_ACCOUNT" ]; then
+            printf 'event=play_upload status=skipped reason=no_service_account version_code=%s\n' "$CODE" >&2
+            echo "::notice::PHAROS_PLAY_SERVICE_ACCOUNT_JSON is not set; the TV bundle was not uploaded to Google Play (see docs/android-apps.md)"
+            exit 0
+          fi
+          key=$RUNNER_TEMP/play-service-account.json
+          (umask 077 && printf '%s' "$SERVICE_ACCOUNT" >"$key")
+          trap 'rm -f "$key"' EXIT
+          PLAY_SERVICE_ACCOUNT_JSON=$key bash scripts/play-upload.sh "bundles/pharos-tv-$NAME.aab" "$CODE"

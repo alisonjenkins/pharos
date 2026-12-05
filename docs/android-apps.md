@@ -1,7 +1,8 @@
 # Pharos phone and TV apps
 
-The phone app and the Android TV app are published as GitHub Releases on
-this repo, tagged `apps-v<date>`. Each release holds two files:
+The Android TV app installs and updates from Google Play, as a test app
+(ADR-0160). Both apps are also published as GitHub Releases on this repo,
+tagged `apps-v<date>`. Each release holds two files:
 
 | File | For |
 |---|---|
@@ -45,25 +46,38 @@ sign-in and downloads stay.
 If Obtainium keeps offering the same version again, open the app's
 settings in Obtainium and turn off **Version detection**.
 
-### TV: Downloader
+### TV: Google Play
 
-Obtainium works on a TV too, but it is awkward with a remote. The free
-**Downloader** app from the Play Store is easier.
+The TV app is a test app on Google Play. Play installs it and keeps it up
+to date, on any Android TV or Google TV with the Play Store.
 
-1. Install **Downloader** from the Play Store on the TV.
-2. Allow it to install apps: Settings → Apps → Security & restrictions →
-   Unknown sources → Downloader. The menu names differ a little between TVs.
-3. Open Downloader and enter
-   `https://github.com/alisonjenkins/pharos/releases`.
-4. Open the newest **Pharos apps** release and pick the `pharos-tv-…apk`
-   file. Downloader asks to install it.
-5. Open Pharos from the apps row and sign in.
+1. Send the server owner the Google account email your TV is signed in
+   with. They add it to the testers list.
+2. On a phone or computer, signed in with that same Google account, open
+   the test link the server owner sends you and tap **Become a tester**.
+3. On the same page, open the Play Store link. Pick your TV under
+   **Install on more devices** and tap **Install**. The app cannot be found
+   by searching the Play Store on the TV.
+4. Open Pharos from the TV's apps row and sign in.
 
-To update, repeat steps 3 and 4 with the newest release. It installs over
-the old version and keeps your sign-in.
+Play installs updates by itself, like any other app.
 
-To use Obtainium on the TV instead, follow the phone steps with `pharos-tv`
-in the APK filter. Many TVs are 32-bit only: on those, install Obtainium's
+If your TV already has Pharos from a GitHub Release, Play can update it
+in place: both are signed with the same key.
+
+### TV without Google Play
+
+Fire TV and other TVs without Play take the APK. Install it with adb from
+a computer on the same network, after turning on network debugging in the
+TV's developer options:
+
+```sh
+adb connect <tv-ip>:5555
+adb -s <tv-ip>:5555 install -r pharos-tv-<version>.apk
+```
+
+Obtainium also works: follow the phone steps with `pharos-tv` in the APK
+filter. Many TVs are 32-bit only: on those, install Obtainium's
 `app-armeabi-v7a-release.apk` instead of the arm64 one. If the arm64 file
 says "App not installed", use the 32-bit one.
 
@@ -113,6 +127,57 @@ gh variable set PHAROS_ANDROID_CERT_SHA256 --body '<the fingerprint>'
 ```
 
 Colons and letter case in the fingerprint do not matter.
+
+### Google Play (TV app)
+
+The `play` job uploads the TV bundle to a Play test track. Until the
+secret below is set it skips the upload with a notice, and the GitHub
+Release still ships. One-time setup:
+
+1. Create a Google Play developer account at
+   <https://play.google.com/console/signup>. Google charges a one-off fee
+   and checks your identity.
+2. In the Play Console, create an app named Pharos (an app, free).
+3. Under **Test and release → App integrity**, choose your own app signing
+   key: **Export and upload a key from Java keystore**. Follow the Console's
+   PEPK steps with the same keystore and alias as above. Do not let Google
+   generate a key: a different key would stop Play from updating TVs that
+   installed a GitHub Release, and the reverse. Leave the separate upload
+   key unset, so bundles signed with the Pharos key are accepted.
+4. Under **Test and release → Advanced settings → Form factors**, add
+   **Android TV**.
+5. Under **Test and release → Testing → Internal testing**, create a
+   testers list with each person's Google account email, and create a
+   release. Play takes an app's first bundle only by hand: download the
+   `android-tv-bundle-<version>` artifact from the latest **android apps**
+   run and upload the `.aab` file from it. Roll the release out.
+6. In Google Cloud, create a project, enable the **Google Play Android
+   Developer API**, create a service account and download a JSON key for it.
+7. In the Play Console, under **Users and permissions**, invite the service
+   account's email. Give it access to the Pharos app with **Release apps to
+   testing tracks**.
+8. Store the key and, if you want a track other than `internal`, the track:
+
+   ```sh
+   gh secret set PHAROS_PLAY_SERVICE_ACCOUNT_JSON < path/to/service-account.json
+   gh variable set PHAROS_PLAY_TRACK --body internal
+   ```
+
+9. Copy the test's opt-in link from the internal testing page and send it
+   to the people on the testers list.
+
+From then on every run uploads its bundle and moves the track to it. The
+job logs `event=play_upload status=published` with the versionCode, or
+Play's own error message when Play refuses the bundle.
+
+An internal test holds up to 100 testers. For more, use a closed test
+track and set `PHAROS_PLAY_TRACK` to its name.
+
+Changing `PHAROS_PLAY_TRACK` moves only later uploads, not testers.
+Someone who joined the internal test keeps getting internal builds until
+they leave it. Add them to the closed track's testers, send them its
+opt-in link, and have each one leave the internal test and join the
+closed one.
 
 ### Versions
 

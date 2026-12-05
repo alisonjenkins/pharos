@@ -1723,10 +1723,12 @@
                 android_sdk.accept_license = true;
               };
             };
-            # dx 0.8 generates a Gradle project with compileSdk/targetSdk 34.
+            # The TV app compiles against and targets 36, the level Google
+            # Play requires (crates/pharos-ui/Dioxus.toml, ADR-0160); the
+            # phone script links android-34's android.jar.
             sdk = apkgs.androidenv.composeAndroidPackages {
-              platformVersions = [ "34" ];
-              buildToolsVersions = [ "34.0.0" "35.0.0" ];
+              platformVersions = [ "34" "36" ];
+              buildToolsVersions = [ "34.0.0" "35.0.0" "36.0.0" ];
               includeNDK = true;
               includeEmulator = false;
               includeSystemImages = false;
@@ -1766,7 +1768,7 @@
               export AR_aarch64_linux_android=$ndk_bin/llvm-ar
               export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
               # AGP's own aapt2 from maven is a generic-linux binary; use the SDK's.
-              export GRADLE_OPTS="-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidHome}/build-tools/35.0.0/aapt2"
+              export GRADLE_OPTS="-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidHome}/build-tools/36.0.0/aapt2"
             '';
           };
 
