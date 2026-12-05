@@ -345,6 +345,15 @@ impl GroupStart {
             Self::Title => "group_create_title",
         }
     }
+
+    /// The call info of a create from this button: the client's own `base`
+    /// (route, device, version, trace), tagged with [`Self::ui_action`].
+    pub fn call_info(self, base: &pharos_client::CallInfo) -> pharos_client::CallInfo {
+        pharos_client::CallInfo {
+            ui_action: self.ui_action().into(),
+            ..base.clone()
+        }
+    }
 }
 
 /// The seam to the server's native `Group` and `Membership` interfaces. A
@@ -820,6 +829,36 @@ mod tests {
     fn each_group_start_names_its_button() {
         assert_eq!(GroupStart::Player.ui_action(), "group_create_player");
         assert_eq!(GroupStart::Title.ui_action(), "group_create_title");
+    }
+
+    /// B1554 / V1564 — the create's call info carries the button's tag and
+    /// keeps the rest of the client's own: the server keys the member by its
+    /// device, so a lost device would split the seat. Disarm check: building
+    /// the call from `CallInfo::default()` instead of `base` turns this red.
+    #[test]
+    fn a_create_call_is_tagged_and_keeps_the_device() {
+        let base = pharos_client::CallInfo {
+            traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".into(),
+            ui_route: "together".into(),
+            ui_action: "group".into(),
+            client_version: "1.2.3".into(),
+            device: "tab-1".into(),
+        };
+        for (from, action) in [
+            (GroupStart::Player, "group_create_player"),
+            (GroupStart::Title, "group_create_title"),
+        ] {
+            let call = from.call_info(&base);
+            assert_eq!(call.ui_action, action, "{from:?}");
+            assert_eq!(call.device, "tab-1", "{from:?}");
+            assert_eq!(call.ui_route, "together", "{from:?}");
+            assert_eq!(call.client_version, "1.2.3", "{from:?}");
+            assert_eq!(call.traceparent, base.traceparent, "{from:?}");
+        }
+        assert_eq!(
+            base.ui_action, "group",
+            "the client's own call is untouched"
+        );
     }
 
     #[test]
