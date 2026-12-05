@@ -391,6 +391,7 @@ mod tests {
             decoded_ms: 277_000,
             gaps: 2,
             clicks: 1,
+            onsets: 0,
             findings: vec![
                 SoundFinding {
                     shape: SoundShape::Gap,

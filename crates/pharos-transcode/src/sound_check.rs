@@ -134,6 +134,11 @@ pub struct SoundReport {
     pub decoded_ms: u64,
     pub gaps: u64,
     pub clicks: u64,
+    /// Steps sharp enough to be clicks that were onsets instead, the sound
+    /// after them more than [`ONSET_DB`] louder (V1563). Not damage; kept so a
+    /// clean verdict says what it set aside.
+    #[serde(default)]
+    pub onsets: u64,
     /// In media order, at most [`MAX_FINDINGS`].
     pub findings: Vec<SoundFinding>,
     /// Why the decode stopped early, in ffmpeg's words, when it did. Such a
@@ -362,6 +367,16 @@ impl Analyser {
         let before = db(self.ring_mean(w.saturating_sub(self.settle_w), w));
         let after = db(self.ring_mean(w + 1, after_to));
         if after - before > ONSET_DB {
+            self.report.onsets += 1;
+            tracing::trace!(
+                at_ms = c.sample * 1_000 / self.rate as u64,
+                ratio = c.ratio,
+                before_db = before,
+                after_db = after,
+                onset_db = ONSET_DB,
+                verdict = "onset",
+                "sound check: sharp step set aside: the sound after it is louder by more than the onset limit",
+            );
             return;
         }
         let Candidate {
@@ -882,6 +897,8 @@ mod tests {
         }
         let r = run(&x);
         assert_eq!(r.clicks, 0, "{r:?}");
+        assert_eq!(r.onsets, 1, "the step is set aside, and says so: {r:?}");
+        assert!(!r.is_damaged());
     }
 
     /// Drum hits: sharp attacks in otherwise quiet sound.
