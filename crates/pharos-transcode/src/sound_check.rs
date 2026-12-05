@@ -135,7 +135,8 @@ pub struct SoundReport {
     pub gaps: u64,
     pub clicks: u64,
     /// Steps sharp enough to be clicks that were onsets instead, the sound
-    /// after them more than [`ONSET_DB`] louder (V1563). Not damage; kept so a
+    /// after them more than [`ONSET_DB`] louder (V1563), counted per step and
+    /// channel, also beside a click that was kept. Not damage; kept so a
     /// clean verdict says what it set aside.
     #[serde(default)]
     pub onsets: u64,
@@ -400,21 +401,28 @@ impl Analyser {
     /// step is judged on its own channel's level, and every sharp step of the
     /// block is judged, so an onset does not hide a click beside it. A block
     /// gives at most one finding. `end` is the first window not yet heard; a
-    /// step with no sound heard after it (the file's last few ms) has nothing
-    /// to be an onset into and is judged as settled.
+    /// step with no window heard before or after it (the file's first or
+    /// last few ms) is judged as settled.
     fn judge_clicks(&mut self, b: BlockCandidates, end: u64) {
         let mut best: Option<(usize, f64, f64)> = None;
         let mut on = [false; 2];
         for (k, c) in b.steps.iter().enumerate() {
             let w = c.sample / self.win as u64;
             let after_to = (w + 1 + self.settle_w).min(end);
-            let before = db(self.ring_ch_mean(c.channel, w.saturating_sub(self.settle_w), w));
-            let after = if after_to > w + 1 {
-                db(self.ring_ch_mean(c.channel, w + 1, after_to))
-            } else {
-                before
+            // A side with no window heard (the file's first or last few ms)
+            // gives no evidence of an onset: it takes the other side's level.
+            let before = (w > 0)
+                .then(|| db(self.ring_ch_mean(c.channel, w.saturating_sub(self.settle_w), w)));
+            let after =
+                (after_to > w + 1).then(|| db(self.ring_ch_mean(c.channel, w + 1, after_to)));
+            let (before, after) = match (before, after) {
+                (Some(b), Some(a)) => (b, a),
+                (Some(b), None) => (b, b),
+                (None, Some(a)) => (a, a),
+                (None, None) => (0.0, 0.0),
             };
             if after - before > ONSET_DB {
+                self.report.onsets += 1;
                 tracing::trace!(
                     at_ms = c.sample * 1_000 / self.rate as u64,
                     channel = c.channel,
@@ -435,9 +443,6 @@ impl Analyser {
             }
         }
         let Some((k, before, after)) = best else {
-            if !b.steps.is_empty() {
-                self.report.onsets += 1;
-            }
             return;
         };
         let Some(c) = b.steps.get(k) else {
@@ -956,7 +961,7 @@ mod tests {
         }
         let r = run(&x);
         assert_eq!(r.clicks, 0, "{r:?}");
-        assert_eq!(r.onsets, 1, "the step is set aside, and says so: {r:?}");
+        assert!(r.onsets >= 1, "the step is set aside, and says so: {r:?}");
         assert!(!r.is_damaged());
     }
 
@@ -1009,6 +1014,50 @@ mod tests {
         }
         let r = run(&x);
         assert_eq!(r.clicks, 1, "{r:?}");
+    }
+
+    /// The file's first few ms have no sound before them to be an onset out
+    /// of: missing sound is not silence.
+    #[test]
+    fn a_click_in_the_first_window_is_still_found() {
+        let n = 3 * SR as usize;
+        let mut x = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s = 0.2 * (2.0 * std::f32::consts::PI * 80.0 * i as f32 / SR as f32).sin();
+            x.push(s);
+            x.push(s);
+        }
+        for c in 0..2 {
+            x[100 * 2 + c] += 0.4;
+        }
+        let r = run(&x);
+        assert_eq!(r.clicks, 1, "{r:?}");
+        assert_eq!(r.onsets, 0, "{r:?}");
+    }
+
+    /// An onset set aside beside a click that is kept still counts.
+    #[test]
+    fn an_onset_beside_a_kept_click_is_counted() {
+        let n = 6 * SR as usize;
+        let at = 129 * 1_024 + 2 + 600;
+        let mut x = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let t = i as f32 / SR as f32;
+            let mut l = 0.002 * (2.0 * std::f32::consts::PI * 50.0 * t).sin();
+            if i >= at {
+                let u = (i - at) as f32 / SR as f32;
+                l += 0.4 * (2.0 * std::f32::consts::PI * 180.0 * u).cos();
+            }
+            let mut r = 0.03 * (2.0 * std::f32::consts::PI * 80.0 * t).sin();
+            if i == at + 200 {
+                r += 0.2;
+            }
+            x.push(l);
+            x.push(r);
+        }
+        let r = run(&x);
+        assert_eq!(r.clicks, 1, "{r:?}");
+        assert!(r.onsets >= 1, "{r:?}");
     }
 
     /// Drum hits: sharp attacks in otherwise quiet sound.
