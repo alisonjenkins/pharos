@@ -19,8 +19,8 @@ use super::playback::MediaEvent;
 use super::seen::{self, MemberSeen};
 use super::together::{
     expected_position, ClockEstimator, Correction, DriftTracker, GroupClient, GroupError, GroupId,
-    GroupSink, GroupSummary, GroupUpdate, Member, CLOCK_WINDOW, HOLD_BELOW_MS, SEEK_ABOVE_MS,
-    SELF_SEEK_GRACE_MS, SETTLE_AFTER_COMMAND_MS,
+    GroupSink, GroupStart, GroupSummary, GroupUpdate, Member, CLOCK_WINDOW, HOLD_BELOW_MS,
+    SEEK_ABOVE_MS, SELF_SEEK_GRACE_MS, SETTLE_AFTER_COMMAND_MS,
 };
 use super::track_follow::{
     follows_group, route_pick, GroupTracksView, PickRoute, TrackChoice, TrackPicks,
@@ -874,16 +874,17 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         })
     }
 
-    /// Start a group on `item` at `position_ms`.
+    /// Start a group on `item` at `position_ms`, from the button `from`.
     pub async fn create(
         &self,
         item: ItemRef,
         position_ms: u64,
+        from: GroupStart,
     ) -> Result<GroupSummary, GroupError> {
         let epoch = self.prepare(Some(item)).await;
         let made = self
             .client
-            .create(item, position_ms, self.sink(epoch))
+            .create(item, position_ms, from, self.sink(epoch))
             .await;
         self.began(epoch, made).await
     }
@@ -4255,7 +4256,7 @@ mod tests {
     fn updates_from_an_older_membership_are_dropped() {
         let rig = rig();
         let old = rig.groups.sinks().remove(0);
-        let made = rig.session.create(ItemRef::Real(1), 0);
+        let made = rig.session.create(ItemRef::Real(1), 0, GroupStart::Player);
         assert!(matches!(made.now_or_never(), Some(Ok(_))));
         rig.env.settle();
         old(GroupUpdate::Ended);
@@ -4330,7 +4331,7 @@ mod tests {
         video.position.set(42_000);
         seat.attach(ItemRef::Real(7), video.clone());
         let session = seat.session(|| new_session(&env));
-        let made = session.create(ItemRef::Real(7), video.position_ms());
+        let made = session.create(ItemRef::Real(7), video.position_ms(), GroupStart::Player);
         assert!(matches!(made.now_or_never(), Some(Ok(_))));
         env.settle();
         let sink = session.client.sinks().remove(0);
@@ -4468,7 +4469,7 @@ mod tests {
         video.position.set(42_000);
         seat.attach(ItemRef::Real(7), video.clone());
         let session = seat.session(|| new_session(&env));
-        let made = session.create(ItemRef::Real(7), video.position_ms());
+        let made = session.create(ItemRef::Real(7), video.position_ms(), GroupStart::Player);
         assert!(matches!(made.now_or_never(), Some(Ok(_))));
         env.settle();
         let groups = session.client.calls();

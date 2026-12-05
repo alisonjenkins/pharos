@@ -80,7 +80,7 @@ use super::subtitles::{
     cues_in_video, rows_kept_for, track_mode, FallbackReason, RustState, TrackMode,
 };
 use super::together::{
-    can_watch_together, group_api, GroupClient as _, GroupError, GroupSummary, Groups,
+    can_watch_together, group_api, GroupClient as _, GroupError, GroupStart, GroupSummary, Groups,
 };
 use super::together_view::{InAGroup, InviteView, NotesView, TogetherView, INVITE_LINK_ID};
 use super::track_follow;
@@ -5857,7 +5857,7 @@ fn TitleScreen(id: ItemRef) -> Element {
         }
         platform::info(&format!("pharos: group create item={id} from_ms={from_ms}"));
         spawn_forever(async move {
-            match session.create(id, from_ms).await {
+            match session.create(id, from_ms, GroupStart::Title).await {
                 Ok(_) => nav.0.call(Route::Watch(id)),
                 Err(e) => group_error.set(Some(e.0)),
             }
@@ -9670,7 +9670,7 @@ fn Player(
                     let starting = Rc::clone(&starting);
                     let (mut invite_for, mut note) = (invite_for, invite_note);
                     spawn_forever(async move {
-                        match session.create(id, from_ms).await {
+                        match session.create(id, from_ms, GroupStart::Player).await {
                             Ok(made) => {
                                 note.set(None);
                                 invite_for.set(Some(made.id));
