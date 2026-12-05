@@ -1170,6 +1170,7 @@ async fn a_song_with_damaged_sound_is_listed_with_where_and_what_was_heard() {
         decoded_ms: 277_000,
         gaps: 2,
         clicks: 1,
+        onsets: 0,
         findings: vec![
             SoundFinding {
                 shape: SoundShape::Gap,
