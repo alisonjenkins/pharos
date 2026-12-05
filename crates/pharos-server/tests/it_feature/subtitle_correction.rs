@@ -92,7 +92,7 @@ async fn rig(reason: &str) -> Rig {
             source_size,
             sidecar_mtime: Some(m),
             sidecar_size: Some(n),
-            check_version: 3,
+            check_version: pharos_server::subtitle_check::CHECK_VERSION,
             verdict: Some("retimed".into()),
             reason: reason.into(),
             offset_ms: None,

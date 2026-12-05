@@ -64,11 +64,15 @@ use tokio::sync::Semaphore;
 
 /// Bumped when the probe picker, the rules or the request change, so every
 /// track is checked again.
-pub const CHECK_VERSION: u32 = 3;
+pub const CHECK_VERSION: u32 = 4;
 /// Rows of this version stay current unless the gate stopped them: version 3
 /// added the timing-only check (FR-023) for exactly those, and nothing else
 /// changed, so the aligner is not asked about every film again.
 const KEPT_VERSION: u32 = 2;
+/// Rows of this version stay current unless a piece was left at its own
+/// times ("kept"): version 4 confirms such a piece by its line starts
+/// (FR-035) and may now move it, so only those rows are checked again.
+const KEPT_PIECE_VERSION: u32 = 3;
 /// FR-023: an embedded track needs this many spoken cues to be a reference.
 pub const MIN_REFERENCE_CUES: usize = 50;
 /// FR-007: each probe's window ends this much after the cue.
@@ -290,6 +294,12 @@ impl Sigs {
 pub(crate) fn is_current_version(row: &SubtitleCheckRow) -> bool {
     row.check_version == CHECK_VERSION
         || (row.check_version == KEPT_VERSION && !stopped_at_gate(row))
+        || (row.check_version == KEPT_PIECE_VERSION && !has_kept_piece(row))
+}
+
+/// Whether a timing row left a piece at the cues' own times.
+fn has_kept_piece(row: &SubtitleCheckRow) -> bool {
+    row.reason.contains(" kept")
 }
 
 /// Why `row` is not current when it is not: an older version the checker
@@ -297,6 +307,8 @@ pub(crate) fn is_current_version(row: &SubtitleCheckRow) -> bool {
 pub(crate) fn not_current_reason(row: &SubtitleCheckRow) -> &'static str {
     if row.check_version == KEPT_VERSION && stopped_at_gate(row) {
         "stopped_at_gate"
+    } else if row.check_version == KEPT_PIECE_VERSION && has_kept_piece(row) {
+        "kept_piece"
     } else {
         "older_version"
     }
@@ -304,7 +316,7 @@ pub(crate) fn not_current_reason(row: &SubtitleCheckRow) -> &'static str {
 
 /// The checker versions whose rows can be current: this one, and the one
 /// whose rows are kept unless the gate ended them.
-pub(crate) const ACCEPTED_VERSIONS: [u32; 2] = [CHECK_VERSION, KEPT_VERSION];
+pub(crate) const ACCEPTED_VERSIONS: [u32; 3] = [CHECK_VERSION, KEPT_PIECE_VERSION, KEPT_VERSION];
 
 /// A row the gate ended (FR-002 to FR-004), which FR-023 now checks by
 /// timing.
@@ -2209,6 +2221,13 @@ mod tests {
         assert_eq!(due_of(at(2, "unknown", "inconclusive x")), Due::No);
         assert_eq!(due_of(at(3, "unknown", "language_mismatch:en/ja")), Due::No);
         assert_eq!(due_of(at(1, "fits", "median=0.90")), Due::Fresh);
+        // Version 3 left a weak piece at its own times; version 4 confirms
+        // such a piece by its line starts, so only those rows are redone.
+        let kept = "pieces=2 ref=track:2 [0.7s:+0.0s n=23 0.229/0.209 kept, 66.8s:+92.4s n=406 0.261/0.101]";
+        let whole = "pieces=1 ref=track:2 [59.8s:+33.4s n=429 0.209/0.059]";
+        assert_eq!(due_of(at(3, "retimed", kept)), Due::Fresh);
+        assert_eq!(due_of(at(3, "retimed", whole)), Due::No);
+        assert_eq!(due_of(at(4, "retimed", kept)), Due::No);
     }
 
     #[tokio::test]

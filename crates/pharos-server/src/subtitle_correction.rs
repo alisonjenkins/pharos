@@ -441,7 +441,7 @@ mod tests {
             source_size: 2,
             sidecar_mtime: None,
             sidecar_size: None,
-            check_version: 3,
+            check_version: crate::subtitle_check::CHECK_VERSION,
             verdict: Some(verdict.into()),
             reason: reason.into(),
             offset_ms: None,
@@ -840,7 +840,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no rejection line in {log}"));
         for want in [
             "check_version=1",
-            "accepted_versions=[3, 2]",
+            "accepted_versions=[4, 3, 2]",
             "reason=\"older_version\"",
             "verdict=\"fits\"",
             "stored_reason=\"median=0.90\"",
@@ -851,7 +851,7 @@ mod tests {
         old.check_version = 2;
         old.verdict = Some("unknown".into());
         old.reason = "language_mismatch:en/ja".into();
-        s.store.put_subtitle_check(old).await.unwrap();
+        s.store.put_subtitle_check(old.clone()).await.unwrap();
         assert_eq!(served(&s, DEFAULT).await, SRT);
         let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         let line = log
@@ -865,7 +865,22 @@ mod tests {
         ] {
             assert!(line.contains(want), "missing {want} in {line}");
         }
-        assert_eq!(outcomes(&snap), [("not_checked,vtt".to_owned(), 2)]);
+        // A version-3 row that left a piece at the cues' own times is
+        // redone by the version-4 checker, and says why.
+        old.check_version = 3;
+        old.verdict = Some("retimed".into());
+        old.reason = "pieces=2 ref=track:2 [0.7s:+0.0s n=23 0.229/0.209 kept, 66.8s:+92.4s n=406 0.261/0.101]".into();
+        s.store.put_subtitle_check(old).await.unwrap();
+        assert_eq!(served(&s, DEFAULT).await, SRT);
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line = log
+            .lines()
+            .rfind(|l| l.contains("row is not current"))
+            .unwrap();
+        for want in ["check_version=3", "reason=\"kept_piece\""] {
+            assert!(line.contains(want), "missing {want} in {line}");
+        }
+        assert_eq!(outcomes(&snap), [("not_checked,vtt".to_owned(), 3)]);
     }
 
     #[derive(Clone, Default)]

@@ -98,7 +98,7 @@ fn row_for(
         source_size,
         sidecar_mtime: None,
         sidecar_size: None,
-        check_version: 3,
+        check_version: pharos_server::subtitle_check::CHECK_VERSION,
         verdict: Some(verdict.into()),
         reason: reason.into(),
         offset_ms: None,
