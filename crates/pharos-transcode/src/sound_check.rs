@@ -25,9 +25,13 @@
 //!   one side; a dropout is cut out of loud sound with no decay.
 //! * **click**: one step between samples (second difference) over
 //!   [`CLICK_RATIO`] times the median step of its ~23 ms block and over
-//!   [`CLICK_MIN_STEP`], on a sample that is not clipped. Drums, plosives and
-//!   splices reached about 2 500 times on the sample; the damaged file's click
-//!   is over 5 000 on both channels.
+//!   [`CLICK_MIN_STEP`], on a sample that is not clipped, in sound that is
+//!   *settled*: the [`SETTLE_MS`] after it is no more than [`ONSET_DB`]
+//!   louder than the [`SETTLE_MS`] before it. The damaged file's click is over
+//!   40 000 times its block in loud, steady music (about 4 dB louder after).
+//!   The first version's bar of 4 000 also caught the start of words in
+//!   spoken books and the first note out of a quiet bar (B1553): those reach
+//!   about 20 000 times, but always as an onset, at least 10 dB louder after.
 //!
 //! These are deliberately conservative: a list of damaged files that cries
 //! wolf is soon ignored. A click buried in loud, busy music is not found.
@@ -50,7 +54,7 @@ use std::time::Duration;
 /// Raise whenever what counts as damage changes. Every song and audiobook
 /// whose recorded sound check carries another version is checked again; no
 /// video or book is (V1557).
-pub const SOUND_CHECK_VERSION: u32 = 1;
+pub const SOUND_CHECK_VERSION: u32 = 2;
 
 /// A short window's energy below this is "no sound".
 pub const QUIET_DB: f64 = -60.0;
@@ -67,12 +71,18 @@ pub const EDGE_MS: u64 = 10;
 /// The loudness at the edges, as RMS dBFS.
 pub const EDGE_DB: f64 = -28.0;
 /// How many times sharper than its block's median step a click must be.
-pub const CLICK_RATIO: f64 = 4_000.0;
+pub const CLICK_RATIO: f64 = 8_000.0;
 /// How many times the click must exceed the block's
 /// [`ISOLATION_RANK`]-th largest step.
 pub const CLICK_ISOLATION: f64 = 3.0;
 /// Rank of the step a click is compared with for isolation.
 pub const ISOLATION_RANK: usize = 16;
+/// How much sound either side of a click is compared, to tell a click from
+/// an onset (V1563).
+pub const SETTLE_MS: u64 = 50;
+/// A sharp step after which the sound is more than this much louder than
+/// before it is the start of a word or a note, not a click (V1563).
+pub const ONSET_DB: f64 = 8.0;
 /// The smallest step (second difference, full scale 1.0) that is a click.
 pub const CLICK_MIN_STEP: f32 = 0.05;
 /// A sample at or above this magnitude is clipped; a step there is the
@@ -167,6 +177,16 @@ fn db(mean_square: f64) -> f64 {
     10.0 * mean_square.max(1e-24).log10()
 }
 
+/// A step sharp enough to be a click, waiting for [`SETTLE_MS`] of sound
+/// after it.
+struct Candidate {
+    sample: u64,
+    peak: f32,
+    ratio: f64,
+    isolation: f64,
+    channel: &'static str,
+}
+
 /// Streaming analyser over interleaved stereo `f32` PCM.
 pub struct Analyser {
     rate: u32,
@@ -182,6 +202,9 @@ pub struct Analyser {
     ring: Vec<f64>,
     quiet_from: Option<u64>,
     pending: VecDeque<(u64, u64)>,
+    settle_w: u64,
+    // Clicks waiting for the sound after them (V1563).
+    clicks_due: VecDeque<Candidate>,
     // Click state, per channel.
     block: usize,
     prev: [[f32; 2]; 2],
@@ -217,6 +240,8 @@ impl Analyser {
             ring,
             quiet_from: None,
             pending: VecDeque::new(),
+            settle_w: to_w(SETTLE_MS),
+            clicks_due: VecDeque::new(),
             block,
             prev: [[0.0; 2]; 2],
             steps: [Vec::with_capacity(block), Vec::with_capacity(block)],
@@ -314,7 +339,48 @@ impl Analyser {
             self.pending.pop_front();
             self.judge_gap(s0, e0);
         }
+        while let Some(c) = self.clicks_due.front() {
+            if self.idx < c.sample / self.win as u64 + self.settle_w {
+                break;
+            }
+            if let Some(c) = self.clicks_due.pop_front() {
+                self.judge_click(c, self.idx + 1);
+            }
+        }
         self.idx += 1;
+    }
+
+    /// A sharp step is a click only in settled sound: an onset (a word or a
+    /// note starting out of quieter sound) is sharp by nature (V1563).
+    /// `end` is the first window not yet heard.
+    fn judge_click(&mut self, c: Candidate, end: u64) {
+        let w = c.sample / self.win as u64;
+        let after_to = (w + 1 + self.settle_w).min(end);
+        if after_to <= w + 1 {
+            return;
+        }
+        let before = db(self.ring_mean(w.saturating_sub(self.settle_w), w));
+        let after = db(self.ring_mean(w + 1, after_to));
+        if after - before > ONSET_DB {
+            return;
+        }
+        let Candidate {
+            sample,
+            peak,
+            ratio,
+            isolation,
+            channel,
+        } = c;
+        self.note(SoundFinding {
+            shape: SoundShape::Click,
+            start_ms: sample * 1_000 / self.rate as u64,
+            len_ms: 0,
+            detail: format!(
+                "click {ratio:.0} times sharper than the sound around it \
+                 (step {peak:.2}, {isolation:.1} times its block's {ISOLATION_RANK}th step) \
+                 on {channel}, in steady sound ({before:.0} dB before, {after:.0} dB after)"
+            ),
+        });
     }
 
     fn judge_gap(&mut self, s0: u64, e0: u64) {
@@ -405,15 +471,12 @@ impl Analyser {
                 [true, false] => "the left channel",
                 _ => "the right channel",
             };
-            self.note(SoundFinding {
-                shape: SoundShape::Click,
-                start_ms: sample * 1_000 / self.rate as u64,
-                len_ms: 0,
-                detail: format!(
-                    "click {ratio:.0} times sharper than the sound around it \
-                     (step {peak:.2}, {isolation:.1} times its block's {ISOLATION_RANK}th step) \
-                     on {channel}"
-                ),
+            self.clicks_due.push_back(Candidate {
+                sample,
+                peak,
+                ratio,
+                isolation,
+                channel,
             });
         }
         for c in 0..2 {
@@ -426,6 +489,9 @@ impl Analyser {
     /// End of the stream. A gap still waiting for the sound after it is the
     /// end of the file, not a dropout.
     pub fn finish(mut self) -> SoundReport {
+        while let Some(c) = self.clicks_due.pop_front() {
+            self.judge_click(c, self.idx);
+        }
         self.report.decoded_ms = self.frames * 1_000 / self.rate as u64;
         self.report.findings.sort_by_key(|f| f.start_ms);
         self.report
@@ -789,6 +855,33 @@ mod tests {
         assert_eq!(f.shape, SoundShape::Click);
         assert!(f.start_ms.abs_diff(3_000) <= 1, "{f:?}");
         assert!(f.detail.contains("both channels"), "{f:?}");
+        assert!(
+            f.detail.contains("dB before"),
+            "names the settled sound: {f:?}"
+        );
+    }
+
+    /// A word starting out of a quiet room: its first sample is as sharp as
+    /// a click, but the sound after it is far louder than before (B1553).
+    #[test]
+    fn a_sharp_onset_out_of_quiet_is_not_a_click() {
+        let n = 6 * SR as usize;
+        // Late in a click block, so the block's median step is the room's.
+        let at = 129 * 1_024 + 2 + 900;
+        let mut x = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            // A quiet room: a low hum far below the voice.
+            let mut s = 0.002 * (2.0 * std::f32::consts::PI * 50.0 * i as f32 / SR as f32).sin();
+            if i >= at {
+                let t = (i - at) as f32 / SR as f32;
+                // Starts at its crest: one jump from the room tone.
+                s += 0.25 * (2.0 * std::f32::consts::PI * 180.0 * t).cos();
+            }
+            x.push(s);
+            x.push(s);
+        }
+        let r = run(&x);
+        assert_eq!(r.clicks, 0, "{r:?}");
     }
 
     /// Drum hits: sharp attacks in otherwise quiet sound.
