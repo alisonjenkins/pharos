@@ -47,9 +47,12 @@ listen for damage in the sound (spec 050):
 - **What counts.** A *gap*: under -60 dB for 20 ms to 2 s, with the 100 ms
   either side above -20 dB and the 10 ms at both edges above -28 dB (sound
   cut out of loud sound, not sound that died away). A *click*: a second
-  difference over 4 000 times its 23 ms block's median, over 3 times the
+  difference over 8 000 times its 23 ms block's median, over 3 times the
   block's 16th largest, over 0.05, not at a clipped sample, in a block that
-  is not a quarter digital silence. A click at a gap's edge is that gap.
+  is not a quarter digital silence, in settled sound: the 50 ms after it is
+  at most 8 dB louder than the 50 ms before (a sharper step after which the
+  sound is much louder is an onset). A click at a gap's edge is that gap.
+  (The first version had a bar of 4 000 and no onset test; see below.)
 - **Failure.** A file ffmpeg will not decode, or one taking over two hours,
   is recorded as a sound check `error` (not damaged, not retried until the
   file changes); a spawn failure is not recorded and is retried.
@@ -66,6 +69,13 @@ listen for damage in the sound (spec 050):
   clean ones. A click buried in loud, busy music is not found; a production
   with hard digital stops in loud passages could be listed. Raising
   `SOUND_CHECK_VERSION` after a change re-checks only audio.
+- **First live week (B1553, `SOUND_CHECK_VERSION` 2).** With a bar of 4 000
+  and no onset test, the first passes listed 52 audiobook chapters and three
+  songs for clicks that were the start of a word or a note: 4 000 to 21 000
+  times their block, every one at least 10 dB louder after than before when
+  over 8 000. The real click is over 40 000 times its block, in loud steady
+  music about 4 dB louder after. The bar went to 8 000 and the onset test
+  was added; both separate every listed case.
 - `IntegrityReport` gains a field; it is sent by bincode between the server
   and its libav workers, which are always the same build.
 
