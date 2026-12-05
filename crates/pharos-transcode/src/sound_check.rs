@@ -186,10 +186,19 @@ fn db(mean_square: f64) -> f64 {
 /// after it.
 struct Candidate {
     sample: u64,
+    channel: usize,
     peak: f32,
     ratio: f64,
     isolation: f64,
-    channel: &'static str,
+}
+
+/// Every step of one click block sharp enough to be a click, on either
+/// channel. At most [`ISOLATION_RANK`] - 1 per channel can pass the isolation
+/// test, so this stays small.
+struct BlockCandidates {
+    /// The window after which the last of them has [`SETTLE_MS`] of sound.
+    due_w: u64,
+    steps: Vec<Candidate>,
 }
 
 /// Streaming analyser over interleaved stereo `f32` PCM.
@@ -209,7 +218,11 @@ pub struct Analyser {
     pending: VecDeque<(u64, u64)>,
     settle_w: u64,
     // Clicks waiting for the sound after them (V1563).
-    clicks_due: VecDeque<Candidate>,
+    clicks_due: VecDeque<BlockCandidates>,
+    // Per-channel window energies, for the click rule's onset test: an onset
+    // on one channel must not hide a click on the other.
+    acc_ch: [f64; 2],
+    ring_ch: [Vec<f64>; 2],
     // Click state, per channel.
     block: usize,
     prev: [[f32; 2]; 2],
@@ -242,6 +255,8 @@ impl Analyser {
             acc: 0.0,
             acc_n: 0,
             idx: 0,
+            ring_ch: [ring.clone(), ring.clone()],
+            acc_ch: [0.0; 2],
             ring,
             quiet_from: None,
             pending: VecDeque::new(),
@@ -276,6 +291,20 @@ impl Analyser {
         sum / (to - from) as f64
     }
 
+    fn ring_ch_mean(&self, c: usize, from: u64, to: u64) -> f64 {
+        let Some(ring) = self.ring_ch.get(c) else {
+            return 0.0;
+        };
+        if to <= from {
+            return 0.0;
+        }
+        let n = ring.len() as u64;
+        let sum: f64 = (from..to)
+            .map(|w| ring.get((w % n) as usize).copied().unwrap_or(0.0))
+            .sum();
+        sum / (to - from) as f64
+    }
+
     fn ring_max(&self, from: u64, to: u64) -> f64 {
         let n = self.ring.len() as u64;
         (from..to)
@@ -298,13 +327,18 @@ impl Analyser {
         for frame in samples.chunks_exact(2) {
             let (l, r) = (frame[0], frame[1]);
             self.frames += 1;
-            self.acc += (l as f64 * l as f64 + r as f64 * r as f64) / 2.0;
+            let (l2, r2) = (l as f64 * l as f64, r as f64 * r as f64);
+            self.acc += (l2 + r2) / 2.0;
+            self.acc_ch[0] += l2;
+            self.acc_ch[1] += r2;
             self.acc_n += 1;
             if self.acc_n == self.win {
                 let ms = self.acc / self.win as f64;
+                let ch = self.acc_ch.map(|a| a / self.win as f64);
                 self.acc = 0.0;
+                self.acc_ch = [0.0; 2];
                 self.acc_n = 0;
-                self.window(ms);
+                self.window(ms, ch);
             }
             for (c, x) in [l, r].into_iter().enumerate() {
                 let [p2, p1] = self.prev[c];
@@ -320,10 +354,16 @@ impl Analyser {
         }
     }
 
-    fn window(&mut self, ms: f64) {
+    fn window(&mut self, ms: f64, ch: [f64; 2]) {
         let n = self.ring.len() as u64;
-        if let Some(slot) = self.ring.get_mut((self.idx % n) as usize) {
+        let at = (self.idx % n) as usize;
+        if let Some(slot) = self.ring.get_mut(at) {
             *slot = ms;
+        }
+        for (ring, v) in self.ring_ch.iter_mut().zip(ch) {
+            if let Some(slot) = ring.get_mut(at) {
+                *slot = v;
+            }
         }
         let quiet = db(ms) < QUIET_DB;
         match (quiet, self.quiet_from) {
@@ -344,48 +384,71 @@ impl Analyser {
             self.pending.pop_front();
             self.judge_gap(s0, e0);
         }
-        while let Some(c) = self.clicks_due.front() {
-            if self.idx < c.sample / self.win as u64 + self.settle_w {
+        while let Some(b) = self.clicks_due.front() {
+            if self.idx < b.due_w {
                 break;
             }
-            if let Some(c) = self.clicks_due.pop_front() {
-                self.judge_click(c, self.idx + 1);
+            if let Some(b) = self.clicks_due.pop_front() {
+                self.judge_clicks(b, self.idx + 1);
             }
         }
         self.idx += 1;
     }
 
     /// A sharp step is a click only in settled sound: an onset (a word or a
-    /// note starting out of quieter sound) is sharp by nature (V1563).
-    /// `end` is the first window not yet heard.
-    fn judge_click(&mut self, c: Candidate, end: u64) {
-        let w = c.sample / self.win as u64;
-        let after_to = (w + 1 + self.settle_w).min(end);
-        if after_to <= w + 1 {
-            return;
+    /// note starting out of quieter sound) is sharp by nature (V1563). Each
+    /// step is judged on its own channel's level, and every sharp step of the
+    /// block is judged, so an onset does not hide a click beside it. A block
+    /// gives at most one finding. `end` is the first window not yet heard; a
+    /// step with no sound heard after it (the file's last few ms) has nothing
+    /// to be an onset into and is judged as settled.
+    fn judge_clicks(&mut self, b: BlockCandidates, end: u64) {
+        let mut best: Option<(usize, f64, f64)> = None;
+        let mut on = [false; 2];
+        for (k, c) in b.steps.iter().enumerate() {
+            let w = c.sample / self.win as u64;
+            let after_to = (w + 1 + self.settle_w).min(end);
+            let before = db(self.ring_ch_mean(c.channel, w.saturating_sub(self.settle_w), w));
+            let after = if after_to > w + 1 {
+                db(self.ring_ch_mean(c.channel, w + 1, after_to))
+            } else {
+                before
+            };
+            if after - before > ONSET_DB {
+                tracing::trace!(
+                    at_ms = c.sample * 1_000 / self.rate as u64,
+                    channel = c.channel,
+                    ratio = c.ratio,
+                    before_db = before,
+                    after_db = after,
+                    onset_db = ONSET_DB,
+                    verdict = "onset",
+                    "sound check: sharp step set aside: the sound after it is louder by more than the onset limit",
+                );
+                continue;
+            }
+            if let Some(slot) = on.get_mut(c.channel) {
+                *slot = true;
+            }
+            if best.is_none_or(|(bk, _, _)| b.steps.get(bk).is_some_and(|x| c.ratio > x.ratio)) {
+                best = Some((k, before, after));
+            }
         }
-        let before = db(self.ring_mean(w.saturating_sub(self.settle_w), w));
-        let after = db(self.ring_mean(w + 1, after_to));
-        if after - before > ONSET_DB {
-            self.report.onsets += 1;
-            tracing::trace!(
-                at_ms = c.sample * 1_000 / self.rate as u64,
-                ratio = c.ratio,
-                before_db = before,
-                after_db = after,
-                onset_db = ONSET_DB,
-                verdict = "onset",
-                "sound check: sharp step set aside: the sound after it is louder by more than the onset limit",
-            );
+        let Some((k, before, after)) = best else {
+            if !b.steps.is_empty() {
+                self.report.onsets += 1;
+            }
             return;
-        }
-        let Candidate {
-            sample,
-            peak,
-            ratio,
-            isolation,
-            channel,
-        } = c;
+        };
+        let Some(c) = b.steps.get(k) else {
+            return;
+        };
+        let channel = match on {
+            [true, true] => "both channels",
+            [true, false] => "the left channel",
+            _ => "the right channel",
+        };
+        let (sample, peak, ratio, isolation) = (c.sample, c.peak, c.ratio, c.isolation);
         self.note(SoundFinding {
             shape: SoundShape::Click,
             start_ms: sample * 1_000 / self.rate as u64,
@@ -430,16 +493,17 @@ impl Analyser {
     }
 
     fn click_block(&mut self) {
-        let mut best: Option<(usize, f32, f64, f64)> = None;
-        let mut on = [false; 2];
-        for (c, on_c) in on.iter_mut().enumerate() {
-            let steps = &self.steps[c];
+        let mut found = Vec::new();
+        for c in 0..2 {
+            let (Some(steps), Some(near)) = (self.steps.get(c), self.near.get(c)) else {
+                continue;
+            };
             // A click needs sound around it to stand out from. In a block
             // that is partly digital silence the median step is nothing, so
             // the first sample of the next word would score as a click; the
             // edges of a dropout are the gap rule's to judge.
-            let silent = self.near[c].iter().filter(|v| **v < SILENT_LEVEL).count();
-            if silent * 4 > self.near[c].len() {
+            let silent = near.iter().filter(|v| **v < SILENT_LEVEL).count();
+            if silent * 4 > near.len() {
                 continue;
             }
             self.scratch.clear();
@@ -458,40 +522,35 @@ impl Analyser {
                 .scratch
                 .select_nth_unstable_by(len - ISOLATION_RANK, f32::total_cmp)
                 .1;
-            let Some((at, &peak)) = steps.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
-            else {
-                continue;
-            };
-            let ratio = peak as f64 / (median as f64).max(1e-12);
-            let lo = at.saturating_sub(2);
-            let clipped = self.near[c]
-                .get(lo..(at + 3).min(self.near[c].len()))
-                .is_some_and(|s| s.iter().any(|v| *v >= CLIP_LEVEL));
-            let isolation = peak as f64 / (runner_up as f64).max(1e-12);
-            if peak > CLICK_MIN_STEP
-                && ratio > CLICK_RATIO
-                && isolation > CLICK_ISOLATION
-                && !clipped
-            {
-                *on_c = true;
-                if best.is_none_or(|b| ratio > b.2) {
-                    best = Some((at, peak, ratio, isolation));
+            for (at, &peak) in steps.iter().enumerate() {
+                if peak <= CLICK_MIN_STEP {
+                    continue;
                 }
+                let ratio = peak as f64 / (median as f64).max(1e-12);
+                let isolation = peak as f64 / (runner_up as f64).max(1e-12);
+                if ratio <= CLICK_RATIO || isolation <= CLICK_ISOLATION {
+                    continue;
+                }
+                let lo = at.saturating_sub(2);
+                let clipped = near
+                    .get(lo..(at + 3).min(near.len()))
+                    .is_some_and(|s| s.iter().any(|v| *v >= CLIP_LEVEL));
+                if clipped {
+                    continue;
+                }
+                found.push(Candidate {
+                    sample: self.block_idx * self.block as u64 + at as u64 + 1,
+                    channel: c,
+                    peak,
+                    ratio,
+                    isolation,
+                });
             }
         }
-        if let Some((at, peak, ratio, isolation)) = best {
-            let sample = self.block_idx * self.block as u64 + at as u64 + 1;
-            let channel = match on {
-                [true, true] => "both channels",
-                [true, false] => "the left channel",
-                _ => "the right channel",
-            };
-            self.clicks_due.push_back(Candidate {
-                sample,
-                peak,
-                ratio,
-                isolation,
-                channel,
+        if let Some(last) = found.iter().map(|c| c.sample).max() {
+            self.clicks_due.push_back(BlockCandidates {
+                due_w: last / self.win as u64 + self.settle_w,
+                steps: found,
             });
         }
         for c in 0..2 {
@@ -504,8 +563,8 @@ impl Analyser {
     /// End of the stream. A gap still waiting for the sound after it is the
     /// end of the file, not a dropout.
     pub fn finish(mut self) -> SoundReport {
-        while let Some(c) = self.clicks_due.pop_front() {
-            self.judge_click(c, self.idx);
+        while let Some(b) = self.clicks_due.pop_front() {
+            self.judge_clicks(b, self.idx);
         }
         self.report.decoded_ms = self.frames * 1_000 / self.rate as u64;
         self.report.findings.sort_by_key(|f| f.start_ms);
@@ -899,6 +958,57 @@ mod tests {
         assert_eq!(r.clicks, 0, "{r:?}");
         assert_eq!(r.onsets, 1, "the step is set aside, and says so: {r:?}");
         assert!(!r.is_damaged());
+    }
+
+    /// A voice starting on one channel must not hide a click on the other,
+    /// even when the voice's step is the sharper of the two (V1563).
+    #[test]
+    fn an_onset_on_one_channel_does_not_hide_a_click_on_the_other() {
+        let n = 6 * SR as usize;
+        let at = 129 * 1_024 + 2 + 600;
+        let mut x = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let t = i as f32 / SR as f32;
+            let mut l = 0.002 * (2.0 * std::f32::consts::PI * 50.0 * t).sin();
+            if i >= at {
+                let u = (i - at) as f32 / SR as f32;
+                l += 0.4 * (2.0 * std::f32::consts::PI * 180.0 * u).cos();
+            }
+            let mut r = 0.03 * (2.0 * std::f32::consts::PI * 80.0 * t).sin();
+            if i == at + 200 {
+                r += 0.2;
+            }
+            x.push(l);
+            x.push(r);
+        }
+        let r = run(&x);
+        assert_eq!(r.clicks, 1, "{r:?}");
+        let f = &r.findings[0];
+        assert!(f.detail.contains("the right channel"), "{f:?}");
+        let want_ms = (at as u64 + 200) * 1_000 / SR as u64;
+        assert!(f.start_ms.abs_diff(want_ms) <= 1, "{f:?}");
+    }
+
+    /// The file's last few ms have no sound after them to be an onset into.
+    #[test]
+    fn a_click_in_the_last_window_is_still_found() {
+        let n = 3 * SR as usize;
+        let mut x = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s = 0.2 * (2.0 * std::f32::consts::PI * 80.0 * i as f32 / SR as f32).sin();
+            x.push(s);
+            x.push(s);
+        }
+        // Whole click blocks only, so the analyser sees the last one.
+        let blocks = (n - 2) / 1_024;
+        let end = blocks * 1_024 + 2;
+        x.truncate(end * 2);
+        let at = end - 25;
+        for c in 0..2 {
+            x[at * 2 + c] += 0.4;
+        }
+        let r = run(&x);
+        assert_eq!(r.clicks, 1, "{r:?}");
     }
 
     /// Drum hits: sharp attacks in otherwise quiet sound.
