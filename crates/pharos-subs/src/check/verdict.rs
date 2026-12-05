@@ -176,6 +176,10 @@ pub struct TimedPiece {
     /// Too short or not standing out, but found near the cues' own times:
     /// served at offset 0 (left where they are) rather than trusted.
     pub kept: bool,
+    /// Cue starts on a reference line start at the offset, of `cues`, when
+    /// they alone confirmed a piece that did not stand out by coverage
+    /// (FR-035).
+    pub onset: Option<usize>,
 }
 
 /// FR-025 thresholds: how many times its runner-up's lift each piece's
@@ -354,6 +358,9 @@ impl std::fmt::Display for Verdict {
                         p.runner_up,
                         if p.kept { " kept" } else { "" }
                     )?;
+                    if let Some(hits) = p.onset {
+                        write!(f, " onset={hits}/{}", p.cues)?;
+                    }
                 }
                 f.write_str("]")
             }
@@ -405,7 +412,10 @@ pub fn decide_timing(
     // another ratio "where it is" would still move it, so it is judged.
     let unit_ratio = (placement.ratio - 1.0).abs() < 1e-9;
     let keepable = |p: &super::piecewise::Piece| {
-        unit_ratio && !strong(p) && p.offset_ms.abs() <= super::piecewise::REFINE_MS
+        unit_ratio
+            && !strong(p)
+            && !p.onset_confirmed()
+            && p.offset_ms.abs() <= super::piecewise::REFINE_MS
     };
     let pieces: Vec<TimedPiece> = placement
         .pieces
@@ -417,6 +427,7 @@ pub fn decide_timing(
             lift: p.lift,
             runner_up: p.runner_up,
             kept: keepable(p),
+            onset: (!strong(p) && p.onset_confirmed()).then_some(p.onset.hits),
         })
         .collect();
     let timed = Verdict::Timed {
@@ -426,9 +437,16 @@ pub fn decide_timing(
     };
     let judged: Vec<_> = placement.pieces.iter().filter(|p| !keepable(p)).collect();
     let smallest = judged.iter().map(|p| p.cues()).min().unwrap_or(0);
+    // A piece the line starts confirm is as good as one that stands out.
     let weakest = judged
         .iter()
-        .map(|p| p.prominence())
+        .map(|p| {
+            if p.onset_confirmed() {
+                f64::INFINITY
+            } else {
+                p.prominence()
+            }
+        })
         .fold(f64::INFINITY, f64::min);
     if judged.is_empty() {
         return Verdict::unknown(
@@ -721,7 +739,7 @@ mod tests {
         );
     }
 
-    use super::super::piecewise::{Piece, Placement};
+    use super::super::piecewise::{Onset, Piece, Placement};
 
     /// Cues every 4 s from 0, one second long.
     fn every_4s(n: i64) -> Vec<(i64, i64)> {
@@ -735,6 +753,7 @@ mod tests {
             offset_ms,
             lift,
             runner_up,
+            onset: Default::default(),
         }
     }
 
@@ -774,6 +793,57 @@ mod tests {
             panic!("{v:?}")
         };
         assert_eq!(pieces[1].from_ms, 60_000);
+    }
+
+    #[test]
+    fn a_weak_piece_the_line_starts_confirm_is_moved() {
+        // The same cold open, 23 cues found 2.0 s late and not standing out
+        // by coverage (1.1 times), but 13 of its cue starts land on line
+        // starts there and 3 at its own times: moved, and it does not sink
+        // the placement.
+        let cues = every_4s(100);
+        let mut open = piece(0, 22, 2_000, 0.229, 0.209);
+        open.onset = Onset {
+            hits: 13,
+            at_zero: 3,
+        };
+        let p = placed(1.0, vec![open, piece(23, 99, 92_400, 0.7, 0.05)]);
+        let v = decide_timing(
+            TimingRef::Track(2),
+            &cues,
+            Some(&p),
+            &TimingThresholds::default(),
+        );
+        assert_eq!(v.label(), "retimed", "{v}");
+        let Verdict::Timed { pieces, .. } = &v else {
+            panic!("{v:?}")
+        };
+        assert_eq!((pieces[0].offset_ms, pieces[0].kept), (2_000, false));
+        assert_eq!(pieces[0].onset, Some(13));
+        assert!(
+            v.to_string().contains("n=23 0.229/0.209 onset=13/23"),
+            "{v}"
+        );
+        // Too few line starts, or as many at its own times: left there.
+        for (hits, at_zero) in [(8, 1), (13, 5)] {
+            let mut weak = piece(0, 22, 2_000, 0.229, 0.209);
+            weak.onset = Onset { hits, at_zero };
+            let p = placed(1.0, vec![weak, piece(23, 99, 92_400, 0.7, 0.05)]);
+            let v = decide_timing(
+                TimingRef::Track(2),
+                &cues,
+                Some(&p),
+                &TimingThresholds::default(),
+            );
+            let Verdict::Timed { pieces, .. } = &v else {
+                panic!("{v:?}")
+            };
+            assert_eq!(
+                (pieces[0].offset_ms, pieces[0].kept),
+                (0, true),
+                "{hits}/{at_zero}"
+            );
+        }
     }
 
     #[test]

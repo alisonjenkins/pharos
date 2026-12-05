@@ -62,6 +62,15 @@ pub const REFINE_MS: i64 = 2_500;
 pub const MIN_PIECE_CUES: usize = 8;
 /// A speed ratio must beat ratio 1's best lift by this factor.
 pub const RATIO_BEATS: f64 = 1.2;
+/// A cue start lands on a reference line start when they are within this
+/// many frames (300 ms): the same line, timed by two people.
+pub const ONSET_TOL_FRAMES: i64 = 3;
+/// A short piece near the cues' own times is confirmed by its line starts
+/// when at least this share of its cues start on a reference line start...
+pub const ONSET_SHARE: f64 = 0.4;
+/// ...and that is at least this many times as many as at its own times
+/// (at least one).
+pub const ONSET_BEATS_ZERO: usize = 3;
 
 /// One run of consecutive cues sharing an offset:
 /// `video_ms = sub_ms * ratio + offset_ms`.
@@ -77,9 +86,31 @@ pub struct Piece {
     /// The best lift of the same cues at any offset at least
     /// [`PEAK_GAP_MS`] away within ±[`RANGE_MS`].
     pub runner_up: f64,
+    /// Cue starts on a reference line start at the piece's offset and at 0.
+    pub onset: Onset,
+}
+
+/// How many of a piece's cue starts land on a start of a run of reference
+/// lines (within [`ONSET_TOL_FRAMES`]), at its offset and at 0. Coverage
+/// cannot tell a shift of a second or two from none in dense dialogue; line
+/// starts can (spec 040 FR-035).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Onset {
+    pub hits: usize,
+    pub at_zero: usize,
 }
 
 impl Piece {
+    /// Whether line starts alone show the piece at its offset and not at its
+    /// own times: enough cues, a large share of them landing on line starts,
+    /// and far more than at 0 (FR-035).
+    pub fn onset_confirmed(&self) -> bool {
+        self.cues() >= MIN_PIECE_CUES
+            && self.offset_ms != 0
+            && self.onset.hits as f64 >= ONSET_SHARE * self.cues() as f64
+            && self.onset.hits >= ONSET_BEATS_ZERO * self.onset.at_zero.max(1)
+    }
+
     /// How many times its runner-up the piece's lift is; large when the
     /// runner-up is at or below chance.
     pub fn prominence(&self) -> f64 {
@@ -137,6 +168,8 @@ impl Placement {
 /// Prefix sums over the reference, for O(1) overlap per cue.
 struct Reference {
     prefix: Vec<u32>,
+    /// Prefix sums of the frames that begin a run of reference frames.
+    starts: Vec<u32>,
     len: i64,
     /// Share of frames on, the chance a cue frame lands on one.
     p: f64,
@@ -153,13 +186,38 @@ impl Reference {
         for (i, &b) in on.iter().enumerate() {
             prefix.push(prefix[i] + u32::from(b));
         }
+        let mut starts = Vec::with_capacity(on.len() + 1);
+        starts.push(0u32);
+        for (i, &b) in on.iter().enumerate() {
+            let begins = b && (i == 0 || !on[i - 1]);
+            starts.push(starts[i] + u32::from(begins));
+        }
         let len = i64::try_from(on.len()).ok()?;
         let p = f64::from(prefix[on.len()]) / on.len() as f64;
-        Some(Self { prefix, len, p })
+        Some(Self {
+            prefix,
+            starts,
+            len,
+            p,
+        })
     }
 
     fn at(&self, f: i64) -> i64 {
         i64::from(self.prefix[usize::try_from(f.clamp(0, self.len)).unwrap_or(0)])
+    }
+
+    /// Whether a reference run starts within [`ONSET_TOL_FRAMES`] of `frame`.
+    fn starts_near(&self, frame: i64) -> bool {
+        let at = |f: i64| self.starts[usize::try_from(f.clamp(0, self.len)).unwrap_or(0)];
+        let (lo, hi) = (frame - ONSET_TOL_FRAMES, frame + ONSET_TOL_FRAMES + 1);
+        at(hi) > at(lo)
+    }
+
+    /// How many of `cues` start on a reference run start at `offset` frames.
+    fn onsets(&self, cues: &[(i64, i64)], offset: i64) -> usize {
+        cues.iter()
+            .filter(|&&(a, _)| self.starts_near(a + offset))
+            .count()
     }
 
     /// One cue's frames `[a, b)` at `offset` frames: frames on the reference
@@ -349,6 +407,10 @@ fn refined(
                 offset_ms: o * FRAME_MS,
                 lift: lift_at(&own, o),
                 runner_up: runner_up(&own, range, o),
+                onset: Onset {
+                    hits: reference.onsets(&fr[first..=last], o),
+                    at_zero: reference.onsets(&fr[first..=last], 0),
+                },
             };
             (piece, c)
         })
@@ -444,6 +506,10 @@ pub fn place(reference: &Speech, cues: &[(i64, i64)]) -> Option<Placement> {
         offset_ms: top * FRAME_MS,
         lift: top_lift,
         runner_up: runner_up(&lifts, range, top),
+        onset: Onset {
+            hits: reference.onsets(&fr, top),
+            at_zero: reference.onsets(&fr, 0),
+        },
     };
     Some(Placement {
         ratio,
@@ -542,6 +608,36 @@ mod tests {
         // keeps such a piece where it is. The episode must stand out.
         assert!(got.pieces[1].prominence() >= 2.0, "{got:?}");
         assert!(got.prominence() >= 2.0, "{got:?}");
+    }
+
+    #[test]
+    fn line_starts_confirm_a_cold_open_that_coverage_cannot_place() {
+        // Dense dialogue under the cold open: shifting it by 2 s changes how
+        // much of it is covered only a little, but line starts land on line
+        // starts only at the true offset (FR-035).
+        let (cold, body) = video();
+        let speech = reference(&[&cold, &body]);
+        let mut track = shifted(&cold, -2_000);
+        track.extend(shifted(&body, -92_400));
+        let got = place(&speech, &track).unwrap();
+        let open = &got.pieces[0];
+        assert!((open.offset_ms - 2_000).abs() <= FRAME_MS, "{got:?}");
+        assert!(open.onset_confirmed(), "{got:?}");
+        assert!(
+            open.onset.hits >= ONSET_BEATS_ZERO * open.onset.at_zero.max(1),
+            "{got:?}"
+        );
+        // Cues left at their own times are not "confirmed" at 0, and a
+        // track that is not of this video confirms nothing.
+        let fits = place(&speech, &shifted(&cold, 0)).unwrap();
+        assert!(fits.pieces.iter().all(|p| !p.onset_confirmed()), "{fits:?}");
+        let other = reference(&[
+            &lines(2_000, 62_000, 31, 1),
+            &lines(160_000, 1_400_000, 32, 1),
+        ]);
+        if let Some(got) = place(&other, &track) {
+            assert!(got.pieces.iter().all(|p| !p.onset_confirmed()), "{got:?}");
+        }
     }
 
     #[test]
