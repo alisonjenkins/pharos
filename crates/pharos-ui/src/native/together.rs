@@ -325,17 +325,41 @@ pub enum GroupUpdate {
 /// Where a membership's pushed updates go.
 pub type GroupSink = Rc<dyn Fn(GroupUpdate)>;
 
+/// Which button started a group. Sent as the create call's `ui_action`, so
+/// the server's log of each create says where it came from: a create seconds
+/// after the same viewer's leave is the shape B1554 hid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupStart {
+    /// Watch together in the player's top bar.
+    Player,
+    /// A Watch together button on a title page.
+    Title,
+}
+
+impl GroupStart {
+    /// The create call's `ui_action`: stable strings, as the logs are queried
+    /// by them.
+    pub fn ui_action(self) -> &'static str {
+        match self {
+            Self::Player => "group_create_player",
+            Self::Title => "group_create_title",
+        }
+    }
+}
+
 /// The seam to the server's native `Group` and `Membership` interfaces. A
 /// thin adapter over `pharos-client` implements it; [`FakeGroups`] stands in
 /// until then. Async without `Send`: the browser runs on one thread.
 #[allow(async_fn_in_trait)]
 pub trait GroupClient {
     async fn list(&self) -> Result<Vec<GroupSummary>, GroupError>;
-    /// Start a group on `item` at `position_ms`; updates go to `sink`.
+    /// Start a group on `item` at `position_ms`, from the button `from`;
+    /// updates go to `sink`.
     async fn create(
         &self,
         item: ItemRef,
         position_ms: u64,
+        from: GroupStart,
         sink: GroupSink,
     ) -> Result<GroupSummary, GroupError>;
     async fn join(&self, id: &str, sink: GroupSink) -> Result<GroupSummary, GroupError>;
@@ -549,6 +573,7 @@ impl GroupClient for FakeGroups {
         &self,
         item: ItemRef,
         position_ms: u64,
+        _from: GroupStart,
         sink: GroupSink,
     ) -> Result<GroupSummary, GroupError> {
         self.log(format!("create({item},{position_ms})"));
@@ -788,6 +813,15 @@ impl GroupClient for FakeGroups {
 mod tests {
     use super::*;
 
+    /// B1554 / V1564 — each button that starts a group sends its own
+    /// `ui_action` on the create, so the server's log says which one it was.
+    /// The strings are queried by: they stay as they are, and distinct.
+    #[test]
+    fn each_group_start_names_its_button() {
+        assert_eq!(GroupStart::Player.ui_action(), "group_create_player");
+        assert_eq!(GroupStart::Title.ui_action(), "group_create_title");
+    }
+
     #[test]
     fn a_superseded_join_is_told_apart_from_a_refusal() {
         assert!(GroupError::superseded().is_superseded());
@@ -1000,7 +1034,7 @@ mod tests {
         let api = FakeGroups::default();
         let sink: GroupSink = Rc::new(|_| {});
         assert_eq!(now(api.list()), Some(Ok(vec![])));
-        let made = now(api.create(ItemRef::Real(7), 5_000, sink.clone()));
+        let made = now(api.create(ItemRef::Real(7), 5_000, GroupStart::Player, sink.clone()));
         assert_eq!(
             made.and_then(Result::ok).map(|g| g.item),
             Some(Some(ItemRef::Real(7)))

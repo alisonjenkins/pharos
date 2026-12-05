@@ -13,7 +13,9 @@ use pharos_client::{CallInfo, ClientError};
 
 use super::platform::{sleep_ms, warn};
 use super::seen::MemberSeen;
-use super::together::{self, ClockReply, GroupClient, GroupError, GroupSink, GroupSummary, Member};
+use super::together::{
+    self, ClockReply, GroupClient, GroupError, GroupSink, GroupStart, GroupSummary, Member,
+};
 use super::track_follow::{GroupTracksView, TrackChoice};
 
 /// `Group` and `Membership` over the session: the [`GroupClient`] the Together
@@ -264,6 +266,15 @@ impl Groups {
     }
 }
 
+/// The call info of a create from `from`: the client's own, tagged with the
+/// button that started the group.
+fn create_call(call: &CallInfo, from: GroupStart) -> CallInfo {
+    CallInfo {
+        ui_action: from.ui_action().into(),
+        ..call.clone()
+    }
+}
+
 impl GroupClient for Groups {
     async fn list(&self) -> Result<Vec<GroupSummary>, GroupError> {
         let groups = self.group().list(&self.call).await.map_err(group_error)?;
@@ -274,13 +285,16 @@ impl GroupClient for Groups {
         &self,
         item: ItemRef,
         position_ms: u64,
+        from: GroupStart,
         sink: GroupSink,
     ) -> Result<GroupSummary, GroupError> {
         self.leave_held().await;
         let (on_update, answer) = self.tap(sink);
+        // The server's call log names the button the group was started from.
+        let call = create_call(&self.call, from);
         let made = self
             .group()
-            .create(&self.call, item, position_ms, on_update)
+            .create(&call, item, position_ms, on_update)
             .await;
         self.settled(made, answer).await
     }
