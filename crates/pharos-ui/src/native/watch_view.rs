@@ -1083,7 +1083,11 @@ pub fn WatchView(
                             p { class: "pharos-watch-title-detail", "{detail}" }
                         }
                     }
-                    if can_start_together && !in_group {
+                    // Not while Leave's undo shows (B1554): the button takes
+                    // the place Leave just left, so a double-click or a second
+                    // click on Leave started a new group at once. Undo is the
+                    // way back in meanwhile.
+                    if can_start_together && !in_group && !notes.undo {
                         button {
                             class: "pharos-button pharos-button-quiet pharos-together-start",
                             r#type: "button",
@@ -3937,6 +3941,38 @@ mod tests {
         assert!(open.contains(r#"aria-expanded="true""#), "{open}");
         // No link yet (the group's id has not come): nothing to invite with.
         assert!(!render_together(true, false).contains("pharos-invite-toggle"));
+    }
+
+    /// B1554 / V1564 — while Leave's undo shows, the player offers Undo and
+    /// no Watch together: that button takes Leave's place in the bar, so a
+    /// double-click on Leave started a new group. Disarm check: dropping
+    /// `!notes.undo` from the button's condition turns this red.
+    #[test]
+    fn watch_together_waits_out_the_leave_undo() {
+        let render = |undo: bool| {
+            let mut dom = VirtualDom::new_with_props(
+                |undo: bool| {
+                    rsx! {
+                        WatchView {
+                            title: "Pilot",
+                            controls: controls(),
+                            on_media: |_| {},
+                            on_control: |_| {},
+                            can_start_together: true,
+                            notes: NotesView { undo, ..NotesView::default() },
+                        }
+                    }
+                },
+                undo,
+            );
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        };
+        let just_left = render(true);
+        assert!(just_left.contains("pharos-leave-undo"), "{just_left}");
+        assert!(!just_left.contains("pharos-together-start"), "{just_left}");
+        let later = render(false);
+        assert!(later.contains("pharos-together-start"), "{later}");
     }
 
     /// A song or a player that cannot start a group shows no button.
