@@ -3265,6 +3265,10 @@ struct Targets {
     /// The shown controls in the move's scope: rect, and whether it is in
     /// the docked player bar.
     targets: Vec<(super::keymap::Rect, bool)>,
+    /// Whether the focus was on an element in no key area (B1556), which
+    /// the move treats as the focus on nothing.
+    #[serde(default)]
+    stray: bool,
     /// Whether the focused control is in the docked player bar.
     #[serde(default)]
     from_docked: bool,
@@ -3282,23 +3286,23 @@ const shown = (area) => [...area.querySelectorAll(T)].filter((el) => {{
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0;
 }});
-const from = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
-let scope = null;
-if (from) {{
-  scope = ({list} && from.closest("[data-keys-list]")) || from.closest("[aria-modal='true']") || from.closest("[data-keys]");
-}}
+{scope_js}
+const active = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+const {{ scope, from, stray }} = keyFrom(active, {list});
 const els = scope ? shown(scope) : [];
 window.__pharosTargets = els;
 const rect = (el) => {{ const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }};
 const docked = (el) => !!el.closest(".pharos-stage.is-mini");
 return {{
   from: from ? rect(from) : null,
+  stray,
   from_docked: !!from && docked(from),
   targets: els.map((el) => [rect(el), docked(el)]),
 }};
 "#,
         targets = js_str(KEY_TARGETS),
         list = first_or_last,
+        scope_js = tv_page::KEY_SCOPE_JS,
     )
 }
 
@@ -3357,9 +3361,13 @@ async fn move_focus_now(dir: super::keymap::Dir) -> Result<(), String> {
     let Some(from) = found.from else {
         let path = current_address();
         let left = lock(&LEFT_AT).get(&path).cloned();
-        page_eval(&arrive_js(left.as_ref()))
+        let arrived: bool = page_eval(&arrive_js(left.as_ref()))
+            .join()
             .await
             .map_err(|e| e.to_string())?;
+        if found.stray && arrived {
+            log::info!("pharos: keys: focus outside key area, arrived on page");
+        }
         return Ok(());
     };
     let controls = &found.targets;

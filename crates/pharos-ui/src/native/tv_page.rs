@@ -1236,6 +1236,24 @@ const closeOverlay = () => {
 };
 "#;
 
+/// `keyFrom(active, list)`: the key area a D-pad move from `active` searches
+/// (B1556), the control it moves from, and whether the focus is stray. The
+/// area is the list `active` is in when `list`, else its modal dialog, else
+/// its `[data-keys]` area. With the focus on an element in no key area there
+/// is none, and the move arrives on the page as from the focus on nothing.
+/// The WebView put the focus on such an element itself, Dioxus's hidden
+/// toast, when the app came back to the front; a move from there found
+/// nothing to go to, so every arrow did nothing. The B1556 test drives it in
+/// node.
+pub const KEY_SCOPE_JS: &str = r#"
+const keyScope = (from, list) => !from ? null :
+  (list && from.closest("[data-keys-list]")) || from.closest("[aria-modal='true']") || from.closest("[data-keys]");
+const keyFrom = (active, list) => {
+  const scope = keyScope(active, list);
+  return { scope, from: scope ? active : null, stray: !!active && !scope };
+};
+"#;
+
 pub fn bridge_script(template: &str) -> String {
     template
         .replace("__BACK_CLOSE__", BACK_CLOSE_JS)
@@ -3427,6 +3445,73 @@ process.stdout.write(JSON.stringify(out));
                 r#"{"queue":{"backs":["alertdialog.pharos-queue-confirm",".pharos-queue",null],"#,
                 r#""escapes":["confirm","queue"],"focus":"toggle"},"#,
                 r#""ignored":{"backs":["dialog.pharos-sheet",null,"dialog.pharos-sheet",null]}}"#,
+            )
+        );
+        Ok(())
+    }
+
+    /// The page the B1556 test runs [`KEY_SCOPE_JS`] in: elements with just
+    /// the `closest` the scope needs, matching on their own attributes.
+    const KEY_SCOPE_PAGE_JS: &str = r#"
+class El {
+  constructor(name, parent, attrs = {}) { Object.assign(this, { name, parent, attrs }); }
+  matches(sel) {
+    const m = sel.match(/^\[([\w-]+)(?:='([^']*)')?\]$/);
+    if (!m) throw new Error("unexpected selector " + sel);
+    return m[1] in this.attrs && (m[2] === undefined || this.attrs[m[1]] === m[2]);
+  }
+  closest(sel) { for (let e = this; e; e = e.parent) if (e.matches(sel)) return e; return null; }
+}
+__KEY_SCOPE__
+const body = new El("body", null);
+const toast = new El("toast", body);
+const app = new El("app", body, { "data-keys": "page" });
+const dismiss = new El("dismiss", app);
+const list = new El("list", app, { "data-keys-list": "" });
+const tile = new El("tile", list);
+const dialog = new El("dialog", app, { "aria-modal": "true" });
+const ok = new El("ok", dialog);
+const show = (r) => ({ scope: r.scope && r.scope.name, from: r.from && r.from.name, stray: r.stray });
+process.stdout.write(JSON.stringify({
+  toast: show(keyFrom(toast, false)),
+  nothing: show(keyFrom(null, false)),
+  dismiss: show(keyFrom(dismiss, false)),
+  tile: show(keyFrom(tile, false)),
+  tile_list: show(keyFrom(tile, true)),
+  dialog: show(keyFrom(ok, false)),
+}));
+"#;
+
+    /// B1556 / V1566: the focus on an element in no key area, as the
+    /// WebView left it on Dioxus's toast when the app came back to the
+    /// front, is stray: a D-pad move has no control to move from and
+    /// arrives on the page, where it used to find nothing and every arrow
+    /// did nothing. A control in the page, a list or a dialog keeps its
+    /// area. Needs `node` on PATH (the devShell and CI's test check carry
+    /// it).
+    #[test]
+    fn a_stray_focus_arrives_on_the_page() -> Result<(), Box<dyn std::error::Error>> {
+        let script = KEY_SCOPE_PAGE_JS.replace("__KEY_SCOPE__", KEY_SCOPE_JS);
+        let run = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .map_err(|e| format!("node (needed for this test) did not start: {e}"))?;
+        let stdout = String::from_utf8(run.stdout)?;
+        assert!(
+            run.status.success(),
+            "node failed: {}\n{stdout}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            stdout,
+            concat!(
+                r#"{"toast":{"scope":null,"from":null,"stray":true},"#,
+                r#""nothing":{"scope":null,"from":null,"stray":false},"#,
+                r#""dismiss":{"scope":"app","from":"dismiss","stray":false},"#,
+                r#""tile":{"scope":"app","from":"tile","stray":false},"#,
+                r#""tile_list":{"scope":"list","from":"tile","stray":false},"#,
+                r#""dialog":{"scope":"dialog","from":"ok","stray":false}}"#,
             )
         );
         Ok(())
