@@ -2618,6 +2618,9 @@ fn set_root_attribute(name: &str, value: &str) {
 /// is left to it, so the focused control is clicked.
 const BRIDGE_JS: &str = r#"
 const send = (v) => dioxus.send(v);
+// Dioxus's toast serves its dev server only. The WebView put the focus on
+// it when the app came back to the front, out of every key area (B1556).
+document.getElementById("__dx-toast")?.setAttribute("inert", "");
 __BAR_KEYS__
 __TILE_HOLD__
 // Not a <select>: OK opens its list, and the arrows have to move off it.
