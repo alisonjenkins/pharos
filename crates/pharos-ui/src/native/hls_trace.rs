@@ -92,7 +92,6 @@ pub enum Flush {
     Interval,
     Closed,
     Fatal,
-    Fallback,
 }
 
 impl Flush {
@@ -101,7 +100,6 @@ impl Flush {
             Self::Interval => "interval",
             Self::Closed => "closed",
             Self::Fatal => "fatal",
-            Self::Fallback => "fallback",
         }
     }
 }
@@ -570,8 +568,6 @@ fn first_fields(first: Option<FirstSegment>) -> [(&'static str, String); 4] {
 
 /// The `engine` field of reports from the Rust HLS engine (`hls_web`).
 pub const ENGINE_RUST: &str = "rust";
-/// The `engine` field of reports from the Android hls.js engine.
-pub const ENGINE_HLSJS: &str = "hlsjs";
 
 fn line_of(prefix: &str, engine: &str, fields: &[(&'static str, String)]) -> String {
     let mut line = format!("pharos: playback {prefix} engine={engine}");
@@ -972,9 +968,9 @@ mod tests {
 
         // A player closed before the first frame.
         let mut t = PlayTrace::new(0, 0);
-        let out = t.finish(Flush::Fallback, 2_000);
+        let out = t.finish(Flush::Fatal, 2_000);
         assert!(matches!(&out[0], Report::Start(s) if s.end == End::Abandoned));
-        assert!(matches!(&out[1], Report::Summary(s) if s.reason == Some(Flush::Fallback)));
+        assert!(matches!(&out[1], Report::Summary(s) if s.reason == Some(Flush::Fatal)));
     }
 
     #[test]
@@ -1059,21 +1055,6 @@ mod tests {
         assert_eq!(field(&start, "end"), "abandoned");
     }
 
-    /// V1337: a report labelled for the hls.js engine says so in both the
-    /// event and the line, never `rust`.
-    #[test]
-    fn an_hlsjs_report_carries_its_engine_label() {
-        let out = PlayTrace::new(0, 0).finish(Flush::Closed, 1);
-        assert!(!out.is_empty());
-        for report in &out {
-            let event = report.event(String::new(), ENGINE_HLSJS);
-            assert_eq!(field(&event, "engine"), "hlsjs");
-            let line = report.line(ENGINE_HLSJS);
-            assert!(line.contains(" engine=hlsjs "), "{line}");
-            assert!(!line.contains("engine=rust"), "{line}");
-        }
-    }
-
     #[test]
     fn the_worst_first_byte_counts_past_the_median_samples() {
         let mut t = started(0);
@@ -1093,13 +1074,7 @@ mod tests {
         use std::collections::HashSet;
         let ends = [End::Playing, End::Paused, End::Seek, End::Abandoned].map(End::label);
         assert_eq!(ends.iter().collect::<HashSet<_>>().len(), ends.len());
-        let flushes = [
-            Flush::Interval,
-            Flush::Closed,
-            Flush::Fatal,
-            Flush::Fallback,
-        ]
-        .map(Flush::label);
+        let flushes = [Flush::Interval, Flush::Closed, Flush::Fatal].map(Flush::label);
         assert_eq!(flushes.iter().collect::<HashSet<_>>().len(), flushes.len());
     }
 

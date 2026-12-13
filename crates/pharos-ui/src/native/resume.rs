@@ -165,16 +165,17 @@ pub struct AudioPath {
     pub output_latency_ms: Option<f64>,
 }
 
-/// Attribute an MSE engine sets on the `<video>` it attaches to, naming itself:
-/// both play from a `blob:` URL, so the source alone cannot tell them apart.
+/// Attribute the MSE engine sets on the `<video>` it attaches to, naming
+/// itself: a `blob:` source alone does not say what made it.
 pub const ENGINE_MARK: &str = "data-pharos-engine";
 
 /// The engine playing a `blob:` source, from the element's [`ENGINE_MARK`]
-/// (B732). hls.js when unmarked, as before the Rust engine existed.
+/// (B732); `unmarked` for a `blob:` source no engine of ours named, since
+/// hls.js went (ADR-0165).
 pub fn blob_engine(mark: Option<&str>) -> &'static str {
     match mark {
         Some("rust") => "rust",
-        _ => "hlsjs",
+        _ => "unmarked",
     }
 }
 
@@ -185,7 +186,7 @@ pub struct ResumeContext {
     pub ready_state: u16,
     /// Buffered media ahead of the playhead.
     pub buffered_ahead_ms: u64,
-    /// `direct`, `hlsjs` or `rust` (MSE), or `native_hls`.
+    /// `direct`, `rust` or `unmarked` (MSE), or `native_hls`.
     pub engine: &'static str,
     pub muted: bool,
     /// `None` when the element is not routed through an analyser.
@@ -457,8 +458,8 @@ mod tests {
     #[test]
     fn a_blob_source_names_the_engine_that_marked_it() {
         assert_eq!(super::blob_engine(Some("rust")), "rust");
-        assert_eq!(super::blob_engine(Some("hlsjs")), "hlsjs");
-        assert_eq!(super::blob_engine(None), "hlsjs");
+        assert_eq!(super::blob_engine(Some("hlsjs")), "unmarked");
+        assert_eq!(super::blob_engine(None), "unmarked");
     }
 
     fn tapped() -> ResumeContext {
