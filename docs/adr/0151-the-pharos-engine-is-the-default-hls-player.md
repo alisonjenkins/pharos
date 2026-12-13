@@ -1,6 +1,6 @@
 # ADR-0151: The Pharos engine is the default HLS player
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR-0165
 - **Date:** 2026-11-22T17:30:00Z
 - **Deciders:** Alison Jenkins
 
