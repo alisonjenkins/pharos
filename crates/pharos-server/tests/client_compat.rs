@@ -512,6 +512,7 @@ async fn three_d_playback_negotiation_and_stereo_mode_isolation() {
         burn_subtitle_is_text: false,
         burn_subtitle_ass_path: None,
         burn_fonts_dir: None,
+        burn_subtitle_timing: None,
         video_3d_format: Some(Video3DFormat::HalfSideBySide),
         stereo_output: stereo,
         tonemap: Default::default(),
