@@ -66,7 +66,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [ ] T051-504 Kobo audiobook controls found missing by T051-500 (FR-503).
 - [ ] T051-505 Reader bookmarks and search in the book (FR-504).
 - [ ] T051-506 Audiobook bookmarks (FR-505).
-- [ ] T051-507 [ALISON] Highlights and notes (FR-506).
+- [ ] T051-507 Highlights and notes (FR-905). L
 
 ## G6 — Phone and TV
 
@@ -79,7 +79,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 
 ## G7 — One wording, errors that are heard
 
-- [ ] T051-700 [ALISON] Choose the wording (FR-701).
+- [x] T051-700 Wording chosen: Download (FR-904, Alison 2026-12-13).
 - [ ] T051-701 Apply it in the web UI, phone, TV and Kobo strings, with the test for retired words (FR-701).
 - [ ] T051-702 One Downloads section in Settings; old URLs redirect (FR-702).
 - [ ] T051-703 Roles on every error and status line, with the counting test (FR-703).
@@ -92,10 +92,13 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [ ] T051-802 Sign out one device and all others, with ADR 0169 (FR-802).
 - [ ] T051-803 What the signed-out device does with its downloads (FR-803).
 
-## Decisions
+## G9 — Approved product changes (Alison, 2026-12-13)
 
-- [ ] T051-900 [ALISON] Server address screen for the phone, TV and Kobo apps.
-- [ ] T051-901 [ALISON] Guest passes for watching together, after a threat review.
-- [ ] T051-902 [ALISON] Limit by age rating per account.
-- [ ] T051-903 [ALISON] Extras and trailers.
-- [ ] T051-904 [ALISON] Reactions in a group.
+Ids for G9 are asked of the coordinator when each slice starts.
+
+- [ ] T051-900 Server address screen for the phone, TV and Kobo apps (FR-901). M
+- [ ] T051-901 Threat review for guest passes, written into its ADR (FR-902). Nothing ships before it is Accepted.
+- [ ] T051-902 Guest passes for watching together (FR-902). M
+- [ ] T051-903 Limit by age rating per account, enforced on the server (FR-903); `just test-postgres`. M
+- [ ] T051-904 Extras and trailers on the title page (FR-906). M
+- [ ] T051-905 Reactions in a group (FR-907). S
