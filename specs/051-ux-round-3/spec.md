@@ -283,7 +283,7 @@ none blocks G1–G8.
   start playback of anything else or outlive the group. **A threat review
   comes first** (the server is public): its findings and the limits chosen
   (rate limits, how many passes, who may mint, revocation, what the WAF
-  sees) go into ADR 0170, and nothing ships before it is Accepted. (M)
+  sees) go into its ADR, and nothing ships before it is Accepted. (M)
 - **FR-903** An account can be limited to an age rating. Items above the
   limit, and items with no rating when the admin chooses so, are absent
   from every listing, search, rail, link and stream for that account,
