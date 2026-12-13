@@ -582,6 +582,24 @@ pub fn with_abr(url: &str) -> String {
     format!("{url}{sep}abr=1")
 }
 
+/// `url` without the `abr=1` [`with_abr`] adds, for a lookup keyed by the
+/// master a download stored: the engine asks for the ladder, but a kept
+/// copy is stored under the URL it was negotiated with (B1507).
+pub fn without_abr(url: &str) -> std::borrow::Cow<'_, str> {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.into();
+    };
+    if !query.split('&').any(|p| p == "abr=1") {
+        return url.into();
+    }
+    let kept: Vec<&str> = query.split('&').filter(|p| *p != "abr=1").collect();
+    if kept.is_empty() {
+        base.to_owned().into()
+    } else {
+        format!("{base}?{}", kept.join("&")).into()
+    }
+}
+
 /// One rung the Rust engine can switch to: its media playlist and its place in
 /// the ladder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4903,6 +4921,24 @@ mod tests {
     fn with_abr_adds_the_flag_to_either_query_shape() {
         assert_eq!(with_abr("/m.m3u8"), "/m.m3u8?abr=1");
         assert_eq!(with_abr("/m.m3u8?api_key=k"), "/m.m3u8?api_key=k&abr=1");
+    }
+
+    /// B1507: the flag comes off again for a lookup of a stored master,
+    /// whatever else the query holds; nothing else is touched.
+    #[test]
+    fn without_abr_undoes_with_abr() {
+        for url in [
+            "/m.m3u8",
+            "/m.m3u8?PlaySessionId=p",
+            "/videos/1/master.m3u8?a=1&b=2",
+            "http://local/videos/1/master.m3u8?s=1",
+        ] {
+            assert_eq!(without_abr(&with_abr(url)), url);
+            assert_eq!(without_abr(url), url);
+        }
+        assert_eq!(without_abr("/m.m3u8?abr=1&s=1"), "/m.m3u8?s=1");
+        assert_eq!(without_abr("/m.m3u8?abr=10"), "/m.m3u8?abr=10");
+        assert_eq!(without_abr("/m.m3u8?xabr=1"), "/m.m3u8?xabr=1");
     }
 
     const ABR_MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:7\n\

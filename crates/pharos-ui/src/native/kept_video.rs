@@ -2330,10 +2330,15 @@ mod tests {
         assert!(sw.contains(&format!("const VIDEO_PREFIX = \"{CACHE_PREFIX}\"")));
         assert!(
             sw.contains("\"/ui/assets/vendor/\""),
-            "the player script is cached"
+            "the vendored subtitle renderer is cached"
         );
         assert!(sw.contains("\"videos-changed\""));
-        assert!(sw.contains("cache.match(request.url, { ignoreVary: true })"));
+        assert!(sw.contains("const keys = [request.url];"));
+        assert!(sw.contains("cache.match(key, { ignoreVary: true })"));
+        // B1507: the master the engine asks for (`abr=1`) finds the one the
+        // download stored, as `without_abr` does on the phone.
+        assert!(sw.contains("const stored = withoutAbr(request.url);"));
+        assert!(sw.contains(r#"params.filter((p) => p !== "abr=1")"#));
         assert!(
             !sw.contains("ignoreSearch"),
             "the query names the play session"
