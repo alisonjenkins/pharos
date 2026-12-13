@@ -12,7 +12,8 @@
   reproduce the problem.
 - **ADRs:** written with the change that makes the decision: how positions
   saved offline are merged (G1), the still-watching rule (G2), sessions a
-  user can end (G8).
+  user can end (G8), guest passes (G9; its number is asked of the
+  coordinator).
 - **Claimed ids:** B1558–B1587, V1569–V1598, ADR 0167–0169 (entries go into
   `001-pharos-baseline/bugs.md` / `invariants.md` with the fix, not before).
   Split per group in `tasks.md`.
@@ -39,7 +40,8 @@ books, karaoke. The gaps left are where those pieces do not meet.
 
 ## Scope and rules
 
-- Eight groups, G1–G8, each sized to be one thread. Groups are independent
+- Eight groups, G1–G8, each sized to be one thread, and G9, seven
+  approved product changes that are one thread each. Groups are independent
   unless a requirement says otherwise.
 - **Video dominates the player.** No requirement adds permanent chrome over
   the picture.
@@ -208,8 +210,7 @@ rail; `pharos_resume_removed_total`; `pharos_playlist_total{action}`.
   search inside the book. Bookmarks are stored with the account.
 - **FR-505** An audiobook has bookmarks: add at the current time with an
   optional note, list, jump, remove.
-- **FR-506 [ALISON]** Highlights and notes in books. Larger than the rest
-  (L); not built from this spec without a yes.
+- **FR-506** Highlights and notes in books: see FR-905.
 
 Signal: `pharos_reader_open_total{format,outcome}` gains the comic formats;
 `ui_action` for search and bookmarks.
@@ -237,8 +238,8 @@ Signal: FR-601 is proven by the TV Playwright guard (spec 038 G6) run with
 
 ## G7 — One wording, and errors that are heard
 
-- **FR-701 [ALISON]** One verb and one noun for copies on the device, in all
-  four apps. Proposed: **Download**, **Downloads**, "Remove download",
+- **FR-701** One verb and one noun for copies on the device, in all
+  four apps (FR-904): **Download**, **Downloads**, "Remove download",
   "On this device". Today books say "Keep offline", music "Keep for
   offline", video "Download", the Kobo "Download and read".
 - **FR-702** Settings has one Downloads section with a part per kind
@@ -266,20 +267,48 @@ that the retired words appear nowhere in the UI strings.
 Signal: `pharos_session_revoked_total{by}` (`user`, `password_change`,
 `admin`), and an audit log line naming the account and device.
 
-## Decisions for Alison
+## G9 — Approved product changes
 
-Read on 2026-12-13 as wanted ("all of those"), but each changes what the
-product is, so each waits for a plain yes before its group builds it.
+Alison approved all seven on 2026-12-13T21:21:50Z. Each is its own slice;
+none blocks G1–G8.
 
-| Item | Size | Note |
-|---|---|---|
-| **[ALISON]** A server address screen on first run for the phone, TV and Kobo apps, in place of the address fixed at build time | M | Needed only if anyone else is to use the published apps |
-| **[ALISON]** Guest passes for watching together: a link good for one group and one evening, with no account | M | Opens a signed-out path on a public server: needs a threat review first |
-| **[ALISON]** A limit by age rating per account | M | Only matters if children get accounts |
-| **[ALISON]** FR-701's wording | S | Proposed: Download |
-| **[ALISON]** FR-506 highlights and notes | L | |
-| **[ALISON]** Extras and trailers beside a film | M | Not in the native schema today |
-| **[ALISON]** Reactions in a group | S–M | An idea, not a reported need |
+- **FR-901** The phone, TV and Kobo apps ask for a server address on first
+  run when the build names none, and Settings can change it. A build that
+  names a server keeps today's behaviour. Only `https://` addresses are
+  taken; changing server signs out and removes that server's downloads
+  after asking. (M)
+- **FR-902** Guest passes for watching together: a member of a group can
+  mint a link good for that group only and for one evening. A guest can
+  watch and is listed as a guest; a guest cannot browse, search, download,
+  start playback of anything else or outlive the group. **A threat review
+  comes first** (the server is public): its findings and the limits chosen
+  (rate limits, how many passes, who may mint, revocation, what the WAF
+  sees) go into ADR 0170, and nothing ships before it is Accepted. (M)
+- **FR-903** An account can be limited to an age rating. Items above the
+  limit, and items with no rating when the admin chooses so, are absent
+  from every listing, search, rail, link and stream for that account,
+  enforced on the server and not only hidden in the UI. Set by an admin in
+  Manage. (M)
+- **FR-904** FR-701's wording is **Download**: "Download", "Downloads",
+  "Remove download", "On this device". FR-701 is no longer open.
+- **FR-905** Highlights and notes in books (FR-506 is no longer open):
+  select text to highlight, add a note, list and jump, stored with the
+  account. On the Kobo only if Cobalt's reader allows it; T051-500 records
+  that. (L)
+- **FR-906** Extras and trailers: videos that sit beside a film or show as
+  extras are listed on its title page under "Extras" and play in the same
+  player. They never appear in rails, Next Up or search results by
+  default. Needs the native schema to carry them (schema number from the
+  merge queue). (M)
+- **FR-907** Reactions in a group: a small fixed set, sent from the group
+  panel and shown as the activity toast already is, never over the middle
+  of the picture, and off for anyone who turns them off. (S)
+
+Signal: `pharos_guest_pass_total{outcome}` and an audit line per pass
+minted, used, refused and expired; `pharos_rating_limit_total{outcome}`
+for a refused read; `ui_action` for the rest.
+
+Still open: **[ALISON]** FR-403, a touch gesture for the tile menu.
 
 ## Out of scope
 
