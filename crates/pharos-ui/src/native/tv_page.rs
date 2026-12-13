@@ -1254,6 +1254,13 @@ const keyFrom = (active, list) => {
 };
 "#;
 
+/// The log line a D-pad move with no control to move from writes (B1556):
+/// one when the focus was stray (in no key area) and the move arrived on the
+/// page, so a recovery from that trap shows in logcat; none otherwise.
+pub fn stray_arrival_line(stray: bool, arrived: bool) -> Option<&'static str> {
+    (stray && arrived).then_some("pharos: keys: focus outside key area, arrived on page")
+}
+
 pub fn bridge_script(template: &str) -> String {
     template
         .replace("__BACK_CLOSE__", BACK_CLOSE_JS)
@@ -3515,6 +3522,20 @@ process.stdout.write(JSON.stringify({
             )
         );
         Ok(())
+    }
+
+    /// B1556 / V1566: the recovery from a stray focus is logged, and only
+    /// that recovery: a move from no focus at all, or one that found nothing
+    /// to arrive on, writes nothing.
+    #[test]
+    fn a_stray_focus_that_arrives_on_the_page_is_logged() {
+        assert_eq!(
+            stray_arrival_line(true, true),
+            Some("pharos: keys: focus outside key area, arrived on page")
+        );
+        assert_eq!(stray_arrival_line(true, false), None);
+        assert_eq!(stray_arrival_line(false, true), None);
+        assert_eq!(stray_arrival_line(false, false), None);
     }
 
     #[test]
