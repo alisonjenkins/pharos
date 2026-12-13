@@ -1254,11 +1254,15 @@ const keyFrom = (active, list) => {
 };
 "#;
 
-/// The log line a D-pad move with no control to move from writes (B1556):
-/// one when the focus was stray (in no key area) and the move arrived on the
-/// page, so a recovery from that trap shows in logcat; none otherwise.
-pub fn stray_arrival_line(stray: bool, arrived: bool) -> Option<&'static str> {
-    (stray && arrived).then_some("pharos: keys: focus outside key area, arrived on page")
+/// Logs, through `log`, a D-pad move with no control to move from (B1556):
+/// one line when the focus was stray (in no key area) and the move arrived
+/// on the page, so a recovery from that trap shows in logcat; nothing
+/// otherwise. The Android move path passes `log::info!`; the test passes a
+/// recorder.
+pub fn log_stray_arrival(stray: bool, arrived: bool, log: impl FnOnce(&str)) {
+    if stray && arrived {
+        log("pharos: keys: focus outside key area, arrived on page");
+    }
 }
 
 pub fn bridge_script(template: &str) -> String {
@@ -3529,13 +3533,18 @@ process.stdout.write(JSON.stringify({
     /// to arrive on, writes nothing.
     #[test]
     fn a_stray_focus_that_arrives_on_the_page_is_logged() {
+        let logged = |stray, arrived| {
+            let mut lines = Vec::new();
+            log_stray_arrival(stray, arrived, |l| lines.push(l.to_owned()));
+            lines
+        };
         assert_eq!(
-            stray_arrival_line(true, true),
-            Some("pharos: keys: focus outside key area, arrived on page")
+            logged(true, true),
+            ["pharos: keys: focus outside key area, arrived on page"]
         );
-        assert_eq!(stray_arrival_line(true, false), None);
-        assert_eq!(stray_arrival_line(false, true), None);
-        assert_eq!(stray_arrival_line(false, false), None);
+        assert!(logged(true, false).is_empty());
+        assert!(logged(false, true).is_empty());
+        assert!(logged(false, false).is_empty());
     }
 
     #[test]
