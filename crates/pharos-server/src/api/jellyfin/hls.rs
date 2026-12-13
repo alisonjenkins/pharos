@@ -1638,6 +1638,7 @@ async fn serve_segment(
             .headers()
             .get(actix_web::http::header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
+        let kind = pin_to_burn_timing(kind, burn_timing_agrees(&req, item.id, seg, &opts));
         if let Some(not_modified) = not_modified_for_current(inm, &etag, kind) {
             return Ok(not_modified);
         }
@@ -1803,6 +1804,56 @@ fn segment_ok_response(
         ));
     }
     ok.body(bytes)
+}
+
+/// Whether a segment's URL names the subtitle timing its burn drew (spec 040
+/// FR-035, V1568). A playlist stamps `bt=<stamp>` from the correction served
+/// when it was built, and the segment handler looks the correction up again,
+/// so a retime between the two (or a burn that could not draw the correction)
+/// leaves the URL and the pixels disagreeing. Such bytes must not be held
+/// `immutable` under that URL. Only a text burn draws timing; any other
+/// segment agrees whatever its URL says. A disagreement counts in
+/// `pharos_subtitle_timing_stale_request_total{route="burn"}` and logs both
+/// stamps.
+fn burn_timing_agrees(req: &HttpRequest, media_id: u64, seg: u32, opts: &SegmentOpts) -> bool {
+    if opts.burn_subtitle_stream_index.is_none() || !opts.burn_subtitle_is_text {
+        return true;
+    }
+    let requested = req.query_string().split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == "bt")
+            .then(|| u64::from_str_radix(v, 16).ok())
+            .flatten()
+    });
+    if requested == opts.burn_subtitle_timing {
+        return true;
+    }
+    metrics::counter!(
+        "pharos_subtitle_timing_stale_request_total",
+        "route" => crate::subtitle_correction::BURN_ROUTE,
+    )
+    .increment(1);
+    tracing::info!(
+        media.id = media_id,
+        seg,
+        requested = requested.map(|t| format!("{t:016x}")).unwrap_or_default(),
+        drawn = opts
+            .burn_subtitle_timing
+            .map(|t| format!("{t:016x}"))
+            .unwrap_or_default(),
+        "burned segment timing differs from its URL, served no-store"
+    );
+    false
+}
+
+/// A segment whose URL disagrees with its burned timing
+/// ([`burn_timing_agrees`]) is answered like an unretained one: `no-store`
+/// and no ETag, so no client keeps those bytes under that URL.
+fn pin_to_burn_timing(kind: SegmentKind, agrees: bool) -> SegmentKind {
+    match kind {
+        SegmentKind::Real if !agrees => SegmentKind::Transient,
+        other => other,
+    }
 }
 
 /// `Cache-Control` for a media segment body (B1539/V1540).
@@ -2718,9 +2769,9 @@ fn rendition_qs(req: &HttpRequest, source: &std::path::Path, edition: Option<&st
 /// V1568). Segments are served `immutable`, and a burned segment's bytes
 /// follow the correction, so a retime must also change the segment URLs or
 /// a browser keeps drawing the old timing from its own cache for a year.
-/// The segment handlers ignore `bt=`: they look the correction up again, so
-/// a retime that lands mid-playback moves the bytes before the URL catches
-/// up, and the server's cache key carries the stamp either way. Only
+/// The segment handlers look the correction up again and key by what they
+/// drew; a segment whose `bt=` differs (a retime that landed mid-playback)
+/// is served `no-store` ([`burn_timing_agrees`]). Only
 /// embedded tracks burn, and a track with nothing served adds nothing, so
 /// every other URL is byte-identical to what it was.
 fn with_burn_timing(qs: String, stamp: Option<u64>) -> String {
@@ -3577,6 +3628,7 @@ async fn vp9_segment(
     }
     let processed = fmp4::process_segment(&raw)
         .map_err(|e| error::ErrorInternalServerError(format!("fmp4 seg {seg}: {e}")))?;
+    let kind = pin_to_burn_timing(kind, burn_timing_agrees(&req, item.id, seg, &opts));
     Ok(HttpResponse::Ok()
         .content_type(Container::Fmp4.content_type())
         .insert_header((
@@ -3871,6 +3923,7 @@ async fn h264cmaf_segment_for(
     fmp4::record_track_timescale(&raw, item.id, seg);
     let processed = fmp4::process_segment(&raw)
         .map_err(|e| error::ErrorInternalServerError(format!("fmp4 seg {seg}: {e}")))?;
+    let kind = pin_to_burn_timing(kind, burn_timing_agrees(&req, item.id, seg, &opts));
     Ok(HttpResponse::Ok()
         .content_type(Container::Fmp4.content_type())
         .insert_header((
@@ -9468,6 +9521,64 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cold open\n";
             Some(rig.script.as_path())
         );
         assert_eq!(opts.burn_subtitle_timing, None);
+    }
+
+    /// A burned segment whose URL names other timing than it drew is served
+    /// `no-store`, never `immutable` under that URL, and is counted. Disarm
+    /// check: with `burn_timing_agrees` returning true, the `stale` asserts
+    /// fail.
+    #[tokio::test]
+    async fn a_burned_segment_whose_url_names_other_timing_is_not_kept() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        let rig = rig(REF).await;
+        let opts = burn(&state(&rig, SERVED), &rig.item).await;
+        let stamp = opts.burn_subtitle_timing.unwrap();
+        let at = |q: &str| {
+            actix_web::test::TestRequest::default()
+                .uri(&format!("/videos/9/hls1/main/0.ts?{q}"))
+                .to_http_request()
+        };
+        let agrees = |q: &str| burn_timing_agrees(&at(q), 9, 0, &opts);
+        assert!(agrees(&format!("PlaySessionId=p&bt={stamp:016x}")));
+        let stale = [agrees("PlaySessionId=p"), agrees("bt=0000000000000001")];
+        assert_eq!(stale, [false, false], "unstamped or other stamp");
+        let plain = burn(&state(&rig, Policy::default()), &rig.item).await;
+        assert!(!burn_timing_agrees(
+            &at(&format!("bt={stamp:016x}")),
+            9,
+            0,
+            &plain
+        ));
+        assert!(burn_timing_agrees(&at(""), 9, 0, &plain));
+        let mut no_burn = plain.clone();
+        no_burn.burn_subtitle_stream_index = None;
+        assert!(burn_timing_agrees(&at("bt=1"), 9, 0, &no_burn));
+
+        assert_eq!(
+            pin_to_burn_timing(SegmentKind::Real, false),
+            SegmentKind::Transient
+        );
+        assert_eq!(
+            pin_to_burn_timing(SegmentKind::Real, true),
+            SegmentKind::Real
+        );
+        assert_eq!(
+            pin_to_burn_timing(SegmentKind::Filler, false),
+            SegmentKind::Filler
+        );
+        let stale_count: u64 = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_timing_stale_request_total")
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(stale_count, 3);
     }
 
     /// The playlist's segment URLs carry `bt=` only for an embedded track

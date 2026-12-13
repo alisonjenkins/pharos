@@ -36,7 +36,9 @@ serve (spec 040 FR-035, V1568):
   nothing, so every existing segment keeps its name.
 - The variant playlists add `bt=<stamp>` to segment and init URLs when the
   request's `SubtitleStreamIndex` names an embedded track with a served
-  correction. The segment handlers ignore `bt=`.
+  correction. The segment handlers look the correction up again; a burned
+  segment whose `bt=` is not the stamp it drew is served `no-store` with no
+  ETag, so a URL is only ever held `immutable` with the timing it names.
 - Every burned segment counts in
   `pharos_subtitle_correction_total{outcome,route="burn"}`, with `unservable`
   for a trusted correction the burn could not draw.
@@ -50,8 +52,8 @@ serve (spec 040 FR-035, V1568):
   (a sidecar scan, a store read and two stats), the same work a text route
   does per request.
 - A retime that lands mid-playback changes the bytes of later segments at
-  once; their URLs change only on the next playlist fetch, which is harmless
-  because the server keys by the stamp it looks up.
+  once; until the next playlist fetch their URLs still name the old stamp,
+  so those segments go out `no-store` rather than `immutable`.
 - Image subtitles are not checked and still burn as they are.
 
 ## Alternatives considered
