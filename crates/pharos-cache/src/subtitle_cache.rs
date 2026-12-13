@@ -66,6 +66,11 @@ pub enum SubtitleKind {
         size_percent: u16,
         speakers: bool,
     },
+    /// An embedded track's [`EmbeddedAss`](Self::EmbeddedAss) script with a
+    /// subtitle check's timing correction applied, for a text burn to draw
+    /// (spec 040 FR-035). `stamp` identifies the correction, so a retime
+    /// writes a new file and never reads the old one.
+    RetimedAss { stamp: u64 },
 }
 
 /// Bump when extraction's output changes, so directories an older build
@@ -538,6 +543,7 @@ impl SubtitleCache {
                     "y{tier}.{level}.c{compiler_version}.d{director_version}.p{plan_stamp}{size}{speakers}"
                 )
             }
+            SubtitleKind::RetimedAss { stamp } => format!("t{stamp:016x}"),
         };
         Some(root.join("subtitles").join(format!(
             "{ph:016x}-{}-{}-{k}.sub",
@@ -1076,6 +1082,24 @@ mod tests {
             disk.disk_path_of(Path::new("/m/x.mkv"), 8, 3, SubtitleKind::EmbeddedAss)
                 .unwrap()
         );
+    }
+
+    /// Spec 040 FR-035: a retimed burn script lives apart from the track's
+    /// own script, and each correction stamp has its own file.
+    #[test]
+    fn retimed_ass_names_differ_per_stamp_and_from_the_script() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let disk = SubtitleCache::new(1_024, 64).with_disk(dir.path());
+        let at = |kind| {
+            disk.disk_path_of(Path::new("/m/x.mkv"), 7, 3, kind)
+                .unwrap()
+        };
+        let script = at(SubtitleKind::EmbeddedAss);
+        let one = at(SubtitleKind::RetimedAss { stamp: 1 });
+        let two = at(SubtitleKind::RetimedAss { stamp: 2 });
+        assert_ne!(one, script);
+        assert_ne!(one, two);
+        assert_eq!(one, at(SubtitleKind::RetimedAss { stamp: 1 }));
     }
 
     #[test]

@@ -196,6 +196,14 @@ pub struct SegmentOpts {
     /// Directory of extracted embedded fonts for libass (`:fontsdir=`); see
     /// [`TranscodeOptions::burn_fonts_dir`].
     pub burn_fonts_dir: Option<std::path::PathBuf>,
+    /// The timing correction a TEXT/ASS burn draws with (spec 040 FR-035),
+    /// as a stamp of its pieces and ratio; `None` when the burn draws the
+    /// track as it is. Part of the segment's identity: a retimed track is
+    /// different pixels, and a retime moves the stamp so no segment burned
+    /// with the old timing is served again. Skipped when `None` so options
+    /// without one serialise exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_subtitle_timing: Option<u64>,
     /// 3D video layout if source is stereoscopic.
     #[serde(default)]
     pub video_3d_format: Option<pharos_core::Video3DFormat>,
@@ -375,6 +383,7 @@ mod tests {
             burn_subtitle_is_text: true,
             burn_subtitle_ass_path: Some(std::path::PathBuf::from("/cache/sub.ass")),
             burn_fonts_dir: Some(std::path::PathBuf::from("/cache/fonts")),
+            burn_subtitle_timing: None,
             video_3d_format: Some(pharos_core::Video3DFormat::HalfSideBySide),
             stereo_output: crate::options::StereoOutput::Mono2D,
             tonemap: Default::default(),
@@ -454,6 +463,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: crate::options::StereoOutput::Preserve,
             tonemap: Default::default(),

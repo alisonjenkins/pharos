@@ -286,6 +286,12 @@ pub struct SegmentIdentity {
     /// and may put the two on different encoders, and a segment from another
     /// encoder is undecodable under the init it is played with (V153).
     quiet_burn: bool,
+    /// The stamp of the timing correction a text burn drew with (spec 040
+    /// FR-035, V1568). `None` (no burn, or a burn of the track as it is)
+    /// adds nothing to the file name, so every existing segment keeps its
+    /// name; a retime moves the stamp, so a segment burned with the old
+    /// timing is never read for the new one.
+    burn_timing: Option<u64>,
 }
 
 const NO_SUBTITLE: i32 = -1;
@@ -2149,6 +2155,8 @@ impl SegmentIdentity {
             tonemap: opts.tonemap,
             output_size: opts.output_size,
             quiet_burn: opts.burn_intent && subtitle_index.is_none(),
+            // Only a segment that draws the subtitle is keyed by its timing.
+            burn_timing: subtitle_index.and(opts.burn_subtitle_timing),
         }
     }
 
@@ -2173,6 +2181,7 @@ impl SegmentIdentity {
             tonemap,
             output_size,
             quiet_burn,
+            burn_timing,
         } = self;
         // A local item contributes NOTHING here, so every existing cache
         // filename is byte-identical to what it was before this field existed
@@ -2209,8 +2218,11 @@ impl SegmentIdentity {
             .map(|s| format!("_{}x{}", s.width(), s.height()))
             .unwrap_or_default();
         let quiet = if *quiet_burn { "_bq" } else { "" };
+        let timing = burn_timing
+            .map(|t| format!("_t{t:016x}"))
+            .unwrap_or_default();
         format!(
-            "{seg_index}-a{audio_index}-s{sub}-v{}-b{}-c{codec_tag}{gen}{stereo}{tonemap}{size}{quiet}.ts",
+            "{seg_index}-a{audio_index}-s{sub}-v{}-b{}-c{codec_tag}{gen}{stereo}{tonemap}{size}{quiet}{timing}.ts",
             br(*video_bitrate_kbps),
             br(*audio_bitrate_kbps),
         )
@@ -5615,6 +5627,7 @@ impl HlsSegmentCache {
             tonemap: Default::default(),
             output_size: None,
             quiet_burn: false,
+            burn_timing: None,
         })
     }
 
@@ -7704,6 +7717,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -7744,6 +7758,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -8263,6 +8278,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -13875,6 +13891,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -14189,6 +14206,44 @@ mod tests {
         );
     }
 
+    /// V1568 — a text burn drawn with a timing correction is keyed by the
+    /// correction's stamp, so a retime never serves a segment burned with the
+    /// old timing, and a burn of the track as it is keeps the name it had.
+    /// A segment that draws no subtitle is not keyed by the stamp at all.
+    #[test]
+    fn a_retimed_burn_is_keyed_by_its_timing_stamp() {
+        let mut burning = ident_opts(
+            Some(SegmentVideo::H264),
+            Some(SegmentAudio::Aac),
+            SegmentContainer::Mpegts,
+            Some(4_000_000),
+            None,
+        );
+        burning.burn_intent = true;
+        burning.burn_subtitle_is_text = true;
+        let as_is = SegmentIdentity::new(1, 5, None, Some(2), &burning, SourceGen::LOCAL);
+        let mut retimed_opts = burning.clone();
+        retimed_opts.burn_subtitle_timing = Some(0xabc);
+        let retimed = SegmentIdentity::new(1, 5, None, Some(2), &retimed_opts, SourceGen::LOCAL);
+        let mut again_opts = burning.clone();
+        again_opts.burn_subtitle_timing = Some(0xdef);
+        let again = SegmentIdentity::new(1, 5, None, Some(2), &again_opts, SourceGen::LOCAL);
+
+        assert!(!as_is.filename().contains("_t"), "{}", as_is.filename());
+        assert!(
+            retimed.filename().ends_with("_t0000000000000abc.ts"),
+            "{}",
+            retimed.filename()
+        );
+        assert_ne!(retimed.cache_relative_path(), as_is.cache_relative_path());
+        assert_ne!(retimed.etag(), as_is.etag());
+        assert_ne!(retimed.cache_relative_path(), again.cache_relative_path());
+
+        // A quiet segment of the same rendition draws nothing: no stamp.
+        let quiet = SegmentIdentity::new(1, 5, None, None, &retimed_opts, SourceGen::LOCAL);
+        assert!(!quiet.filename().contains("_t0"), "{}", quiet.filename());
+    }
+
     #[test]
     fn segment_identity_output_size_distinguishes_cache_and_etag() {
         let plain = ident_opts(
@@ -14451,6 +14506,7 @@ mod tests {
                     tonemap: Default::default(),
                     output_size: None,
                     quiet_burn: false,
+                    burn_timing: None,
                 },
                 body.len() as u64,
             )
@@ -14716,6 +14772,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -14747,6 +14804,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -14925,6 +14983,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -14998,6 +15057,7 @@ mod tests {
             burn_subtitle_is_text: false,
             burn_subtitle_ass_path: None,
             burn_fonts_dir: None,
+            burn_subtitle_timing: None,
             video_3d_format: None,
             stereo_output: Default::default(),
             tonemap: Default::default(),
@@ -15045,6 +15105,7 @@ mod tests {
                 burn_subtitle_is_text: false,
                 burn_subtitle_ass_path: None,
                 burn_fonts_dir: None,
+                burn_subtitle_timing: None,
                 video_3d_format: None,
                 stereo_output: Default::default(),
                 tonemap: Default::default(),
@@ -15072,6 +15133,7 @@ mod tests {
                 burn_subtitle_is_text: false,
                 burn_subtitle_ass_path: None,
                 burn_fonts_dir: None,
+                burn_subtitle_timing: None,
                 video_3d_format: None,
                 stereo_output: Default::default(),
                 tonemap: Default::default(),
