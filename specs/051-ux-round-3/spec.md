@@ -212,8 +212,14 @@ rail; `pharos_resume_removed_total`; `pharos_playlist_total{action}`.
   optional note, list, jump, remove.
 - **FR-506** Highlights and notes in books: see FR-905.
 
-Signal: `pharos_reader_open_total{format,outcome}` gains the comic formats;
-`ui_action` for search and bookmarks.
+Signal: a new server counter, `pharos_reader_open_total{format,outcome}`,
+counted where a book's file or pages are served to a reader (the download
+and page routes), with `format` the served format (`epub`, `pdf_pages`,
+`cbz`, `cbr`, `text`) and `outcome` one of `served`, `unsupported`,
+`too_large`, `failed`. T051-501 adds it as its own first commit, asserts
+each label in a unit test and shows the test failing with the counter
+disarmed. `pharos_book_pages_total` stays as it is. Search and bookmarks
+log `ui_action`.
 
 ## G6 — Phone and TV
 
@@ -293,8 +299,8 @@ none blocks G1–G8.
   "Remove download", "On this device". FR-701 is no longer open.
 - **FR-905** Highlights and notes in books (FR-506 is no longer open):
   select text to highlight, add a note, list and jump, stored with the
-  account. On the Kobo only if Cobalt's reader allows it; T051-500 records
-  that. (L)
+  account. On the Kobo only if Cobalt's reader allows it; T051-508 records
+  that before T051-507 decides. (L)
 - **FR-906** Extras and trailers: videos that sit beside a film or show as
   extras are listed on its title page under "Extras" and play in the same
   player. They never appear in rails, Next Up or search results by

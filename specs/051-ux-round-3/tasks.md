@@ -60,13 +60,14 @@ Schema and migration numbers come from the merge queue when a task needs one.
 ## G5 — Books, audiobooks and the Kobo
 
 - [ ] T051-500 Record on a Kobo what Cobalt's player offers an audiobook (FR-503). Needs Alison's go for the device.
-- [ ] T051-501 Comics in the web reader (FR-501).
+- [ ] T051-501 Add `pharos_reader_open_total{format,outcome}` as its own commit, tested and disarmed once; then comics in the web reader (FR-501).
 - [ ] T051-502 Comics on the Kobo through the page path of ADR-0144 (FR-501).
 - [ ] T051-503 Kobo search (FR-502).
 - [ ] T051-504 Kobo audiobook controls found missing by T051-500 (FR-503).
 - [ ] T051-505 Reader bookmarks and search in the book (FR-504).
 - [ ] T051-506 Audiobook bookmarks (FR-505).
-- [ ] T051-507 Highlights and notes (FR-905). L
+- [ ] T051-508 Record on a Kobo whether Cobalt's reader can make, store and list highlights and notes (FR-905). Same device visit as T051-500; needs Alison's go.
+- [ ] T051-507 Highlights and notes (FR-905): web reader always, Kobo only if T051-508 says it can. L
 
 ## G6 — Phone and TV
 
