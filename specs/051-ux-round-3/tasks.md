@@ -1,0 +1,101 @@
+# Tasks — spec 051 UX round 3
+
+One group per thread. Each group's first task reproduces the problem and names
+or adds its signal (ODD step 1), as its own commit. `[ALISON]` tasks wait for
+her answer. Sizes are T-shirt sizes.
+
+Id blocks (bugs and invariants are written with the fix):
+
+| Group | Size | B ids | V ids | ADR |
+|---|---|---|---|---|
+| G1 Your place follows you | L | B1558–B1561 | V1569–V1573 | 0167 |
+| G2 Playback with nobody watching | M | B1562–B1565 | V1574–V1578 | 0168 |
+| G3 Player extras | M | B1566–B1568 | V1579–V1581 | |
+| G4 Home and browse | L | B1569–B1572 | V1582–V1585 | |
+| G5 Books, audiobooks and the Kobo | L | B1573–B1577 | V1586–V1589 | |
+| G6 Phone and TV | M | B1578–B1581 | V1590–V1593 | |
+| G7 One wording, errors that are heard | S | B1582–B1584 | V1594–V1596 | |
+| G8 Account | M | B1585–B1587 | V1597–V1598 | 0169 |
+
+Schema and migration numbers come from the merge queue when a task needs one.
+
+## G1 — Your place follows you
+
+- [ ] T051-100 Reproduce: play a download with the server unreachable, reconnect, and show that the server's position did not move. Record that no signal shows it.
+- [ ] T051-101 Add `pharos_offline_progress_total{outcome}` and the client log line; assert both and watch them fail when disarmed.
+- [ ] T051-102 Device-side record of offline plays that survives a restart (FR-101), shared by web and phone.
+- [ ] T051-103 Server accepts dated records and keeps the newer (FR-102, FR-103); `just test-postgres`.
+- [ ] T051-104 ADR 0167: how positions saved offline are merged.
+- [ ] T051-105 Send on reconnect and refresh the rails (FR-102, FR-104).
+- [ ] T051-106 Kobo reports reading position and marks read (FR-105). Install on a Kobo only on Alison's go.
+- [ ] T051-107 "Furthest place" offer when opening a book (FR-106).
+- [ ] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
+
+## G2 — Playback with nobody watching
+
+- [ ] T051-200 Reproduce: Up Next advances with the old pref off; nothing asks after three episodes. Name the existing Up Next signal.
+- [ ] T051-201 Extend `pharos_up_next_total{outcome}` with `waited`, `asked`, `answered`, `timed_out`; test and disarm.
+- [ ] T051-202 "Play the next episode by itself" in Settings → Playback, read by the native player (FR-201). Retire or wire the old pane's switch so only one exists.
+- [ ] T051-203 Still watching: count, ask, stop (FR-202, FR-203), with ADR 0168 for the rule.
+- [ ] T051-204 Sleep timer for video in the settings sheet (FR-204, FR-205).
+- [ ] T051-205 Sleep timer for music in the queue panel (FR-204, FR-205). No change to the listen view.
+- [ ] T051-206 Keep the screen on for lyrics, karaoke and the visualiser on web, phone and TV (FR-206). On-TV check on Alison's go.
+
+## G3 — Player extras
+
+- [ ] T051-300 Signal first: `from` label on the report counter; `pharos_lyrics_flag_total{reason}`.
+- [ ] T051-301 Subtitle colour, background and height in Settings → Playback and the player's subtitle menu (FR-301).
+- [ ] T051-302 Report a problem on the failure panel with the trace id (FR-302).
+- [ ] T051-303 Flag lyrics: control, storage, Manage list (FR-303, FR-304).
+
+## G4 — Home and browse
+
+- [ ] T051-400 Signal first: `ui_action` for menu actions, `pharos_resume_removed_total`, `pharos_playlist_total{action}`.
+- [ ] T051-401 Remove from Continue watching and Continue listening, with Undo (FR-401).
+- [ ] T051-402 Tile menu on right click and the Menu key; same actions on the title page (FR-402). TV check on Alison's go.
+- [ ] T051-403 [ALISON] A touch gesture for the tile menu (FR-403).
+- [ ] T051-404 Hand-made playlists (FR-404).
+- [ ] T051-405 Language selects from what the library holds (FR-405).
+
+## G5 — Books, audiobooks and the Kobo
+
+- [ ] T051-500 Record on a Kobo what Cobalt's player offers an audiobook (FR-503). Needs Alison's go for the device.
+- [ ] T051-501 Comics in the web reader (FR-501).
+- [ ] T051-502 Comics on the Kobo through the page path of ADR-0144 (FR-501).
+- [ ] T051-503 Kobo search (FR-502).
+- [ ] T051-504 Kobo audiobook controls found missing by T051-500 (FR-503).
+- [ ] T051-505 Reader bookmarks and search in the book (FR-504).
+- [ ] T051-506 Audiobook bookmarks (FR-505).
+- [ ] T051-507 [ALISON] Highlights and notes (FR-506).
+
+## G6 — Phone and TV
+
+- [ ] T051-600 Confirm on the bedroom TV which `:has()` rules fail (FR-601). Needs Alison's go; never at night.
+- [ ] T051-601 Replace the `:has()` rules with classes set from the app (FR-601).
+- [ ] T051-602 Test that forbids new `:has()` outside the allow-list; run the TV Playwright guard with `:has()` disabled (FR-602).
+- [ ] T051-603 Phone link filter for invite and title links (FR-603).
+- [ ] T051-604 Share in place of Copy link where a share sheet exists (FR-604).
+- [ ] T051-605 Record what leaving the phone app does to a playing video, then picture in picture (FR-605).
+
+## G7 — One wording, errors that are heard
+
+- [ ] T051-700 [ALISON] Choose the wording (FR-701).
+- [ ] T051-701 Apply it in the web UI, phone, TV and Kobo strings, with the test for retired words (FR-701).
+- [ ] T051-702 One Downloads section in Settings; old URLs redirect (FR-702).
+- [ ] T051-703 Roles on every error and status line, with the counting test (FR-703).
+- [ ] T051-704 Skip link, focus and announcement on page change (FR-704).
+
+## G8 — Account
+
+- [ ] T051-800 Signal first: `pharos_session_revoked_total{by}` and the audit line.
+- [ ] T051-801 Devices list with app and last used (FR-801).
+- [ ] T051-802 Sign out one device and all others, with ADR 0169 (FR-802).
+- [ ] T051-803 What the signed-out device does with its downloads (FR-803).
+
+## Decisions
+
+- [ ] T051-900 [ALISON] Server address screen for the phone, TV and Kobo apps.
+- [ ] T051-901 [ALISON] Guest passes for watching together, after a threat review.
+- [ ] T051-902 [ALISON] Limit by age rating per account.
+- [ ] T051-903 [ALISON] Extras and trailers.
+- [ ] T051-904 [ALISON] Reactions in a group.
