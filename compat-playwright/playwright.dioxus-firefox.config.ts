@@ -9,8 +9,7 @@ import { firefoxEnv } from "./tests/lib/audio-sink";
 // Playwright's Firefox decodes AAC, H.264 and Opus in MP4 through the host's
 // libavcodec, and opens a sound output through libpulse; NixOS puts neither
 // on the loader path. `firefoxEnv()` adds both. Without libavcodec every HLS
-// stream falls back (Rust engine, `cause=codec`) or fails (hls.js,
-// `manifestIncompatibleCodecsError`). Without a sound output its
+// stream fails (`type=unplayable cause=codec`). Without a sound output its
 // AudioContexts never run, so the music specs fail: `tests/lib/audio-sink.ts`
 // starts a null sink for the run (B1140).
 

@@ -1768,10 +1768,10 @@ test.describe("pharos Dioxus UI", () => {
 
     // The page is told it has neither WebM nor native HLS, as Firefox on a
     // WebM-less build would be, so the server remuxes the VP9 fixture to HLS
-    // and the page plays it through the vendored hls.js, picked in this
-    // device's Playback setting. MediaSource answers are left alone: hls.js
-    // asks them itself.
-    test("an HLS title plays through hls.js and moves the resume point", async ({
+    // and the page plays it through its own engine over MediaSource, the
+    // only HLS engine since hls.js went (ADR-0165). MediaSource answers are
+    // left alone: the engine asks them itself.
+    test("an HLS title plays through the Rust engine and moves the resume point", async ({
       page,
       request,
     }) => {
@@ -1824,14 +1824,16 @@ test.describe("pharos Dioxus UI", () => {
       page.on("console", (m) => {
         if (m.text().includes("Refused to")) problems.push(`csp: ${m.text()}`);
       });
-      // V1505: the page's own engine is the default, so hls.js plays only
-      // where this device's Playback setting asks for it.
+      // V1506: a device that once chose hls.js in its Playback setting keeps
+      // the stored value, which no longer picks anything.
       await page.addInitScript(() => {
         localStorage.setItem("pharos.player.engine", "hlsjs");
       });
-      const hlsjs: string[] = [];
+      const logs: string[] = [];
+      page.on("console", (m) => logs.push(m.text()));
+      const vendored: string[] = [];
       page.on("request", (r) => {
-        if (r.url().includes("/assets/vendor/hls.min.js")) hlsjs.push(r.url());
+        if (r.url().includes("/assets/vendor/hls")) vendored.push(r.url());
       });
 
       await page.goto("/ui/");
@@ -1841,12 +1843,15 @@ test.describe("pharos Dioxus UI", () => {
       await expect(page.locator(".pharos-shell-bar")).toBeVisible({
         timeout: 15_000,
       });
-      expect(hlsjs, "hls.js is fetched only by the watch page").toEqual([]);
 
       await page.goto(`/ui/title/${nativeId}`);
       await page.getByRole("link", { name: /^(Play|Resume)$/ }).click();
       await expect(page).toHaveURL(new RegExp(`/ui/watch/${nativeId}$`));
-      await expect.poll(() => hlsjs.length, { timeout: 15_000 }).toBe(1);
+      await expect
+        .poll(() => logs.some((l) => l.includes("pharos: playback engine=rust reason=default")), {
+          timeout: 15_000,
+        })
+        .toBe(true);
       await expect
         .poll(
           () =>
@@ -1876,13 +1881,14 @@ test.describe("pharos Dioxus UI", () => {
           { timeout: 20_000 },
         )
         .toBeGreaterThan(3 * 10_000_000);
+      expect(vendored, "no player script is fetched").toEqual([]);
       expect(problems, problems.join("\n")).toEqual([]);
     });
 
-    // V630: `?engine=rust` picks the Pharos engine for one page load. Until it
-    // is built (spec 031 slice 2) the watch page says so and plays through
-    // hls.js, so the override can never leave a viewer without playback.
-    test("the Rust engine override plays and seeks without hls.js", async ({
+    // V630: the watch page names the engine that plays. `?engine=rust`, once
+    // an override, now changes nothing: the Rust engine is the only one
+    // (ADR-0165), so the verdict says `reason=default`.
+    test("the Rust engine plays and seeks with no player script", async ({
       page,
       request,
     }) => {
@@ -1939,7 +1945,7 @@ test.describe("pharos Dioxus UI", () => {
       await expect(page.locator(".pharos-shell-bar")).toBeVisible({ timeout: 15_000 });
 
       await page.goto(`/ui/watch/${nativeId}?engine=rust`);
-      const verdict = "pharos: playback engine=rust reason=override";
+      const verdict = "pharos: playback engine=rust reason=default";
       await expect
         .poll(() => logs.some((l) => l.includes(verdict)), { timeout: 15_000 })
         .toBe(true);
@@ -1965,7 +1971,7 @@ test.describe("pharos Dioxus UI", () => {
         .poll(async () => (await video()).t, { timeout: 60_000 })
         .toBeGreaterThan(target + 1);
 
-      expect(logs.filter((l) => l.includes("engine=rust fallback="))).toEqual([]);
+      expect(logs.filter((l) => l.includes("engine=rust type=unplayable"))).toEqual([]);
       expect(logs.filter((l) => l.includes("playback error engine=rust"))).toEqual([]);
       expect(hlsjs).toEqual([]);
     });
@@ -2092,7 +2098,7 @@ test.describe("pharos Dioxus UI", () => {
       expect(refused).toBe(2);
       expect(failures()).toHaveLength(2);
       expect(logs.filter((l) => l.includes("action=fail"))).toEqual([]);
-      expect(logs.filter((l) => l.includes("engine=rust fallback="))).toEqual(
+      expect(logs.filter((l) => l.includes("engine=rust type=unplayable"))).toEqual(
         [],
       );
     });
@@ -2229,7 +2235,7 @@ test.describe("pharos Dioxus UI", () => {
           await expect.poll(at, { timeout: 60_000 }).toBeGreaterThan(13);
           expect(corrupted).toBe(1);
           expect(errors()).toHaveLength(1);
-          expect(logs.filter((l) => l.includes("engine=rust fallback="))).toEqual(
+          expect(logs.filter((l) => l.includes("engine=rust type=unplayable"))).toEqual(
             [],
           );
           return;
@@ -2350,7 +2356,7 @@ test.describe("pharos Dioxus UI", () => {
       }, target);
       await expect.poll(now, { timeout: 15_000 }).toBeGreaterThan(target + 1);
 
-      expect(logs.filter((l) => l.includes("engine=rust fallback="))).toEqual(
+      expect(logs.filter((l) => l.includes("engine=rust type=unplayable"))).toEqual(
         [],
       );
       expect(
@@ -2479,7 +2485,7 @@ test.describe("pharos Dioxus UI", () => {
           .toBe(true);
       }
       expect(logs.filter((l) => l.includes("action=give_up"))).toEqual([]);
-      expect(logs.filter((l) => l.includes("engine=rust fallback="))).toEqual([]);
+      expect(logs.filter((l) => l.includes("engine=rust type=unplayable"))).toEqual([]);
       expect(logs.filter((l) => l.includes("playback error engine=rust"))).toEqual([]);
     });
 
@@ -2664,7 +2670,7 @@ test.describe("pharos Dioxus UI", () => {
         expect(logs.filter((l) => l.includes("pharos: playback engine=rust start"))).toHaveLength(
           1,
         );
-        expect(logs.filter((l) => l.includes("engine=rust fallback="))).toEqual([]);
+        expect(logs.filter((l) => l.includes("engine=rust type=unplayable"))).toEqual([]);
         expect(logs.filter((l) => l.includes("playback error engine=rust"))).toEqual([]);
       } finally {
         rateBps = 0;

@@ -99,7 +99,7 @@ test("rust engine plays a film split across two files", async ({ browser, reques
     const start = lines.find((l) => /pharos: playback engine=rust start /.test(l));
     expect(start, "played on the Rust engine").toBeTruthy();
     expect(start, "the engine saw two parts").toMatch(/ parts=2 /);
-    expect(lines.filter((l) => /fallback=hlsjs/.test(l))).toEqual([]);
+    expect(lines.filter((l) => /type=unplayable/.test(l))).toEqual([]);
     expect(lines.filter((l) => /action=(starved|nudge|jump|give_up)/.test(l))).toEqual([]);
   } finally {
     await context.close();
