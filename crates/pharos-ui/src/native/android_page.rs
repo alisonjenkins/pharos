@@ -3368,8 +3368,8 @@ async fn move_focus_now(dir: super::keymap::Dir) -> Result<(), String> {
             .join()
             .await
             .map_err(|e| e.to_string())?;
-        if found.stray && arrived {
-            log::info!("pharos: keys: focus outside key area, arrived on page");
+        if let Some(line) = tv_page::stray_arrival_line(found.stray, arrived) {
+            log::info!("{line}");
         }
         return Ok(());
     };
