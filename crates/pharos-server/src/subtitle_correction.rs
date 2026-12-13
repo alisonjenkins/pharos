@@ -59,10 +59,14 @@ pub enum Outcome {
     NotTrusted,
     /// The check rows could not be read.
     StoreError,
+    /// A current, trusted correction the route could not apply, so the
+    /// track went out as it is: a burn with no script file to rewrite
+    /// (FR-035).
+    Unservable,
 }
 
 impl Outcome {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Applied,
         Self::Raw,
         Self::Ambiguous,
@@ -72,6 +76,7 @@ impl Outcome {
         Self::NoCorrection,
         Self::NotTrusted,
         Self::StoreError,
+        Self::Unservable,
     ];
 
     pub fn label(self) -> &'static str {
@@ -85,6 +90,7 @@ impl Outcome {
             Self::NoCorrection => "no_correction",
             Self::NotTrusted => "not_trusted",
             Self::StoreError => "store_error",
+            Self::Unservable => "unservable",
         }
     }
 }
@@ -295,13 +301,41 @@ pub async fn correct<S: SubtitleCheckStore>(
             (body, outcome)
         }
     };
+    record(outcome, route);
+    body
+}
+
+/// Counts one delivery's decision in
+/// `pharos_subtitle_correction_total{outcome,route}`.
+pub fn record(outcome: Outcome, route: &'static str) {
     metrics::counter!(
         "pharos_subtitle_correction_total",
         "outcome" => outcome.label(),
         "route" => route,
     )
     .increment(1);
-    body
+}
+
+/// The `route` label of a burned segment's decision (FR-035).
+pub const BURN_ROUTE: &str = "burn";
+
+/// What names a correction in a burned segment's cache key and its retimed
+/// script's file (FR-035, V1568): equal for an equal ratio and pieces, and
+/// different when a retime stores other ones.
+pub fn stamp(fix: &Correction) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(&fix.ratio().to_bits().to_le_bytes());
+    for (from, offset) in fix.pieces() {
+        eat(&from.to_le_bytes());
+        eat(&offset.to_le_bytes());
+    }
+    h
 }
 
 /// Raised by one whenever a change to how subtitles are retimed should make
@@ -916,5 +950,16 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), Outcome::ALL.len());
+    }
+
+    /// V1568: the stamp a burned segment is keyed by follows the correction.
+    #[test]
+    fn a_corrections_stamp_follows_its_pieces_and_ratio() {
+        let fix = |ratio: f64, pieces: Vec<(i64, i64)>| Correction::new(ratio, pieces).unwrap();
+        let base = stamp(&fix(1.0, vec![(0, 1500)]));
+        assert_eq!(base, stamp(&fix(1.0, vec![(0, 1500)])));
+        assert_ne!(base, stamp(&fix(1.0, vec![(0, 1600)])));
+        assert_ne!(base, stamp(&fix(1.0, vec![(0, 1500), (60_000, 900)])));
+        assert_ne!(base, stamp(&fix(1.001, vec![(0, 1500)])));
     }
 }

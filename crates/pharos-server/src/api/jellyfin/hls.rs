@@ -550,6 +550,10 @@ struct HlsItem {
     /// playlists list after its first part. Empty for any other item, and for
     /// a request that selected a part or an edition itself.
     parts: Vec<HlsPart>,
+    /// The stamp of the timing correction served for the request's
+    /// `SubtitleStreamIndex`, when that is an embedded track with one
+    /// (spec 040 FR-035): see [`with_burn_timing`].
+    burn_timing: Option<u64>,
 }
 
 /// Spec 037 — one later part of a split film, as its film's playlists list
@@ -690,6 +694,7 @@ async fn load_hls_item(
                 .unwrap_or(0.0)
         }
     };
+    let burn_timing = burn_timing(state, &item, req.query_string()).await;
     Ok(HlsItem {
         media_id: id,
         duration_seconds,
@@ -705,6 +710,7 @@ async fn load_hls_item(
         path: item.path.clone(),
         edition: item.edition.clone(),
         parts,
+        burn_timing,
     })
 }
 
@@ -1297,6 +1303,7 @@ async fn render_variant_playlist(
 ) -> Result<impl Responder, actix_web::Error> {
     let item = load_hls_item(&state, &req, &user.0, &id).await?;
     let qs = source_qs(&req, &item.path, item.edition.as_deref());
+    let qs = with_burn_timing(qs, item.burn_timing);
     let body = MediaPlaylist {
         version: 3,
         independent_segments: true,
@@ -2514,11 +2521,66 @@ async fn resolve_text_burn_assets(
     else {
         return;
     };
+    // Spec 040 FR-035: the burn draws the same correction the text routes
+    // serve for this track (the policy's trusted sources only, FR-027).
+    let (found, key) = crate::subtitle_correction::lookup(
+        &state.stores,
+        state.subtitle_corrections,
+        item,
+        abs_idx,
+        crate::subtitle_correction::Ask::default(),
+    )
+    .await;
     // Materialize the small `.ass` sidecar (extract-if-cold, bg-gated); leave
     // the field None on failure so the transcoder uses the source-file form.
-    match super::subtitles::ensure_ass_sidecar_path(state, item, abs_idx).await {
-        Some(p) => opts.burn_subtitle_ass_path = Some(p),
-        None => return,
+    let script = super::subtitles::ensure_ass_sidecar_path(state, item, abs_idx).await;
+    let outcome = match (found, script.as_deref()) {
+        (Err(outcome), _) => outcome,
+        (Ok(fix), Some(script)) => {
+            match retimed_burn_script(state, item, abs_idx, key.as_deref(), &fix, script).await {
+                Ok(retimed) => {
+                    opts.burn_subtitle_ass_path = Some(retimed);
+                    opts.burn_subtitle_timing = Some(crate::subtitle_correction::stamp(&fix));
+                    crate::subtitle_correction::Outcome::Applied
+                }
+                Err(why) => {
+                    tracing::warn!(
+                        media.id = item.id,
+                        stream_index = abs_idx,
+                        key = key.as_deref().unwrap_or(""),
+                        route = crate::subtitle_correction::BURN_ROUTE,
+                        why,
+                        "subtitle correction not applied to the burn, burning the track as it is"
+                    );
+                    crate::subtitle_correction::Outcome::Unservable
+                }
+            }
+        }
+        (Ok(_), None) => {
+            tracing::warn!(
+                media.id = item.id,
+                stream_index = abs_idx,
+                key = key.as_deref().unwrap_or(""),
+                route = crate::subtitle_correction::BURN_ROUTE,
+                why = "no script file to rewrite",
+                "subtitle correction not applied to the burn, burning the track as it is"
+            );
+            crate::subtitle_correction::Outcome::Unservable
+        }
+    };
+    tracing::debug!(
+        media.id = item.id,
+        stream_index = abs_idx,
+        outcome = outcome.label(),
+        timing = opts.burn_subtitle_timing,
+        "subtitle burn timing decided"
+    );
+    crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
+    let Some(script) = script else {
+        return;
+    };
+    if opts.burn_subtitle_ass_path.is_none() {
+        opts.burn_subtitle_ass_path = Some(script);
     }
     // libass needs the embedded fonts to render styled ASS. Extract EVERY
     // attachment in one source open (`ensure_all_attachments`) and hand libass
@@ -2544,6 +2606,63 @@ async fn resolve_text_burn_assets(
             }
         }
     }
+}
+
+/// The track's `.ass` script with `fix` applied, as a file in the subtitle
+/// cache for libass to read (spec 040 FR-035). Written once per correction
+/// stamp; a retime writes another file. `Err` says why the burn cannot draw
+/// the correction: no disk-backed subtitle cache, an unreadable script, or a
+/// script the correction cannot rewrite.
+async fn retimed_burn_script(
+    state: &AppState,
+    item: &pharos_core::MediaItem,
+    abs_idx: u32,
+    key: Option<&str>,
+    fix: &pharos_subs::check::serve::Correction,
+    script: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    use pharos_cache::subtitle_cache::SubtitleKind;
+    let cache = state.subtitles.as_ref().ok_or("no subtitle cache")?;
+    let mtime = pharos_cache::subtitle_cache::mtime_secs(&item.path).await;
+    let kind = SubtitleKind::RetimedAss {
+        stamp: crate::subtitle_correction::stamp(fix),
+    };
+    let disk = cache
+        .disk_path_of(&item.path, mtime, abs_idx, kind)
+        .ok_or("the subtitle cache keeps no files")?;
+    if tokio::fs::try_exists(&disk).await.unwrap_or(false) {
+        return Ok(disk);
+    }
+    let lock = cache.lock(&item.path, mtime, abs_idx, kind).await;
+    let _guard = lock.lock().await;
+    if tokio::fs::try_exists(&disk).await.unwrap_or(false) {
+        return Ok(disk);
+    }
+    let body = tokio::fs::read(script)
+        .await
+        .map_err(|e| format!("read {}: {e}", script.display()))?;
+    let (out, format) = fix.apply(&body);
+    let Some(format) = format else {
+        return Err("the script is not UTF-8".into());
+    };
+    cache.store(&item.path, mtime, abs_idx, kind, out).await;
+    if !tokio::fs::try_exists(&disk).await.unwrap_or(false) {
+        return Err(format!(
+            "the retimed script was not written to {}",
+            disk.display()
+        ));
+    }
+    tracing::info!(
+        media.id = item.id,
+        stream_index = abs_idx,
+        key = key.unwrap_or(""),
+        route = crate::subtitle_correction::BURN_ROUTE,
+        format = ?format,
+        ratio = fix.ratio(),
+        pieces = ?fix.pieces(),
+        "subtitle correction applied"
+    );
+    Ok(disk)
 }
 
 /// Produce the query string each embedded segment URL needs.
@@ -2592,6 +2711,58 @@ fn rendition_qs(req: &HttpRequest, source: &std::path::Path, edition: Option<&st
         format!("{qs}&g={gen}")
     };
     with_source_gen(base, source, edition)
+}
+
+/// `qs` plus `bt=<stamp>` when the request's `SubtitleStreamIndex` names an
+/// embedded track whose timing correction is served (spec 040 FR-035,
+/// V1568). Segments are served `immutable`, and a burned segment's bytes
+/// follow the correction, so a retime must also change the segment URLs or
+/// a browser keeps drawing the old timing from its own cache for a year.
+/// The segment handlers ignore `bt=`: they look the correction up again, so
+/// a retime that lands mid-playback moves the bytes before the URL catches
+/// up, and the server's cache key carries the stamp either way. Only
+/// embedded tracks burn, and a track with nothing served adds nothing, so
+/// every other URL is byte-identical to what it was.
+fn with_burn_timing(qs: String, stamp: Option<u64>) -> String {
+    let Some(stamp) = stamp else {
+        return qs;
+    };
+    let bt = format!("bt={stamp:016x}");
+    if qs.is_empty() {
+        bt
+    } else {
+        format!("{qs}&{bt}")
+    }
+}
+
+/// The stamp [`with_burn_timing`] adds: the served correction of the
+/// embedded track the request's `SubtitleStreamIndex` names, if any.
+async fn burn_timing(state: &AppState, item: &pharos_core::MediaItem, query: &str) -> Option<u64> {
+    let idx = query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        k.eq_ignore_ascii_case("SubtitleStreamIndex")
+            .then(|| v.parse::<u32>().ok())
+            .flatten()
+    })?;
+    if !item
+        .probe
+        .subtitle_tracks
+        .iter()
+        .any(|t| t.stream_index == idx)
+    {
+        return None;
+    }
+    let (found, _) = crate::subtitle_correction::lookup(
+        &state.stores,
+        state.subtitle_corrections,
+        item,
+        idx,
+        crate::subtitle_correction::Ask::default(),
+    )
+    .await;
+    found
+        .ok()
+        .map(|fix| crate::subtitle_correction::stamp(&fix))
 }
 
 /// `playback_qs` plus the per-item source generation — for a playlist whose
@@ -3050,6 +3221,7 @@ async fn vp9_variant(
     let id = path.into_inner();
     let item = load_hls_item(&state, &req, &user.0, &id).await?;
     let qs = rendition_qs(&req, &item.path, item.edition.as_deref());
+    let qs = with_burn_timing(qs, item.burn_timing);
     let body = MediaPlaylist {
         version: 7,
         independent_segments: true,
@@ -3472,6 +3644,7 @@ async fn h264cmaf_variant_for(
 ) -> Result<HttpResponse, actix_web::Error> {
     let item = load_hls_item(&state, &req, &user.0, &id).await?;
     let qs = rendition_qs(&req, &item.path, item.edition.as_deref());
+    let qs = with_burn_timing(qs, item.burn_timing);
     let base = cmaf_base(&id, rung);
     let body = MediaPlaylist {
         version: 7,
@@ -9107,5 +9280,219 @@ mod prewarm_edition_tests {
             Some("not_hls_master")
         );
         assert_eq!(prewarm_skip_reason(master, &vp9), Some("not_h264_first"));
+    }
+}
+
+/// Spec 040 FR-035 / V1568: a text burn draws the timing correction the text
+/// routes serve, keys its segments by the correction, and busts the segment
+/// URLs when one is served.
+#[cfg(test)]
+mod burn_timing_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::state::Stores;
+    use crate::subtitle_correction::Policy;
+    use metrics_util::debugging::DebugValue;
+    use pharos_cache::subtitle_cache::{SubtitleCache, SubtitleKind};
+    use pharos_core::{
+        MediaItem, MediaKind, MediaProbe, MediaStore as _, SubtitleCheckRow,
+        SubtitleCheckStore as _, SubtitleTrack,
+    };
+
+    const ASS: &str = "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cold open\n";
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        stores: Stores,
+        cache: SubtitleCache,
+        item: MediaItem,
+        script: std::path::PathBuf,
+    }
+
+    /// A film with an embedded ASS track at 2 (retimed +1.5 s against the
+    /// in-sync track at 3) whose script is already in the subtitle cache, so
+    /// no ffmpeg runs.
+    async fn rig(reason: &str) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("film.mkv");
+        std::fs::write(&path, b"video").unwrap();
+        let track = |stream_index: u32, codec: &str| SubtitleTrack {
+            stream_index,
+            codec: Some(codec.into()),
+            ..SubtitleTrack::default()
+        };
+        let item = MediaItem {
+            id: 9,
+            path: path.clone(),
+            title: "film".into(),
+            kind: MediaKind::Movie,
+            probe: MediaProbe {
+                subtitle_tracks: vec![track(2, "ass"), track(3, "subrip")],
+                ..MediaProbe::default()
+            },
+            ..MediaItem::default()
+        };
+        let stores = Stores::connect("sqlite::memory:").await.unwrap();
+        stores.put(item.clone()).await.unwrap();
+        let cache = SubtitleCache::new(1 << 20, 64).with_disk(dir.path().join("cache"));
+        let mtime = pharos_cache::subtitle_cache::mtime_secs(&path).await;
+        cache
+            .store(&path, mtime, 2, SubtitleKind::EmbeddedAss, ASS.into())
+            .await;
+        let script = cache
+            .disk_path_of(&path, mtime, 2, SubtitleKind::EmbeddedAss)
+            .unwrap();
+        let c = crate::subtitle_styling::candidates_for(&item)
+            .await
+            .into_iter()
+            .find(|c| c.index == 2)
+            .unwrap();
+        let (source_mtime, source_size) = crate::subtitle_styling::signature(&path).await.unwrap();
+        stores
+            .put_subtitle_check(SubtitleCheckRow {
+                item_id: item.id,
+                source_key: crate::subtitle_check::source_key(&c),
+                source_mtime,
+                source_size,
+                sidecar_mtime: None,
+                sidecar_size: None,
+                check_version: crate::subtitle_check::ACCEPTED_VERSIONS[0],
+                verdict: Some("retimed".into()),
+                reason: reason.into(),
+                offset_ms: None,
+                ratio: Some(1.0),
+                scores_json: None,
+                attempts: 0,
+                retry_at: None,
+                checked_at: 0,
+                pieces_json: Some(r#"[{"from_ms":0,"offset_ms":1500}]"#.into()),
+            })
+            .await
+            .unwrap();
+        Rig {
+            _dir: dir,
+            stores,
+            cache,
+            item,
+            script,
+        }
+    }
+
+    fn state(rig: &Rig, policy: Policy) -> AppState {
+        AppState::new(rig.stores.clone(), "t".into())
+            .with_subtitle_cache(rig.cache.clone())
+            .with_subtitle_corrections(policy)
+    }
+
+    const SERVED: Policy = Policy {
+        reference: true,
+        other: false,
+    };
+    const REF: &str = "pieces=1 ref=track:3 ratio=1.000000 [0.0s:+1.5s n=40]";
+
+    async fn burn(state: &AppState, item: &MediaItem) -> SegmentOpts {
+        let mut opts = build_segment_opts(None, item, 0, None, None);
+        opts.burn_subtitle_stream_index = Some(0);
+        opts.burn_intent = true;
+        opts.burn_subtitle_is_text = true;
+        resolve_text_burn_assets(state, item, &mut opts).await;
+        opts
+    }
+
+    fn outcomes(snap: &pharos_test_metrics::CumulativeSnapshotter) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == "pharos_subtitle_correction_total")
+            .map(|(ck, _, _, v)| {
+                let DebugValue::Counter(c) = v else { panic!() };
+                let labels: Vec<String> = ck.key().labels().map(|l| l.value().to_owned()).collect();
+                (labels.join(","), c)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Disarm check: without the lookup in `resolve_text_burn_assets` the
+    /// burn reads the script as it is, the cue stays at 0:00:01.00 and the
+    /// first assertion fails; without `record`, the last one does.
+    #[tokio::test]
+    async fn a_text_burn_draws_the_served_correction_and_is_keyed_by_it() {
+        let rec = metrics_util::debugging::DebuggingRecorder::new();
+        let snap = pharos_test_metrics::snapshotter(&rec);
+        let _guard = metrics::set_default_local_recorder(&rec);
+        let rig = rig(REF).await;
+
+        let on = state(&rig, SERVED);
+        let opts = burn(&on, &rig.item).await;
+        let drawn = opts.burn_subtitle_ass_path.clone().unwrap();
+        assert_ne!(drawn, rig.script, "the burn reads a retimed copy");
+        let text = std::fs::read_to_string(&drawn).unwrap();
+        assert!(
+            text.contains("Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,Cold open"),
+            "{text}"
+        );
+        let stamp = opts.burn_subtitle_timing.expect("keyed by the correction");
+        assert_eq!(burn(&on, &rig.item).await.burn_subtitle_timing, Some(stamp));
+        assert_eq!(
+            std::fs::read_to_string(&rig.script).unwrap(),
+            ASS,
+            "script untouched"
+        );
+
+        let off = state(&rig, Policy::default());
+        let plain = burn(&off, &rig.item).await;
+        assert_eq!(
+            plain.burn_subtitle_ass_path.as_deref(),
+            Some(rig.script.as_path())
+        );
+        assert_eq!(plain.burn_subtitle_timing, None);
+
+        assert_eq!(
+            outcomes(&snap),
+            [("applied,burn".to_owned(), 2), ("off,burn".to_owned(), 1)]
+        );
+    }
+
+    /// Speech corrections wait for `apply`: the burn draws the track as it is.
+    #[tokio::test]
+    async fn a_burn_leaves_a_speech_correction_alone() {
+        let rig = rig("pieces=1 ref=speech ratio=1.000000 [0.0s:+1.5s n=40]").await;
+        let opts = burn(&state(&rig, SERVED), &rig.item).await;
+        assert_eq!(
+            opts.burn_subtitle_ass_path.as_deref(),
+            Some(rig.script.as_path())
+        );
+        assert_eq!(opts.burn_subtitle_timing, None);
+    }
+
+    /// The playlist's segment URLs carry `bt=` only for an embedded track
+    /// whose correction is served, so a retime changes them.
+    #[tokio::test]
+    async fn segment_urls_carry_the_served_timing_stamp() {
+        let rig = rig(REF).await;
+        let on = state(&rig, SERVED);
+        let stamp = burn(&on, &rig.item).await.burn_subtitle_timing.unwrap();
+        let bt = burn_timing(&on, &rig.item, "AudioStreamIndex=1&SubtitleStreamIndex=2").await;
+        assert_eq!(bt, Some(stamp));
+        assert_eq!(
+            with_burn_timing("PlaySessionId=p".into(), bt),
+            format!("PlaySessionId=p&bt={stamp:016x}")
+        );
+        assert_eq!(
+            burn_timing(&on, &rig.item, "SubtitleStreamIndex=3").await,
+            None
+        );
+        assert_eq!(burn_timing(&on, &rig.item, "").await, None);
+        let off = state(&rig, Policy::default());
+        assert_eq!(
+            burn_timing(&off, &rig.item, "SubtitleStreamIndex=2").await,
+            None
+        );
+        assert_eq!(with_burn_timing("g=1".into(), None), "g=1");
     }
 }
