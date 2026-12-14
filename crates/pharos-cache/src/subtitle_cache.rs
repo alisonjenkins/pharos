@@ -716,13 +716,42 @@ impl SubtitleCache {
 
 /// Write `bytes` to `path` atomically (temp + rename) so a concurrent reader
 /// or a crash mid-write never sees a truncated subtitle. Creates the parent.
+///
+/// The temp file is this writer's alone: two writers of one key (two tasks,
+/// or two pods sharing the cache volume) each create their own with
+/// `create_new`, so neither truncates the other's before its rename.
 async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let tmp = path.with_extension("sub.tmp");
-    tokio::fs::write(&tmp, bytes).await?;
-    tokio::fs::rename(&tmp, path).await
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{name}.{}.{nanos:x}.{seq}.tmp", std::process::id()));
+    let written = async {
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
+        f.write_all(bytes).await?;
+        f.flush().await?;
+        drop(f);
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    written
 }
 
 /// `dir`'s manifest, `None` before its first write.
@@ -1082,6 +1111,26 @@ mod tests {
             disk.disk_path_of(Path::new("/m/x.mkv"), 8, 3, SubtitleKind::EmbeddedAss)
                 .unwrap()
         );
+    }
+
+    /// Two writers of one key never share a temp file: each lands its own
+    /// bytes whole and leaves no temp file behind.
+    #[tokio::test]
+    async fn concurrent_writes_of_one_key_each_land_whole() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s").join("k.sub");
+        let a = vec![b'a'; 64 * 1024];
+        let b = vec![b'b'; 64 * 1024];
+        let (ra, rb) = tokio::join!(write_atomic(&path, &a), write_atomic(&path, &b));
+        ra.unwrap();
+        rb.unwrap();
+        let got = std::fs::read(&path).unwrap();
+        assert!(got == a || got == b, "a torn write");
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("k.sub")]);
     }
 
     /// Spec 040 FR-035: a retimed burn script lives apart from the track's
