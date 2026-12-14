@@ -27,6 +27,7 @@ use super::playback::{
     segment_deadlines, with_abr, AbrSwitchReport, FailureKind, Fatal, FragmentEvent, FragmentLoad,
     HlsRefusal, MediaRecovery, MediaRecoveryReport, MediaVerdict, OnFatal, OnFragment, PartLayout,
     PlannerNoteReport, PlaybackEngine, SegmentFailureReport, SegmentRecovery, StallReport,
+    TickPump,
 };
 
 /// The cold-encode time is the slowest time-to-first-byte over this many recent
@@ -186,6 +187,9 @@ struct Session {
     trace: super::hls_trace::PlayTrace,
     watchdog: Watchdog,
     stall_timer: Option<StallTimer>,
+    /// Whether the stall tick pumps (`TickPump`): no `timeupdate` reaches
+    /// the engine in the Android page.
+    tick_pump: TickPump,
     recovery: MediaRecovery,
     /// The first request generation of the next tracks: a rebuild carries the
     /// count on, so a backoff timer from the old MediaSource never matches.
@@ -305,6 +309,7 @@ impl PlaybackEngine for RustHls {
             trace: super::hls_trace::PlayTrace::new(now_ms_u64(), start_ms),
             watchdog: Watchdog::new(),
             stall_timer: None,
+            tick_pump: TickPump::default(),
             recovery: MediaRecovery::new(),
             generation_floor: 0,
             resume_play: false,
@@ -959,6 +964,9 @@ fn wire_video(
         let w = Weak::clone(weak);
         let l = EventListener::new(move |_| {
             if let Some(s) = w.upgrade() {
+                if name == "timeupdate" {
+                    s.borrow_mut().tick_pump.heard();
+                }
                 if let Some(signal) = signal {
                     observe(&s, signal);
                 }
@@ -1175,6 +1183,19 @@ fn start_stall_watch(session: &Rc<RefCell<Session>>) {
 /// Samples the play head, and jumps, nudges or gives up as the watchdog says.
 /// Gaps are judged on the element's `buffered`: where audio and video both are.
 fn stall_tick(session: &Rc<RefCell<Session>>) {
+    let (pump_now, tell) = {
+        let mut s = session.borrow_mut();
+        if s.dead {
+            return;
+        }
+        s.tick_pump.tick()
+    };
+    if tell {
+        info(&super::playback::tick_pump_line(STALL_TICK_MS));
+    }
+    if pump_now {
+        pump(session);
+    }
     let Some((play_ms, tracks)) = snapshot_state(session) else {
         return;
     };

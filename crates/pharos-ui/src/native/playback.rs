@@ -650,6 +650,39 @@ pub fn forward_buffer_ms(ranges: &[(u64, u64)], play_ms: u64) -> u64 {
         .map_or(0, |&(_, end)| end - play_ms)
 }
 
+/// Whether the engine's 250 ms stall tick must pump the planner itself
+/// (B1589, V1601): the Android bridge stops each
+/// `timeupdate` and `progress` at the document, so the engine's own listeners
+/// on the `<video>` never hear them and the buffer refilled only when it ran
+/// dry. A tick pumps when no `timeupdate` arrived since the last one, so a
+/// browser that delivers them pumps no more often than before; the first
+/// such pump of a play is told once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickPump {
+    heard: bool,
+    told: bool,
+}
+
+impl TickPump {
+    /// A `timeupdate` reached the engine.
+    pub fn heard(&mut self) {
+        self.heard = true;
+    }
+
+    /// One stall tick: `(pump, tell)`, whether to pump and whether to log
+    /// that the tick is now what pumps.
+    pub fn tick(&mut self) -> (bool, bool) {
+        let pump = !std::mem::replace(&mut self.heard, false);
+        let tell = pump && !std::mem::replace(&mut self.told, true);
+        (pump, tell)
+    }
+}
+
+/// The line logged once a play's stall tick starts pumping (`TickPump`).
+pub fn tick_pump_line(tick_ms: i32) -> String {
+    format!("pharos: playback engine=rust pump=tick reason=no_timeupdate tick_ms={tick_ms}")
+}
+
 /// One stall verdict of the Rust engine's watchdog, with the play head's
 /// surroundings (V702): which tracks had a request in flight, and where each
 /// track's buffered data ends past the play head.
@@ -5399,6 +5432,23 @@ mod tests {
         assert_eq!(
             HlsRefusal::NotFmp4.reason("none"),
             "this stream cannot be played (not_fmp4: none)"
+        );
+    }
+
+    /// A tick pumps only when no `timeupdate` came since the last one, and
+    /// says so once per play: without it the Android page's engine refilled
+    /// only when the buffer ran dry.
+    #[test]
+    fn the_stall_tick_pumps_only_without_timeupdates_and_says_so_once() {
+        let mut t = TickPump::default();
+        assert_eq!(t.tick(), (true, true), "nothing heard: pump, and tell");
+        assert_eq!(t.tick(), (true, false), "still nothing: pump, told already");
+        t.heard();
+        assert_eq!(t.tick(), (false, false), "a timeupdate pumped already");
+        assert_eq!(t.tick(), (true, false));
+        assert_eq!(
+            tick_pump_line(250),
+            "pharos: playback engine=rust pump=tick reason=no_timeupdate tick_ms=250"
         );
     }
 
