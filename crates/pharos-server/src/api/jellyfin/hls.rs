@@ -1564,10 +1564,9 @@ async fn serve_segment(
     // Burn a TEXT/ASS sub from the small cached `.ass` sidecar + fontsdir, not
     // the whole source per segment. Resolved paths propagate into the prefetch
     // clones below.
-    // Counted once per served media segment, not per init or prewarm.
-    if let Some(outcome) = resolve_text_burn_assets(&state, &item, &mut opts).await {
-        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
-    }
+    // Counted once the segment is answered, never for an init, a prewarm or
+    // a segment that failed (`record_burn`).
+    let burn_outcome = resolve_text_burn_assets(&state, &item, &mut opts).await;
 
     // T87 — remember this play session's exact variant for SyncPlay seek
     // prewarming (same as the VP9 path).
@@ -1642,6 +1641,7 @@ async fn serve_segment(
             .get(actix_web::http::header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
         let kind = pin_to_burn_timing(kind, burn_timing_agrees(&req, item.id, seg, &opts));
+        record_burn(burn_outcome);
         if let Some(not_modified) = not_modified_for_current(inm, &etag, kind) {
             return Ok(not_modified);
         }
@@ -1675,6 +1675,7 @@ async fn serve_segment(
             .await
         {
             Ok(stream) => {
+                record_burn(burn_outcome);
                 return Ok(live_segment_builder(opts.container.content_type()).streaming(stream));
             }
             Err(e) => {
@@ -1690,6 +1691,7 @@ async fn serve_segment(
         .transcode(&source, &resolved.to_transcode_options())
         .await
         .map_err(|e| error::ErrorInternalServerError(format!("transcode: {e}")))?;
+    record_burn(burn_outcome);
     Ok(live_segment_builder(opts.container.content_type()).streaming(stream.into_stream()))
 }
 
@@ -1847,6 +1849,16 @@ fn burn_timing_agrees(req: &HttpRequest, media_id: u64, seg: u32, opts: &Segment
         "burned segment timing differs from its URL, served no-store"
     );
     false
+}
+
+/// Counts a text burn's correction decision in
+/// `pharos_subtitle_correction_total{route="burn"}` (spec 040 FR-035), once
+/// a media segment drawn with it is answered: a segment that failed is not a
+/// delivery, and inits and prewarms draw nothing a viewer sees.
+fn record_burn(outcome: Option<crate::subtitle_correction::Outcome>) {
+    if let Some(outcome) = outcome {
+        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
+    }
 }
 
 /// A segment whose URL disagrees with its burned timing
@@ -3583,10 +3595,9 @@ async fn vp9_segment(
     }
     // Burn a TEXT/ASS sub from the cached sidecar + fontsdir (see the mpegts
     // handler); the prefetch clones inherit the resolved paths.
-    // Counted once per served media segment, not per init or prewarm.
-    if let Some(outcome) = resolve_text_burn_assets(&state, &item, &mut opts).await {
-        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
-    }
+    // Counted once the segment is answered, never for an init, a prewarm or
+    // a segment that failed (`record_burn`).
+    let burn_outcome = resolve_text_burn_assets(&state, &item, &mut opts).await;
     // T87 — remember this play session's exact variant so a SyncPlay seek
     // can prewarm its segments before the client even applies the command.
     if let Some(psid) = q.play_session_id.as_deref() {
@@ -3638,6 +3649,7 @@ async fn vp9_segment(
     let processed = fmp4::process_segment(&raw)
         .map_err(|e| error::ErrorInternalServerError(format!("fmp4 seg {seg}: {e}")))?;
     let kind = pin_to_burn_timing(kind, burn_timing_agrees(&req, item.id, seg, &opts));
+    record_burn(burn_outcome);
     Ok(HttpResponse::Ok()
         .content_type(Container::Fmp4.content_type())
         .insert_header((
@@ -3907,10 +3919,9 @@ async fn h264cmaf_segment_for(
         let (start_secs, dur_secs) = segment_time_range(seg, item.probe.frame_rate_mille);
         gate_image_sub_burn(&state, &item, &mut opts, start_secs, dur_secs).await;
     }
-    // Counted once per served media segment, not per init or prewarm.
-    if let Some(outcome) = resolve_text_burn_assets(&state, &item, &mut opts).await {
-        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
-    }
+    // Counted once the segment is answered, never for an init, a prewarm or
+    // a segment that failed (`record_burn`).
+    let burn_outcome = resolve_text_burn_assets(&state, &item, &mut opts).await;
     if let Some(psid) = q.play_session_id.as_deref() {
         state.note_segment_opts(psid, item.id, item.edition.as_deref(), &opts);
     }
@@ -3936,6 +3947,7 @@ async fn h264cmaf_segment_for(
     let processed = fmp4::process_segment(&raw)
         .map_err(|e| error::ErrorInternalServerError(format!("fmp4 seg {seg}: {e}")))?;
     let kind = pin_to_burn_timing(kind, burn_timing_agrees(&req, item.id, seg, &opts));
+    record_burn(burn_outcome);
     Ok(HttpResponse::Ok()
         .content_type(Container::Fmp4.content_type())
         .insert_header((
@@ -9462,12 +9474,11 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cold open\n";
         opts.burn_subtitle_stream_index = Some(0);
         opts.burn_intent = true;
         opts.burn_subtitle_is_text = true;
-        // As a media segment handler does: the outcome is counted by the
-        // caller, once per served segment.
+        // As a media segment handler does once the segment is answered.
         let outcome = resolve_text_burn_assets(state, item, &mut opts)
             .await
             .expect("a text burn decides an outcome");
-        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
+        record_burn(Some(outcome));
         opts
     }
 
