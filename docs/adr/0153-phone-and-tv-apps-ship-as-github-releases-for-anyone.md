@@ -1,6 +1,6 @@
 # ADR-0153: Phone and TV apps ship as GitHub Releases for anyone with an account
 
-- **Status:** Accepted
+- **Status:** Accepted; superseded in part by ADR-0160 (TV install)
 - **Date:** 2026-11-24T08:40:00Z
 - **Deciders:** Alison
 - **Supersedes:** ADR-0141

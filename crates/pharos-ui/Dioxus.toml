@@ -31,3 +31,9 @@ out_dir = "target/dx/pharos-ui/release/web"
 [bundle]
 identifier = "com.alisonjenkins.pharos.tv"
 publisher = "pharos"
+
+# ADR-0160: Google Play takes new apps and updates only at this level. dx
+# defaults both to 34.
+[android]
+target_sdk = 36
+compile_sdk = 36

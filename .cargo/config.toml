@@ -10,3 +10,9 @@
 # with wasm-ld and must not see these flags.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Google Play takes 64-bit Android libraries only when their LOAD segments are
+# aligned for 16 KB pages (ADR-0160); NDKs before r28 link for 4 KB. dx reads
+# target rustflags from here and adds its own.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
