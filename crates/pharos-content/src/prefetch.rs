@@ -444,7 +444,9 @@ impl Downloader {
         q.wanted.len() + q.pinned.len() + usize::from(q.busy)
     }
 
-    /// Wait until nothing is queued or downloading; false on timeout.
+    /// Wait until nothing is queued or downloading; false on timeout, with
+    /// what was still queued, running and decided printed to the test's
+    /// output, so a timeout says where the worker stood.
     #[cfg(test)]
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let q = self.gate.lock();
@@ -1545,7 +1547,7 @@ mod tests {
     ) -> Rig {
         let srv = Arc::new(TestServer::start(script));
         let dir = TmpDir::new(&format!("auto-dl-{name}"));
-        let cache = Arc::new(Cache::open_with_probe(&dir, cap, free).unwrap());
+        let cache = Arc::new(Cache::open_without_fsync(&dir, cap, free).unwrap());
         let resolved = Arc::new(AtomicUsize::new(0));
         let tokens: Vec<String> = tokens.iter().map(|s| (*s).to_owned()).collect();
         let (s2, r2) = (srv.clone(), resolved.clone());
@@ -1567,6 +1569,15 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// The rigs' caches skip `fsync`: their tests check the queue, not
+    /// durability, and wait on downloads within a deadline that a disk
+    /// shared with running builds blew through (B1588, V1600).
+    #[test]
+    fn a_rig_cache_does_not_fsync() {
+        let r = rig("no-fsync", Script::default(), 1 << 20, &["t"], fast());
+        assert!(!r.cache.fsyncs());
     }
 
     fn read(c: &Cache, id: &str) -> Vec<u8> {
@@ -1968,7 +1979,7 @@ mod tests {
         // Ample free space: the job reaches the resolver, not the low-disk
         // preflight, whatever the host's disk holds.
         let cache =
-            Arc::new(Cache::open_with_probe(&dir, 1 << 20, Box::new(|_| Ok(u64::MAX))).unwrap());
+            Arc::new(Cache::open_without_fsync(&dir, 1 << 20, Box::new(|_| Ok(u64::MAX))).unwrap());
         let resolves = Arc::new(AtomicUsize::new(0));
         let counted = resolves.clone();
         let gate = Arc::new(Gate {
@@ -2046,7 +2057,7 @@ mod tests {
         // Ample free space: the job reaches the resolver, not the low-disk
         // preflight, whatever the host's disk holds.
         let cache =
-            Arc::new(Cache::open_with_probe(&dir, 1 << 20, Box::new(|_| Ok(u64::MAX))).unwrap());
+            Arc::new(Cache::open_without_fsync(&dir, 1 << 20, Box::new(|_| Ok(u64::MAX))).unwrap());
         let resolves = Arc::new(AtomicUsize::new(0));
         let counted = resolves.clone();
         let gate = Arc::new(Gate {
