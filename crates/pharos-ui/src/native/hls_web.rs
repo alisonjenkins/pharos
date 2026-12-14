@@ -18,16 +18,16 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 
 use super::platform::{
-    current_path, info, js_message, load_script, now_ms, report_event, seconds_to_ms, sleep_ms,
-    video_element, warn, HlsJs, HLSJS_SRC,
+    current_path, info, js_message, now_ms, report_event, seconds_to_ms, sleep_ms, video_element,
+    warn,
 };
 use super::playback::{
     abr_ladder, check_master, engine_buffer_config, evict_range_s, forward_buffer_ms, part_layout,
     part_offset_ms, pick_audio_uri, plan_hls, playlist_retry_policy, ranges_to_ms, rung_label,
     segment_deadlines, with_abr, AbrSwitchReport, FailureKind, Fatal, FragmentEvent, FragmentLoad,
-    HlsFallbackCause, MediaRecovery, MediaRecoveryReport, MediaVerdict, OnFatal, OnFragment,
-    PartLayout, PlannerNoteReport, PlaybackEngine, SegmentFailureReport, SegmentRecovery,
-    StallReport,
+    HlsRefusal, MediaRecovery, MediaRecoveryReport, MediaVerdict, OnFatal, OnFragment, PartLayout,
+    PlannerNoteReport, PlaybackEngine, SegmentFailureReport, SegmentRecovery, StallReport,
+    TickPump,
 };
 
 /// The cold-encode time is the slowest time-to-first-byte over this many recent
@@ -163,7 +163,6 @@ impl TrackRunner {
 }
 
 struct Session {
-    video_id: String,
     url: String,
     start_ms: u64,
     video: web_sys::HtmlMediaElement,
@@ -183,12 +182,14 @@ struct Session {
     audio_track: Option<TrackRunner>,
     eos_pending: bool,
     dead: bool,
-    fallback: Option<HlsJs>,
     on_fatal: OnFatal,
     on_fragment: OnFragment,
     trace: super::hls_trace::PlayTrace,
     watchdog: Watchdog,
     stall_timer: Option<StallTimer>,
+    /// Whether the stall tick pumps (`TickPump`): no `timeupdate` reaches
+    /// the engine in the Android page.
+    tick_pump: TickPump,
     recovery: MediaRecovery,
     /// The first request generation of the next tracks: a rebuild carries the
     /// count on, so a backoff timer from the old MediaSource never matches.
@@ -286,7 +287,6 @@ impl PlaybackEngine for RustHls {
         let device = self.device.unwrap_or_else(super::app::this_device);
         let deadlines = segment_deadlines(device);
         let session = Rc::new(RefCell::new(Session {
-            video_id: video_id.to_owned(),
             url: url.to_owned(),
             start_ms,
             video: video.clone(),
@@ -304,12 +304,12 @@ impl PlaybackEngine for RustHls {
             audio_track: None,
             eos_pending: false,
             dead: false,
-            fallback: None,
             on_fatal,
             on_fragment,
             trace: super::hls_trace::PlayTrace::new(now_ms_u64(), start_ms),
             watchdog: Watchdog::new(),
             stall_timer: None,
+            tick_pump: TickPump::default(),
             recovery: MediaRecovery::new(),
             generation_floor: 0,
             resume_play: false,
@@ -350,9 +350,7 @@ impl Drop for RustHls {
         };
         let reports = {
             let mut s = session.borrow_mut();
-            let flush = if s.object_url.is_none() || s.fallback.is_some() {
-                super::hls_trace::Flush::Fallback
-            } else if s.dead {
+            let flush = if s.dead {
                 super::hls_trace::Flush::Fatal
             } else {
                 super::hls_trace::Flush::Closed
@@ -367,7 +365,6 @@ impl Drop for RustHls {
             video_listeners,
             video_cleanup,
             audio_cleanup,
-            fallback,
             object_url,
         ) = {
             let mut s = session.borrow_mut();
@@ -383,7 +380,6 @@ impl Drop for RustHls {
                 std::mem::take(&mut s.video_listeners),
                 video_cleanup,
                 audio_cleanup,
-                s.fallback.take(),
                 s.object_url.take(),
             )
         };
@@ -404,7 +400,6 @@ impl Drop for RustHls {
             let _ =
                 video.remove_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
         }
-        drop(fallback);
         let _ = video.pause();
         let _ = video.remove_attribute("src");
         video.load();
@@ -460,7 +455,7 @@ async fn load(weak: Weak<RefCell<Session>>) {
         return;
     };
 
-    // Only the Rust engine asks for the ladder; a fallback to hls.js loads `url`.
+    // The engine asks for the whole ladder.
     let master_url = with_abr(&url);
     let master_text = match get_playlist(&weak, &master_url, playlist_policy).await {
         Ok(text) => text,
@@ -479,7 +474,7 @@ async fn load(weak: Weak<RefCell<Session>>) {
 
     let (video_pl, audio_pl) = if let Some(variant) = master.variants.first() {
         if let Err((cause, value)) = check_master(&master) {
-            fallback(&weak, cause, &value).await;
+            refuse(&weak, cause, &value);
             return;
         }
         // One round trip for both media playlists, not one each.
@@ -549,7 +544,7 @@ async fn load(weak: Weak<RefCell<Session>>) {
     ) {
         Ok(p) => p,
         Err((cause, value)) => {
-            fallback(&weak, cause, &value).await;
+            refuse(&weak, cause, &value);
             return;
         }
     };
@@ -575,7 +570,7 @@ async fn load(weak: Weak<RefCell<Session>>) {
     // `plan_hls` already refused a playlist without EXT-X-MAP; this keeps the type honest.
     let audio_parts = audio_pl.as_ref().map(part_layout);
     let (Some(video_parts), None | Some(Some(_))) = (part_layout(&video_pl), &audio_parts) else {
-        fallback(&weak, HlsFallbackCause::NotFmp4, "none").await;
+        refuse(&weak, HlsRefusal::NotFmp4, "none");
         return;
     };
     let audio_parts = audio_parts.flatten();
@@ -930,75 +925,28 @@ fn empty_media_playlist() -> MediaPlaylist {
     }
 }
 
-async fn fallback(weak: &Weak<RefCell<Session>>, cause: HlsFallbackCause, value: &str) {
-    let Some((video, object_url, video_id, url, start_ms, on_fatal, on_fragment, token)) =
-        weak.upgrade().and_then(|s| {
-            let mut s = s.borrow_mut();
-            (!s.dead).then(|| {
-                (
-                    s.video.clone(),
-                    s.object_url.take(),
-                    s.video_id.clone(),
-                    s.url.clone(),
-                    s.start_ms,
-                    Rc::clone(&s.on_fatal),
-                    Rc::clone(&s.on_fragment),
-                    s.token.clone(),
-                )
-            })
-        })
-    else {
+/// Ends a play the engine cannot play, for `cause` carrying the offending
+/// `value`. Nothing takes it over since hls.js went, so it is a playback
+/// error like any other, logged and reported with its cause (ADR-0165,
+/// V1567).
+fn refuse(weak: &Weak<RefCell<Session>>, cause: HlsRefusal, value: &str) {
+    let Some((url, on_fatal)) = weak.upgrade().and_then(|session| {
+        let found = {
+            let mut s = session.borrow_mut();
+            if s.dead {
+                return None;
+            }
+            s.dead = true;
+            (s.url.clone(), Rc::clone(&s.on_fatal))
+        };
+        finish_trace(&session, super::hls_trace::Flush::Fatal);
+        Some(found)
+    }) else {
         return;
     };
-
-    let _ = video.remove_attribute("src");
-    video.load();
-    if let Some(obj_url) = object_url {
-        let _ = web_sys::Url::revoke_object_url(&obj_url);
-    }
-
-    if let Some(session) = weak.upgrade() {
-        finish_trace(&session, super::hls_trace::Flush::Fallback);
-    }
-    warn(&format!(
-        "pharos: playback engine=rust fallback=hlsjs cause={} value={value} url={url}",
-        cause.label()
-    ));
-    report_event(ClientEvent {
-        kind: ClientEventKind::PlaybackError,
-        level: ClientLevel::Warn,
-        route: current_path(),
-        fields: vec![
-            ("engine", "rust".to_owned()),
-            ("action", "fallback".to_owned()),
-            ("cause", cause.label().to_owned()),
-            ("value", value.to_owned()),
-        ],
-    });
-
-    let loaded = load_script(HLSJS_SRC, "Hls").await;
-
-    // A play stopped while hls.js loaded is over: its failure must not reach
-    // a replacement play of the same `<video>`.
-    let Some(session) = weak.upgrade() else {
-        return;
-    };
-    if session.borrow().dead {
-        return;
-    }
-    if let Err(e) = loaded {
-        on_fatal(Fatal::other(e));
-        return;
-    }
-
-    let mut hls = HlsJs::with_token(token);
-    match hls.attach(&video_id, &url, start_ms, Rc::clone(&on_fatal), on_fragment) {
-        Ok(()) => {
-            session.borrow_mut().fallback = Some(hls);
-        }
-        // hls.js would not attach to this browser's media element.
-        Err(e) => on_fatal(Fatal::of(FailureKind::Unplayable, e)),
-    }
+    warn(&cause.line(value, &url));
+    report_event(cause.event(value, current_path()));
+    on_fatal(Fatal::of(FailureKind::Unplayable, cause.reason(value)));
 }
 
 fn wire_video(
@@ -1016,6 +964,9 @@ fn wire_video(
         let w = Weak::clone(weak);
         let l = EventListener::new(move |_| {
             if let Some(s) = w.upgrade() {
+                if name == "timeupdate" {
+                    s.borrow_mut().tick_pump.heard();
+                }
                 if let Some(signal) = signal {
                     observe(&s, signal);
                 }
@@ -1065,7 +1016,7 @@ fn wire_video(
 }
 
 /// Feeds a `<video>` event to the session's trace and sends what it ended.
-/// Silent once the engine failed or handed the element to hls.js.
+/// Silent once the engine failed.
 fn observe(session: &Rc<RefCell<Session>>, signal: super::hls_trace::Signal) {
     let Some((position_ms, buffered)) = snapshot_state(session) else {
         return;
@@ -1232,6 +1183,19 @@ fn start_stall_watch(session: &Rc<RefCell<Session>>) {
 /// Samples the play head, and jumps, nudges or gives up as the watchdog says.
 /// Gaps are judged on the element's `buffered`: where audio and video both are.
 fn stall_tick(session: &Rc<RefCell<Session>>) {
+    let (pump_now, tell) = {
+        let mut s = session.borrow_mut();
+        if s.dead {
+            return;
+        }
+        s.tick_pump.tick()
+    };
+    if tell {
+        info(&super::playback::tick_pump_line(STALL_TICK_MS));
+    }
+    if pump_now {
+        pump(session);
+    }
     let Some((play_ms, tracks)) = snapshot_state(session) else {
         return;
     };

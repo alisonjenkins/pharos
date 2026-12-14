@@ -1,6 +1,6 @@
 # ADR-0035: The native web UI plays HLS through a vendored, pinned hls.js
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR-0165
 - **Date:** 2026-11-02T09:19:00Z
 - **Deciders:** Alison Jenkins
 

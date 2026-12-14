@@ -32,8 +32,8 @@ const HASH_TOKEN: &str = "\"__PHAROS_BUNDLE_HASH__\"";
 const PRECACHE_TOKEN: &str = "__PHAROS_PRECACHE__";
 
 /// Bundle directories fetched only when a feature needs them, so the worker
-/// does not precache them: the PDF module (ADR-0047), hls.js and JASSUB
-/// (ADR-0035, ADR-0057), the subtitle fonts.
+/// does not precache them: the PDF module (ADR-0047), JASSUB (ADR-0057),
+/// the subtitle fonts.
 const LAZY_PREFIXES: [&str; 3] = ["assets/pdf/", "assets/vendor/", "assets/fonts/"];
 
 /// A year: the longest `max-age` caches honour. Only content-hashed assets
@@ -443,7 +443,7 @@ mod tests {
         for key in [
             "sw.js",
             "assets/pdf/quire_pdf_bg.wasm",
-            "assets/vendor/hls.min.js",
+            "assets/vendor/jassub/jassub.js",
             "assets/fonts/anton-regular.ttf",
         ] {
             assert!(!is_shell_file(key), "{key}");
