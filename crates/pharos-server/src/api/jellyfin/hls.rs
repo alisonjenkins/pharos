@@ -2582,6 +2582,10 @@ async fn resolve_text_burn_assets(
         .iter()
         .map(|t| t.stream_index)
         .nth(rel_idx as usize)?;
+    // The video's signature before the lookup validates the row against it:
+    // checked again once the retimed script is written, so a file replaced
+    // in between never gets the old file's correction.
+    let before = crate::subtitle_styling::signature(&item.path).await;
     // Spec 040 FR-035: the burn draws the same correction the text routes
     // serve for this track (the policy's trusted sources only, FR-027).
     let (found, key) = crate::subtitle_correction::lookup(
@@ -2601,9 +2605,13 @@ async fn resolve_text_burn_assets(
     let outcome = match (found, script.as_deref()) {
         (Err(outcome), _) => outcome,
         (Ok(fix), Some(script)) => {
-            match retimed_burn_script(state, item, abs_idx, mtime, key.as_deref(), &fix, script)
-                .await
-            {
+            let mut drawn =
+                retimed_burn_script(state, item, abs_idx, mtime, key.as_deref(), &fix, script)
+                    .await;
+            if drawn.is_ok() && crate::subtitle_styling::signature(&item.path).await != before {
+                drawn = Err("the video changed while its burn was being prepared".into());
+            }
+            match drawn {
                 Ok(retimed) => {
                     opts.burn_subtitle_ass_path = Some(retimed);
                     opts.burn_subtitle_timing = Some(crate::subtitle_correction::stamp(&fix));
