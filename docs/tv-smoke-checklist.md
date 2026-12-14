@@ -35,7 +35,7 @@ activity (B1323). Use the remote, or `adb shell input keyevent`.
 | 7 | Search, type, Down, OK | the match opens; the keyboard does not come back | `pharos: remote ok opened match` |
 | 8 | A library, pick a genre, open a title, Back | the same filtered grid, the opened tile focused | `pharos: grid place restored placed=true` |
 | 9 | Back from Home | the app asks or stays; it never closes on a stray Back | |
-| 10 | Leave the app with the "server has been updated" notice showing, come back to it from the launcher, then press an arrow | the focus moves onto the page; the arrows work (B1556) | `pharos: keys: focus outside key area, arrived on page` |
+| 10 | Setup: an APK whose `pharos_client::SCHEMA_VERSION` is below the server's (one built before the server's last schema bump), so the "server has been updated" notice shows; same-version builds never show it. Leave the app with the notice up, come back to it from the launcher, press an arrow | the focus moves onto the page; the arrows work (B1556) | only if the focus was outside every key area: `pharos: keys: focus outside key area, arrived on page`; with the focus already on the page, no line and the arrow moves as usual |
 
 A row that fails is a regression: say which row, with its log lines, in
 the build's thread before the APK is handed over.
