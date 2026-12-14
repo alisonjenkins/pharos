@@ -340,6 +340,8 @@ pub struct Cache {
     cap: AtomicU64,
     state: Mutex<State>,
     free: FreeProbe,
+    /// Whether its writes `fsync`: always outside tests.
+    fsync: Fsync,
     /// What the host says other downloads hold of the cap. They count
     /// against it but are never evicted from here.
     outside: Mutex<Option<OutsideUsed>>,
@@ -471,6 +473,25 @@ fn now_ms() -> u64 {
 
 /// Write `bytes` to `path` whole: temp file, fsync, rename.
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_whole(path, bytes, Fsync::Yes)
+}
+
+/// Whether a cache's writes wait for the disk (`fsync`) before they count.
+/// Always [`Fsync::Yes`] outside tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fsync {
+    Yes,
+    /// Tests whose subject is not durability: on a CI disk shared with
+    /// running builds one `fsync` can take over a second, and a test that
+    /// waits on a download's index saves timed out on the disk, not on
+    /// the logic it checks (B1588).
+    #[cfg(test)]
+    No,
+}
+
+/// [`write_atomic`], with the `fsync` left out under [`Fsync::No`]: the
+/// temp file and rename still make the write whole to any reader.
+fn write_whole(path: &Path, bytes: &[u8], fsync: Fsync) -> std::io::Result<()> {
     // Unique per call: two writers to one destination must not share a temp file.
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
@@ -479,7 +500,9 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if fsync == Fsync::Yes {
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)
     })();
     if res.is_err() {
@@ -501,6 +524,32 @@ impl Cache {
         dir: &Path,
         cap_bytes: u64,
         free: FreeProbe,
+    ) -> Result<Self, ContentError> {
+        Self::open_with(dir, cap_bytes, free, Fsync::Yes)
+    }
+
+    /// [`Cache::open_with_probe`] for a test whose subject is not
+    /// durability: the cache's writes skip `fsync` (see [`Fsync::No`]).
+    #[cfg(test)]
+    pub(crate) fn open_without_fsync(
+        dir: &Path,
+        cap_bytes: u64,
+        free: FreeProbe,
+    ) -> Result<Self, ContentError> {
+        Self::open_with(dir, cap_bytes, free, Fsync::No)
+    }
+
+    /// Whether this cache's writes wait for the disk.
+    #[cfg(test)]
+    pub(crate) fn fsyncs(&self) -> bool {
+        self.fsync == Fsync::Yes
+    }
+
+    fn open_with(
+        dir: &Path,
+        cap_bytes: u64,
+        free: FreeProbe,
+        fsync: Fsync,
     ) -> Result<Self, ContentError> {
         std::fs::create_dir_all(dir.join("listings")).map_err(|e| err("create dir", dir, e))?;
         let index_path = dir.join("index.json");
@@ -598,6 +647,7 @@ impl Cache {
                 ..State::default()
             }),
             free,
+            fsync,
             outside: Mutex::new(None),
             reserved: Mutex::default(),
             active: Mutex::default(),
@@ -632,7 +682,7 @@ impl Cache {
         // a restart restores the cap admission saw. No caller holds the
         // shared lock here. A failed save leaves the live cap as it was.
         let _admission = admission_guard();
-        write_atomic(&path, &bytes).map_err(|e| err("save settings", &path, e))?;
+        write_whole(&path, &bytes, self.fsync).map_err(|e| err("save settings", &path, e))?;
         #[cfg(test)]
         AFTER_CAP_SAVED.with(|h| {
             if let Some(f) = h.borrow().as_ref() {
@@ -781,9 +831,11 @@ impl Cache {
                 });
             }
         }
-        std::fs::File::open(&part)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| err("sync part", &part, e))?;
+        if self.fsync == Fsync::Yes {
+            std::fs::File::open(&part)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| err("sync part", &part, e))?;
+        }
         let fin = self.final_path(id);
         // The `.part` leaves the in-progress figure and the track joins the
         // shared cap as one step against a host's admission, which reads
@@ -1936,7 +1988,7 @@ impl Cache {
         let path = self.dir.join("index.json");
         let res = serde_json::to_vec(&index)
             .map_err(std::io::Error::other)
-            .and_then(|b| write_atomic(&path, &b));
+            .and_then(|b| write_whole(&path, &b, self.fsync));
         if let Err(e) = res {
             log::warn!("cache index not saved ({}): {e}", path.display());
         }
@@ -1954,7 +2006,7 @@ impl Cache {
         let path = self.listing_path(container);
         let res = serde_json::to_vec(&saved)
             .map_err(std::io::Error::other)
-            .and_then(|b| write_atomic(&path, &b));
+            .and_then(|b| write_whole(&path, &b, self.fsync));
         if let Err(e) = res {
             log::warn!("cache listing {container} not saved: {e}");
         }
@@ -2029,6 +2081,26 @@ pub(crate) mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Only a test can open a cache whose writes skip `fsync`: both public
+    /// opens keep them, and so keep the index and each finished track
+    /// durable (V1600).
+    #[test]
+    fn only_a_test_cache_skips_fsync() {
+        let d = tmp("fsync-kept");
+        assert_eq!(Cache::open(&d, 1000).unwrap().fsync, Fsync::Yes);
+        let free: FreeProbe = Box::new(|_| Ok(u64::MAX));
+        assert_eq!(
+            Cache::open_with_probe(&d, 1000, free).unwrap().fsync,
+            Fsync::Yes
+        );
+        let free: FreeProbe = Box::new(|_| Ok(u64::MAX));
+        let c = Cache::open_without_fsync(&d, 1000, free).unwrap();
+        assert_eq!(c.fsync, Fsync::No);
+        // Still whole to a reader: the temp file and rename stay.
+        c.set_cap(4321).unwrap();
+        assert_eq!(saved_cap(&d), Some(4321));
     }
 
     #[test]
