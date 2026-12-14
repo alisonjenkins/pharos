@@ -24,7 +24,7 @@ Before any of this: the TV's volume is 0, read back. Never attach a
 virtual keyboard or other input device to the TV: it recreates the
 activity (B1323). Use the remote, or `adb shell input keyevent`.
 
-| # | Do | Expect | Log line (`adb logcat -s pharos`) |
+| # | Do | Expect | Log line (`adb logcat -s pharos-tv`) |
 |---|---|---|---|
 | 1 | Cold start from the launcher | Pharos icon and banner; dark from the first frame, no white | `pharos: bridge installed` |
 | 2 | Home, Down | the focus is on a tile, ringed | |
@@ -35,7 +35,14 @@ activity (B1323). Use the remote, or `adb shell input keyevent`.
 | 7 | Search, type, Down, OK | the match opens; the keyboard does not come back | `pharos: remote ok opened match` |
 | 8 | A library, pick a genre, open a title, Back | the same filtered grid, the opened tile focused | `pharos: grid place restored placed=true` |
 | 9 | Back from Home | the app asks or stays; it never closes on a stray Back | |
-| 10 | On the candidate (debug) APK, any server: from `chrome://inspect` on the TV's WebView, put the focus outside every key area, as the WebView left it on the update notice's toast: `const b = document.createElement("button"); document.body.prepend(b); b.focus()`. Then press an arrow on the remote | the focus moves onto the page; the arrows work (B1556) | `pharos: keys: focus outside key area, arrived on page`, once; with the focus already on the page, no line and the arrow moves as usual |
+| 10 | Debug companion (see below): on a debug APK built from the release candidate's commit, any server. From `chrome://inspect` on the TV's WebView, put the focus outside every key area, as the WebView left it on the update notice's toast: `const b = document.createElement("button"); document.body.prepend(b); b.focus()`. Then press an arrow on the remote | the focus moves onto the page; the arrows work (B1556) | `pharos: keys: focus outside key area, arrived on page`, once; with the focus already on the page, no line and the arrow moves as usual |
+
+Row 10 is a debug-companion check. A release APK is not debuggable, and
+WebView debugging stays off in release builds, so DevTools cannot reach it.
+Run the row on a debug build of the same commit as the release candidate;
+the release APK carries the same code, and the host test
+`a_stray_focus_that_arrives_on_the_page_is_logged` checks the line in CI.
+Release sign-off needs this row passed on that commit's debug build.
 
 A row that fails is a regression: say which row, with its log lines, in
 the build's thread before the APK is handed over.
