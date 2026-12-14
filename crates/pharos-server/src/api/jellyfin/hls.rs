@@ -566,6 +566,11 @@ struct HlsPart {
     edition: String,
     duration_seconds: f64,
     frame_rate_mille: Option<u32>,
+    /// The stamp of the correction served for the request's
+    /// `SubtitleStreamIndex` in THIS part's file (spec 040 FR-035): a part
+    /// is a file of its own, with its own tracks and checks, so it never
+    /// borrows its film's.
+    burn_timing: Option<u64>,
 }
 
 /// The later parts of a split film `item` (as stored, before any selection),
@@ -591,9 +596,27 @@ fn hls_parts(item: &pharos_core::MediaItem) -> Vec<HlsPart> {
             edition: part.id.clone(),
             duration_seconds: ms as f64 / 1000.0,
             frame_rate_mille: probe.and_then(|p| p.frame_rate_mille),
+            burn_timing: None,
         });
     }
     out
+}
+
+/// The item a part's own segment requests read: its film with the part's
+/// file and probe swapped in, as `media_source::select` resolves its
+/// `MediaSourceId` (the film as it is when the part has no stored probe).
+fn part_item(stored: &pharos_core::MediaItem, edition: &str) -> pharos_core::MediaItem {
+    let mut item = stored.clone();
+    let Some(alt) = stored.probe.parts().into_iter().find(|a| a.id == edition) else {
+        return item;
+    };
+    let Some(probe) = alt.probe.as_deref().cloned() else {
+        return item;
+    };
+    item.path = alt.path.clone();
+    item.probe = probe;
+    item.edition = Some(alt.id.clone());
+    item
 }
 
 /// A part's copy of its film's playlist query: the film's `MediaSourceId`
@@ -604,7 +627,10 @@ fn part_qs(qs: &str, part: &HlsPart) -> String {
         .split('&')
         .filter(|kv| {
             let key = kv.split_once('=').map_or(*kv, |(k, _)| k);
-            !kv.is_empty() && !key.eq_ignore_ascii_case("MediaSourceId") && key != "s"
+            !kv.is_empty()
+                && !key.eq_ignore_ascii_case("MediaSourceId")
+                && key != "s"
+                && key != "bt"
         })
         .collect();
     let mut base = kept.join("&");
@@ -613,7 +639,10 @@ fn part_qs(qs: &str, part: &HlsPart) -> String {
     }
     base.push_str("MediaSourceId=");
     base.push_str(&part.source_id);
-    with_source_gen(base, &part.path, Some(&part.edition))
+    with_burn_timing(
+        with_source_gen(base, &part.path, Some(&part.edition)),
+        part.burn_timing,
+    )
 }
 
 /// The playlist entries of `item`'s later parts, each with its own init (when
@@ -655,12 +684,20 @@ async fn load_hls_item(
             other => error::ErrorInternalServerError(other.to_string()),
         })?;
     let requested = super::media_source::requested_id(req.query_string());
-    let parts = match super::media_source::classify(&stored, requested.as_deref()).0 {
+    let mut parts = match super::media_source::classify(&stored, requested.as_deref()).0 {
         super::media_source::Requested::Absent | super::media_source::Requested::Primary => {
             hls_parts(&stored)
         }
         _ => Vec::new(),
     };
+    for part in &mut parts {
+        part.burn_timing = burn_timing(
+            state,
+            &part_item(&stored, &part.edition),
+            req.query_string(),
+        )
+        .await;
+    }
     let item = super::media_source::select(
         super::media_source::Route::Hls,
         stored,
@@ -8553,6 +8590,7 @@ mod tests {
             edition: "part-2".into(),
             duration_seconds: 9.0,
             frame_rate_mille: Some(25_000),
+            burn_timing: None,
         };
         let qs = "PlaySessionId=p&MediaSourceId=0000000000000000000000000000002a&g=17";
         // A part shares its film's id, so its segments carry its own source
@@ -9624,6 +9662,27 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cold open\n";
             })
             .sum();
         assert_eq!(stale_count, 3);
+    }
+
+    /// A split film's later part carries its own file's stamp, never its
+    /// film's: with none of its own, the film's `bt=` is dropped.
+    #[::core::prelude::v1::test]
+    fn a_part_carries_its_own_timing_stamp() {
+        let mut part = HlsPart {
+            source_id: "2a-part-2".into(),
+            path: "/m/film cd2.mkv".into(),
+            edition: "part-2".into(),
+            duration_seconds: 9.0,
+            frame_rate_mille: Some(25_000),
+            burn_timing: None,
+        };
+        let film = "PlaySessionId=p&SubtitleStreamIndex=2&MediaSourceId=2a&bt=00000000000000aa";
+        let none = part_qs(film, &part);
+        assert!(!none.contains("bt="), "{none}");
+        part.burn_timing = Some(0xbb);
+        let own = part_qs(film, &part);
+        assert!(own.ends_with("&bt=00000000000000bb"), "{own}");
+        assert_eq!(own.matches("bt=").count(), 1, "{own}");
     }
 
     /// The playlist's segment URLs carry `bt=` only for an embedded track
