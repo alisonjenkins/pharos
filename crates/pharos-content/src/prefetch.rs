@@ -455,6 +455,21 @@ impl Downloader {
                 q.busy || !q.wanted.is_empty() || !q.pinned.is_empty()
             })
             .unwrap_or_else(PoisonError::into_inner);
+        if res.timed_out() {
+            eprintln!(
+                "wait_idle timed out after {timeout:?}: online={} current={:?} busy={} \
+                 wanted={:?} pinned={:?} parked={:?} deferred={:?} waits={:?} events={:?}",
+                self.gate.online.load(Ordering::SeqCst),
+                q.current,
+                q.busy,
+                q.wanted,
+                q.pinned,
+                q.parked.keys().collect::<Vec<_>>(),
+                q.deferred.keys().collect::<Vec<_>>(),
+                self.waits(),
+                self.events(),
+            );
+        }
         drop(q);
         !res.timed_out()
     }
