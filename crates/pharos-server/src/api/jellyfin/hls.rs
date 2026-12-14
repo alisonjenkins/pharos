@@ -1564,7 +1564,10 @@ async fn serve_segment(
     // Burn a TEXT/ASS sub from the small cached `.ass` sidecar + fontsdir, not
     // the whole source per segment. Resolved paths propagate into the prefetch
     // clones below.
-    resolve_text_burn_assets(&state, &item, &mut opts).await;
+    // Counted once per served media segment, not per init or prewarm.
+    if let Some(outcome) = resolve_text_burn_assets(&state, &item, &mut opts).await {
+        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
+    }
 
     // T87 — remember this play session's exact variant for SyncPlay seek
     // prewarming (same as the VP9 path).
@@ -2553,25 +2556,20 @@ async fn resolve_text_burn_assets(
     state: &AppState,
     item: &pharos_core::MediaItem,
     opts: &mut SegmentOpts,
-) {
+) -> Option<crate::subtitle_correction::Outcome> {
     if !opts.burn_subtitle_is_text {
-        return;
+        return None;
     }
-    let Some(rel_idx) = opts.burn_subtitle_stream_index else {
-        return;
-    };
+    let rel_idx = opts.burn_subtitle_stream_index?;
     // The burn index is subtitle-relative (`si=N`); the ASS cache + extraction
     // key on the ABSOLUTE ffprobe stream index. Invert `codec_relative_index`
     // (position among all subtitle tracks) to recover it.
-    let Some(abs_idx) = item
+    let abs_idx = item
         .probe
         .subtitle_tracks
         .iter()
         .map(|t| t.stream_index)
-        .nth(rel_idx as usize)
-    else {
-        return;
-    };
+        .nth(rel_idx as usize)?;
     // Spec 040 FR-035: the burn draws the same correction the text routes
     // serve for this track (the policy's trusted sources only, FR-027).
     let (found, key) = crate::subtitle_correction::lookup(
@@ -2584,11 +2582,16 @@ async fn resolve_text_burn_assets(
     .await;
     // Materialize the small `.ass` sidecar (extract-if-cold, bg-gated); leave
     // the field None on failure so the transcoder uses the source-file form.
-    let script = super::subtitles::ensure_ass_sidecar_path(state, item, abs_idx).await;
+    // One read of the source's mtime keys both the script and its retimed
+    // copy, so the two always come from the same generation of the file.
+    let mtime = pharos_cache::subtitle_cache::mtime_secs(&item.path).await;
+    let script = super::subtitles::ensure_ass_sidecar_path(state, item, abs_idx, mtime).await;
     let outcome = match (found, script.as_deref()) {
         (Err(outcome), _) => outcome,
         (Ok(fix), Some(script)) => {
-            match retimed_burn_script(state, item, abs_idx, key.as_deref(), &fix, script).await {
+            match retimed_burn_script(state, item, abs_idx, mtime, key.as_deref(), &fix, script)
+                .await
+            {
                 Ok(retimed) => {
                     opts.burn_subtitle_ass_path = Some(retimed);
                     opts.burn_subtitle_timing = Some(crate::subtitle_correction::stamp(&fix));
@@ -2626,9 +2629,8 @@ async fn resolve_text_burn_assets(
         timing = opts.burn_subtitle_timing,
         "subtitle burn timing decided"
     );
-    crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
     let Some(script) = script else {
-        return;
+        return Some(outcome);
     };
     if opts.burn_subtitle_ass_path.is_none() {
         opts.burn_subtitle_ass_path = Some(script);
@@ -2657,6 +2659,7 @@ async fn resolve_text_burn_assets(
             }
         }
     }
+    Some(outcome)
 }
 
 /// The track's `.ass` script with `fix` applied, as a file in the subtitle
@@ -2664,17 +2667,20 @@ async fn resolve_text_burn_assets(
 /// stamp; a retime writes another file. `Err` says why the burn cannot draw
 /// the correction: no disk-backed subtitle cache, an unreadable script, or a
 /// script the correction cannot rewrite.
+#[allow(clippy::too_many_arguments)]
 async fn retimed_burn_script(
     state: &AppState,
     item: &pharos_core::MediaItem,
     abs_idx: u32,
+    // The source mtime the script was keyed by, so its retimed copy is
+    // keyed by the same generation of the file.
+    mtime: i64,
     key: Option<&str>,
     fix: &pharos_subs::check::serve::Correction,
     script: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     use pharos_cache::subtitle_cache::SubtitleKind;
     let cache = state.subtitles.as_ref().ok_or("no subtitle cache")?;
-    let mtime = pharos_cache::subtitle_cache::mtime_secs(&item.path).await;
     let kind = SubtitleKind::RetimedAss {
         stamp: crate::subtitle_correction::stamp(fix),
     };
@@ -3577,7 +3583,10 @@ async fn vp9_segment(
     }
     // Burn a TEXT/ASS sub from the cached sidecar + fontsdir (see the mpegts
     // handler); the prefetch clones inherit the resolved paths.
-    resolve_text_burn_assets(&state, &item, &mut opts).await;
+    // Counted once per served media segment, not per init or prewarm.
+    if let Some(outcome) = resolve_text_burn_assets(&state, &item, &mut opts).await {
+        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
+    }
     // T87 — remember this play session's exact variant so a SyncPlay seek
     // can prewarm its segments before the client even applies the command.
     if let Some(psid) = q.play_session_id.as_deref() {
@@ -3898,7 +3907,10 @@ async fn h264cmaf_segment_for(
         let (start_secs, dur_secs) = segment_time_range(seg, item.probe.frame_rate_mille);
         gate_image_sub_burn(&state, &item, &mut opts, start_secs, dur_secs).await;
     }
-    resolve_text_burn_assets(&state, &item, &mut opts).await;
+    // Counted once per served media segment, not per init or prewarm.
+    if let Some(outcome) = resolve_text_burn_assets(&state, &item, &mut opts).await {
+        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
+    }
     if let Some(psid) = q.play_session_id.as_deref() {
         state.note_segment_opts(psid, item.id, item.edition.as_deref(), &opts);
     }
@@ -9450,7 +9462,12 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cold open\n";
         opts.burn_subtitle_stream_index = Some(0);
         opts.burn_intent = true;
         opts.burn_subtitle_is_text = true;
-        resolve_text_burn_assets(state, item, &mut opts).await;
+        // As a media segment handler does: the outcome is counted by the
+        // caller, once per served segment.
+        let outcome = resolve_text_burn_assets(state, item, &mut opts)
+            .await
+            .expect("a text burn decides an outcome");
+        crate::subtitle_correction::record(outcome, crate::subtitle_correction::BURN_ROUTE);
         opts
     }
 
@@ -9508,6 +9525,15 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cold open\n";
         assert_eq!(
             outcomes(&snap),
             [("applied,burn".to_owned(), 2), ("off,burn".to_owned(), 1)]
+        );
+
+        // An image burn or no burn decides nothing, so an init or a segment
+        // without a text subtitle is never counted.
+        let mut image = build_segment_opts(None, &rig.item, 0, None, None);
+        image.burn_subtitle_stream_index = Some(0);
+        assert_eq!(
+            resolve_text_burn_assets(&on, &rig.item, &mut image).await,
+            None
         );
     }
 
