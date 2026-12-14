@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-13T21:25:00Z
 - **Deciders:** Alison Jenkins
-- **Supersedes:** ADR-0035, ADR-0151. Amends ADR-0152.
+- **Supersedes:** ADR-0035, ADR-0151, and ADR-0152 in part (its Android default and hls.js stand-in; the engine still runs in the page as ADR-0152 decided).
 
 ## Context
 
