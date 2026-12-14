@@ -1339,6 +1339,10 @@ fn build_batch_extract_args(input: &str, tracks: &[BatchTrack]) -> Vec<String> {
 /// - Embedded tracks are extracted verbatim as `.ass` into the disk-backed
 ///   subtitle cache (shared with `deliver_ass`, so a warmed sidecar is reused),
 ///   and the on-disk path is returned.
+///
+/// `mtime` is the source's, read once by the caller, so a caller that keys
+/// more files on the same source (the retimed burn script, spec 040 FR-035)
+/// reads one generation of it.
 #[tracing::instrument(
     name = "ensure_ass_sidecar_path",
     skip_all,
@@ -1348,6 +1352,7 @@ pub(crate) async fn ensure_ass_sidecar_path(
     state: &AppState,
     item: &pharos_core::MediaItem,
     stream_index: u32,
+    mtime: i64,
 ) -> Option<std::path::PathBuf> {
     // External sidecar → the file on disk is already the burn source.
     let sidecar_base = sidecar_base_index(&item.probe);
@@ -1359,7 +1364,6 @@ pub(crate) async fn ensure_ass_sidecar_path(
 
     // Embedded → extract-if-cold into the disk-backed cache, hand back its path.
     let cache = state.subtitles.as_ref()?;
-    let mtime = mtime_secs(&item.path).await;
     // Memory-only cache → no stable file path to give ffmpeg; caller falls back.
     let disk = cache.disk_path_of(&item.path, mtime, stream_index, SubtitleKind::EmbeddedAss)?;
     if tokio::fs::try_exists(&disk).await.unwrap_or(false) {
