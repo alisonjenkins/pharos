@@ -26,9 +26,9 @@ use super::kept_video::{
     absolute_url, apply_plan, cache_name, cap_from_stored, cap_selected, check_not_kept, find,
     fits, insert_front, interrupted, is_retryable, is_server_failure, missing_files,
     needs_admission, new_record, progress_due, put_is_retryable, renewal, renewed_record,
-    reserved_by, retry_delay_secs, stale_files, still_needed, take, url_path, used_by,
-    KeepVideoRefusal, KeepVideoRequest, KeptState, KeptVideo, RunIds, VideoStore, CAP_KEY,
-    RECORDS_KEY,
+    reserved_by, retry_delay_secs, shell_holds_app, stale_files, still_needed, take, url_path,
+    used_by, KeepVideoRefusal, KeepVideoRequest, KeptState, KeptVideo, RunIds, VideoStore, CAP_KEY,
+    RECORDS_KEY, SHELL_PREFIX,
 };
 use super::platform::{self, info, warn};
 
@@ -681,9 +681,57 @@ async fn download(user: &str, item: &str, run: u64, resume: bool) -> Result<u64,
     }
     drop(results);
 
-    // The player is the app's own wasm, which the shell already keeps
-    // offline: no script to fetch since hls.js went (ADR-0165).
+    // The player is the app's own wasm (ADR-0165): the video is Ready only
+    // when the worker's shell cache holds the app, else it cannot start
+    // offline.
+    let shell = shell_ready().await.map_err(|reason| {
+        warn(&format!(
+            "pharos: video keep app shell missing item={item} reason={reason}"
+        ));
+        Stop::Failed(reason)
+    })?;
+    info(&format!(
+        "pharos: video keep app shell ok item={item} cache={shell}"
+    ));
     Ok(if bytes == 0 { estimate } else { bytes })
+}
+
+/// The newest `pharos-shell-*` cache that holds the app's page and wasm,
+/// by name; errs naming what is missing (no worker cache on a first visit,
+/// or a shell without the app).
+async fn shell_ready() -> Result<String, String> {
+    let storage = caches()?;
+    let names: js_sys::Array = JsFuture::from(storage.keys())
+        .await
+        .map_err(|e| describe(&e))?
+        .into();
+    let shells: Vec<String> = names
+        .iter()
+        .filter_map(|k| k.as_string())
+        .filter(|k| k.starts_with(SHELL_PREFIX))
+        .collect();
+    let mut last = "no service worker cache".to_owned();
+    for shell in shells.into_iter().rev() {
+        let cache: web_sys::Cache = JsFuture::from(storage.open(&shell))
+            .await
+            .map_err(|e| describe(&e))?
+            .dyn_into()
+            .map_err(|e| describe(&e))?;
+        let requests: js_sys::Array = JsFuture::from(cache.keys())
+            .await
+            .map_err(|e| describe(&e))?
+            .into();
+        let keys: Vec<String> = requests
+            .iter()
+            .filter_map(|r| r.dyn_into::<web_sys::Request>().ok())
+            .map(|r| r.url())
+            .collect();
+        match shell_holds_app(&shell, &keys) {
+            Ok(()) => return Ok(shell),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 async fn is_cached(cache: &web_sys::Cache, url: &str) -> bool {
