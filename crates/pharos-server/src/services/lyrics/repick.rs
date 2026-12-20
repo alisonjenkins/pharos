@@ -117,7 +117,7 @@ pub fn choose(
         if text_mismatch(by_line, heard_words) {
             continue;
         }
-        if recall >= MIN_RECALL && best.as_ref().map_or(true, |b| recall > b.recall) {
+        if recall >= MIN_RECALL && best.as_ref().is_none_or(|b| recall > b.recall) {
             best = Some(Pick { candidate, recall });
         }
     }
@@ -286,7 +286,7 @@ mod tests {
     /// `n` lines of what was heard, all timed inside the song, so only
     /// their count can keep them from being picked.
     fn many_lines(n: usize) -> Lyrics {
-        let mut long = lyrics(&std::iter::repeat(HEARD).take(n).collect::<Vec<_>>());
+        let mut long = lyrics(&std::iter::repeat_n(HEARD, n).collect::<Vec<_>>());
         let step = SONG_MS / (n as u64 + 1);
         for (i, line) in long.lines.iter_mut().enumerate() {
             line.start_ms = Some(i as u64 * step);
