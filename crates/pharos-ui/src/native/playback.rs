@@ -333,11 +333,14 @@ impl HlsRefusal {
     }
 
     /// The log line of a play the Rust engine refused, carrying the
-    /// offending `value` (V1567).
+    /// offending `value` (V1567). `url` is logged as its path only: the
+    /// query carries the play session, and on Android this line reaches
+    /// the device log through the page bridge.
     pub fn line(self, value: &str, url: &str) -> String {
         format!(
-            "pharos: playback error engine=rust type=unplayable cause={} value={value} fatal=true action=fail url={url}",
-            self.label()
+            "pharos: playback error engine=rust type=unplayable cause={} value={value} fatal=true action=fail url={}",
+            self.label(),
+            super::kept_video::url_path(url)
         )
     }
 
@@ -2673,7 +2676,9 @@ pub enum MediaRecoveryReport {
 }
 
 impl MediaRecoveryReport {
+    /// `url` is logged as its path only, like [`HlsRefusal::line`].
     pub fn line(&self, url: &str) -> String {
+        let url = super::kept_video::url_path(url);
         match self {
             Self::Error {
                 details,
@@ -5435,6 +5440,30 @@ mod tests {
         );
     }
 
+    /// The play session in a stream's query never reaches an error line:
+    /// on Android those lines go to the device log through the page bridge.
+    #[test]
+    fn error_lines_leave_the_play_session_out_of_the_url() {
+        let url = "https://media.example/Videos/abc/master.m3u8?PlaySessionId=secret&abr=1";
+        let refused = HlsRefusal::Live.line("live", url);
+        assert!(
+            refused.ends_with(" url=/Videos/abc/master.m3u8"),
+            "{refused}"
+        );
+        let failed = MediaRecoveryReport::Error {
+            details: "rebuildFailed".to_owned(),
+            message: "gone".to_owned(),
+            verdict: MediaVerdict::Fail { attempt: 0 },
+            at_ms: 0,
+        }
+        .line(url);
+        assert!(failed.ends_with(" url=/Videos/abc/master.m3u8"), "{failed}");
+        for line in [refused, failed] {
+            assert!(!line.contains("PlaySessionId"), "{line}");
+            assert!(!line.contains("secret"), "{line}");
+        }
+    }
+
     /// A tick pumps only when no `timeupdate` came since the last one, and
     /// says so once per play: without it the Android page's engine refilled
     /// only when the buffer ran dry.
@@ -5981,8 +6010,8 @@ mod tests {
             took_ms: 1_800,
         });
         assert_eq!(
-            resumed.line("u"),
-            "pharos: playback recovered engine=rust type=mediaError action=recover_media attempt=1 at_ms=42300 took_ms=1800 url=u"
+            resumed.line("/u"),
+            "pharos: playback recovered engine=rust type=mediaError action=recover_media attempt=1 at_ms=42300 took_ms=1800 url=/u"
         );
         let e = resumed.event(String::new());
         assert_eq!(e.level, ClientLevel::Info);
