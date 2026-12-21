@@ -2196,4 +2196,25 @@ impl TokenStore for AnyStore {
             AnyStore::Postgres(p) => p.count_sessions_excluding_device(user, device_id).await,
         }
     }
+
+    async fn set_token_client(&self, token: &str, client: &str) -> AuthResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.set_token_client(token, client).await,
+            AnyStore::Postgres(p) => p.set_token_client(token, client).await,
+        }
+    }
+
+    async fn touch_token(&self, token: &str, at_unix_secs: i64) -> AuthResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.touch_token(token, at_unix_secs).await,
+            AnyStore::Postgres(p) => p.touch_token(token, at_unix_secs).await,
+        }
+    }
+
+    async fn sessions_for(&self, user: UserId) -> AuthResult<Vec<pharos_core::SessionRecord>> {
+        match self {
+            AnyStore::Sqlite(s) => s.sessions_for(user).await,
+            AnyStore::Postgres(p) => p.sessions_for(user).await,
+        }
+    }
 }
