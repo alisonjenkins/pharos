@@ -75,7 +75,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [x] T051-601 Replace the `:has()` rules with classes set from the app (FR-601).
 - [x] T051-602 Test that forbids new `:has()` outside the allow-list; run the TV Playwright guard with `:has()` disabled (FR-602).
 - [ ] T051-603 Phone link filter for invite and title links (FR-603).
-- [ ] T051-604 Share in place of Copy link where a share sheet exists (FR-604).
+- [x] T051-604 Share in place of Copy link where a share sheet exists (FR-604). B1579, V1592, V1593.
 - [ ] T051-605 Record what leaving the phone app does to a playing video, then picture in picture (FR-605).
 
 ## G7 — One wording, errors that are heard
