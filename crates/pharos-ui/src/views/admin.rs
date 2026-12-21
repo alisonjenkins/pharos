@@ -13,7 +13,7 @@ use crate::client::{
     DeviceEntry, DuplicateFilm, FilmVersion, IntegrityReport, IntegrityStatus, ItemMetadata,
     LibraryFolder, LogEntry, PluginEntry, ScheduledTask, SearchHint, SeriesIdentity,
 };
-use crate::client::{PolicyEdit, RatingChoice};
+use crate::client::{PolicyEdit, RatingChoice, RatingLimit};
 use dioxus::prelude::*;
 
 /// What the user typed into the create-user form when they hit submit.
@@ -310,6 +310,10 @@ pub struct AdminViewProps {
     pub rating_choices: Vec<RatingChoice>,
     pub current_user_id: String,
     pub status: Option<String>,
+    /// A refusal Manage must say at once (`role="alert"`): an age limit
+    /// picked from a rating list that changed on the server (V1603).
+    #[props(default)]
+    pub policy_alert: Option<String>,
     pub on_action: EventHandler<AdminAction>,
     #[props(default)]
     pub active_tab: AdminTab,
@@ -532,6 +536,7 @@ pub fn AdminView(props: AdminViewProps) -> Element {
                             UsersPane {
                                 users: props.users.clone(),
                                 rating_choices: props.rating_choices.clone(),
+                                policy_alert: props.policy_alert.clone(),
                                 current_user_id: props.current_user_id.clone(),
                                 policy_saving: props.policy_saving.clone(),
                                 on_action,
@@ -616,12 +621,16 @@ fn UsersPane(
     rating_choices: Vec<RatingChoice>,
     current_user_id: String,
     policy_saving: std::collections::BTreeSet<String>,
+    policy_alert: Option<String>,
     on_action: EventHandler<AdminAction>,
 ) -> Element {
     let mut new_name = use_signal(String::new);
     let mut new_password = use_signal(String::new);
     let name_empty = new_name.read().trim().is_empty();
     rsx! {
+        if let Some(msg) = policy_alert {
+            p { class: "pharos-admin-policy-alert", role: "alert", "{msg}" }
+        }
         if users.is_empty() {
             p { class: "pharos-empty", "No users yet." }
         } else {
@@ -708,6 +717,36 @@ fn age_limit_options(max: Option<i32>, choices: &[RatingChoice]) -> Vec<(Option<
     out
 }
 
+/// The edit for picking `value` (a score, or "" for no limit) in the age
+/// limit picker: the score with the first label the picker showed for it,
+/// so the server can refuse it if the rating table has changed since.
+pub fn age_limit_edit(value: &str, choices: &[RatingChoice]) -> PolicyEdit {
+    PolicyEdit::AgeLimit(value.parse::<i32>().ok().map(|score| {
+        RatingLimit {
+            score,
+            label: choices
+                .iter()
+                .find(|c| c.score == score)
+                .and_then(|c| c.labels.first().cloned()),
+        }
+    }))
+}
+
+/// Whether a failed save was the server refusing an age limit picked from a
+/// rating list that has changed since it loaded (409, V1603).
+pub fn is_stale_rating_refusal(edit: &PolicyEdit, status: Option<u16>) -> bool {
+    matches!(edit, PolicyEdit::AgeLimit(Some(_))) && status == Some(409)
+}
+
+/// What Manage says, as an alert, when the server refused an age limit
+/// picked from a stale rating list.
+pub fn stale_rating_message(subject: &str) -> String {
+    format!(
+        "The server's rating list changed after this page loaded, so {subject}'s age limit \
+         was not changed. The list has been loaded again: pick the limit again."
+    )
+}
+
 /// The users whose policy controls wait: a save in flight (`None`), or one
 /// that finished at sequence number `n` while the users list on screen was
 /// loaded before it (`loaded_at < n`, or no list yet). A list loaded at or
@@ -744,6 +783,7 @@ fn AgeLimitRow(
     let unrated_id = format!("manage-unrated-{user_id}");
     let id_for_limit = user_id.clone();
     let id_for_unrated = user_id.clone();
+    let choices_for_limit = choices.clone();
     rsx! {
         div { class: "pharos-manage-user-row pharos-admin-user-age",
             label { r#for: "{select_id}", "Age limit" }
@@ -752,10 +792,9 @@ fn AgeLimitRow(
                 disabled: saving,
                 aria_busy: "{saving}",
                 onchange: move |ev| {
-                    let next = ev.value().parse::<i32>().ok();
                     on_action.call(AdminAction::SetUserPolicy {
                         user_id: id_for_limit.clone(),
-                        edit: PolicyEdit::AgeLimit(next),
+                        edit: age_limit_edit(&ev.value(), &choices_for_limit),
                     });
                 },
                 for (score, label) in options {
@@ -3639,6 +3678,89 @@ mod tests {
         assert_eq!(
             off_table.last(),
             Some(&(Some(7), "Rating score 7".to_string()))
+        );
+    }
+
+    /// V1603 (B1590 review): a picked age limit carries the label the
+    /// picker showed for its score, so the server can refuse it if the
+    /// rating table changed since the list loaded; "No limit" and a score
+    /// shown with no label carry none. Disarm check: sending the bare score
+    /// leaves `label` `None` for PG-13.
+    #[test]
+    fn a_picked_age_limit_carries_the_label_it_was_picked_as() {
+        let choices = vec![
+            RatingChoice {
+                score: 10,
+                labels: vec!["PG".into(), "TV-PG".into()],
+            },
+            RatingChoice {
+                score: 13,
+                labels: vec!["PG-13".into()],
+            },
+        ];
+        assert_eq!(
+            age_limit_edit("13", &choices),
+            PolicyEdit::AgeLimit(Some(RatingLimit {
+                score: 13,
+                label: Some("PG-13".into())
+            }))
+        );
+        assert_eq!(
+            age_limit_edit("10", &choices),
+            PolicyEdit::AgeLimit(Some(RatingLimit {
+                score: 10,
+                label: Some("PG".into())
+            }))
+        );
+        assert_eq!(
+            age_limit_edit("7", &choices),
+            PolicyEdit::AgeLimit(Some(RatingLimit {
+                score: 7,
+                label: None
+            }))
+        );
+        assert_eq!(age_limit_edit("", &choices), PolicyEdit::AgeLimit(None));
+    }
+
+    /// V1603 (B1590 review): the server's 409 for a stale rating list is
+    /// told apart from other failures, and Manage says it as an alert above
+    /// the user cards.
+    #[test]
+    fn a_stale_rating_refusal_is_said_as_an_alert() {
+        let limit = PolicyEdit::AgeLimit(Some(RatingLimit {
+            score: 13,
+            label: Some("PG-13".into()),
+        }));
+        assert!(is_stale_rating_refusal(&limit, Some(409)));
+        assert!(!is_stale_rating_refusal(&limit, Some(400)));
+        assert!(!is_stale_rating_refusal(&limit, None));
+        assert!(!is_stale_rating_refusal(
+            &PolicyEdit::Admin(true),
+            Some(409)
+        ));
+        assert!(!is_stale_rating_refusal(
+            &PolicyEdit::AgeLimit(None),
+            Some(409)
+        ));
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                AdminView {
+                    users: vec![AdminUser { id: "kid".into(), name: "kid".into(), ..AdminUser::default() }],
+                    current_user_id: "me".to_string(),
+                    status: None,
+                    policy_alert: Some(stale_rating_message("kid")),
+                    on_action: |_| {},
+                    active_tab: AdminTab::Users,
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("role=\"alert\""), "{html}");
+        assert!(
+            html.contains("kid&#39;s age limit was not changed")
+                || html.contains("kid's age limit was not changed"),
+            "{html}"
         );
     }
 

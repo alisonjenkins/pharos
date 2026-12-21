@@ -594,6 +594,50 @@ async fn set_user_policy(
     }
 }
 
+/// Optional PATCH key (a pharos extension, not stored): the rating label the
+/// admin picked for the `MaxParentalRating` score sent beside it. Manage
+/// sends both; Jellyfin clients send only the score and are not checked.
+const RATING_LABEL_KEY: &str = "PharosMaxParentalRatingLabel";
+
+/// A limit picked as a label must still mean that label: the rating table
+/// can change on a restart while an editor holds the old one, and a stale
+/// score would then admit, or hide, other titles than the label shown
+/// (V1603). Refuses 409 when `label`'s current score is not `sent` (or the
+/// table no longer has it), 400 when the pair is malformed.
+fn check_rating_label(
+    state: &AppState,
+    user: &AuthUser,
+    target: UserId,
+    label: &serde_json::Value,
+    sent: Option<&serde_json::Value>,
+) -> Result<(), actix_web::Error> {
+    let Some(label) = label.as_str() else {
+        return Err(error::ErrorBadRequest(format!(
+            "{RATING_LABEL_KEY} is a rating name"
+        )));
+    };
+    let Some(sent) = sent.and_then(serde_json::Value::as_i64) else {
+        return Err(error::ErrorBadRequest(format!(
+            "{RATING_LABEL_KEY} goes with a MaxParentalRating score"
+        )));
+    };
+    let current = state.parental_ratings.score_of(label);
+    if current.map(i64::from) == Some(sent) {
+        return Ok(());
+    }
+    let reason = match current {
+        Some(now) => format!("rating {label} now scores {now}, not {sent}"),
+        None => format!("rating {label} is no longer in the server's rating table"),
+    };
+    tracing::warn!(
+        admin = %user.0.name, user.id = %target, label, sent, ?current, %reason,
+        "age limit refused: the rating table changed"
+    );
+    Err(error::ErrorConflict(format!(
+        "{reason}; reload the rating list and pick the limit again"
+    )))
+}
+
 /// Why a guarded user write failed inside the store's transaction.
 enum PatchError {
     Store(AuthError),
@@ -697,7 +741,9 @@ fn merge_policy_patch(
 /// that does not name `IsDisabled` cannot re-enable a locked account. An
 /// unknown field, or one pharos only projects and does not store
 /// ([`UserPolicyDto::PERSISTED_FIELDS`]), is refused (400) naming it, as it
-/// would otherwise change nothing and answer 204. A patch that would leave no enabled administrator is
+/// would otherwise change nothing and answer 204. A `MaxParentalRating` may
+/// come with `PharosMaxParentalRatingLabel`, the label it was picked as: a
+/// label that no longer has that score is refused (409). A patch that would leave no enabled administrator is
 /// refused (400), checked inside the same transaction (V1603). The
 /// failed-login count resets only when the patch itself enables the account.
 async fn patch_user_policy(
@@ -711,6 +757,17 @@ async fn patch_user_policy(
     let Some(patch) = body.as_object() else {
         return Err(error::ErrorBadRequest("a policy patch is a JSON object"));
     };
+    let mut patch = patch.clone();
+    if let Some(label) = patch.remove(RATING_LABEL_KEY) {
+        check_rating_label(
+            &state,
+            &user,
+            target,
+            &label,
+            patch.get("MaxParentalRating"),
+        )?;
+    }
+    let patch = &patch;
     let reset_logins = patch.get("IsDisabled") == Some(&serde_json::Value::Bool(false));
     let fields = patch.keys().collect::<Vec<_>>();
     match state

@@ -279,6 +279,61 @@ async fn a_policy_patch_naming_a_field_pharos_does_not_store_is_refused() {
     );
 }
 
+/// V1603 (B1590 review): Manage sends the label it picked beside the score
+/// (`PharosMaxParentalRatingLabel`); a score that label no longer has (an
+/// editor opened before a restart changed the rating table) is refused 409
+/// and writes nothing, so the stored limit always means the label shown. A
+/// Jellyfin client sending the score alone is not checked. Disarm check:
+/// dropping the label unchecked stores the stale score (204).
+#[actix_web::test]
+async fn an_age_limit_picked_from_a_stale_rating_list_is_refused() {
+    let f = seed_rich().await;
+    let g = guest(&f);
+    let patch = |body: Value| {
+        let (f, g) = (&f, &g);
+        async move { patch_policy(f, &f.admin_token, g, body).await }
+    };
+    let pg13 = f.state.parental_ratings.score_of("PG-13").unwrap();
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": pg13, "PharosMaxParentalRatingLabel": "PG-13" })).await,
+        204
+    );
+    assert_eq!(read_policy(&f, &g).await["MaxParentalRating"], pg13);
+    // The label is matched as the gate matches ratings, case folded.
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": pg13, "PharosMaxParentalRatingLabel": "pg-13" })).await,
+        204
+    );
+    for (stale, why) in [
+        (
+            json!({ "MaxParentalRating": pg13 - 6, "PharosMaxParentalRatingLabel": "PG-13" }),
+            "old score",
+        ),
+        (
+            json!({ "MaxParentalRating": 5, "PharosMaxParentalRatingLabel": "Gone-Rating" }),
+            "label left the table",
+        ),
+    ] {
+        assert_eq!(patch(stale).await, 409, "{why}");
+        assert_eq!(
+            read_policy(&f, &g).await["MaxParentalRating"],
+            pg13,
+            "{why}: nothing written"
+        );
+    }
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": null, "PharosMaxParentalRatingLabel": "PG-13" })).await,
+        400,
+        "a label needs a score"
+    );
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": 3 })).await,
+        204,
+        "a Jellyfin client sends the score alone"
+    );
+    assert_eq!(read_policy(&f, &g).await["MaxParentalRating"], 3);
+}
+
 /// V1603 (B1590 review): a `PATCH` that does not name `IsDisabled` never
 /// re-enables an account the lockout disabled, even when the lockout lands
 /// while patches are in flight, and concurrent patches of different fields
