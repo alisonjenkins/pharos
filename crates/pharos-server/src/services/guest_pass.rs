@@ -617,7 +617,7 @@ pub async fn redeem(
     result.map_err(|(refusal, _)| refusal)
 }
 
-type RedeemResult = Result<Redeemed, (RedeemRefusal, Option<GuestPassRecord>)>;
+type RedeemResult = Result<Redeemed, (RedeemRefusal, Option<Box<GuestPassRecord>>)>;
 
 async fn redeem_inner(
     state: &AppState,
@@ -646,7 +646,7 @@ async fn redeem_inner(
     else {
         return Err((RedeemRefusal::Secret, None));
     };
-    let fail = |r: RedeemRefusal, p: &GuestPassRecord| Err((r, Some(p.clone())));
+    let fail = |r: RedeemRefusal, p: &GuestPassRecord| Err((r, Some(Box::new(p.clone()))));
     // A locked pass answers "locked" whatever the throttle says, so a
     // guess-runner learns it is over rather than to wait and retry.
     if pass.failed_attempts >= LOCK_AFTER_FAILURES {
@@ -691,13 +691,15 @@ async fn redeem_inner(
             .await;
             return fail(RedeemRefusal::Expired, &pass);
         }
-        GroupNow::Unknown(detail) => return Err((RedeemRefusal::Unavailable(detail), Some(pass))),
+        GroupNow::Unknown(detail) => {
+            return Err((RedeemRefusal::Unavailable(detail), Some(Box::new(pass))))
+        }
         GroupNow::Live(_) | GroupNow::Elsewhere => {}
     }
     let minter = match crate::services::auth::live_user(&state.stores, pass.minter).await {
         Ok(user) => user,
         Err(TokenRefusal::Unavailable(detail)) => {
-            return Err((RedeemRefusal::Unavailable(detail), Some(pass)))
+            return Err((RedeemRefusal::Unavailable(detail), Some(Box::new(pass))))
         }
         Err(_) => return fail(RedeemRefusal::NotPermitted, &pass),
     };
@@ -724,7 +726,10 @@ async fn redeem_inner(
             )
         }
         Err(crate::services::auth::LoginGateError::Store(e)) => {
-            return Err((RedeemRefusal::Unavailable(e.to_string()), Some(pass)))
+            return Err((
+                RedeemRefusal::Unavailable(e.to_string()),
+                Some(Box::new(pass)),
+            ))
         }
     };
     if !state
@@ -751,7 +756,10 @@ async fn redeem_inner(
             // The pass is spent; end it rather than leave it redeemed with
             // no token.
             end(state, &pass, Ending::Revoked, "token issue failed").await;
-            return Err((RedeemRefusal::Unavailable(e.to_string()), Some(pass)));
+            return Err((
+                RedeemRefusal::Unavailable(e.to_string()),
+                Some(Box::new(pass)),
+            ));
         }
     };
     record(
