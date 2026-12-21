@@ -750,3 +750,6 @@ pub type Groups = super::together::FakeGroups;
 pub fn groups(_api: &NativeApi) -> Groups {
     Groups::default()
 }
+
+/// No screen to keep on (051 FR-206).
+pub fn keep_screen_on(_reason: Option<&'static str>) {}

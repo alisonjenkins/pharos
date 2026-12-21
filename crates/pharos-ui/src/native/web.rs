@@ -5152,3 +5152,128 @@ pub type Groups = super::group_rpc::Groups;
 pub fn groups(api: &NativeApi) -> Groups {
     Groups::new(api, group_device())
 }
+
+// ---- screen wake lock (051 FR-206) ----------------------------------------
+
+thread_local! {
+    /// The held `WakeLockSentinel`, while one is.
+    static SCREEN_WAKE: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+    /// What the page wants: a hidden tab loses its lock, and a shown one
+    /// asks again while this holds.
+    static SCREEN_WAKE_WANTED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// A request is on its way, so a second one is not made.
+    static SCREEN_WAKE_PENDING: Cell<bool> = const { Cell::new(false) };
+    static SCREEN_WAKE_WATCHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keep the screen on (`Some(reason)`), or let it sleep again (`None`),
+/// through the Screen Wake Lock API. The browser drops the lock when the
+/// tab is hidden; it is asked for again when the tab shows, while wanted.
+/// Every change is logged: `pharos: screen wake held|released|refused|
+/// unsupported reason=…`.
+pub fn keep_screen_on(reason: Option<&'static str>) {
+    let was = SCREEN_WAKE_WANTED.with(|w| w.replace(reason));
+    match reason {
+        Some(reason) => {
+            watch_screen_wake();
+            request_screen_wake(reason);
+        }
+        None => {
+            if let Some(sentinel) = SCREEN_WAKE.with(|w| w.borrow_mut().take()) {
+                release_sentinel(&sentinel);
+                info(&format!(
+                    "pharos: screen wake released reason={}",
+                    was.unwrap_or("none")
+                ));
+            }
+        }
+    }
+}
+
+fn release_sentinel(sentinel: &JsValue) {
+    if let Ok(release) = js_sys::Reflect::get(sentinel, &JsValue::from_str("release")) {
+        if let Some(release) = release.dyn_ref::<js_sys::Function>() {
+            let _ = release.call0(sentinel);
+        }
+    }
+}
+
+fn request_screen_wake(reason: &'static str) {
+    let held = SCREEN_WAKE.with(|w| {
+        w.borrow().as_ref().is_some_and(|s| {
+            !js_sys::Reflect::get(s, &JsValue::from_str("released"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        })
+    });
+    if held || SCREEN_WAKE_PENDING.with(|p| p.get()) || !page_visible() {
+        return;
+    }
+    let Some(navigator) = web_sys::window().map(|w| w.navigator()) else {
+        return;
+    };
+    let lock = js_sys::Reflect::get(&navigator, &JsValue::from_str("wakeLock"))
+        .ok()
+        .filter(|l| !l.is_undefined() && !l.is_null());
+    let request = lock.as_ref().and_then(|l| {
+        js_sys::Reflect::get(l, &JsValue::from_str("request"))
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    });
+    let (Some(lock), Some(request)) = (lock, request) else {
+        info(&format!("pharos: screen wake unsupported reason={reason}"));
+        return;
+    };
+    let promise = match request.call1(&lock, &JsValue::from_str("screen")) {
+        Ok(p) => js_sys::Promise::resolve(&p),
+        Err(e) => {
+            warn(&format!(
+                "pharos: screen wake refused reason={reason} error={}",
+                js_message(&e)
+            ));
+            return;
+        }
+    };
+    SCREEN_WAKE_PENDING.with(|p| p.set(true));
+    wasm_bindgen_futures::spawn_local(async move {
+        let got = wasm_bindgen_futures::JsFuture::from(promise).await;
+        SCREEN_WAKE_PENDING.with(|p| p.set(false));
+        match got {
+            // Let go meanwhile: give it straight back.
+            Ok(sentinel) if SCREEN_WAKE_WANTED.with(Cell::get).is_none() => {
+                release_sentinel(&sentinel);
+            }
+            Ok(sentinel) => {
+                SCREEN_WAKE.with(|w| *w.borrow_mut() = Some(sentinel));
+                info(&format!("pharos: screen wake held reason={reason}"));
+            }
+            Err(e) => warn(&format!(
+                "pharos: screen wake refused reason={reason} error={}",
+                js_message(&e)
+            )),
+        }
+    });
+}
+
+/// Asks for the lock again each time the tab shows while it is wanted.
+fn watch_screen_wake() {
+    if SCREEN_WAKE_WATCHED.with(|w| w.replace(true)) {
+        return;
+    }
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let on_change = Closure::<dyn Fn()>::new(|| {
+        if !page_visible() {
+            return;
+        }
+        if let Some(reason) = SCREEN_WAKE_WANTED.with(Cell::get) {
+            request_screen_wake(reason);
+        }
+    });
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", on_change.as_ref().unchecked_ref());
+    // Lives as long as the page.
+    on_change.forget();
+}
