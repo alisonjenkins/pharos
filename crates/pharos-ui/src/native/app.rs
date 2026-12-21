@@ -2210,6 +2210,23 @@ fn NativeApp(route: Route) -> Element {
     let scan = use_signal(crate::views::scan_progress::ScanView::default);
     use_context_provider(|| crate::views::scan_progress::ScanWatch(scan));
     super::live::use_live_updates(api, marks, library_rev, scan);
+    // Places played from a download are sent when the server is reached,
+    // and the rails fetch again once it answers (spec 051 FR-102, FR-104).
+    use_hook(move || {
+        super::offline_progress::install(
+            move || api.peek().clone(),
+            move || {
+                let mut marks = marks;
+                let next = marks.peek().wrapping_add(1);
+                marks.set(next);
+            },
+        );
+    });
+    use_effect(move || {
+        if api.read().is_some() {
+            super::offline_progress::kick();
+        }
+    });
     let flash = Flash {
         line: use_signal(|| None),
         generation: use_signal(|| 0),
@@ -2352,6 +2369,8 @@ fn NativeApp(route: Route) -> Element {
             super::offline_device::library_switched();
             offline.set(None);
             if reason == "connected" {
+                // Places played meanwhile go to the server (FR-102).
+                super::offline_progress::kick();
                 back_online.set(true);
                 spawn(async move {
                     platform::sleep_ms(BACK_ONLINE_MS).await;
@@ -6321,6 +6340,22 @@ impl Playing {
     /// Keep `at_ms` on the device when this is a downloaded copy; false when
     /// the server's grant reports it instead.
     fn save_offline(&self, at_ms: u64) -> bool {
+        self.save_offline_as(at_ms, false, false)
+    }
+
+    /// [`Self::save_offline`] for a stop: also sent at once when the server
+    /// is there (spec 051 FR-102).
+    fn stop_offline(&self, at_ms: u64) -> bool {
+        self.save_offline_as(at_ms, false, true)
+    }
+
+    /// [`Self::save_offline`] for the end: the device keeps the copy's
+    /// place at the start, and the server is told it was watched.
+    fn finish_offline(&self) -> bool {
+        self.save_offline_as(0, true, true)
+    }
+
+    fn save_offline_as(&self, at_ms: u64, finished: bool, settled: bool) -> bool {
         let Some(save) = &self.offline else {
             return false;
         };
@@ -6331,8 +6366,9 @@ impl Playing {
             ));
             return true;
         }
-        save.store
-            .save_position(&save.user, &self.detail.item.id.to_string(), at_ms);
+        let item = self.detail.item.id.to_string();
+        save.store.save_position(&save.user, &item, at_ms);
+        super::offline_progress::record(&save.user, &item, at_ms, finished, settled);
         true
     }
 
@@ -6342,8 +6378,10 @@ impl Playing {
         let Some(save) = &self.offline else {
             return;
         };
-        save.store
-            .save_position(&save.user, &self.detail.item.id.to_string(), at_ms);
+        let item = self.detail.item.id.to_string();
+        save.store.save_position(&save.user, &item, at_ms);
+        // Sent when they are signed in again, never as the new owner.
+        super::offline_progress::record(&save.user, &item, at_ms, false, true);
     }
 
     /// Whether the player takes no more media events or lifecycle changes:
@@ -8181,7 +8219,7 @@ fn Player(
                 return;
             }
             let at = last_ms.get();
-            if p.save_offline(at) {
+            if p.stop_offline(at) {
                 return;
             }
             let Some(grant) = p.grant.borrow().clone() else {
@@ -8232,7 +8270,7 @@ fn Player(
                         return;
                     };
                     let at = last_ms.get();
-                    if p.save_offline(at) {
+                    if p.stop_offline(at) {
                         return;
                     }
                     let Some(grant) = p.grant.borrow().clone() else {
@@ -8972,7 +9010,7 @@ fn Player(
             // A stop at the end is how the server marks an item watched,
             // once, whether or not an earlier stop (page hide) went first.
             let at = total_ms(&media.peek(), p.detail.item.runtime_ms);
-            let grant = if p.save_offline(0) {
+            let grant = if p.finish_offline() {
                 None
             } else {
                 p.grant.borrow().clone()
