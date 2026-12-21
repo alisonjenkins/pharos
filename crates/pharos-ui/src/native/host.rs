@@ -318,6 +318,14 @@ pub fn page_origin() -> String {
     String::new()
 }
 
+pub fn can_share() -> bool {
+    false
+}
+
+pub async fn share_link(_url: &str) -> super::together_view::ShareOutcome {
+    super::together_view::ShareOutcome::Failed("no_share".into())
+}
+
 pub fn link_origin() -> String {
     String::new()
 }

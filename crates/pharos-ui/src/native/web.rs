@@ -1545,6 +1545,44 @@ pub fn link_origin() -> String {
     page_origin()
 }
 
+/// The browser has a share sheet (`navigator.share`): most phones' and
+/// some desktops', never one served over plain http.
+pub fn can_share() -> bool {
+    web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w.navigator(), &JsValue::from_str("share")).ok())
+        .is_some_and(|f| f.is_function())
+}
+
+/// Hands `url` to the browser's share sheet. Call it straight from the
+/// click: the sheet needs the click's activation.
+pub async fn share_link(url: &str) -> super::together_view::ShareOutcome {
+    use super::together_view::ShareOutcome;
+    let Some(window) = web_sys::window() else {
+        return ShareOutcome::Failed("no_window".into());
+    };
+    let nav = window.navigator();
+    let Some(share) = js_sys::Reflect::get(&nav, &JsValue::from_str("share"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    else {
+        return ShareOutcome::Failed("no_share".into());
+    };
+    let data = js_sys::Object::new();
+    if js_sys::Reflect::set(&data, &JsValue::from_str("url"), &JsValue::from_str(url)).is_err() {
+        return ShareOutcome::Failed("data".into());
+    }
+    let promise = match share.call1(&nav, &data) {
+        Ok(p) => js_sys::Promise::from(p),
+        Err(e) => return ShareOutcome::Failed(format!("threw:{}", js_error_name(&e))),
+    };
+    match wasm_bindgen_futures::JsFuture::from(promise).await {
+        Ok(_) => ShareOutcome::Shared,
+        // The person closed the sheet.
+        Err(e) if js_error_name(&e) == "AbortError" => ShareOutcome::Cancelled,
+        Err(e) => ShareOutcome::Failed(format!("rejected:{}", js_error_name(&e))),
+    }
+}
+
 /// Puts `text` on the clipboard; `false` when the browser refused or has no
 /// clipboard (`navigator.clipboard` needs a secure context, so plain-http
 /// LAN pages have none).

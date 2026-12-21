@@ -917,6 +917,74 @@ pub fn page_origin() -> String {
     String::new()
 }
 
+/// The phone has Android's share sheet; the TV has none to offer.
+pub fn can_share() -> bool {
+    super::shell::current() == super::shell::Shell::AndroidPhone
+}
+
+/// Opens Android's share sheet on `url` (`ACTION_SEND` through a chooser).
+/// The sheet reports nothing back, so an opened sheet counts as shared.
+pub async fn share_link(url: &str) -> super::together_view::ShareOutcome {
+    use super::together_view::ShareOutcome;
+    let opened: Result<(), String> = {
+        let ctx = ndk_context::android_context();
+        // SAFETY: as in `leave_app`: tao put the JavaVM and the activity in
+        // the context at start-up, and both live as long as the app.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) };
+        vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
+            let raw: jni::sys::jobject = ctx.context().cast();
+            let activity = unsafe { env.as_cast_raw::<jni::objects::JObject>(&raw)? };
+            let action = jni::objects::JObject::from(env.new_string("android.intent.action.SEND")?);
+            let intent = env.new_object(
+                jni::jni_str!("android/content/Intent"),
+                jni::jni_sig!("(Ljava/lang/String;)V"),
+                &[(&action).into()],
+            )?;
+            let kind = jni::objects::JObject::from(env.new_string("text/plain")?);
+            env.call_method(
+                &intent,
+                jni::jni_str!("setType"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                &[(&kind).into()],
+            )?;
+            let key = jni::objects::JObject::from(env.new_string("android.intent.extra.TEXT")?);
+            let text = jni::objects::JObject::from(env.new_string(url)?);
+            env.call_method(
+                &intent,
+                jni::jni_str!("putExtra"),
+                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+                &[(&key).into(), (&text).into()],
+            )?;
+            let title = jni::objects::JObject::null();
+            let chooser = env
+                .call_static_method(
+                    jni::jni_str!("android/content/Intent"),
+                    jni::jni_str!("createChooser"),
+                    jni::jni_sig!(
+                        "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"
+                    ),
+                    &[(&intent).into(), (&title).into()],
+                )?
+                .l()?;
+            env.call_method(
+                &activity,
+                jni::jni_str!("startActivity"),
+                jni::jni_sig!("(Landroid/content/Intent;)V"),
+                &[(&chooser).into()],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    };
+    match opened {
+        Ok(()) => ShareOutcome::Shared,
+        Err(e) => {
+            log::warn!("pharos: share sheet failed error={e}");
+            ShareOutcome::Failed("start_activity".into())
+        }
+    }
+}
+
 /// Where a link sent to someone else points: the server itself, since the
 /// app's page has no origin a person could open (B1579).
 pub fn link_origin() -> String {
