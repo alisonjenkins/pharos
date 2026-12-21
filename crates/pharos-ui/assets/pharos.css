@@ -1120,7 +1120,7 @@ input:focus-visible {
 
 /* The A to Z rail on the right edge (V252). Room is kept for it so it never
    covers the last column of posters. */
-.pharos-browse:has(.pharos-letters) {
+:root[data-letters] .pharos-browse {
   padding-right: 2.25rem;
 }
 .pharos-letters {
@@ -1177,7 +1177,7 @@ input:focus-visible {
   cursor: default;
 }
 /* Years are four figures: a wider rail, and no wider a page gutter. */
-.pharos-browse:has(.pharos-years) {
+:root[data-years] .pharos-browse {
   padding-right: 3rem;
 }
 .pharos-years .pharos-letter {
@@ -1692,7 +1692,7 @@ input:focus-visible {
   margin: 0 0 0.5rem;
   font-size: 2rem;
 }
-.pharos-person:has(.pharos-person-bio) {
+.pharos-person.has-bio {
   align-items: flex-start;
 }
 .pharos-person-life {
@@ -1856,16 +1856,16 @@ input:focus-visible {
   z-index: 10;
   background: black; /* not themed: the letterbox around video is black in every theme */
 }
-body:has(.pharos-stage.is-full) {
+:root[data-stage="full"] body {
   overflow: hidden;
 }
 /* The shell under the player is out of sight, so out of the tab order and
    the accessibility tree too. */
-body:has(.pharos-stage.is-full) .pharos-shell {
+:root[data-stage="full"] .pharos-shell {
   visibility: hidden;
 }
 /* A playback error stays readable over the picture. */
-body:has(.pharos-stage.is-full) .pharos-error {
+:root[data-stage="full"] .pharos-error {
   position: fixed;
   top: 4rem;
   left: 50%;
@@ -1879,7 +1879,7 @@ body:has(.pharos-stage.is-full) .pharos-error {
 .pharos-status-note {
   color: var(--px-color-fg-muted);
 }
-body:has(.pharos-stage.is-full) .pharos-status-note {
+:root[data-stage="full"] .pharos-status-note {
   position: fixed;
   top: 4rem;
   left: 50%;
@@ -2267,8 +2267,7 @@ body:has(.pharos-stage.is-full) .pharos-status-note {
 .pharos-stage:not(.is-full) .pharos-watch-notes > :not(.pharos-activity-toast) {
   display: none;
 }
-body:has(.pharos-stage.is-full .pharos-stage-slot:not([inert]) .pharos-connection-lost)
-  .pharos-connection-shell {
+:root[data-stage="full"][data-player-lost] .pharos-connection-shell {
   display: none;
 }
 .pharos-activity-toast {
@@ -3350,7 +3349,7 @@ body:has(.pharos-stage.is-full .pharos-stage-slot:not([inert]) .pharos-connectio
   bottom: 5.5rem;
   z-index: 1;
 }
-.pharos-controls:has(.pharos-seek-preview) {
+:root[data-seek-preview] .pharos-controls {
   z-index: 2;
 }
 /* B907: a remote scrub shows its thumbnail at full size, readable from
@@ -6178,7 +6177,7 @@ body::before {
 }
 .pharos-album-tile:hover .pharos-queue-buttons,
 .pharos-album-tile:focus-within .pharos-queue-buttons,
-.pharos-queue-buttons[data-target="album_card"]:has(.pharos-queue-note:not(:empty)) {
+.pharos-queue-buttons[data-target="album_card"][data-noted] {
   opacity: 1;
 }
 @media (hover: none) {
@@ -6547,7 +6546,7 @@ body::before {
   box-shadow: 0 0.75rem 2rem color-mix(in srgb, var(--px-color-bg) 70%, transparent);
 }
 /* Music has no picture: the window is the strip alone. */
-.pharos-stage.is-floating:not(:has(.pharos-watch)) {
+.pharos-stage.is-floating:not(.is-video) {
   --pharos-stage-h: calc(3.25rem + 3px);
 }
 .pharos-stage.is-floating .pharos-watch,
@@ -6592,33 +6591,34 @@ body::before {
 .pharos-main:focus {
   outline: none;
 }
-/* The page keeps room for the bar, so it hides nothing. */
-body:has(.pharos-stage.is-mini) .pharos-main {
+/* The page keeps room for the bar, so it hides nothing. This ties the
+   TV's `:root[data-device="tv"] .pharos-main` and wins by coming later. */
+:root[data-stage="mini"] .pharos-main {
   padding-bottom: calc(var(--px-gutter) + 4rem);
 }
 /* And a control scrolled into view (the TV's arrow keys) stops above it.
    `--px-gutter` is set on `.pharos-main`, not here, so it needs a fallback:
    without one the calc() was invalid, the padding computed to `auto`, and
    a tile the remote moved to scrolled in under the bar (B1346/V1317). */
-html:has(.pharos-stage.is-mini) {
+:root[data-stage="mini"] {
   scroll-padding-bottom: calc(var(--px-gutter, 1.5rem) + 4rem);
 }
 /* The A to Z rail centres in the space above the bar, and on a phone sits
    on top of it, so no letter hides under it (B1346). The bar is 56px with a
    song, 64px with a video's picture, and 76px while it counts down to the
    next video (its Cancel button is a 44px touch target). */
-body:has(.pharos-stage.is-mini) {
+:root[data-stage="mini"] body {
   --pharos-mini-h: 4rem;
 }
-body:has(.pharos-stage.is-mini .pharos-stage-next) {
+:root[data-stage="mini"][data-stage-next] body {
   --pharos-mini-h: 4.75rem;
 }
-body:has(.pharos-stage.is-mini) .pharos-letters {
+:root[data-stage="mini"] .pharos-letters {
   top: calc((100% - var(--pharos-mini-h)) / 2);
   height: min(calc(100vh - 6rem - var(--pharos-mini-h)), 36rem);
 }
 @media (max-width: 40rem) {
-  body:has(.pharos-stage.is-mini) .pharos-letters {
+  :root[data-stage="mini"] .pharos-letters {
     top: auto;
     bottom: calc(var(--pharos-mini-h) + 0.75rem);
     height: min(calc(100dvh - 15rem - var(--pharos-mini-h)), 36rem);
@@ -6884,7 +6884,7 @@ body:has(.pharos-stage.is-mini) .pharos-letters {
   cursor: nesw-resize;
   rotate: -90deg;
 }
-.pharos-stage.is-floating:not(:has(.pharos-watch)) .pharos-stage-grip {
+.pharos-stage.is-floating:not(.is-video) .pharos-stage-grip {
   display: none;
 }
 @media (max-width: 40rem) {
@@ -6897,7 +6897,7 @@ body:has(.pharos-stage.is-mini) .pharos-letters {
     width: 5rem;
   }
   /* The video is its own picture; the poster beside it pushed Close out. */
-  .pharos-stage.is-mini:has(.pharos-watch) .pharos-stage-art {
+  .pharos-stage.is-mini.is-video .pharos-stage-art {
     display: none;
   }
   .pharos-stage.is-mini .pharos-stage-transport [aria-label="Previous"],
@@ -8131,7 +8131,7 @@ body:has(.pharos-stage.is-mini) .pharos-letters {
   color: var(--px-color-fg);
   outline: none;
 }
-body:has(.pharos-reader) {
+:root[data-reader] body {
   overflow: hidden;
 }
 .pharos-reader-top {

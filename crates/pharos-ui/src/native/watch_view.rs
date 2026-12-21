@@ -1714,6 +1714,7 @@ fn SeekBar(
             span { class: "pharos-seek-knob", style: "left: {played}%" }
             if let Some((_, time, chapter, thumb, damaged)) = hover {
                 div { class: "pharos-seek-preview", style: "{preview_at}",
+                    super::root_data::RootFlag { name: super::root_data::SEEK_PREVIEW }
                     if let Some(t) = thumb {
                         div {
                             class: "pharos-seek-thumb",
@@ -3230,7 +3231,7 @@ mod tests {
             rule(".pharos-controls")
         );
         assert!(
-            rule(".pharos-controls:has(.pharos-seek-preview)").contains("z-index: 2;"),
+            rule(":root[data-seek-preview] .pharos-controls").contains("z-index: 2;"),
             "the seek preview must rise over the skip button"
         );
     }

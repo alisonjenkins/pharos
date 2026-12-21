@@ -65,6 +65,7 @@ use super::queue::{
 };
 use super::report;
 use super::resume::{Item as ResumeItem, ResumeProbe, ResumeReport};
+use super::root_data;
 use super::route::Route;
 use super::seek_wait::SeekWait;
 use super::seen::{self, MemberSeen};
@@ -3524,6 +3525,7 @@ struct Ticks {
 #[component]
 fn StageView() -> Element {
     let StageCtx(stage) = use_context::<StageCtx>();
+    use_stage_root_data(stage);
     let s = stage.read();
     let (Some(id), Some(key)) = (s.item, s.key()) else {
         // Songs can wait in the queue with nothing playing (B1540).
@@ -3546,7 +3548,11 @@ fn StageView() -> Element {
     if let Some((next, key)) = s.upcoming() {
         slots.push((key, next.id, Slot::Next { play: next.play }));
     }
-    let class = format!("pharos-stage is-{}", s.view.label());
+    let class = format!(
+        "pharos-stage is-{}{}",
+        s.view.label(),
+        if s.video { " is-video" } else { "" }
+    );
     let mut style = format!(
         "--pharos-stage-x: {:.4}; --pharos-stage-y: {:.4};",
         s.spot.x, s.spot.y
@@ -3572,6 +3578,26 @@ fn StageView() -> Element {
             }
         }
     }
+}
+
+/// The stage's view on `<html>`, for the page around it: the waiting-queue
+/// bar is a mini bar too, and nothing docked clears it (FR-601).
+fn use_stage_root_data(stage: Signal<Stage>) {
+    let queue = try_use_context::<QueueCtx>();
+    let together = try_use_context::<Together>();
+    let nav = try_use_context::<Nav>().is_some();
+    use_effect(move || {
+        let s = stage.read();
+        let view = if s.item.is_some() && s.key().is_some() {
+            Some(s.view.label())
+        } else {
+            let in_group = together.as_ref().is_some_and(|t| t.view.read().active);
+            let upcoming = queue.map_or(0, |QueueCtx(q)| q.read().upcoming().len());
+            (nav && super::stage::idle_queue_shown(s.item, in_group, upcoming)).then_some("mini")
+        };
+        root_data::set(root_data::STAGE, view);
+    });
+    use_drop(|| root_data::set(root_data::STAGE, None));
 }
 
 /// The one search the top bar's box and the palette share, so a term typed
@@ -10331,7 +10357,10 @@ fn Player(
             // A video's player stacks this with its other group notes.
             if p.kind == ItemKind::Audio {
                 if let Some(line) = notes.connection.clone() {
-                    p { class: "pharos-status-note pharos-connection-lost", role: "status", "{line}" }
+                    p { class: "pharos-status-note pharos-connection-lost", role: "status",
+                        root_data::RootFlag { name: root_data::PLAYER_LOST }
+                        "{line}"
+                    }
                 }
                 if let Some(message) = notes.status.clone() {
                     GroupEndedNote { message }
