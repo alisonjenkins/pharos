@@ -381,6 +381,53 @@ pub fn load_server() -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+/// FR-901 — writes (or with `None` removes) the app's `server` file, which
+/// the car service reads too (`pharos_content::credentials::SERVER_FILE`):
+/// written whole, then renamed into place.
+pub fn store_server(server: Option<&str>) -> Result<(), String> {
+    let path = files_dir()?.join("server");
+    let Some(server) = server else {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("server file: {e}")),
+        };
+    };
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, server)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| format!("server file: {e}"))
+}
+
+/// FR-901 — the markers a server change leaves for the next start: the
+/// address screen shows (`ask-server`), and the downloads from the old
+/// server go before anything opens them (`wipe-video`, and `wipe-audio-cache`,
+/// read by the car service as `pharos_content::credentials::WIPE_AUDIO_FILE`).
+pub const ASK_SERVER_FILE: &str = "ask-server";
+pub const WIPE_VIDEO_FILE: &str = "wipe-video";
+pub const WIPE_AUDIO_FILE: &str = "wipe-audio-cache";
+
+/// Leaves every marker of a server change. All or an error: a change that
+/// could not mark its downloads for removal must not go ahead.
+pub fn mark_server_change() -> Result<(), String> {
+    let dir = files_dir()?;
+    for name in [WIPE_VIDEO_FILE, WIPE_AUDIO_FILE, ASK_SERVER_FILE] {
+        std::fs::write(dir.join(name), b"").map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Whether a server change asked for the address screen and no address has
+/// been given since.
+pub fn ask_server_pending() -> bool {
+    files_dir().is_ok_and(|d| d.join(ASK_SERVER_FILE).exists())
+}
+
+/// Removes marker `name`, saying whether it was there.
+pub fn take_marker(name: &str) -> bool {
+    files_dir().is_ok_and(|d| std::fs::remove_file(d.join(name)).is_ok())
+}
+
 /// A preference's file: `pref-` and the key, kept to safe file name bytes.
 fn pref_path(key: &str) -> Result<PathBuf, String> {
     let name: String = key

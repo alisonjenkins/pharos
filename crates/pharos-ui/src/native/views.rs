@@ -476,6 +476,77 @@ pub fn SignInView(
     }
 }
 
+/// The address screen's field, which takes the focus on arrival.
+pub const SERVER_ADDRESS_FIELD: &str = "server-address";
+
+/// FR-901 (V1610) — the phone's and TV's first screen when the app knows no
+/// server, and where Settings' "Change server" leads. Only an `https://`
+/// address is taken; the check is `tv_page::usable_server`'s, run by the
+/// caller, whose sentence comes back as `error`.
+#[component]
+pub fn ServerAddressView(
+    error: Option<String>,
+    /// What the field starts with: the current server when changing it.
+    #[props(default)]
+    current: String,
+    on_submit: EventHandler<String>,
+    /// Back to the server the app had, when changing it.
+    #[props(default)]
+    on_cancel: Option<EventHandler<()>>,
+) -> Element {
+    let mut address = use_signal(|| {
+        if current.is_empty() {
+            "https://".to_owned()
+        } else {
+            current.clone()
+        }
+    });
+    use_effect(|| platform::focus_by_id(SERVER_ADDRESS_FIELD));
+    rsx! {
+        div { class: "pharos-app",
+            header { class: "pharos-banner", Brand {} }
+            form {
+                class: "pharos-login",
+                id: "server-address",
+                onsubmit: move |evt: FormEvent| {
+                    evt.prevent_default();
+                    on_submit.call(address.read().clone());
+                },
+                h2 { "Your Pharos server" }
+                p { class: "pharos-muted", "Enter the address you open Pharos at in a browser. It starts with https://." }
+                label {
+                    "Server address"
+                    input {
+                        id: SERVER_ADDRESS_FIELD,
+                        name: "server",
+                        r#type: "url",
+                        inputmode: "url",
+                        autocomplete: "url",
+                        autocapitalize: "none",
+                        autocorrect: "off",
+                        spellcheck: "false",
+                        required: true,
+                        value: "{address}",
+                        oninput: move |e| address.set(e.value()),
+                    }
+                }
+                if let Some(error) = error {
+                    p { class: "pharos-error", role: "alert", "{error}" }
+                }
+                button { class: "pharos-button", r#type: "submit", "Continue" }
+                if let Some(cancel) = on_cancel {
+                    button {
+                        class: "pharos-button pharos-button-quiet",
+                        r#type: "button",
+                        onclick: move |_| cancel.call(()),
+                        "Cancel"
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A full-page state with no data to show: connecting, not enabled, an
 /// error. `action` adds a retry button.
 #[component]
@@ -2408,6 +2479,39 @@ mod tests {
         );
         let undated = Item { year: None, ..film };
         assert_eq!(watch_heading(&undated), ("Film AU".to_owned(), None));
+    }
+
+    /// FR-901 (V1610): the address screen starts at `https://`, or at the
+    /// current server when changing it, shows a refusal as an alert, and
+    /// offers Cancel only when there is a server to keep.
+    #[test]
+    fn the_address_screen_asks_for_an_https_address() {
+        let first = render(|| rsx! { ServerAddressView { error: None, on_submit: |_| {} } });
+        assert!(first.contains("value=\"https://\""), "{first}");
+        assert!(first.contains("Server address"), "{first}");
+        assert!(!first.contains("Cancel"), "{first}");
+        assert!(!first.contains("role=\"alert\""), "{first}");
+
+        let change = render(|| {
+            rsx! {
+                ServerAddressView {
+                    error: Some("The address must start with https://".to_string()),
+                    current: "https://media.example".to_string(),
+                    on_submit: |_| {},
+                    on_cancel: Some(EventHandler::new(|_| {})),
+                }
+            }
+        });
+        assert!(
+            change.contains("value=\"https://media.example\""),
+            "{change}"
+        );
+        assert!(
+            change.contains("The address must start with https://"),
+            "{change}"
+        );
+        assert!(change.contains("role=\"alert\""), "{change}");
+        assert!(change.contains("Cancel"), "{change}");
     }
 
     #[test]

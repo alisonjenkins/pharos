@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 pub const TOKEN_FILE: &str = "device-token";
 /// The server address, `https://host[:port]`.
 pub const SERVER_FILE: &str = "server";
+/// Left by a server change (spec 051 FR-901): the music cache holds the old
+/// server's tracks, keyed by ids the new server may reuse, so it goes before
+/// the cache opens.
+pub const WIPE_AUDIO_FILE: &str = "wipe-audio-cache";
 
 pub fn token_path(files_dir: &Path) -> PathBuf {
     files_dir.join(TOKEN_FILE)

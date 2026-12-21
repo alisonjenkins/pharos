@@ -97,7 +97,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 
 Ids for G9 are asked of the coordinator when each slice starts.
 
-- [ ] T051-900 Server address screen for the phone, TV and Kobo apps (FR-901). M
+- [x] T051-900 Server address screen for the phone, TV and Kobo apps (FR-901). M
 - [ ] T051-901 Threat review for guest passes, written into its ADR (FR-902). Nothing ships before it is Accepted.
 - [ ] T051-902 Guest passes for watching together (FR-902). M
 - [ ] T051-903 Limit by age rating per account, enforced on the server (FR-903); `just test-postgres`. M

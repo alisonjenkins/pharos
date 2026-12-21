@@ -177,6 +177,41 @@ pub fn query_escape(value: &str) -> String {
     out
 }
 
+/// `raw` as the server address the app takes: trimmed, `https://` (the scheme
+/// in any case) with a host, no query, fragment, spaces or sign-in details,
+/// and no trailing slash (FR-901). The error is the short reason the address
+/// screen shows.
+///
+/// # Errors
+///
+/// When the address cannot be taken, why.
+pub fn server_address(raw: &str) -> Result<String, &'static str> {
+    let text = raw.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return Err("Enter your server's address.");
+    }
+    let Some((scheme, rest)) = text.split_at_checked(8) else {
+        return Err("The address must start with https://");
+    };
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return Err("The address must start with https://");
+    }
+    if text.contains(char::is_whitespace) {
+        return Err("The address cannot have spaces.");
+    }
+    if rest.contains(['?', '#']) {
+        return Err("Leave off anything after a ? or #.");
+    }
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.contains('@') {
+        return Err("Leave out a name and password.");
+    }
+    if host.is_empty() {
+        return Err("That is not a server address.");
+    }
+    Ok(format!("https://{rest}"))
+}
+
 #[must_use]
 pub fn initiate_url(server: &str) -> String {
     format!("{server}/QuickConnect/Initiate")
@@ -877,6 +912,53 @@ pub fn clock(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_addresses_are_taken_only_as_https_with_a_host() {
+        for (raw, taken) in [
+            ("https://pharos.example", "https://pharos.example"),
+            ("  HTTPS://Pharos.example/  ", "https://Pharos.example"),
+            (
+                "https://pharos.example:8920/base/",
+                "https://pharos.example:8920/base",
+            ),
+        ] {
+            assert_eq!(server_address(raw), Ok(taken.to_owned()), "{raw}");
+        }
+        for raw in [
+            "",
+            "   ",
+            "/",
+            "pharos.example",
+            "http://pharos.example",
+            "https:/pharos.example",
+            "https://",
+            "https:///path",
+            "https://pharos.example?x=1",
+            "https://pharos.example/#top",
+            "https://pharos example",
+            "https://user:pw@pharos.example",
+            "https://@",
+        ] {
+            assert!(server_address(raw).is_err(), "{raw:?} was taken");
+        }
+    }
+
+    #[test]
+    fn a_refused_address_says_why() {
+        assert_eq!(
+            server_address("http://x"),
+            Err("The address must start with https://")
+        );
+        assert_eq!(
+            server_address("https://a@b"),
+            Err("Leave out a name and password.")
+        );
+        assert_eq!(
+            server_address("https://a b"),
+            Err("The address cannot have spaces.")
+        );
+    }
+
     use super::*;
 
     fn account() -> Account {

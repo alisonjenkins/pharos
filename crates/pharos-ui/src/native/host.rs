@@ -108,6 +108,24 @@ pub fn offers_quick_connect() -> bool {
     false
 }
 
+/// FR-901: a page served by its server always knows it; only the phone and
+/// TV apps choose one.
+pub fn current_server() -> Option<String> {
+    None
+}
+
+pub fn needs_server() -> bool {
+    false
+}
+
+pub fn set_server(_server: Option<&str>) -> Result<(), String> {
+    Err("this app's server is the page's own".to_owned())
+}
+
+pub fn change_server() -> Result<(), String> {
+    Err("this app's server is the page's own".to_owned())
+}
+
 pub async fn quick_connect(
     _show_code: impl FnMut(String) + 'static,
 ) -> super::machine::SignInReply {

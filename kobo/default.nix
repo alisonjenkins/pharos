@@ -11,7 +11,9 @@
   writeShellScript,
   zig,
   pkg-config,
-  # The server the app signs in to. The device build bakes it in.
+  # The server the app signs in to when none was chosen on the reader. The
+  # device build bakes it in. "" bakes in none (an empty PHAROS_KOBO_SERVER is
+  # read as no server), so the Kobo asks for the address on first start.
   server ? "https://prototype.aliflix.alison-jenkins.com",
 }:
 let
