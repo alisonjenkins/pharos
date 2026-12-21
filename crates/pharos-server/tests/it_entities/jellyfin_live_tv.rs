@@ -517,6 +517,127 @@ async fn live_tv_access_off_reads_as_not_configured() {
     assert_eq!(denied, expected);
 }
 
+/// V1602 (B1590 review): the public channel logo answers a signed-in
+/// account whose live TV is withheld as it answers an unknown channel
+/// (404, no logo URL), whether the credential comes as a header or as the
+/// web UI's cookie, and counts the denial under `route="channel_logo"`. An
+/// anonymous request (jellyfin-web's `<img>` without the cookie) names no
+/// account and keeps the redirect (ADR 0040), as does an account whose
+/// limit leaves unrated titles in. Disarm check: ignoring the bearer
+/// redirects the kid to the logo (302).
+#[actix_web::test]
+async fn a_withheld_account_gets_no_channel_logo() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+
+    let (state, _allowed_token, _td) = seed_state_with_live_tv().await;
+    let mut tokens = Vec::new();
+    for (name, block_unrated) in [("kid", vec!["Movie".to_string()]), ("teen", Vec::new())] {
+        let uid = UserId::new();
+        state
+            .stores
+            .create(UserRecord {
+                id: uid,
+                name: name.into(),
+                password_hash: SecretString::new("x"),
+                policy: UserPolicy {
+                    max_parental_rating: Some(10),
+                    block_unrated_items: block_unrated,
+                    ..UserPolicy::default()
+                },
+            })
+            .await
+            .unwrap();
+        let token = state.stores.issue(uid, "t").await.unwrap();
+        tokens.push(token.0.expose().to_string());
+    }
+    let app = test::init_service(build_app(state)).await;
+    let logo = |channel: &str| {
+        test::TestRequest::get().uri(&format!("/LiveTv/Channels/{channel}/Images/Primary"))
+    };
+    let status = |resp: actix_web::dev::ServiceResponse| {
+        (
+            resp.status().as_u16(),
+            resp.headers()
+                .get("location")
+                .map(|v| v.to_str().unwrap().to_string()),
+        )
+    };
+    let anon = status(test::call_service(&app, logo("bbc1").to_request()).await);
+    assert_eq!(
+        anon,
+        (302, Some("https://example/bbc.png".to_string())),
+        "anonymous"
+    );
+    let unknown = status(test::call_service(&app, logo("nope").to_request()).await);
+    assert_eq!(unknown, (404, None));
+    let kid_header = status(
+        test::call_service(
+            &app,
+            logo("bbc1")
+                .insert_header(("X-Emby-Token", tokens[0].as_str()))
+                .to_request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        kid_header, unknown,
+        "kid by header answers as an unknown channel"
+    );
+    let kid_cookie = status(
+        test::call_service(
+            &app,
+            logo("bbc1")
+                .cookie(actix_web::cookie::Cookie::new(
+                    "pharos_media",
+                    tokens[0].clone(),
+                ))
+                .to_request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        kid_cookie, unknown,
+        "kid by cookie answers as an unknown channel"
+    );
+    let teen = status(
+        test::call_service(
+            &app,
+            logo("bbc1")
+                .insert_header(("X-Emby-Token", tokens[1].as_str()))
+                .to_request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        teen, anon,
+        "a limit that lets unrated titles in keeps live TV"
+    );
+
+    let counted: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| {
+            key.key().name() == "pharos_live_tv_access_denied_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "route" && l.value() == "channel_logo")
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "reason" && l.value() == "unrated_blocked")
+        })
+        .map(|(.., v)| match v {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    assert_eq!(counted, 2);
+}
+
 /// FR-903 / V1602: live channels carry no rating, so an account whose age
 /// limit hides unrated titles meets live TV as if none were configured,
 /// counted under `reason="unrated_blocked"`. A limit alone leaves live TV on.
