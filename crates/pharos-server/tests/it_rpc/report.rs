@@ -33,6 +33,7 @@ async fn telemetry_for(fx: &Fixture, token: &str) -> telemetry::Client {
 fn bundle() -> Vec<u8> {
     serde_json::json!({
         "route": "/play/42",
+        "from": "failure_panel",
         "traceIds": [TRACE],
         "breadcrumbs": ["clicked play", "GET /Videos/1/master.m3u8?api_key=leakme"],
     })
@@ -158,9 +159,14 @@ async fn a_pressed_report_is_stored_logged_and_counted_without_opt_in() {
         counter(
             &snapshotter,
             "pharos_ui_reports_total",
-            &[("outcome", "stored")]
+            &[("outcome", "stored"), ("from", "failure_panel")]
         ),
-        1
+        1,
+        "051 FR-302: the counter says where the sheet was opened"
+    );
+    assert!(
+        text.contains("from=\"failure_panel\"") || text.contains("from=failure_panel"),
+        "{text}"
     );
 }
 
@@ -186,7 +192,7 @@ async fn without_a_store_a_report_is_refused_and_counted() {
         counter(
             &snapshotter,
             "pharos_ui_reports_total",
-            &[("outcome", "no_store")]
+            &[("outcome", "no_store"), ("from", "failure_panel")]
         ),
         1
     );

@@ -209,6 +209,42 @@ impl Store {
 
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
+    /// Where the sheet about to open was opened from.
+    static FROM: std::cell::Cell<From> = const { std::cell::Cell::new(From::Palette) };
+}
+
+/// Where the viewer opened the sheet: the bundle's `from`, which the server
+/// counts as `pharos_ui_reports_total{from}` (spec 051 FR-302). The server
+/// reads any other value as `unknown`, so these strings are its contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum From {
+    Palette,
+    Shortcut,
+    Privacy,
+    FailurePanel,
+}
+
+impl From {
+    pub const ALL: [From; 4] = [
+        From::Palette,
+        From::Shortcut,
+        From::Privacy,
+        From::FailurePanel,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            From::Palette => "palette",
+            From::Shortcut => "shortcut",
+            From::Privacy => "privacy",
+            From::FailurePanel => "failure_panel",
+        }
+    }
+}
+
+/// Notes where the next sheet is opened from; call it just before opening.
+pub fn opened_from(from: From) {
+    FROM.with(|f| f.set(from));
 }
 
 fn now_ms() -> u64 {
@@ -255,6 +291,7 @@ pub struct ReportContext {
     pub events: Vec<KeptEvent>,
     pub trace_ids: Vec<String>,
     pub captured_at_ms: u64,
+    pub from: From,
 }
 
 impl ReportContext {
@@ -284,6 +321,7 @@ impl ReportContext {
             events,
             trace_ids,
             captured_at_ms: now_ms(),
+            from: FROM.with(std::cell::Cell::get),
         }
     }
 }
@@ -316,6 +354,7 @@ pub fn build_bundle(ctx: &ReportContext) -> Value {
         .collect();
     json!({
         "schema": SCHEMA,
+        "from": ctx.from.label(),
         "app": {"version": ctx.version, "build": ctx.build},
         "browser": {"userAgent": ctx.user_agent, "renderer": ctx.renderer},
         "route": kept_text(&ctx.route, MAX_FIELD_BYTES),
@@ -554,6 +593,7 @@ mod tests {
             events: store.events.iter().cloned().collect(),
             trace_ids: store.traces.iter().cloned().collect(),
             captured_at_ms: 1_700_000_000_000,
+            from: From::FailurePanel,
         }
     }
 
@@ -575,6 +615,14 @@ mod tests {
         }
         assert_eq!(store.traces.len(), MAX_TRACES);
         assert_eq!(store.traces.back().map(String::as_str), Some("t19"));
+    }
+
+    /// 051 FR-302: these are the strings the server's `from` label knows
+    /// (`rpc/report.rs` `ReportFrom`); a renamed one counts as `unknown`.
+    #[test]
+    fn report_from_labels_are_the_servers() {
+        let labels: Vec<_> = From::ALL.iter().map(|f| f.label()).collect();
+        assert_eq!(labels, ["palette", "shortcut", "privacy", "failure_panel"]);
     }
 
     #[test]
@@ -680,6 +728,7 @@ mod tests {
         );
         let bundle = build_bundle(&context(&store));
         assert_eq!(bundle["schema"], SCHEMA);
+        assert_eq!(bundle["from"], "failure_panel", "051 FR-302");
         assert_eq!(bundle["app"]["version"], "1.2.3");
         assert_eq!(bundle["browser"]["userAgent"], "UA/1");
         assert_eq!(bundle["browser"]["renderer"], "fallback");

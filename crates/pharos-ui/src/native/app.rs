@@ -2529,6 +2529,7 @@ fn NativeApp(route: Route) -> Element {
             let signed_in = api.peek().is_some();
             if report::is_shortcut(key, ctrl, meta) && signed_in {
                 report::note("key ctrl+shift+d: report a problem");
+                report::opened_from(report::From::Shortcut);
                 report_open.0.set(true);
                 return true;
             }
@@ -3853,7 +3854,10 @@ fn PaletteScreen() -> Element {
         report::note(&format!("palette: {}", command.label()));
         close();
         match command {
-            palette::Command::ReportProblem => report_open.set(true),
+            palette::Command::ReportProblem => {
+                report::opened_from(report::From::Palette);
+                report_open.set(true);
+            }
         }
     };
     let on_key = move |evt: KeyboardEvent| match evt.key() {
@@ -5069,6 +5073,7 @@ fn PrivacyScreen() -> Element {
             reports: reports.read().clone(),
             on_report: move |()| {
                 report::note("settings: report a problem");
+                report::opened_from(report::From::Privacy);
                 report_open.0.set(true);
             },
             on_delete_report: move |id: String| {
@@ -5386,9 +5391,10 @@ fn report_failure(failure: &PlayFailure) {
         report::trace(trace);
     }
     platform::info(&format!(
-        "pharos: report opened from=playback_failure kind={}",
+        "pharos: report opened from=failure_panel kind={}",
         failure.kind.label()
     ));
+    report::opened_from(report::From::FailurePanel);
     if let Some(ReportOpen(mut open)) = try_consume_context::<ReportOpen>() {
         open.set(true);
     }
