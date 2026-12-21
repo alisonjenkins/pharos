@@ -6,8 +6,12 @@
 //! the albums and audiobooks in one, and plays a track through the runtime's Bluetooth audio, telling
 //! pharos where the listener is so any other device can carry on.
 //!
-//! The server address is fixed when the package is built
-//! (`PHAROS_KOBO_SERVER`); the reader has one owner and one server.
+//! The server is the one the owner typed on the address screen and the app
+//! saved, else the one the package was built with (`PHAROS_KOBO_SERVER`, which
+//! may be left empty), else none: no address is compiled in as a fallback, and
+//! with none the app asks (spec 051 FR-901, ADR-0171). Change server in the
+//! home menu forgets the account, the server and what was downloaded from it,
+//! and asks again.
 
 mod about;
 mod api;
@@ -19,21 +23,29 @@ mod shelf;
 
 use api::{Account, Cover, CoverCache, Entry, Kind, Page, Report, Resumed, Section};
 use kobo_sdk::audio::{AudioMetadata, AudioPlayer};
+use kobo_sdk::keyboard::{TextEntry, Typing};
 use kobo_sdk::prelude::*;
 use kobo_sdk::{
-    Glyph, Header, LogLevel, PictureHandle, Position, Task, TaskError, TaskId, TaskOutcome,
-    TilePicture, TileShape, TileState, MAX_TASKS_IN_FLIGHT,
+    BannerLevel, Glyph, Header, LogLevel, PictureHandle, Position, Task, TaskError, TaskId,
+    TaskOutcome, TilePicture, TileShape, TileState, MAX_TASKS_IN_FLIGHT,
 };
 use reading::{Leave, Reading};
 use shelf::Shelf;
 use std::process::ExitCode;
 
-const SERVER: &str = match option_env!("PHAROS_KOBO_SERVER") {
-    Some(server) => server,
-    None => "https://pharos.test",
+/// The server this package was built for, if any. An empty value is the
+/// same as none, so a build can say "ask" by naming nothing.
+const BUILD_SERVER: Option<&str> = match option_env!("PHAROS_KOBO_SERVER") {
+    Some(server) if !server.is_empty() => Some(server),
+    _ => None,
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ACCOUNT_KEY: &str = "account";
+/// The server the owner typed, kept in the app's store.
+const SERVER_KEY: &str = "server";
+/// What opens the address field, and the button that uses the build's server.
+const TYPE_SERVER: &str = "type-server";
+const USE_BUILD_SERVER: &str = "use-build-server";
 const HOME_MENU: &str = "home-menu";
 const POLL_SECONDS: u32 = 3;
 /// How often a playing track's place is sent while nobody touches anything.
@@ -69,6 +81,14 @@ const HOME_COVER: &str = "home/";
 enum View {
     /// Reading the saved account, before anything is known.
     Opening,
+    /// Asking for the server's address: with no server, or after Change
+    /// server. `problem` is why the last address was refused.
+    Address {
+        problem: Option<&'static str>,
+    },
+    /// Asking whether to change server, which signs out and forgets the
+    /// downloads.
+    ConfirmServer,
     /// Asking for, or showing, a Quick Connect code.
     SignIn {
         code: Option<String>,
@@ -186,6 +206,12 @@ fn after_track(open: bool, index: usize, loaded: usize, total: usize) -> AfterTr
 #[allow(clippy::struct_excessive_bools)] // independent flags, each documented
 struct Pharos {
     view: View,
+    /// The server in use: the saved one, else the build's, else none.
+    server: Option<String>,
+    /// Whether `server` was set before start, so there is no saved one to read.
+    server_known: bool,
+    /// The address field.
+    entry: TextEntry,
     account: Option<Account>,
     tasks: Vec<(TaskId, Work)>,
     /// The sections, once pharos has said which libraries there are.
@@ -224,7 +250,7 @@ struct Pharos {
     resume_now: bool,
     /// Whether the open album came from the home screen, which Back returns to.
     album_from_home: bool,
-    /// Whether the home screen's top-right menu, which holds Sign out, is open.
+    /// Whether the home screen's top-right menu, which holds Sign out and Change server, is open.
     home_menu_open: bool,
 }
 
@@ -232,6 +258,9 @@ impl Default for Pharos {
     fn default() -> Self {
         Self {
             view: View::Opening,
+            server: None,
+            server_known: false,
+            entry: TextEntry::new().address().opened_by(TYPE_SERVER),
             account: None,
             tasks: Vec::new(),
             sections: None,
@@ -247,7 +276,7 @@ impl Default for Pharos {
             report_timer: None,
             draw_wait: None,
             cover_retry: None,
-            reading: Reading::new(SERVER, VERSION),
+            reading: Reading::new("", VERSION),
             listening: Vec::new(),
             resume_at: None,
             resume_now: false,
@@ -306,17 +335,97 @@ impl Pharos {
         task
     }
 
+    /// The server in use, or nothing before one is chosen, when no request
+    /// is made.
+    fn server(&self) -> &str {
+        self.server.as_deref().unwrap_or_default()
+    }
+
+    /// Takes `server` as the one in use.
+    fn use_server(&mut self, server: String) {
+        self.reading.set_server(&server);
+        self.server = Some(server);
+    }
+
+    /// The address screen, with nothing typed yet.
+    fn ask_server(&mut self, context: &mut Context, problem: Option<&'static str>) {
+        self.entry.close();
+        self.view = View::Address { problem };
+        self.show(context);
+    }
+
+    /// What the owner typed: taken and saved, then on to signing in, or
+    /// refused with the reason and the text back in the field to correct.
+    fn typed_server(&mut self, context: &mut Context, text: &str) {
+        match api::server_address(text) {
+            Ok(server) => {
+                context.log(LogLevel::Info, "pharos: server address taken");
+                context
+                    .store()
+                    .save(SERVER_KEY, server.clone().into_bytes());
+                self.use_server(server);
+                self.sign_in(context);
+            }
+            Err(reason) => {
+                context.log(
+                    LogLevel::Info,
+                    format!("pharos: server address refused: {reason}"),
+                );
+                self.view = View::Address {
+                    problem: Some(reason),
+                };
+                self.entry.open_with(text);
+            }
+        }
+    }
+
+    /// What follows once the saved server, if any, has been read.
+    fn server_read(&mut self, context: &mut Context, saved: Option<&[u8]>) {
+        let saved = saved
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| api::server_address(text).ok());
+        let source = if saved.is_some() { "saved" } else { "build" };
+        if let Some(server) =
+            saved.or_else(|| BUILD_SERVER.and_then(|build| api::server_address(build).ok()))
+        {
+            context.log(LogLevel::Info, format!("pharos: server from {source}"));
+            self.use_server(server);
+            context.store().load(ACCOUNT_KEY);
+        } else {
+            context.log(LogLevel::Info, "pharos: no server, asking");
+            self.view = View::Address { problem: None };
+            self.show(context);
+        }
+    }
+
     fn sign_in(&mut self, context: &mut Context) {
         self.view = View::SignIn { code: None };
         self.post(
             context,
-            api::initiate_url(SERVER),
+            api::initiate_url(self.server()),
             String::new(),
             Work::Initiate,
         );
     }
 
     fn sign_out(&mut self, context: &mut Context) {
+        self.forget_account(context);
+        self.sign_in(context);
+    }
+
+    /// Changes server, once confirmed: signs out, forgets the server and the
+    /// downloads that came from it, and asks for an address.
+    fn change_server(&mut self, context: &mut Context) {
+        context.log(LogLevel::Info, "pharos: changing server");
+        self.reading.forget_downloads(context);
+        self.forget_account(context);
+        context.store().forget(SERVER_KEY);
+        self.server = None;
+        self.reading.set_server("");
+        self.ask_server(context, None);
+    }
+
+    fn forget_account(&mut self, context: &mut Context) {
         self.stop_playing(context);
         self.account = None;
         self.sections = None;
@@ -328,14 +437,13 @@ impl Pharos {
         self.drop_covers(context);
         self.reading.reset(context);
         context.store().forget(ACCOUNT_KEY);
-        self.sign_in(context);
     }
 
     fn load_views(&mut self, context: &mut Context) {
         let Some(account) = &self.account else {
             return;
         };
-        let url = api::views_url(SERVER, account);
+        let url = api::views_url(self.server(), account);
         let account = account.clone();
         self.view = View::Home;
         self.sections = None;
@@ -358,7 +466,7 @@ impl Pharos {
         {
             return;
         }
-        let url = api::resume_audio_url(SERVER, account);
+        let url = api::resume_audio_url(self.server(), account);
         self.fetch(context, url, Work::Listening);
         self.reading.fetch_known(context);
     }
@@ -423,7 +531,7 @@ impl Pharos {
             .take(AT_ONCE.saturating_sub(asking.len()))
             .collect();
         for id in next {
-            let url = api::item_url(SERVER, &account, &id);
+            let url = api::item_url(self.server(), &account, &id);
             self.fetch(context, url, Work::ListeningAlbum { id });
         }
     }
@@ -626,7 +734,7 @@ impl Pharos {
             }
             let (width, height) = self.cover_size(context, id);
             let item = id.strip_prefix(HOME_COVER).unwrap_or(id);
-            let url = api::image_url(SERVER, item, Some(tag), width, height);
+            let url = api::image_url(self.server(), item, Some(tag), width, height);
             let Some(task) = context.spawn(Task::Fetch {
                 url,
                 offset: 0,
@@ -878,7 +986,7 @@ impl Pharos {
         let Some(account) = &self.account else {
             return;
         };
-        let url = api::albums_url(SERVER, account, library, start);
+        let url = api::albums_url(self.server(), account, library, start);
         let kind = self.kind;
         self.fetch(context, url, Work::Shelf { kind, start });
     }
@@ -911,7 +1019,7 @@ impl Pharos {
         let Some(account) = &self.account else {
             return;
         };
-        let url = api::tracks_url(SERVER, account, &album, start);
+        let url = api::tracks_url(self.server(), account, &album, start);
         self.fetch(context, url, Work::Tracks { album, start });
     }
 
@@ -965,7 +1073,7 @@ impl Pharos {
         index: usize,
     ) -> Option<(String, String, AudioMetadata, String)> {
         let (entry, account) = (self.tracks.entries.get(index)?, self.account.as_ref()?);
-        let url = api::stream_url(SERVER, account, &entry.id);
+        let url = api::stream_url(self.server(), account, &entry.id);
         let by = if entry.by.is_empty() {
             &album.by
         } else {
@@ -1051,7 +1159,7 @@ impl Pharos {
         );
         self.post(
             context,
-            Report::Stopped.url(SERVER),
+            Report::Stopped.url(self.server()),
             body,
             Work::Report(Report::Stopped),
         );
@@ -1120,7 +1228,12 @@ impl Pharos {
         let paused = !playing.player.is_playing();
         playing.sound_reported = !paused;
         let body = api::report_body(&playing.track, position_ms, paused);
-        self.post(context, report.url(SERVER), body, Work::Report(report));
+        self.post(
+            context,
+            report.url(self.server()),
+            body,
+            Work::Report(report),
+        );
     }
 
     fn completed(&mut self, context: &mut Context, work: Work, bytes: &[u8]) {
@@ -1134,14 +1247,14 @@ impl Pharos {
             },
             Work::Wait { secret } => {
                 if matches!(self.view, View::SignIn { .. }) {
-                    let url = api::connect_url(SERVER, &secret);
+                    let url = api::connect_url(self.server(), &secret);
                     self.fetch(context, url, Work::Poll { secret });
                 }
             }
             Work::Poll { secret } => {
                 if api::parse_connected(bytes) {
                     let body = api::finish_body(&secret);
-                    self.post(context, api::finish_url(SERVER), body, Work::Finish);
+                    self.post(context, api::finish_url(self.server()), body, Work::Finish);
                 } else {
                     self.sleep(context, POLL_SECONDS, Work::Wait { secret });
                 }
@@ -1422,6 +1535,16 @@ impl Pharos {
     fn screen(&self, context: &Context) -> Screen {
         match &self.view {
             View::Opening => ScreenBuilder::new("pharos").top_bar("Pharos").build(),
+            View::Address { problem } => self.address_screen(*problem),
+            View::ConfirmServer => ScreenBuilder::new("pharos-change-server")
+                .top_bar("Pharos")
+                .confirm(
+                    "Change server",
+                    "This signs out and removes the books downloaded to this reader.",
+                    ("server-change", "Change server"),
+                    ("server-keep", "Keep it"),
+                )
+                .build(),
             View::SignIn { code: None } => ScreenBuilder::new("pharos-sign-in")
                 .top_bar("Sign in to Pharos")
                 .activity("Asking Pharos for a sign-in code", None)
@@ -1503,6 +1626,38 @@ impl Pharos {
                 .primary_button("retry", "Try again")
                 .build(),
         }
+    }
+
+    /// Asks for the server's address: the build's own when it has one, or
+    /// the reader's keyboard for a typed one. The field opens when tapped,
+    /// not with the screen, so the choice stays in reach behind it.
+    fn address_screen(&self, problem: Option<&'static str>) -> Screen {
+        let screen = ScreenBuilder::new("pharos-address")
+            .top_bar("Pharos")
+            .owns_back(self.entry.is_open());
+        if self.entry.is_open() {
+            return screen
+                .text_entry_with_hint(
+                    &self.entry,
+                    "Your Pharos server address",
+                    problem.unwrap_or("It starts with https://"),
+                    "Connect",
+                )
+                .build();
+        }
+        let screen = screen.heading("Your Pharos server address");
+        let screen = match problem {
+            Some(problem) => screen.banner(BannerLevel::Attention, problem),
+            None => screen,
+        };
+        let options: Vec<(&str, String)> = BUILD_SERVER
+            .map(|build| (USE_BUILD_SERVER, format!("Use {build}")))
+            .into_iter()
+            .collect();
+        screen
+            .choose("", options)
+            .or_type(TYPE_SERVER, "Type the address...")
+            .build()
     }
 
     /// The tiles of the shelf page showing, each with its cover when it has
@@ -1624,7 +1779,11 @@ impl Pharos {
     fn recent_rows(&self, listening: usize, reading: usize) -> ScreenBuilder {
         let mut screen = self
             .now_playing(ScreenBuilder::new("pharos-home").top_bar("Pharos"))
-            .top_bar_overflow(HOME_MENU, self.home_menu_open, [("sign-out", "Sign out")]);
+            .top_bar_overflow(
+                HOME_MENU,
+                self.home_menu_open,
+                [("change-server", "Change server"), ("sign-out", "Sign out")],
+            );
         if listening > 0 {
             screen = screen
                 .section("Continue listening")
@@ -1685,8 +1844,57 @@ impl Pharos {
         screen.build()
     }
 
+    /// Answers input on the address and confirm screens. Whether it was one.
+    fn address_action(&mut self, context: &mut Context, action: ActionId) -> bool {
+        match self.view {
+            View::Address { .. } => {
+                if self.entry.is_open() && action == ActionId::BACK {
+                    self.ask_server(context, None);
+                } else if let Some(typing) = self.entry.handle(action) {
+                    match typing {
+                        Typing::Submitted(text) => self.typed_server(context, &text),
+                        Typing::Cancelled => self.view = View::Address { problem: None },
+                        _ => {}
+                    }
+                    self.show(context);
+                } else if action == action_id(USE_BUILD_SERVER) {
+                    if let Some(build) = BUILD_SERVER.and_then(|b| api::server_address(b).ok()) {
+                        self.use_server(build);
+                        self.sign_in(context);
+                    }
+                    self.show(context);
+                } else {
+                    // Back on the address screen has nowhere to go, and is
+                    // answered with the screen already showing.
+                    self.show(context);
+                }
+                true
+            }
+            View::Home if action == action_id("sign-out") => {
+                self.sign_out(context);
+                self.show(context);
+                true
+            }
+            View::Home if action == action_id("change-server") => {
+                self.view = View::ConfirmServer;
+                self.show(context);
+                true
+            }
+            View::ConfirmServer => {
+                if action == action_id("server-change") {
+                    self.change_server(context);
+                } else {
+                    self.go_home(context);
+                    self.show(context);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Opens or closes the home screen's menu. Any input while it is open
-    /// closes it, and only Sign out goes on to be answered: a tap outside it
+    /// closes it, and only Sign out and Change server go on to be answered: a tap outside it
     /// arrives as Back, which must not leave home. Whether the input was used.
     fn home_menu(&mut self, action: ActionId) -> bool {
         if !matches!(self.view, View::Home) {
@@ -1696,7 +1904,9 @@ impl Pharos {
             self.home_menu_open = !self.home_menu_open;
             return true;
         }
-        std::mem::take(&mut self.home_menu_open) && action != action_id("sign-out")
+        std::mem::take(&mut self.home_menu_open)
+            && action != action_id("sign-out")
+            && action != action_id("change-server")
     }
 
     /// Answers a tap on the home screen: a recent tile, or a section.
@@ -1849,6 +2059,8 @@ impl Pharos {
     fn log_draw(&self, context: &mut Context, verdict: &str, cause: &str) {
         let view = match &self.view {
             View::Opening => "opening",
+            View::Address { .. } => "address",
+            View::ConfirmServer => "confirm-server",
             View::SignIn { .. } => "sign-in",
             View::Home => "home",
             View::Library(_) => "shelf",
@@ -1917,12 +2129,20 @@ fn work_label(work: &Work) -> &'static str {
 
 impl KoboApp for Pharos {
     fn on_start(&mut self, context: &mut Context) {
-        context.store().load(ACCOUNT_KEY);
+        if self.server_known {
+            context.store().load(ACCOUNT_KEY);
+        } else {
+            context.store().load(SERVER_KEY);
+        }
         self.show(context);
     }
 
     fn on_store(&mut self, context: &mut Context, result: StoreResult) {
         if let StoreResult::Loaded { key, value } = result {
+            if key == SERVER_KEY {
+                self.server_read(context, value.as_deref());
+                return;
+            }
             if key != ACCOUNT_KEY {
                 return;
             }
@@ -1978,6 +2198,9 @@ impl KoboApp for Pharos {
         // Input is always answered with a draw, and the wait's task slot is
         // wanted for what the input asks for.
         self.end_draw_wait(context);
+        if self.address_action(context, action) {
+            return;
+        }
         if matches!(self.view, View::Books) {
             match self.reading.action(context, action) {
                 Leave::Back => self.go_home(context),
@@ -2043,8 +2266,6 @@ impl KoboApp for Pharos {
             self.about = Some(0);
         } else if action == action_id("now-playing") && self.playing.is_some() {
             self.view = View::Player;
-        } else if action == action_id("sign-out") {
-            self.sign_out(context);
         } else if action == action_id("page-next") {
             self.turn(context, true);
         } else if action == action_id("page-back") {
