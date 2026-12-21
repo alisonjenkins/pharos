@@ -17,6 +17,19 @@
 /// Where the guest page POSTs the link's fragment.
 pub const REDEEM_PATH: &str = "/pharos/guest/redeem";
 
+/// What the guest page opens on a session resumed with a guest token: its
+/// `Group`, and nothing else. A guest session refuses every other capability
+/// (ADR-0173 T4) and counts each refusal in
+/// `pharos_token_scope_refused_total{scope="guest"}` with a warning, so
+/// [`NativeApi::new`](crate::api::NativeApi::new), which asks for the
+/// library, playback, prefs, telemetry and user data up front, would log
+/// five refusals on every guest page load and bury a real probe among them.
+pub fn guest_group(
+    session: &pharos_api::pharos_capnp::session::Client,
+) -> crate::group::NativeGroup {
+    crate::group::NativeGroup::new(session)
+}
+
 /// The two halves of a guest link's fragment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GuestLink {

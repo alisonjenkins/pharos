@@ -37,8 +37,14 @@ impl Groups {
     /// The groups of `api`'s session, as the member `device`: the server keys
     /// a member by user and device, so each tab or TV needs its own id.
     pub fn new(api: &NativeApi, device: String) -> Self {
+        Self::of_group(api.group().clone(), device)
+    }
+
+    /// The groups of a session's `group` capability alone, as the member
+    /// `device`: what the guest page has (FR-902).
+    pub fn of_group(group: NativeGroup, device: String) -> Self {
         Self {
-            group: Rc::new(RefCell::new(api.group().clone())),
+            group: Rc::new(RefCell::new(group)),
             member: Rc::default(),
             generation: Rc::default(),
             call: CallInfo {

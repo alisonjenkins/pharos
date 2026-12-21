@@ -429,6 +429,85 @@ async fn a_guest_redeems_joins_and_drives_play_pause_and_seek() {
     assert_eq!(r.status, StatusCode::OK);
 }
 
+/// A native session resumed with `token` over an in-memory byte stream,
+/// served on this thread (so this thread's metric recorder sees it).
+async fn session_over_stream(rig: &Rig, token: &str) -> session::Client {
+    use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty, RpcSystem};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+    let ctx = rpc::ConnectionCtx::admit(None, LOCAL, &rpc::limits::ConnectionLimits::default(), 16)
+        .unwrap();
+    let conn = Rc::new(Connection::new());
+    let served = rpc::bootstrap_client(rig.fx.state.clone(), ctx, &conn);
+    let (sr, sw) = tokio::io::split(server_end);
+    actix_web::rt::spawn(rpc::serve(sr, sw, served));
+    let (cr, cw) = tokio::io::split(client_end);
+    let network = twoparty::VatNetwork::new(
+        cr.compat(),
+        cw.compat_write(),
+        Side::Client,
+        Default::default(),
+    );
+    let mut system = RpcSystem::new(Box::new(network), None);
+    let client: bootstrap::Client = system.bootstrap(Side::Server);
+    actix_web::rt::spawn(async move {
+        let _ = system.await;
+    });
+    let session = crate::revocation::signed_in(&client, token).await;
+    rig.keep.borrow_mut().push(client);
+    session
+}
+
+/// What the guest page opens on its session (`guest_group`) asks for
+/// nothing the Guest scope refuses: a page load that joins and plays adds no
+/// `pharos_token_scope_refused_total{scope="guest"}`, so that counter stays a
+/// signal of a guest reaching for something it may not have.
+///
+/// Disarm check (run once, went red with 5): `guest_group` building the whole
+/// `NativeApi` and handing back its group, as the guest page first did.
+#[actix_web::test]
+async fn the_guest_page_session_makes_no_refused_call() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, mut host_seen, gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let refused_now = || {
+        crate::telemetry::counter(
+            &snapshotter,
+            "pharos_token_scope_refused_total",
+            &[("scope", "guest")],
+        )
+    };
+    let before = refused_now();
+    // Over a byte stream, as the browser's socket: a call is sent as it is
+    // made, where an in-thread capability runs one only when awaited.
+    let session = session_over_stream(&rig, &token).await;
+    let (on_update, mut seen) = collector();
+    let guest = pharos_client::guest::guest_group(&session)
+        .join(&call("guest-page"), &gid, on_update)
+        .await
+        .unwrap();
+    ready(&host, &mut host_seen).await;
+    ready(&guest, &mut seen).await;
+    guest.pause(&call("guest-page")).await.unwrap();
+    // A round trip after the pipelined calls, so any refusal has landed.
+    assert_eq!(
+        crate::login::me_name(&session).await.as_deref(),
+        Some("Sam (guest)")
+    );
+    assert_eq!(
+        refused_now() - before,
+        0,
+        "the guest page asked for nothing refused"
+    );
+    drop(app);
+}
+
 /// T5: a guest may pause and seek but not change what the group plays, nor
 /// mint, list or revoke passes, nor reach any other group.
 #[actix_web::test]
