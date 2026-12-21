@@ -150,7 +150,7 @@ async function anotherDeviceReadsOn(
 async function keepFixture(page: Page, name = "Reader Fixture"): Promise<void> {
   await openBookPage(page, name);
   await page.locator("#pharos-keep-offline").click();
-  await expect(page.locator("#pharos-keep-offline")).toHaveText("Remove from device", {
+  await expect(page.locator("#pharos-keep-offline")).toHaveText("Remove download", {
     timeout: 20_000,
   });
 }
@@ -209,11 +209,11 @@ test.describe("books kept on the device (spec 036)", () => {
     expect(logs.some((l) => l.startsWith("pharos: kept persist granted="))).toBe(true);
 
     // Settings, Offline lists it with its size and why.
-    await page.goto("/ui/settings/offline");
+    await page.goto("/ui/settings/downloads");
     const row = page.locator(".pharos-kept-row");
     await expect(row).toHaveCount(1, { timeout: 15_000 });
     await expect(row).toContainText("Reader Fixture");
-    await expect(row).toContainText("kept by hand");
+    await expect(row).toContainText("downloaded by you");
     await expect(page.locator("#pharos-kept-total")).toHaveText(/^1 book · /);
 
     // No connection: the shell starts from the worker and keeps the usual
@@ -246,9 +246,9 @@ test.describe("books kept on the device (spec 036)", () => {
 
     // Back online: Remove deletes the bytes and the record.
     await page.context().setOffline(false);
-    await page.goto("/ui/settings/offline");
+    await page.goto("/ui/settings/downloads");
     await expect(page.locator(".pharos-kept-row")).toHaveCount(1, { timeout: 30_000 });
-    await page.getByRole("button", { name: "Remove Reader Fixture from this device" }).click();
+    await page.getByRole("button", { name: "Remove download: Reader Fixture" }).click();
     await expect(page.locator(".pharos-kept-row")).toHaveCount(0);
     await expect(page.locator("#pharos-kept-empty")).toBeVisible();
     expect(await bookCaches(page)).toEqual({});
@@ -384,7 +384,7 @@ test.describe("books kept on the device (spec 036)", () => {
     const { page } = await signedIn(browser);
     await openBookPage(page, "Reader Paged");
     await page.locator("#pharos-keep-offline").click();
-    await expect(page.locator("#pharos-keep-offline")).toHaveText("Remove from device", {
+    await expect(page.locator("#pharos-keep-offline")).toHaveText("Remove download", {
       timeout: 30_000,
     });
     expect((await record(page)).books[0]).toMatchObject({ format: "pdf" });
@@ -439,7 +439,7 @@ test.describe("books kept on the device (spec 036)", () => {
 
     // Offline, a reload starts from the kept list and the book opens from the cache.
     await page.context().setOffline(true);
-    await page.goto("/ui/settings/offline");
+    await page.goto("/ui/settings/downloads");
     await expect(page.locator(".pharos-offline-note")).toBeVisible({ timeout: 30_000 });
     await expect(page.locator(".pharos-kept-row")).toContainText("reading now");
     await page.getByRole("link", { name: "Reader Fixture" }).click();
@@ -464,7 +464,7 @@ test.describe("books kept on the device (spec 036)", () => {
     expect(Object.values(await bookCaches(page)).flat()).toHaveLength(1);
     expect(logs.some((l) => /^pharos: kept evict item=\d+ why=beyond-last bytes=\d+/.test(l))).toBe(true);
 
-    await page.goto("/ui/settings/offline");
+    await page.goto("/ui/settings/downloads");
     await expect(page.locator(".pharos-kept-row")).toHaveCount(1, { timeout: 15_000 });
     await expect(page.locator(".pharos-kept-row")).toContainText("recent");
     await page.context().close();
@@ -478,10 +478,10 @@ test.describe("books kept on the device (spec 036)", () => {
     await readBook(page, "Reader Fixture");
     await expect.poll(() => keptTitles(page), { timeout: 20_000 }).toEqual(["Reader Fixture", "Reader Second"]);
 
-    await page.goto("/ui/settings/offline");
+    await page.goto("/ui/settings/downloads");
     await expect(page.locator(".pharos-kept-row")).toHaveCount(2, { timeout: 15_000 });
     await expect(page.locator(".pharos-kept-row").filter({ hasText: "Reader Second" })).toContainText(
-      "kept by hand",
+      "downloaded by you",
     );
     await expect(page.locator(".pharos-kept-row").filter({ hasText: "Reader Fixture" })).toContainText(
       "reading now",
@@ -493,7 +493,7 @@ test.describe("books kept on the device (spec 036)", () => {
     // Nothing is removed until the list or a book opens again.
     expect(await keptTitles(page)).toEqual(["Reader Fixture", "Reader Second"]);
 
-    await page.goto("/ui/settings/offline");
+    await page.goto("/ui/settings/downloads");
     await expect(page.locator(".pharos-kept-row")).toHaveCount(1, { timeout: 15_000 });
     await expect(page.locator(".pharos-kept-row")).toContainText("Reader Second");
     expect(await keptTitles(page)).toEqual(["Reader Second"]);

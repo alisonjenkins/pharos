@@ -111,9 +111,9 @@ impl KeepState {
 
     pub fn label(self) -> String {
         match self {
-            Self::NotKept => "Not kept".to_owned(),
+            Self::NotKept => "Not downloaded".to_owned(),
             Self::Downloading { done, total } => format!("Downloading {done} of {total}"),
-            Self::Kept => "Kept".to_owned(),
+            Self::Kept => "Downloaded".to_owned(),
             Self::Failed { failed: 1 } => "1 track failed".to_owned(),
             Self::Failed { failed } => format!("{failed} tracks failed"),
         }
@@ -258,7 +258,7 @@ mod tests {
     fn a_container_that_is_not_pinned_is_not_kept() {
         let state = KeepState::of(&[pinned("a", &[TrackState::Cached])], &album("b"));
         assert_eq!(state, KeepState::NotKept);
-        assert_eq!(state.label(), "Not kept");
+        assert_eq!(state.label(), "Not downloaded");
         assert!(!state.is_kept());
     }
 
@@ -279,7 +279,7 @@ mod tests {
         let d = pinned("a", &[TrackState::Cached, TrackState::Cached]);
         let state = KeepState::of(&[d], &album("a"));
         assert_eq!(state, KeepState::Kept);
-        assert_eq!(state.label(), "Kept");
+        assert_eq!(state.label(), "Downloaded");
     }
 
     #[test]

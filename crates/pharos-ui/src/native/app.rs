@@ -55,7 +55,7 @@ use super::playback::{
     OVERLAY_EFFECT_KEY, SPEAKER_COLOURS_KEY, SUBTITLE_SIZE_KEY, TIER_DROP_KEY, VOLUME_KEY,
 };
 use super::playback_settings;
-use super::ports::{native_audio, offline_store};
+use super::ports::native_audio;
 use super::preplay::{self, PlayPicks, TrackChoices};
 use super::privacy;
 use super::quality::{self, QualityView, Watch};
@@ -3162,21 +3162,13 @@ fn Screen(route: Route) -> Element {
             rsx! { SettingsLayout { current: Section::Playback, PlaybackScreen {} } }
         }
         Route::Privacy => rsx! { SettingsLayout { current: Section::Privacy, PrivacyScreen {} } },
-        Route::Offline => rsx! { SettingsLayout { current: Section::Offline, {on_this_device()} } },
-        Route::OfflineMusic if offline_store().is_some() => {
-            rsx! { SettingsLayout { current: Section::OfflineMusic, super::offline_view::OfflineMusicSettings {} } }
+        Route::Downloads => {
+            rsx! { SettingsLayout { current: Section::Downloads, DownloadsPage {} } }
         }
-        Route::OfflineMusic => rsx! { NotFoundView { path: Route::OfflineMusic.path() } },
-        Route::Downloads
-            if offline_store().is_some()
-                || super::kept_video_view::shown_video_store().is_some() =>
-        {
-            rsx! {
-                super::offline_view::DownloadsScreen {}
-                super::kept_video_view::VideoDownloads {}
-            }
+        Route::Moved { from, to } => {
+            platform::info(&format!("pharos: route moved from={from} to={}", to.path()));
+            rsx! { Redirect { to: *to } }
         }
-        Route::Downloads => rsx! { NotFoundView { path: Route::Downloads.path() } },
         Route::Find => rsx! { FindScreen {} },
         Route::Together => rsx! { TogetherScreen {} },
         Route::TogetherGroup(id) => rsx! { InviteScreen { id } },
@@ -3214,8 +3206,24 @@ fn reconcile_kept_books(user: &str) {
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
 fn reconcile_kept_books(_user: &str) {}
 
-/// Settings, Offline: the books kept on this device. The cache is the
-/// browser's, so the other builds say so.
+/// Settings, Downloads (spec 051 FR-702): what is downloaded to this
+/// device, a part per kind. Videos and music show where their store is (the
+/// phone app); books on every build.
+#[component]
+fn DownloadsPage() -> Element {
+    rsx! {
+        section { class: "pharos-settings-page pharos-downloads-page", aria_labelledby: "downloads-page-title",
+            h2 { id: "downloads-page-title", "Downloads" }
+            super::kept_video_view::VideoDownloads {}
+            super::offline_view::DownloadsScreen {}
+            super::offline_view::OfflineMusicSettings {}
+            {on_this_device()}
+        }
+    }
+}
+
+/// Settings, Downloads, its books: the books downloaded to this device. The
+/// cache is the browser's, so the other builds say so.
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 fn on_this_device() -> Element {
     rsx! { super::kept_web::OnThisDevice {} }
@@ -3224,9 +3232,9 @@ fn on_this_device() -> Element {
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
 fn on_this_device() -> Element {
     rsx! {
-        section { class: "pharos-settings-page",
-            h2 { "On this device" }
-            p { class: "pharos-settings-lede", "Keeping books to read offline works in the browser app." }
+        section { class: "pharos-downloads", aria_labelledby: "books-downloads-title",
+            h3 { id: "books-downloads-title", "Books" }
+            p { class: "pharos-setting-help", "Downloading books works in the browser app." }
         }
     }
 }

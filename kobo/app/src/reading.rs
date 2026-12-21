@@ -643,7 +643,7 @@ impl Reading {
             .toggle(
                 "books-downloaded",
                 "Downloaded only",
-                "Books saved on this reader",
+                "Books downloaded to this device",
                 draft.downloaded,
             )
             .primary_button("books-filter-apply", "Show books")
@@ -832,7 +832,7 @@ impl Reading {
         let by = (!book.author.is_empty()).then(|| book.author.clone());
         let downloaded = self.downloaded(book);
         let facts = if downloaded {
-            vec![("On this reader", "Downloaded".to_owned())]
+            vec![("On this device", "Downloaded".to_owned())]
         } else {
             Vec::new()
         };
@@ -848,7 +848,7 @@ impl Reading {
             Support::Reads(_) if downloaded => screen
                 .primary_button("book-read", "Read")
                 .button("book-remove", "Remove download"),
-            Support::Reads(_) => screen.primary_button("book-read", "Download and read"),
+            Support::Reads(_) => screen.primary_button("book-read", "Download"),
         };
         if matches!(teaser, Some((_, true))) {
             screen = screen.button("book-about", "About this book");

@@ -56,7 +56,7 @@ async function keepBook(page: Page, name: string): Promise<void> {
   await hit.click();
   await expect(page.locator(".pharos-main")).toContainText(name, { timeout: 15_000 });
   await page.locator("#pharos-keep-offline").click();
-  await expect(page.locator("#pharos-keep-offline")).toHaveText("Remove from device", {
+  await expect(page.locator("#pharos-keep-offline")).toHaveText("Remove download", {
     timeout: 20_000,
   });
 }
