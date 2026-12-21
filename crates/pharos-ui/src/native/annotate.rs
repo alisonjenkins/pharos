@@ -247,13 +247,21 @@ pub enum Spot {
     Page(PageLocator),
     /// A time in an audiobook track.
     Time(u64),
+    /// A place the Kobo app wrote (`kobo:`, V1589): its reader's own, which
+    /// this reader cannot follow, so it is listed "from the Kobo" with no
+    /// jump.
+    Kobo,
     /// A locator this reader does not write (another reader's, or garbled).
     Other,
 }
 
+/// What every locator the Kobo app writes starts with (V1589).
+pub const KOBO_PREFIX: &str = "kobo:";
+
 pub fn spot(a: &Annotation) -> Spot {
     match &a.place {
         AnnotationPlace::TimeMs(ms) => Spot::Time(*ms),
+        AnnotationPlace::Locator(l) if l.starts_with(KOBO_PREFIX) => Spot::Kobo,
         AnnotationPlace::Locator(l) => l
             .parse::<Locator>()
             .map(Spot::Text)
@@ -267,7 +275,8 @@ fn rank(a: &Annotation) -> (u8, u64, u64) {
         Spot::Text(l) => (0, u64::from(l.spine), u64::from(l.offset)),
         Spot::Page(p) => (1, u64::from(p.page()), 0),
         Spot::Time(ms) => (2, ms, 0),
-        Spot::Other => (3, 0, 0),
+        Spot::Kobo => (3, 0, 0),
+        Spot::Other => (4, 0, 0),
     }
 }
 
@@ -844,7 +853,9 @@ mod tests {
         assert!(matches!(spot(&at(1, "epub1:2:3", 0)), Spot::Text(_)));
         assert!(matches!(spot(&at(1, "pdf1:4", 0)), Spot::Page(p) if p.page() == 4));
         assert_eq!(spot(&timed(1, 9)), Spot::Time(9));
-        assert_eq!(spot(&at(1, "kobo:1", 0)), Spot::Other);
+        assert_eq!(spot(&at(1, "kobo:b:1", 0)), Spot::Kobo);
+        assert_eq!(spot(&at(1, "kobo:r:3.0", 0)), Spot::Kobo);
+        assert_eq!(spot(&at(1, "elsewhere:1", 0)), Spot::Other);
     }
 
     #[test]
