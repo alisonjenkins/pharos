@@ -516,3 +516,66 @@ async fn live_tv_access_off_reads_as_not_configured() {
             .collect();
     assert_eq!(denied, expected);
 }
+
+/// FR-903 / V1602: live channels carry no rating, so an account whose age
+/// limit hides unrated titles meets live TV as if none were configured,
+/// counted under `reason="unrated_blocked"`. A limit alone leaves live TV on.
+/// Disarm check: with `live_tv_withheld` ignoring the limit, the limited
+/// account is shown the channels.
+#[actix_web::test]
+async fn an_age_limit_that_hides_unrated_titles_withholds_live_tv() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+
+    let (state, _allowed_token, _td) = seed_state_with_live_tv().await;
+    let mut tokens = Vec::new();
+    for (name, block_unrated) in [("kid", vec!["Movie".to_string()]), ("teen", Vec::new())] {
+        let uid = UserId::new();
+        state
+            .stores
+            .create(UserRecord {
+                id: uid,
+                name: name.into(),
+                password_hash: SecretString::new("x"),
+                policy: UserPolicy {
+                    max_parental_rating: Some(10),
+                    block_unrated_items: block_unrated,
+                    ..UserPolicy::default()
+                },
+            })
+            .await
+            .unwrap();
+        let token = state.stores.issue(uid, "t").await.unwrap();
+        tokens.push(token.0.expose().to_string());
+    }
+    let app = test::init_service(build_app(state)).await;
+    let channels = |token: &str| {
+        test::TestRequest::get()
+            .uri("/LiveTv/Channels")
+            .insert_header(("X-Emby-Token", token))
+            .to_request()
+    };
+    let kid: serde_json::Value = test::call_and_read_body_json(&app, channels(&tokens[0])).await;
+    assert_eq!(kid["TotalRecordCount"], 0, "kid: {kid}");
+    let teen: serde_json::Value = test::call_and_read_body_json(&app, channels(&tokens[1])).await;
+    assert_eq!(teen["TotalRecordCount"], 2, "teen: {teen}");
+
+    let counted: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| {
+            key.key().name() == "pharos_live_tv_access_denied_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "reason" && l.value() == "unrated_blocked")
+        })
+        .map(|(.., v)| match v {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    assert_eq!(counted, 1);
+}
