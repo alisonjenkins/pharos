@@ -106,6 +106,53 @@ async fn localization_parental_ratings_nonempty() {
     );
 }
 
+/// B1592 / V1603: a limit picked from the catalogue lets that rating through
+/// and nothing above it. The catalogue serves the gating table's own scores,
+/// so jellyfin-web's picker and Manage set the limit they show.
+/// Disarm check: with the old fixed catalogue (PG-13 = 7), a PG-13 limit
+/// hides the PG-13 item.
+#[actix_web::test]
+async fn a_rating_picked_from_the_catalogue_lets_that_rating_through() {
+    let f = seed_rich().await;
+    let app = test::init_service(build_app(f.state.clone())).await;
+    let req = test::TestRequest::get()
+        .uri("/Localization/ParentalRatings")
+        .insert_header(("X-Emby-Token", f.admin_token.as_str()))
+        .to_request();
+    let catalogue: Value = test::call_and_read_body_json(&app, req).await;
+    let score = |name: &str| {
+        catalogue
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["Name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from {catalogue}"))["Value"]
+            .as_i64()
+            .unwrap()
+    };
+    let g = guest(&f);
+    // The rich item is rated PG-13.
+    let rich = format!("/Items/{}", f.rich_item_id);
+    let status_at = |limit: i64| {
+        let (f, g, app, rich) = (&f, &g, &app, &rich);
+        async move {
+            assert_eq!(
+                post_policy(f, g, json!({ "MaxParentalRating": limit })).await,
+                204
+            );
+            let req = test::TestRequest::get()
+                .uri(rich)
+                .insert_header(("X-Emby-Token", f.user_token.as_str()))
+                .to_request();
+            test::call_service(app, req).await.status().as_u16()
+        }
+    };
+    assert_eq!(status_at(score("PG-13")).await, 200, "PG-13 limit hid PG-13");
+    assert_eq!(status_at(score("PG")).await, 404, "PG limit showed PG-13");
+    assert_eq!(status_at(score("12A")).await, 404, "12A limit showed PG-13");
+    assert_eq!(status_at(score("15")).await, 200, "15 limit hid PG-13");
+}
+
 // ---- backlog T68: persist the full policy field set ----
 
 #[actix_web::test]
