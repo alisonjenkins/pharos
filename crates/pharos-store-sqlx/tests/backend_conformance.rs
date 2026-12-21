@@ -3946,6 +3946,97 @@ where
     MediaStore::sweep_unseen(&store, sweep, ROOT).await.unwrap();
 }
 
+/// `LyricsFlagStore` (051 FR-303): a repeat flag changes nothing, the admin
+/// list is newest first with the song's and user's names, a clear drops one
+/// song's flags only, and a deleted song takes its flags with it.
+async fn run_lyrics_flag_conformance<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::LyricsFlagStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{LyricsFlagReason as Why, LyricsFlagRow};
+    let ann = user_record("flagger-ann");
+    let ann = {
+        let id = ann.id;
+        UserStore::create(&store, ann).await.unwrap();
+        id
+    };
+    let bo = user_record("flagger-bo");
+    let bo = {
+        let id = bo.id;
+        UserStore::create(&store, bo).await.unwrap();
+        id
+    };
+    let (a, b): (MediaId, MediaId) = (8_201, 8_202);
+    for (id, title) in [(a, "Lantern Tide"), (b, "Paper Harbour")] {
+        MediaStore::put(&store, media_item(id, title))
+            .await
+            .unwrap();
+    }
+
+    assert!(store.lyrics_flags().await.unwrap().is_empty());
+    assert!(store
+        .flag_lyrics(a, ann, Why::WrongSong, 100)
+        .await
+        .unwrap());
+    assert!(
+        !store
+            .flag_lyrics(a, ann, Why::WrongSong, 500)
+            .await
+            .unwrap(),
+        "flagging twice stores nothing more"
+    );
+    assert!(store
+        .flag_lyrics(a, ann, Why::OutOfTime, 200)
+        .await
+        .unwrap());
+    assert!(store.flag_lyrics(b, bo, Why::OutOfTime, 300).await.unwrap());
+    assert!(store.flag_lyrics(a, bo, Why::WrongSong, 150).await.unwrap());
+
+    let row =
+        |item_id, item_name: &str, user_id, user_name: &str, reason, flagged_at| LyricsFlagRow {
+            item_id,
+            item_name: item_name.into(),
+            user_id,
+            user_name: user_name.into(),
+            reason,
+            flagged_at,
+        };
+    assert_eq!(
+        store.lyrics_flags().await.unwrap(),
+        vec![
+            row(b, "Paper Harbour", bo, "flagger-bo", Why::OutOfTime, 300),
+            row(a, "Lantern Tide", ann, "flagger-ann", Why::OutOfTime, 200),
+            row(a, "Lantern Tide", bo, "flagger-bo", Why::WrongSong, 150),
+            row(a, "Lantern Tide", ann, "flagger-ann", Why::WrongSong, 100),
+        ],
+        "newest first; the repeat kept the first flagged_at"
+    );
+
+    assert_eq!(store.clear_lyrics_flags(a).await.unwrap(), 3);
+    assert_eq!(store.clear_lyrics_flags(a).await.unwrap(), 0);
+    let left = store.lyrics_flags().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].item_id, b);
+    // After a clear the song can be flagged afresh.
+    assert!(store
+        .flag_lyrics(a, ann, Why::WrongSong, 400)
+        .await
+        .unwrap());
+
+    // A swept song takes its flags with it.
+    let sweep = MediaStore::begin_scan(&store, std::path::Path::new("/media/conformance"))
+        .await
+        .unwrap();
+    MediaStore::sweep_unseen(&store, sweep, "/media/conformance")
+        .await
+        .unwrap();
+    assert!(store.lyrics_flags().await.unwrap().is_empty());
+}
+
 /// `ReadPositionStore` (023): the contract that keeps a book's reading
 /// position apart from its playback state (V354) and drives "Continue
 /// reading".
@@ -4438,6 +4529,29 @@ async fn postgres_item_genre_lock_conformance() {
         .await
         .expect("connect postgres");
     run_item_genre_lock_conformance(p).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_lyrics_flag_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_lyrics_flag_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_lyrics_flag_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_lyrics_flag_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "lyrics_flag").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_lyrics_flag_conformance(p).await;
 }
 
 #[cfg(feature = "sqlite")]
