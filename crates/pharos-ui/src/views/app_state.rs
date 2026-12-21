@@ -19,6 +19,7 @@ use crate::client::{
     QuickConnectInitiate, RemoteSession, ScheduledTask, SearchHint, SeriesIdentity, ShowCandidate,
     ShowDetail, UserConfiguration,
 };
+use crate::client::{PolicyEdit, RatingChoice};
 use crate::views::admin::{fix_summary, PICK_PROMPT};
 use crate::views::server_picker::{load_saved_servers, save_servers};
 use crate::views::{
@@ -613,6 +614,17 @@ pub fn AdminPane(
             async move { fetch_virtual_folders(&base, &token).await }
         })
     };
+    // FR-903: the rating table for the age limit picker. Read once; the
+    // table is server configuration.
+    let ratings_resource = {
+        let base = server_base.clone();
+        let token = access_token;
+        use_resource(move || {
+            let base = base.clone();
+            let token = token.peek().clone();
+            async move { fetch_rating_choices(&base, &token).await }
+        })
+    };
     // Counts this page's successful sound-format saves (see device_deny_saved).
     let device_save_seq = use_signal::<u64>(|| 0);
     let devices_resource = {
@@ -1029,16 +1041,28 @@ pub fn AdminPane(
                             status_signal.set(Some(format!("Couldn't delete {subject}: {e}")))
                         }
                     },
-                    AdminAction::SetUserPolicy { user_id, is_admin } => {
-                        match set_user_policy(&base, &token, &user_id, is_admin).await {
-                            Ok(()) => status_signal.set(Some(if is_admin {
-                                format!("{subject} is now an admin.")
-                            } else {
-                                format!("{subject} is no longer an admin.")
+                    AdminAction::SetUserPolicy { user_id, edit } => {
+                        match set_user_policy(&base, &token, &user_id, &edit).await {
+                            Ok(()) => status_signal.set(Some(match &edit {
+                                PolicyEdit::Admin(true) => format!("{subject} is now an admin."),
+                                PolicyEdit::Admin(false) => {
+                                    format!("{subject} is no longer an admin.")
+                                }
+                                PolicyEdit::AgeLimit { max: None, .. } => {
+                                    format!("{subject} has no age limit now.")
+                                }
+                                PolicyEdit::AgeLimit { .. } => {
+                                    format!("Changed {subject}'s age limit.")
+                                }
                             })),
-                            Err(e) => status_signal.set(Some(format!(
-                                "Couldn't change {subject}'s admin rights: {e}"
-                            ))),
+                            Err(e) => status_signal.set(Some(match &edit {
+                                PolicyEdit::Admin(_) => {
+                                    format!("Couldn't change {subject}'s admin rights: {e}")
+                                }
+                                PolicyEdit::AgeLimit { .. } => {
+                                    format!("Couldn't change {subject}'s age limit: {e}")
+                                }
+                            })),
                         }
                     }
                     AdminAction::ResetUserPassword {
@@ -1297,6 +1321,10 @@ pub fn AdminPane(
         Some(Ok(v)) => v.clone(),
         _ => Vec::new(),
     };
+    let rating_choices: Vec<RatingChoice> = match ratings_resource.read_unchecked().as_ref() {
+        Some(Ok(v)) => v.clone(),
+        _ => Vec::new(),
+    };
     let libraries: Vec<LibraryFolder> = match libraries_resource.read_unchecked().as_ref() {
         Some(Ok(v)) => v.clone(),
         _ => Vec::new(),
@@ -1371,6 +1399,7 @@ pub fn AdminPane(
     rsx! {
         AdminView {
             users: users,
+            rating_choices: rating_choices,
             current_user_id: current_user_id,
             status: combined_status,
             on_action: action_handler,
@@ -2778,9 +2807,9 @@ async fn set_user_policy(
     base: &str,
     token: &str,
     user_id: &str,
-    is_admin: bool,
+    edit: &PolicyEdit,
 ) -> Result<(), String> {
-    crate::client::web::admin_set_user_policy(base, token, user_id, is_admin)
+    crate::client::web::admin_set_user_policy(base, token, user_id, edit)
         .await
         .map_err(|e| e.to_string())
 }
@@ -2790,9 +2819,21 @@ async fn set_user_policy(
     _base: &str,
     _token: &str,
     _user_id: &str,
-    _is_admin: bool,
+    _edit: &PolicyEdit,
 ) -> Result<(), String> {
     Err("admin_set_user_policy is only wired in the web build".into())
+}
+
+#[cfg(feature = "web")]
+async fn fetch_rating_choices(base: &str, token: &str) -> Result<Vec<RatingChoice>, String> {
+    crate::client::web::admin_parental_ratings(base, token)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "web"))]
+async fn fetch_rating_choices(_base: &str, _token: &str) -> Result<Vec<RatingChoice>, String> {
+    Err("admin_parental_ratings is only wired in the web build".into())
 }
 
 #[cfg(feature = "web")]
