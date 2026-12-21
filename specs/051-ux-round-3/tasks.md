@@ -74,7 +74,6 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [ ] T051-600 Confirm on the bedroom TV which `:has()` rules fail (FR-601). Needs Alison's go; never at night.
 - [x] T051-601 Replace the `:has()` rules with classes set from the app (FR-601).
 - [x] T051-602 Test that forbids new `:has()` outside the allow-list; run the TV Playwright guard with `:has()` disabled (FR-602).
-- [ ] T051-603 Phone link filter for invite and title links (FR-603).
 - [x] T051-604 Share in place of Copy link where a share sheet exists (FR-604). B1579, V1592, V1593.
 - [ ] T051-605 Record what leaving the phone app does to a playing video, then picture in picture (FR-605).
 
@@ -103,3 +102,4 @@ Ids for G9 are asked of the coordinator when each slice starts.
 - [ ] T051-903 Limit by age rating per account, enforced on the server (FR-903); `just test-postgres`. M
 - [ ] T051-904 Extras and trailers on the title page (FR-906). M
 - [ ] T051-905 Reactions in a group (FR-907). S
+- [x] T051-603 Phone link filter for invite and title links (FR-603). ADR 0172, B1595, V1618–V1620.
