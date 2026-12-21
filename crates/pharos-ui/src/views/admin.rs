@@ -11,7 +11,7 @@ use crate::client::{
 use crate::client::{
     ActivityEntry, AdminUser, ApiKey, BrandingConfig, DamageRange, DamagedFile, DeepCheck,
     DeviceEntry, DuplicateFilm, FilmVersion, IntegrityReport, IntegrityStatus, ItemMetadata,
-    LibraryFolder, LogEntry, PluginEntry, ScheduledTask, SearchHint, SeriesIdentity,
+    LibraryFolder, LogEntry, LyricsFlag, PluginEntry, ScheduledTask, SearchHint, SeriesIdentity,
 };
 use crate::client::{PolicyEdit, RatingChoice, RatingLimit};
 use dioxus::prelude::*;
@@ -56,6 +56,10 @@ pub enum AdminAction {
     /// Queue a damaged file to be read again by the integrity check.
     RecheckDamaged {
         media_id: String,
+    },
+    /// Dismiss every lyrics flag on one song.
+    ClearLyricsFlags {
+        item_id: String,
     },
     /// Queue a full decode of one file; slow, and one file runs at a time.
     DeepCheck {
@@ -191,6 +195,7 @@ pub enum AdminTab {
     Libraries,
     Duplicates,
     Integrity,
+    LyricsFlags,
     ShowIdentity,
     Metadata,
     Devices,
@@ -209,6 +214,7 @@ impl AdminTab {
             Self::Libraries => "Libraries",
             Self::Duplicates => "Duplicates",
             Self::Integrity => "Damaged files",
+            Self::LyricsFlags => "Lyrics flags",
             Self::ShowIdentity => "Show identity",
             Self::Metadata => "Metadata",
             Self::Devices => "Devices",
@@ -232,6 +238,7 @@ impl AdminTab {
             Self::Libraries => "libraries",
             Self::Duplicates => "duplicates",
             Self::Integrity => "integrity",
+            Self::LyricsFlags => "lyrics-flags",
             Self::ShowIdentity => "showidentity",
             Self::Metadata => "metadata",
             Self::Devices => "devices",
@@ -250,6 +257,9 @@ impl AdminTab {
             Self::Libraries => "The folders pharos watches for media.",
             Self::Duplicates => "Films held more than once, to compare before you remove a copy.",
             Self::Integrity => "Files the background check found damaged, and deep checks.",
+            Self::LyricsFlags => {
+                "Songs listeners said have the wrong lyrics or lyrics out of time."
+            }
             Self::ShowIdentity => {
                 "Folders split into several shows, matches to check, and the fixes made by hand."
             }
@@ -270,6 +280,7 @@ impl AdminTab {
             Self::Libraries => "M4 4h4v16H4zM10 4h4v16h-4zM16.5 4.5l3.8-1 4 15.5-3.8 1z",
             Self::Duplicates => "M8 8h12v12H8zM4 16V4h12",
             Self::Integrity => "M12 3l9 16H3zM12 10v4M12 17v.5",
+            Self::LyricsFlags => "M5 21V4M5 4h13l-3 4.5l3 4.5H5",
             Self::ShowIdentity => "M4 5h16v11H4zM8 20h8M12 16v4M9 10l2 2l4-4",
             Self::Metadata => "M4 6h16M4 12h10M4 18h7M17 14l3 3l-3 3",
             Self::Devices => "M3 5h18v12H3zM8 21h8M12 17v4",
@@ -281,12 +292,13 @@ impl AdminTab {
             Self::Branding => "M4 20l4-1L19 8l-3-3L5 16zM14 7l3 3",
         }
     }
-    pub fn all() -> [AdminTab; 13] {
+    pub fn all() -> [AdminTab; 14] {
         [
             Self::Users,
             Self::Libraries,
             Self::Duplicates,
             Self::Integrity,
+            Self::LyricsFlags,
             Self::ShowIdentity,
             Self::Metadata,
             Self::Devices,
@@ -351,6 +363,12 @@ pub struct AdminViewProps {
     /// tab's listing has answered.
     #[props(default)]
     pub integrity: Option<Result<IntegrityReport, String>>,
+    /// Lyrics flags; `None` until the Lyrics flags tab's listing has answered.
+    #[props(default)]
+    pub lyrics_flags: Option<Result<Vec<LyricsFlag>, String>>,
+    /// Clear failures by song id, shown on the row.
+    #[props(default)]
+    pub lyrics_flag_errors: Vec<(String, String)>,
     /// What needs a look in the series identity; `None` until the Show
     /// identity tab's listing has answered.
     #[props(default)]
@@ -569,6 +587,13 @@ pub fn AdminView(props: AdminViewProps) -> Element {
                                 deep_queued: props.deep_queued.clone(),
                                 deep_errors: props.deep_errors.clone(),
                                 deep_search: props.deep_search.clone(),
+                                on_action,
+                            }
+                        },
+                        AdminTab::LyricsFlags => rsx! {
+                            LyricsFlagsSection {
+                                flags: props.lyrics_flags.clone(),
+                                errors: props.lyrics_flag_errors.clone(),
                                 on_action,
                             }
                         },
@@ -2480,6 +2505,128 @@ fn IntegritySection(
                         on_action: on_action,
                     }
                 },
+            }
+        }
+    }
+}
+
+/// One row per song: its flags folded together so a song many listeners
+/// flagged takes one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlaggedSong {
+    item_id: String,
+    name: String,
+    /// (reason, listeners), in first-seen order.
+    reasons: Vec<(String, usize)>,
+    /// The newest flag's listener and date.
+    latest_user: String,
+    latest_date: String,
+}
+
+fn reason_words(reason: &str) -> &str {
+    match reason {
+        "wrong_song" => "Wrong song",
+        "out_of_time" => "Out of time",
+        other => other,
+    }
+}
+
+/// Groups the flags (newest first) by song, keeping the list's order.
+fn group_lyrics_flags(flags: &[LyricsFlag]) -> Vec<FlaggedSong> {
+    let mut songs: Vec<FlaggedSong> = Vec::new();
+    for f in flags {
+        match songs.iter_mut().find(|s| s.item_id == f.item_id) {
+            Some(song) => match song.reasons.iter_mut().find(|(r, _)| *r == f.reason) {
+                Some((_, n)) => *n += 1,
+                None => song.reasons.push((f.reason.clone(), 1)),
+            },
+            None => songs.push(FlaggedSong {
+                item_id: f.item_id.clone(),
+                name: f.name.clone(),
+                reasons: vec![(f.reason.clone(), 1)],
+                latest_user: f.user_name.clone(),
+                latest_date: f
+                    .flagged_at
+                    .split('T')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            }),
+        }
+    }
+    songs
+}
+
+fn flagged_reasons_line(song: &FlaggedSong) -> String {
+    song.reasons
+        .iter()
+        .map(|(r, n)| {
+            let noun = if *n == 1 { "listener" } else { "listeners" };
+            format!("{} ({n} {noun})", reason_words(r))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[component]
+fn LyricsFlagsSection(
+    flags: Option<Result<Vec<LyricsFlag>, String>>,
+    errors: Vec<(String, String)>,
+    on_action: EventHandler<AdminAction>,
+) -> Element {
+    rsx! {
+        section {
+            class: "pharos-manage-stack pharos-admin-section-lyrics-flags",
+            match flags {
+                None => rsx! { p { class: "pharos-loading", "Loading the flagged lyrics…" } },
+                Some(Err(e)) => rsx! { p { class: "pharos-error", "Could not list flagged lyrics: {e}" } },
+                Some(Ok(flags)) => rsx! {
+                    if flags.is_empty() {
+                        p { class: "pharos-admin-integrity-summary", "No lyrics have been flagged." }
+                    }
+                    for song in group_lyrics_flags(&flags) {
+                        LyricsFlagRow {
+                            key: "{song.item_id}",
+                            error: errors.iter().find(|(id, _)| *id == song.item_id).map(|(_, e)| e.clone()),
+                            song: song,
+                            on_action: on_action,
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[component]
+fn LyricsFlagRow(
+    song: FlaggedSong,
+    error: Option<String>,
+    on_action: EventHandler<AdminAction>,
+) -> Element {
+    let id = song.item_id.clone();
+    let label = format!("Clear the flags on {}", song.name);
+    rsx! {
+        article {
+            class: "pharos-admin-integrity-file",
+            h4 { "{song.name}" }
+            p {
+                class: "pharos-admin-integrity-verdict",
+                "{flagged_reasons_line(&song)}"
+                span { " · latest from {song.latest_user}, {song.latest_date}" }
+            }
+            div { class: "pharos-manage-card-actions",
+                button {
+                    class: "pharos-button pharos-button-secondary",
+                    "aria-label": "{label}",
+                    onclick: move |_| on_action.call(AdminAction::ClearLyricsFlags {
+                        item_id: id.clone(),
+                    }),
+                    "Clear"
+                }
+            }
+            if let Some(e) = error {
+                p { class: "pharos-error", "Could not clear the flags: {e}" }
             }
         }
     }
@@ -4678,12 +4825,100 @@ mod tests {
         assert_eq!(AdminTab::Integrity.class_suffix(), "integrity");
         assert_eq!(AdminTab::ShowIdentity.label(), "Show identity");
         assert_eq!(AdminTab::ShowIdentity.class_suffix(), "showidentity");
-        assert_eq!(AdminTab::all().len(), 13);
+        assert_eq!(AdminTab::all().len(), 14);
         assert_eq!(AdminTab::all()[3], AdminTab::Integrity);
-        assert_eq!(AdminTab::all()[4], AdminTab::ShowIdentity);
+        assert_eq!(AdminTab::all()[4], AdminTab::LyricsFlags);
+        assert_eq!(AdminTab::all()[5], AdminTab::ShowIdentity);
         assert_eq!(AdminTab::Metadata.label(), "Metadata");
         assert_eq!(AdminTab::Metadata.class_suffix(), "metadata");
-        assert_eq!(AdminTab::all()[5], AdminTab::Metadata);
+        assert_eq!(AdminTab::all()[6], AdminTab::Metadata);
+    }
+
+    fn lyrics_flag(item: &str, name: &str, user: &str, reason: &str, at: &str) -> LyricsFlag {
+        LyricsFlag {
+            item_id: item.into(),
+            name: name.into(),
+            user_id: format!("u-{user}"),
+            user_name: user.into(),
+            reason: reason.into(),
+            flagged_at: at.into(),
+        }
+    }
+
+    fn render_lyrics_flags(flags: Option<Result<Vec<LyricsFlag>, String>>) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            |flags: Option<Result<Vec<LyricsFlag>, String>>| {
+                rsx! {
+                    LyricsFlagsSection { flags, errors: vec![], on_action: |_| {} }
+                }
+            },
+            flags,
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn the_lyrics_flags_tab_round_trips_its_token() {
+        assert_eq!(AdminTab::LyricsFlags.label(), "Lyrics flags");
+        assert_eq!(AdminTab::LyricsFlags.class_suffix(), "lyrics-flags");
+        assert_eq!(
+            AdminTab::from_token("lyrics-flags"),
+            Some(AdminTab::LyricsFlags)
+        );
+    }
+
+    #[test]
+    fn no_flagged_lyrics_says_so_in_a_sentence() {
+        let html = render_lyrics_flags(Some(Ok(vec![])));
+        assert!(html.contains("No lyrics have been flagged."), "{html}");
+    }
+
+    #[test]
+    fn two_listeners_flagging_one_song_make_one_row_with_both_reasons() {
+        let flags = vec![
+            lyrics_flag(
+                "s1",
+                "Invented Tune",
+                "ana",
+                "wrong_song",
+                "2026-12-20T10:00:00Z",
+            ),
+            lyrics_flag(
+                "s1",
+                "Invented Tune",
+                "ben",
+                "out_of_time",
+                "2026-12-19T09:00:00Z",
+            ),
+        ];
+        let html = render_lyrics_flags(Some(Ok(flags)));
+        assert_eq!(html.matches("<article").count(), 1, "{html}");
+        assert!(html.contains("Wrong song (1 listener)"), "{html}");
+        assert!(html.contains("Out of time (1 listener)"), "{html}");
+        assert!(html.contains("ana"), "{html}");
+        assert!(html.contains("2026-12-20"), "{html}");
+        assert!(!html.contains("T10:00"), "{html}");
+    }
+
+    #[test]
+    fn the_clear_button_names_its_song() {
+        let flags = vec![lyrics_flag(
+            "s1",
+            "Invented Tune",
+            "ana",
+            "wrong_song",
+            "2026-12-20T10:00:00Z",
+        )];
+        let html = render_lyrics_flags(Some(Ok(flags)));
+        assert!(
+            html.contains("aria-label=\"Clear the flags on Invented Tune\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("pharos-button pharos-button-secondary"),
+            "{html}"
+        );
     }
 
     fn version(id: &str, width: u32, height: u32) -> FilmVersion {
