@@ -317,6 +317,23 @@ pub(crate) fn build(
         }
     }
 
+    // --- extras (FR-906 / V1606) ---
+    // Applied unconditionally, not behind `is_active()`: the default is "leave
+    // every extra out", so a query that sets no filter must still exclude them.
+    // A query naming its items by `Ids=` is no listing: it gets the extras it
+    // names, so an extra's own page and the policy check on it can read it.
+    match &q.filters.extras_of {
+        None if q.filters.ids_present => {}
+        None => clauses.push("media_items.extra_type IS NULL".to_string()),
+        Some(folder) => {
+            params.push(Param::Text(folder.clone()));
+            clauses.push(format!(
+                "(media_items.extra_type IS NOT NULL AND media_items.extra_owner = {})",
+                ph(params.len())
+            ));
+        }
+    }
+
     // --- residual chip filters (LIB-B2) ---
     if q.filters.is_active() {
         push_residual_clauses(&q.filters, &mut clauses, &mut params, &mut ph);

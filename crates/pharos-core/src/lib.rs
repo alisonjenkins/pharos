@@ -129,6 +129,88 @@ pub struct MediaItem {
     /// The fields an admin edited, which no scan or refresh overwrites
     /// (ADR-0097). Written only by [`MetadataEditStore::edit_metadata`].
     pub locked: LockedFields,
+    /// FR-906 (ADR-0170) — set when this video is an extra of a film or a
+    /// show (a trailer, a featurette, a deleted scene), `None` for anything
+    /// else. An extra is listed only on its owner's page: every listing,
+    /// search, rail and Next Up leaves it out (V1606).
+    pub extra: Option<ExtraOf>,
+}
+
+/// FR-906 (ADR-0170) — the kind of extra a video is, from its folder or the
+/// suffix of its name (V1607). The `as_str` tokens are stored and are a wire
+/// contract; never rename one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExtraKind {
+    Trailer,
+    Featurette,
+    BehindTheScenes,
+    DeletedScene,
+    Interview,
+    Scene,
+    Short,
+    Other,
+}
+
+impl ExtraKind {
+    pub const ALL: [ExtraKind; 8] = [
+        ExtraKind::Trailer,
+        ExtraKind::Featurette,
+        ExtraKind::BehindTheScenes,
+        ExtraKind::DeletedScene,
+        ExtraKind::Interview,
+        ExtraKind::Scene,
+        ExtraKind::Short,
+        ExtraKind::Other,
+    ];
+
+    /// The stored token, also the metric label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExtraKind::Trailer => "trailer",
+            ExtraKind::Featurette => "featurette",
+            ExtraKind::BehindTheScenes => "behind_the_scenes",
+            ExtraKind::DeletedScene => "deleted_scene",
+            ExtraKind::Interview => "interview",
+            ExtraKind::Scene => "scene",
+            ExtraKind::Short => "short",
+            ExtraKind::Other => "other",
+        }
+    }
+
+    /// `None` for a token a newer version wrote.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// Jellyfin's `ExtraType` spelling.
+    pub const fn jellyfin_extra_type(self) -> &'static str {
+        match self {
+            ExtraKind::Trailer => "Trailer",
+            ExtraKind::Featurette => "Featurette",
+            ExtraKind::BehindTheScenes => "BehindTheScenes",
+            ExtraKind::DeletedScene => "DeletedScene",
+            ExtraKind::Interview => "Interview",
+            ExtraKind::Scene => "Scene",
+            ExtraKind::Short => "Short",
+            ExtraKind::Other => "Clip",
+        }
+    }
+}
+
+/// FR-906 (ADR-0170) — what an extra belongs to. The owner is named by
+/// folder, not by id, so a scan can classify a file before its film or show
+/// has a row, and a rescan that re-ids the film keeps its extras.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraOf {
+    pub kind: ExtraKind,
+    /// The folder of the film or show the extra belongs to: a show's folder
+    /// (the one holding its season folders), or the folder a film's file
+    /// sits in.
+    pub owner_folder: String,
+    /// For an extra named after its film (`Film (1999)-trailer.mkv`), the
+    /// film's file name less its extension, case-folded, so two films in one
+    /// folder each keep their own. `None` when the name does not say.
+    pub owner_stem: Option<String>,
 }
 
 impl MediaItem {
@@ -4018,6 +4100,12 @@ pub struct MediaFilters {
     /// `SubtitleLanguages` — as [`MediaFilters::audio_languages`], over the
     /// embedded subtitle tracks.
     pub subtitle_languages: Vec<String>,
+    /// FR-906 (V1606) — `None` (the default) leaves every extra out, so no
+    /// listing, search, facet or rail can show one by accident, except from a
+    /// query that names its items ([`MediaFilters::ids_present`]); `Some(folder)`
+    /// keeps ONLY the extras whose owner folder is `folder`. Applied always,
+    /// not only when [`MediaFilters::is_active`].
+    pub extras_of: Option<String>,
 }
 
 impl MediaFilters {

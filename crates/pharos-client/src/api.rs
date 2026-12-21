@@ -348,6 +348,45 @@ pub struct Detail {
     pub book: Option<Book>,
     /// Where the signed-in user left a book; `None` when unread.
     pub read_position: Option<ReadPosition>,
+    /// FR-906 — a film's or show's extras, trailers first; empty for
+    /// anything else, and from a server older than schema 60.
+    pub extras: Vec<Extra>,
+}
+
+/// FR-906 — a video that belongs to a film or show. It plays like any item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Extra {
+    pub item: Item,
+    pub kind: ExtraKind,
+}
+
+/// What kind of extra a video is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraKind {
+    Trailer,
+    Featurette,
+    BehindTheScenes,
+    DeletedScene,
+    Interview,
+    Scene,
+    Short,
+    Other,
+}
+
+impl ExtraKind {
+    fn from_wire(kind: pharos_api::pharos_capnp::ExtraKind) -> Self {
+        use pharos_api::pharos_capnp::ExtraKind as W;
+        match kind {
+            W::Trailer => ExtraKind::Trailer,
+            W::Featurette => ExtraKind::Featurette,
+            W::BehindTheScenes => ExtraKind::BehindTheScenes,
+            W::DeletedScene => ExtraKind::DeletedScene,
+            W::Interview => ExtraKind::Interview,
+            W::Scene => ExtraKind::Scene,
+            W::Short => ExtraKind::Short,
+            W::Other => ExtraKind::Other,
+        }
+    }
 }
 
 /// How a book can be read.
@@ -1853,6 +1892,20 @@ impl PharosApi for NativeApi {
                     damage: read_damage(d.get_damage()?)?,
                     book: read_book(&d)?,
                     read_position: read_read_position(d.get_summary()?.get_user_state()?)?,
+                    extras: d
+                        .get_extras()?
+                        .iter()
+                        .map(|e| {
+                            Ok(Extra {
+                                item: read_item(e.get_summary()?)?,
+                                // A kind a newer server added reads as Other.
+                                kind: e
+                                    .get_kind()
+                                    .map(ExtraKind::from_wire)
+                                    .unwrap_or(ExtraKind::Other),
+                            })
+                        })
+                        .collect::<Result<_, capnp::Error>>()?,
                 })
             }
             detail_result::Error(e) => Err(ClientError::from_api(e?)),

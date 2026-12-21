@@ -187,6 +187,7 @@ pub fn offline_detail(v: &KeptVideo) -> Option<Detail> {
         damage: None,
         book: None,
         read_position: None,
+        extras: Vec::new(),
     })
 }
 

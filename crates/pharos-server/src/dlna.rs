@@ -114,7 +114,11 @@ async fn content_directory_control(
             let starting_index = parse_browse_u32(body_str, "StartingIndex").unwrap_or(0);
             let requested_count = parse_browse_u32(body_str, "RequestedCount").unwrap_or(0);
             let items = match state.stores.list().await {
-                Ok(v) => v,
+                // FR-906 (V1606): a DLNA browse is a listing; extras stay out.
+                Ok(mut v) => {
+                    v.retain(|i| i.extra.is_none());
+                    v
+                }
                 Err(e) => {
                     return HttpResponse::InternalServerError().body(e.to_string());
                 }

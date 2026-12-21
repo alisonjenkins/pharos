@@ -181,6 +181,7 @@ async fn playback_info_for_remux_emits_transcoding_url_and_target_container() {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();
@@ -282,6 +283,7 @@ async fn playback_info_video_transcode_emits_url_for_non_ts_container_profile() 
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

@@ -28,6 +28,9 @@ pub enum ItemHidden {
     /// The item carries one of the user's `BlockedTags`, or none of their
     /// `AllowedTags`.
     Tag,
+    /// The item is an extra and nothing in its owner's folder is visible to
+    /// the user (V1608).
+    OwnerHidden,
     /// No stored item has the id, so the policy could not be checked.
     NotFound,
     /// The store could not say; the item is withheld rather than served.
@@ -48,6 +51,7 @@ impl ItemHidden {
             ItemHidden::NoLibrary => "no_library",
             ItemHidden::ParentalRating => "parental_rating",
             ItemHidden::Tag => "tag",
+            ItemHidden::OwnerHidden => "owner_hidden",
             ItemHidden::NotFound => "not_found",
             ItemHidden::Unavailable(_) => "store_unavailable",
             ItemHidden::Unauthenticated => "unauthenticated",
@@ -108,6 +112,23 @@ pub async fn check_item(
             }
         }
     };
+    // V1608: an extra has no rating or tags of its own, so the cap and the
+    // tag lists judge it by its owner: shown exactly when something in its
+    // owner's folder is. One more read, only for a restricted viewer.
+    if let Ok(item) = state.stores.get(id).await {
+        if let Some(extra) = &item.extra {
+            if crate::services::extras::owner_visible(state, user, extra).await {
+                return Ok(());
+            }
+            return Err(refused(
+                user,
+                id,
+                route,
+                ItemHidden::OwnerHidden,
+                library.as_deref(),
+            ));
+        }
+    }
     match rating_or_tag(state, user, id).await {
         None => Ok(()),
         Some(verdict) => Err(refused(user, id, route, verdict, library.as_deref())),
@@ -457,6 +478,7 @@ mod tests {
             ItemHidden::NoLibrary.label(),
             ItemHidden::ParentalRating.label(),
             ItemHidden::Tag.label(),
+            ItemHidden::OwnerHidden.label(),
             ItemHidden::NotFound.label(),
             ItemHidden::Unavailable(String::new()).label(),
             ItemHidden::Unauthenticated.label(),

@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 60;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -279,6 +279,14 @@ struct ItemDetail {
   versions @12 :List(Version);      # a film or episode's files, the primary first; empty for anything else. Since schemaVersion 29.
   damage @13 :Damage;               # what is wrong with the file this detail describes; verdict empty when nothing is known. Since schemaVersion 30.
   book @14 :BookInfo;               # set only for a book. Since schemaVersion 32.
+  extras @15 :List(Extra);          # a film's or show's trailers, featurettes and other extras, trailers first; empty for anything else. Since schemaVersion 60.
+}
+# A video that belongs to a film or show (ADR-0170). It plays like any item;
+# no listing, search or rail returns it, only its owner's detail.
+struct Extra { summary @0 :ItemSummary; kind @1 :ExtraKind; }
+enum ExtraKind {
+  trailer @0; featurette @1; behindTheScenes @2; deletedScene @3;
+  interview @4; scene @5; short @6; other @7;
 }
 # Someone who appears in the item. `imageUrl` is the person's photo on this
 # server, empty when there is none.

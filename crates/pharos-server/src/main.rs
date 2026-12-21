@@ -1951,6 +1951,9 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
             state = state.with_trickplay_priority(prio);
         }
     }
+    // FR-906 (ADR-0170) — mark the extras already stored, which the
+    // incremental scan skips as unchanged.
+    pharos_server::extras_backfill::spawn(state.stores.clone(), state.is_bg_leader.clone());
     // T86 — intro/outro detection sweep on the resident libav pool, gated by
     // the same adaptive bg-IO semaphore so it yields to live playback.
     #[cfg(all(unix, feature = "ffmpeg-lib"))]

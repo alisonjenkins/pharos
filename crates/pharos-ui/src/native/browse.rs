@@ -2744,6 +2744,9 @@ pub fn ShowView(show: Show, #[props(default)] seen: Vec<MemberSeen>) -> Element 
                 )}
             }
         }
+        if let Some(series) = show.series.as_ref() {
+            super::views::ExtrasRail { extras: series.extras.clone() }
+        }
     }
 }
 
@@ -4463,6 +4466,7 @@ mod tests {
             damage: None,
             book: None,
             read_position: None,
+            extras: Vec::new(),
         }
     }
 

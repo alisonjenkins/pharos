@@ -5,7 +5,8 @@
 
 use dioxus::prelude::*;
 use pharos_client::api::{
-    Credit, CreditKind, Detail, Home, HomeRail, Item, ItemKind, ItemRef, LibraryKind, Page,
+    Credit, CreditKind, Detail, Extra, ExtraKind, Home, HomeRail, Item, ItemKind, ItemRef,
+    LibraryKind, Page,
 };
 use pharos_client::ClientError;
 
@@ -1967,6 +1968,51 @@ pub fn TitleView(
         if !guests.is_empty() {
             CastRail { title: "Guest stars".to_string(), cast: guests }
         }
+        ExtrasRail { extras: detail.extras.clone() }
+    }
+}
+
+/// FR-906 — the word a tile names an extra's kind by.
+pub fn extra_kind_word(kind: ExtraKind) -> &'static str {
+    match kind {
+        ExtraKind::Trailer => "Trailer",
+        ExtraKind::Featurette => "Featurette",
+        ExtraKind::BehindTheScenes => "Behind the scenes",
+        ExtraKind::DeletedScene => "Deleted scene",
+        ExtraKind::Interview => "Interview",
+        ExtraKind::Scene => "Scene",
+        ExtraKind::Short => "Short",
+        ExtraKind::Other => "Extra",
+    }
+}
+
+/// FR-906 — an extra as its tile shows it: its kind before its name, unless
+/// the name is only the kind (`Trailer`).
+pub fn extra_tiles(extras: &[Extra]) -> Vec<Item> {
+    extras
+        .iter()
+        .map(|e| {
+            let word = extra_kind_word(e.kind);
+            let mut item = e.item.clone();
+            if !item.name.eq_ignore_ascii_case(word) {
+                item.name = format!("{word}: {}", item.name);
+            }
+            item
+        })
+        .collect()
+}
+
+/// FR-906 — a film's or show's extras, under its page: a press opens the
+/// extra's page, a hold plays it, as on any rail.
+#[component]
+pub fn ExtrasRail(extras: Vec<Extra>) -> Element {
+    if extras.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "pharos-extras",
+            Rail { title: "Extras".to_string(), items: extra_tiles(&extras), play: true }
+        }
     }
 }
 
@@ -2410,11 +2456,42 @@ mod tests {
         assert_eq!(watch_heading(&undated), ("Film AU".to_owned(), None));
     }
 
+    /// FR-906: a title page lists its extras under "Extras", each tile
+    /// naming its kind; a page with none draws no such row.
+    #[test]
+    fn a_title_lists_its_extras_by_kind() {
+        let extra = |id, name: &str, kind| Extra {
+            item: Item {
+                id: ItemRef::Real(id),
+                name: name.into(),
+                ..item(ItemKind::Movie)
+            },
+            kind,
+        };
+        let extras = vec![
+            extra(7, "Trailer", ExtraKind::Trailer),
+            extra(8, "On set", ExtraKind::BehindTheScenes),
+        ];
+        let names: Vec<String> = extra_tiles(&extras).into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["Trailer", "Behind the scenes: On set"]);
+
+        let html = render({
+            let extras = extras.clone();
+            move || rsx! { ExtrasRail { extras: extras.clone() } }
+        });
+        assert!(html.contains("pharos-extras"), "{html}");
+        assert!(html.contains("Extras"), "{html}");
+        assert!(html.contains("Behind the scenes: On set"), "{html}");
+        let none = render(|| rsx! { ExtrasRail { extras: Vec::new() } });
+        assert!(!none.contains("pharos-extras"), "{none}");
+    }
+
     #[test]
     fn a_title_in_a_group_says_who_has_seen_it() {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: Vec::new(),
@@ -3571,6 +3648,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: movie,
             overview: String::new(),
             genres: vec![],
@@ -3639,6 +3717,7 @@ mod tests {
         Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item,
             overview: "An overview.".into(),
             genres: vec!["Drama".into()],
@@ -3860,6 +3939,7 @@ mod tests {
         let detail = |path: &str| Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Episode),
             overview: String::new(),
             genres: vec![],
@@ -3909,6 +3989,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: vec![],
@@ -3966,6 +4047,7 @@ mod tests {
                 damage: None,
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
             }
         };
         let off = detail(false);
@@ -4003,6 +4085,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: movie.clone(),
             overview: "A heist.".into(),
             genres: vec!["Crime".into()],
@@ -4045,6 +4128,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: movie,
             overview: String::new(),
             genres: vec![],
@@ -4071,6 +4155,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: watched,
             overview: String::new(),
             genres: vec![],
@@ -4154,6 +4239,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: film,
             overview: String::new(),
             genres: vec![],
@@ -4186,6 +4272,7 @@ mod tests {
             let detail = Detail {
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
                 item: item(kind),
                 overview: String::new(),
                 genres: vec![],
@@ -4215,6 +4302,7 @@ mod tests {
             Detail {
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
                 item: i,
                 overview: String::new(),
                 genres: vec![],
@@ -4257,6 +4345,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Series),
             overview: String::new(),
             genres: vec![],
@@ -4292,6 +4381,7 @@ mod tests {
                 fraction,
                 read_at_ms: 0,
             }),
+            extras: Vec::new(),
             item: item(ItemKind::Book),
             overview: String::new(),
             genres: vec![],
@@ -4350,6 +4440,7 @@ mod tests {
                 page_count: 0,
             }),
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Book),
             overview: String::new(),
             genres: vec![],
@@ -4429,6 +4520,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Episode),
             overview: String::new(),
             genres: vec![],
@@ -4482,6 +4574,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: vec![],
@@ -4515,6 +4608,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: vec![],
@@ -4893,6 +4987,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: song,
             overview: String::new(),
             genres: vec![],
@@ -4937,6 +5032,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: song,
             overview: String::new(),
             genres: vec![],

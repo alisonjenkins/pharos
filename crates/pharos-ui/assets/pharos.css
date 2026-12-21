@@ -1592,6 +1592,10 @@ input:focus-visible {
 .pharos-cast {
   margin-top: 2rem;
 }
+/* FR-906 — a title's extras, a rail under its cast. */
+.pharos-extras {
+  margin-top: 2rem;
+}
 .pharos-cast h3 {
   margin: 0 0 0.75rem;
   font-size: 1.25rem;

@@ -103,6 +103,7 @@ async fn seed_with_fixture_bitrate(
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

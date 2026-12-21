@@ -66,6 +66,7 @@ async fn seed() -> (web::Data<AppState>, String) {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

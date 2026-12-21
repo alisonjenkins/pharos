@@ -45,6 +45,7 @@ fn media_item(id: MediaId, title: &str) -> MediaItem {
         metadata_refreshed_at: None,
         edition: None,
         locked: LockedFields::NONE,
+        extra: None,
     }
 }
 
@@ -4858,6 +4859,147 @@ where
         .map(|i| i.id)
         .collect();
     assert_eq!(items, [2], "a lesson is never matched");
+}
+
+/// FR-906 / V1606 (ADR-0170) — an extra is stored like any item but left out
+/// of every listing, search and online match unless its owner's page asks
+/// for it; a rescan can set AND clear the mark; `list()` still sees it.
+async fn run_extras_conformance<S: MediaStore>(store: S) {
+    let extra = |id: u64, title: &str, owner: &str, stem: Option<&str>| {
+        let mut it = media_item(id, title);
+        it.path = format!("{owner}/{title}-trailer.mkv").into();
+        it.extra = Some(pharos_core::ExtraOf {
+            kind: pharos_core::ExtraKind::Trailer,
+            owner_folder: owner.into(),
+            owner_stem: stem.map(str::to_owned),
+        });
+        it
+    };
+    let mut film = media_item(1, "Film AB (1999)");
+    film.path = "/media/Film AB (1999)/Film AB (1999).mkv".into();
+    let mut ep = media_item(2, "Show CD S01E01");
+    ep.kind = MediaKind::Episode;
+    ep.path = "/media/Show CD/Season 1/e01.mkv".into();
+    ep.series = Some(SeriesInfo {
+        series_name: "Show CD".into(),
+        season_number: Some(1),
+        episode_number: Some(1),
+        series_folder: Some("/media/Show CD".into()),
+        series_year: None,
+        series_key: None,
+    });
+    let own = extra(
+        3,
+        "Zephyrquux Teaser",
+        "/media/Film AB (1999)",
+        Some("film ab (1999)"),
+    );
+    let other = extra(4, "Zephyrquux Other", "/media/Elsewhere", None);
+    for it in [&film, &ep, &own, &other] {
+        MediaStore::put(&store, it.clone()).await.unwrap();
+    }
+    let ids = |items: Vec<MediaItem>| {
+        let mut v: Vec<MediaId> = items.into_iter().map(|i| i.id).collect();
+        v.sort_unstable();
+        v
+    };
+
+    // (a) a default query leaves every extra out.
+    let (items, total) = MediaStore::query(&store, &MediaQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(items), [1, 2], "a default query returns no extras");
+    assert_eq!(total, 2);
+
+    // (b) search leaves them out, on both the FTS and the substring arm.
+    for term in ["Zephyrquux", "quux"] {
+        let q = pharos_core::SearchQuery {
+            term: term.into(),
+            kinds: Vec::new(),
+            limit: 10,
+            offset: 0,
+        };
+        let (hits, total) = MediaStore::search(&store, &q).await.unwrap();
+        assert!(hits.is_empty(), "search {term:?} returned an extra");
+        assert_eq!(total, 0, "search total {term:?} counts an extra");
+    }
+
+    // (c) the owner's page asks for exactly its own extras, round-tripped.
+    let mut q = MediaQuery::default();
+    q.filters.extras_of = Some("/media/Film AB (1999)".into());
+    let (items, total) = MediaStore::query(&store, &q).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, 3);
+    assert_eq!(items[0].extra, own.extra, "ExtraOf round-trips");
+    let (items, _) = MediaStore::query(&store, &{
+        let mut q = MediaQuery::default();
+        q.filters.extras_of = Some("/media/Elsewhere".into());
+        q
+    })
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].extra.as_ref().unwrap().owner_stem, None);
+
+    // An extra is never asked to match online.
+    // A query that names its items by id gets the extras it names.
+    let (items, _) = MediaStore::query(&store, &{
+        let mut q = MediaQuery::default();
+        q.filters.ids = vec![1, 3];
+        q.filters.ids_present = true;
+        q
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(items), [1, 3], "Ids= reaches an extra");
+
+    let to_match = MediaStore::items_needing_match(&store, 10, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(ids(to_match), [1], "an extra is never matched");
+
+    // (e) list() is for maintenance and still returns the extras.
+    let all = MediaStore::list(&store).await.unwrap();
+    assert_eq!(ids(all), [1, 2, 3, 4]);
+
+    // (d) a rescan that no longer classifies the file clears the mark.
+    let mut cleared = own.clone();
+    cleared.extra = None;
+    MediaStore::put(&store, cleared).await.unwrap();
+    let (items, _) = MediaStore::query(&store, &MediaQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(items), [1, 2, 3], "a cleared extra lists again");
+    let got = MediaStore::get(&store, 3).await.unwrap();
+    assert_eq!(got.extra, None);
+    // ...and a rescan can set it again.
+    MediaStore::put(&store, own.clone()).await.unwrap();
+    let got = MediaStore::get(&store, 3).await.unwrap();
+    assert_eq!(got.extra, own.extra);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_extras_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_extras_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_extras_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_extras_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "extras").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_extras_conformance(p).await;
 }
 
 /// 045 (ADR-0128): reader passwords round-trip, list only their owner's live

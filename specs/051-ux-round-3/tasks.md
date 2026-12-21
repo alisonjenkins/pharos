@@ -101,5 +101,5 @@ Ids for G9 are asked of the coordinator when each slice starts.
 - [ ] T051-901 Threat review for guest passes, written into its ADR (FR-902). Nothing ships before it is Accepted.
 - [ ] T051-902 Guest passes for watching together (FR-902). M
 - [ ] T051-903 Limit by age rating per account, enforced on the server (FR-903); `just test-postgres`. M
-- [ ] T051-904 Extras and trailers on the title page (FR-906). M
+- [x] T051-904 Extras and trailers on the title page (FR-906): extras classified from the path, owned by a folder, left out of every listing, listed under SpecialFeatures/LocalTrailers and as an Extras rail on film and show pages, judged for access by their owner. Schema 60, migration 0087, ADR 0170, B1591, V1606–V1608. M
 - [ ] T051-905 Reactions in a group (FR-907). S

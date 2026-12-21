@@ -7,6 +7,7 @@ mod common;
 mod admin_metadata_edit;
 mod attachment_headers;
 mod auth_cookie;
+mod extras;
 mod item_access;
 mod jellyfin_feature_inventory;
 mod jellyfin_feature_library_options;

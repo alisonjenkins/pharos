@@ -4,15 +4,15 @@
 use std::rc::Rc;
 
 use pharos_api::pharos_capnp::{
-    credit, home_result, item_detail, item_id, item_summary, items_result, library as wire,
-    person_credit, person_result, track, track_timing, user_state, version, CreditKind, Kind,
-    LibraryKind as WireKind, SegmentKind, Stereo3d, StereoFilter, SubtitleDelivery, TimingState,
-    UnreadableFilter,
+    credit, extra, home_result, item_detail, item_id, item_summary, items_result, library as wire,
+    person_credit, person_result, track, track_timing, user_state, version, CreditKind,
+    ExtraKind as WireExtraKind, Kind, LibraryKind as WireKind, SegmentKind, Stereo3d, StereoFilter,
+    SubtitleDelivery, TimingState, UnreadableFilter,
 };
 use pharos_api::{server, Denial};
 use pharos_core::{
     BookFormat, BookMeta, LibraryKind, MediaItem, MediaKind, MediaProbe, ReadPosition,
-    ReadPositionStore as _, UserItemData, Video3DFormat,
+    ReadPositionStore as _, UserDataStore as _, UserItemData, Video3DFormat,
 };
 use pharos_jellyfin_api::dto::{BaseItemDto, WireId};
 use pharos_jellyfin_api::image_tag_sig::ImageTagKey;
@@ -511,9 +511,11 @@ impl server::library::Handler for Library {
                     Ok(dto) => {
                         let marks = synth_marks(state, &user, synth, &dto).await;
                         let cast = synth_cast(state, synth, &dto).await;
+                        let extras = extras_rows(state, &user, dto_str(&dto, "Id")).await;
                         let mut out = results.get().init_result().init_detail();
                         write_synth_detail(out.reborrow(), synth, &dto, &state.image_tag_key);
                         write_cast(out.reborrow().init_cast(len(&cast)), &cast);
+                        write_extras(out.reborrow().init_extras(len(&extras)), &extras, state);
                         if marks != FolderMarks::default() {
                             let data = UserItemData {
                                 played: marks.played,
@@ -575,7 +577,9 @@ impl server::library::Handler for Library {
             },
             None => None,
         };
+        let extras = extras_rows(state, &user, &dto.id).await;
         let mut out = results.get().init_result().init_detail();
+        write_extras(out.reborrow().init_extras(len(&extras)), &extras, state);
         if let Some(book) = &item.book {
             write_book(out.reborrow().init_book(), book);
         }
@@ -2214,6 +2218,76 @@ fn wire_library_kind(kind: LibraryKind) -> WireKind {
         LibraryKind::TvShows => WireKind::TvShows,
         LibraryKind::Music => WireKind::Music,
         LibraryKind::Books => WireKind::Books,
+    }
+}
+
+/// FR-906 — the extras of the film or show `owner` (its Jellyfin wire id)
+/// that `user` may see, with their marks. A store error leaves the list
+/// empty rather than failing the detail.
+async fn extras_rows(
+    state: &AppState,
+    user: &pharos_core::User,
+    owner: &str,
+) -> Vec<(MediaItem, UserItemData)> {
+    let extras = match crate::services::extras::extras_of(state, user, owner).await {
+        Ok(extras) => extras,
+        Err(e) => {
+            tracing::warn!(owner, error = %e, "native detail: extras unavailable");
+            return Vec::new();
+        }
+    };
+    if extras.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<u64> = extras.iter().map(|i| i.id).collect();
+    let marks = state
+        .stores
+        .user_data_bulk(user.id, &ids)
+        .await
+        .unwrap_or_default();
+    extras
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let data = marks.get(i).copied().unwrap_or_default();
+            (item, data)
+        })
+        .collect()
+}
+
+fn write_extras(
+    mut out: capnp::struct_list::Builder<'_, extra::Owned>,
+    rows: &[(MediaItem, UserItemData)],
+    state: &AppState,
+) {
+    let facts = SummaryFacts::of(state);
+    for (i, (item, data)) in (0..out.len()).zip(rows) {
+        let mut w = out.reborrow().get(i);
+        write_item(
+            w.reborrow().init_summary(),
+            item,
+            *data,
+            &state.server_id,
+            &state.image_tag_key,
+            &facts,
+        );
+        if let Some(of) = &item.extra {
+            w.set_kind(wire_extra_kind(of.kind));
+        }
+    }
+}
+
+pub(super) fn wire_extra_kind(kind: pharos_core::ExtraKind) -> WireExtraKind {
+    use pharos_core::ExtraKind as K;
+    match kind {
+        K::Trailer => WireExtraKind::Trailer,
+        K::Featurette => WireExtraKind::Featurette,
+        K::BehindTheScenes => WireExtraKind::BehindTheScenes,
+        K::DeletedScene => WireExtraKind::DeletedScene,
+        K::Interview => WireExtraKind::Interview,
+        K::Scene => WireExtraKind::Scene,
+        K::Short => WireExtraKind::Short,
+        K::Other => WireExtraKind::Other,
     }
 }
 
