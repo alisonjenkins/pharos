@@ -272,6 +272,15 @@ pub fn Root() -> Element {
 /// page (spec 020 FR-001): the page stays and the stage plays the item.
 /// `asked` is a navigation someone made, not the queue or a group moving on:
 /// such a play opens full once it mounts as a video (B1411).
+/// A sign-in this app made itself succeeded: the account it learns next
+/// may claim the downloads on the device (051 FR-803). Another tab's
+/// sign-in, or a resume, never does.
+fn note_sign_in_made_here(reply: &SignInReply) {
+    if super::machine::sign_in_error(reply).is_none() {
+        super::offline_video::note_fresh_sign_in();
+    }
+}
+
 fn plays_in_place(mut stage: Signal<Stage>, to: &Route, asked: bool) -> bool {
     if !matches!(to, Route::Watch(_)) || !stage.peek().compact_shown() {
         return false;
@@ -3091,12 +3100,16 @@ fn NativeApp(route: Route) -> Element {
                     machine.write().apply(Event::SignInSubmitted);
                     spawn(async move {
                         let reply = platform::sign_in(&name, &password).await;
+                        note_sign_in_made_here(&reply);
                         machine.write().apply(Event::SignInAnswered(reply));
                     });
                 },
                 after: platform::offers_quick_connect().then(|| rsx! {
                     QuickConnectSignIn {
-                        on_signed_in: move |reply| machine.write().apply(Event::SignInAnswered(reply)),
+                        on_signed_in: move |reply: SignInReply| {
+                            note_sign_in_made_here(&reply);
+                            machine.write().apply(Event::SignInAnswered(reply));
+                        },
                     }
                 }),
             }
@@ -4614,7 +4627,7 @@ fn ApproveDeviceScreen() -> Element {
 /// device's sound formats on each toggle, one save per device at a time.
 #[component]
 fn MyDevicesScreen() -> Element {
-    use super::my_devices::{with_saved, without, MyDevicesState, MyDevicesView};
+    use super::my_devices::{only_current, with_saved, without, MyDevicesState, MyDevicesView};
     let ctx = use_context::<Ctx>();
     let mut state = use_signal(|| MyDevicesState::Loading);
     let mut saving = use_signal(std::collections::BTreeSet::<String>::new);
@@ -4626,6 +4639,10 @@ fn MyDevicesScreen() -> Element {
     // device can be changed again, and a late answer from the old one is
     // ignored.
     let mut connection = use_signal(|| 0u64);
+    // Counts changes to the list. A reload's answer is dropped when the
+    // list changed after it was asked (a later sign-out or save), so an
+    // older snapshot never brings back a device just signed out.
+    let mut listing = use_signal(|| 0u64);
     let report = move |e: &ClientError, what: &str| {
         if e.needs_sign_in() {
             let mut machine = ctx.machine;
@@ -4653,6 +4670,7 @@ fn MyDevicesScreen() -> Element {
         // The old list's toggles would save on the new connection and then
         // be overwritten by this load's older snapshot; hide them meanwhile.
         state.set(MyDevicesState::Loading);
+        *listing.write() += 1;
         let loaded_on = *connection.peek();
         spawn(async move {
             let result = api.my_devices(&call("my_devices", "my_devices")).await;
@@ -4679,9 +4697,11 @@ fn MyDevicesScreen() -> Element {
             return;
         };
         let loaded_on = *connection.peek();
+        let asked_at = *listing.peek();
         spawn(async move {
             let result = api.my_devices(&call("my_devices", "my_devices")).await;
-            if *connection.peek() != loaded_on {
+            if *connection.peek() != loaded_on || *listing.peek() != asked_at {
+                platform::info("my_devices: reload answered after the list changed; ignored");
                 return;
             }
             match result {
@@ -4733,6 +4753,7 @@ fn MyDevicesScreen() -> Element {
                             let current = state.peek().clone();
                             if let MyDevicesState::Loaded(devices) = current {
                                 state.set(MyDevicesState::Loaded(without(devices, &device_id)));
+                                *listing.write() += 1;
                             }
                             notice.set(Some(format!("Signed out {name}.")));
                         }
@@ -4766,6 +4787,13 @@ fn MyDevicesScreen() -> Element {
                     match result {
                         Ok(n) => {
                             platform::info(&format!("my_devices: signed out other devices count={n}"));
+                            // The others are gone whatever a reload says
+                            // or whether it answers.
+                            let current = state.peek().clone();
+                            if let MyDevicesState::Loaded(devices) = current {
+                                state.set(MyDevicesState::Loaded(only_current(devices)));
+                                *listing.write() += 1;
+                            }
                             notice.set(Some(match n {
                                 1 => "Signed out 1 other device.".to_owned(),
                                 n => format!("Signed out {n} other devices."),
@@ -4807,6 +4835,7 @@ fn MyDevicesScreen() -> Element {
                             let current = state.peek().clone();
                             if let MyDevicesState::Loaded(devices) = current {
                                 state.set(MyDevicesState::Loaded(with_saved(devices, &device_id, codecs)));
+                                *listing.write() += 1;
                             }
                         }
                         Err(e) => {
