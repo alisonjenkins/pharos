@@ -1006,10 +1006,107 @@ fn revalidate_resume(user: &str, seen: &TokenSeen) -> Result<u64, &'static str> 
     }
 }
 
+/// The account whose downloads this device holds (051 FR-803). Unlike
+/// [`LAST_USER_KEY`] it outlives a sign-out and a revoked session: a device
+/// signed out from elsewhere keeps its downloads until someone signs in.
+pub const DOWNLOADS_OWNER_KEY: &str = "pharos.video_owner";
+
+/// What a sign-in did to the downloads already on the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnerVerdict {
+    /// The same account, or nobody's before: everything stays.
+    Kept,
+    /// Another account's: this many of its downloads were removed.
+    Removed { previous: String, count: usize },
+}
+
+/// The downloads `user`'s sign-in leaves, given the account that held them
+/// (`owner`): another account's are removed with `remove`, one by one.
+pub(crate) fn claim_downloads_from(
+    owner: Option<&str>,
+    user: &str,
+    items_of: impl Fn(&str) -> Vec<String>,
+    mut remove: impl FnMut(&str, &str),
+) -> OwnerVerdict {
+    match owner.filter(|o| !o.is_empty() && *o != user) {
+        None => OwnerVerdict::Kept,
+        Some(previous) => {
+            let items = items_of(previous);
+            for item in &items {
+                remove(previous, item);
+            }
+            OwnerVerdict::Removed {
+                previous: previous.to_owned(),
+                count: items.len(),
+            }
+        }
+    }
+}
+
+fn read_owner() -> Result<Option<String>, String> {
+    #[cfg(test)]
+    if let Some(owner) = tests::OWNER.with(|o| o.borrow().clone()) {
+        return Ok(owner);
+    }
+    super::platform::stored_theme(DOWNLOADS_OWNER_KEY)
+}
+
+fn write_owner(user: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if tests::OWNER.with(|o| o.borrow().is_some()) {
+        tests::OWNER.with(|o| *o.borrow_mut() = Some(Some(user.to_owned())));
+        return Ok(());
+    }
+    super::platform::store_theme(DOWNLOADS_OWNER_KEY, user)
+}
+
+/// On a sign-in: when the downloads on this device are another account's,
+/// they go (051 FR-803, V1598); the same account's stay. Logged with its
+/// verdict either way. An owner that cannot be read removes nothing.
+fn claim_downloads(user: &str) {
+    let owner = match read_owner() {
+        Ok(owner) => owner,
+        Err(e) => {
+            super::platform::warn(&format!(
+                "pharos: downloads owner verdict=kept reason=owner_unreadable user={user} error={e}"
+            ));
+            return;
+        }
+    };
+    let verdict = match store() {
+        Some(store) => claim_downloads_from(
+            owner.as_deref(),
+            user,
+            |u| store.videos(u).into_iter().map(|v| v.item).collect(),
+            |u, item| store.remove(u, item),
+        ),
+        None => OwnerVerdict::Kept,
+    };
+    match &verdict {
+        OwnerVerdict::Kept => super::platform::info(&format!(
+            "pharos: downloads owner verdict=kept reason={} user={user}",
+            if owner.as_deref() == Some(user) { "same_account" } else { "no_previous_owner" }
+        )),
+        OwnerVerdict::Removed { previous, count } => super::platform::info(&format!(
+            "pharos: downloads owner verdict=removed reason=another_account previous={previous} user={user} removed={count}"
+        )),
+    }
+    if owner.as_deref() != Some(user) {
+        if let Err(e) = write_owner(user) {
+            super::platform::warn(&format!(
+                "pharos: downloads owner not recorded user={user} error={e}"
+            ));
+        }
+    }
+}
+
 fn note_signed_in(user: &str, seen: &TokenSeen, at: u64) {
     super::platform::info(&format!(
         "pharos: video user verdict=known reason=signed_in user={user}"
     ));
+    // Before anything resumes: another account's parked downloads must not
+    // run again for this one.
+    claim_downloads(user);
     // Their downloads parked at a session end, or by another user's token,
     // run again, but only once the token is paired with them: a run resumed
     // before would read an unpaired token, send nothing and park until the
@@ -1491,6 +1588,55 @@ pub(crate) mod tests {
         pub(super) static PREF: RefCell<Option<Pref>> = const { RefCell::new(None) };
         /// The store the session hooks reach, in place of the registered one.
         pub(super) static STORE: RefCell<Option<std::sync::Arc<dyn VideoStore>>> = const { RefCell::new(None) };
+        /// The downloads' owner on file, in place of the platform's: `None`
+        /// leaves the seam off, `Some(owner)` is what is stored.
+        pub(super) static OWNER: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+    }
+
+    /// 051 FR-803 (V1598): a sign-in by another account removes the
+    /// downloads the device held for the previous one; the same account,
+    /// or a device with no previous owner, keeps everything. Disarm check:
+    /// with `claim_downloads_from` answering `Kept` always, the first
+    /// assertion fails.
+    #[test]
+    fn another_accounts_sign_in_removes_the_previous_accounts_downloads() {
+        let held = |u: &str| match u {
+            "alice" => vec!["m1".to_owned(), "e2".to_owned()],
+            _ => Vec::new(),
+        };
+        let mut removed = Vec::new();
+        assert_eq!(
+            claim_downloads_from(Some("alice"), "bob", held, |u, i| removed
+                .push(format!("{u}/{i}"))),
+            OwnerVerdict::Removed {
+                previous: "alice".into(),
+                count: 2
+            }
+        );
+        assert_eq!(removed, ["alice/m1", "alice/e2"]);
+        let mut none = 0;
+        for owner in [Some("alice"), None, Some("")] {
+            assert_eq!(
+                claim_downloads_from(owner, "alice", held, |_, _| none += 1),
+                OwnerVerdict::Kept,
+                "{owner:?}"
+            );
+        }
+        assert_eq!(none, 0, "the same account's downloads stay");
+    }
+
+    /// The owner survives a sign-out: the next sign-in, not the sign-out,
+    /// decides (a device signed out from elsewhere keeps its downloads).
+    #[test]
+    fn the_owner_is_recorded_at_sign_in_and_kept_through_a_sign_out() {
+        OWNER.with(|o| *o.borrow_mut() = Some(None));
+        claim_downloads("alice");
+        assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
+        forget_user();
+        assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
+        claim_downloads("bob");
+        assert_eq!(read_owner().unwrap().as_deref(), Some("bob"));
+        OWNER.with(|o| *o.borrow_mut() = None);
     }
 
     /// The token a test's `remember_user` pairs with: the seam's.
