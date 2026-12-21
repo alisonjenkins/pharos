@@ -1247,7 +1247,12 @@ impl Aligner {
         }
         if !alignable(lyrics) {
             // Word-timed lyrics are never sent, but a verdict from before
-            // they were still holds.
+            // they were still holds, unless this generation answered: its
+            // words outweigh an older verdict (a verdict of its own was
+            // returned above).
+            if self.cache.get(item.id, &key).is_some() {
+                return Lookup::Unavailable;
+            }
             return self
                 .older_verdict(item.id, &older)
                 .map_or(Lookup::Unavailable, Lookup::Mismatch);
@@ -3593,6 +3598,17 @@ pub(super) mod tests {
             words_at(&[1100, 3100], 0),
         );
         assert_eq!(aligner.mismatched(&item, &lyrics), None);
+
+        // Word-timed lyrics too: the lyric keeps its own times. Disarm
+        // check: without the current-answer check this is a Mismatch.
+        let mut timed = lyrics.clone();
+        for line in &mut timed.lines {
+            line.words = vec![WordStamp {
+                at: 0,
+                start_ms: line.start_ms.unwrap_or(0),
+            }];
+        }
+        assert_eq!(aligner.words_for(&item, &timed), Lookup::Unavailable);
     }
 
     #[test]
