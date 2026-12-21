@@ -670,6 +670,8 @@ pub fn turn_cancel(_item: &str, _reason: &str) {}
 
 pub fn apply_overlay_effect(_fx: OverlayEffect) {}
 
+pub fn set_root_data(_name: &str, _value: Option<&str>) {}
+
 pub fn prefers(_query: &str) -> bool {
     false
 }
