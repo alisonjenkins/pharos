@@ -104,6 +104,14 @@ pub fn focus_after_render(id: String) {
         platform::focus_by_id(&id);
     });
 }
+/// A console/log line from the Manage screen's actions.
+pub fn log_info(message: &str) {
+    platform::info(message);
+}
+/// A warning console/log line from the Manage screen's actions.
+pub fn log_warn(message: &str) {
+    platform::warn(message);
+}
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod pdf_web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
