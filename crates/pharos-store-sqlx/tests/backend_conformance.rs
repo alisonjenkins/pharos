@@ -463,7 +463,11 @@ where
         dropped.rows, 2,
         "revoke_sessions_except must drop only the others"
     );
-    let mut named: Vec<_> = dropped.sessions.iter().map(|d| d.device_id.as_str()).collect();
+    let mut named: Vec<_> = dropped
+        .sessions
+        .iter()
+        .map(|d| d.device_id.as_str())
+        .collect();
     named.sort_unstable();
     assert_eq!(
         named,

@@ -137,7 +137,10 @@ fn revoked_by(snapshotter: &pharos_test_metrics::CumulativeSnapshotter, by: &str
         .find_map(|(key, _, _, value)| match value {
             DebugValue::Counter(n)
                 if key.key().name() == "pharos_session_revoked_total"
-                    && key.key().labels().any(|l| l.key() == "by" && l.value() == by) =>
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "by" && l.value() == by) =>
             {
                 Some(n)
             }
@@ -179,5 +182,9 @@ async fn delete_device_counts_only_the_sessions_it_removed() {
         2,
         "dev-a, and the other account on the admin's device id"
     );
-    assert_eq!(revoked_by(&snapshotter, "user"), 1, "the admin's own device");
+    assert_eq!(
+        revoked_by(&snapshotter, "user"),
+        1,
+        "the admin's own device"
+    );
 }
