@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 58;
+const schemaVersion :UInt32 = 59;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -678,7 +678,7 @@ interface Membership {
   # Send a reaction to the rest of the group (spec 051 FR-907): every other
   # member gets a `reacted` update. At most one per member per 750 ms is passed
   # on; the rest are dropped and the call still answers ok. Since
-  # schemaVersion 58.
+  # schemaVersion 59.
   react     @13 (ctx :CallContext, reaction :Reaction) -> (result :Done);
 }
 # A small fixed set, so a reaction carries nothing a member typed (FR-907).
@@ -702,7 +702,7 @@ struct GroupUpdate {
     ended   @7 :EndReason;
     tracks  @8 :GroupTracks;           # the group's audio or subtitle changed
     nextHeld @9 :NextHeld;             # a member kept watching the end (holdNext)
-    reacted @10 :Reacted;              # another member reacted. Since schemaVersion 58.
+    reacted @10 :Reacted;              # another member reacted. Since schemaVersion 59.
   }
   # `by` is the member id that caused it; "" when the group did (all ready).
   struct At { atServerMs @0 :UInt64; positionMs @1 :UInt64; by @2 :Text; }

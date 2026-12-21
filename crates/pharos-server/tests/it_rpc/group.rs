@@ -1005,7 +1005,7 @@ async fn an_older_client_is_not_sent_the_hold_and_keeps_hearing_the_group() {
     assert!(matches!(first, Seen::Pause { .. }), "{first:?}");
 }
 
-/// V1604: a member whose client predates `reacted` (schemaVersion 58) is
+/// V1604: a member whose client predates `reacted` (schemaVersion 59) is
 /// never sent one, so a reaction cannot stop its pump.
 /// Disarm check: with `Reads::takes` always true, C hears no pause.
 #[actix_web::test]
@@ -1015,7 +1015,7 @@ async fn an_older_client_is_not_sent_reactions_and_keeps_hearing_the_group() {
     let gid = only_group(&rig).await;
     let c_session = rig.session(&rig.fx.user_token).await;
     let (c_sink, mut c_seen) = sink();
-    let _c = join_at(&c_session, "dev-c", &gid, c_sink, 57)
+    let _c = join_at(&c_session, "dev-c", &gid, c_sink, 58)
         .await
         .unwrap();
     settle(&mut c_seen).await;
