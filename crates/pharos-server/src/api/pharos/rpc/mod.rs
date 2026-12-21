@@ -66,6 +66,19 @@ pub fn configure(
                     .app_data(web::JsonConfig::default().limit(super::session_cookie::MAX_BODY))
                     .route(web::post().to(super::session_cookie::sign_in))
                     .route(web::delete().to(super::session_cookie::sign_out)),
+            )
+            .service(
+                web::resource("/pharos/guest/redeem")
+                    .app_data(web::JsonConfig::default().limit(super::guest::MAX_BODY))
+                    .route(web::post().to(super::guest::redeem_pass)),
+            )
+            .route(
+                "/pharos/guest/passes",
+                web::get().to(super::guest::list_passes),
+            )
+            .route(
+                "/pharos/guest/passes/{id}",
+                web::delete().to(super::guest::revoke_pass),
             );
     }
 }

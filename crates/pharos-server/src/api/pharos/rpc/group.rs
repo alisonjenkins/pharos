@@ -30,6 +30,7 @@ use crate::api::jellyfin::syncplay::{
 };
 use crate::group_ops::{route_command, CommandOutcome, SyncDeps};
 use crate::services::group_seen::{self, MemberSeen, Outcome};
+use crate::services::guest_pass;
 
 /// Updates queued for a member's `GroupSink` before the actor's delivery to
 /// it backs up; the Jellyfin `/socket` queues the same.
@@ -47,7 +48,7 @@ impl Group {
     /// The session's current user and the running SyncPlay machinery, or why
     /// neither is available.
     async fn open(&self) -> Result<(pharos_core::User, SyncDeps), Denial> {
-        let user = self.session.current_user().await?;
+        let user = self.session.member_user().await?;
         let deps = self
             .session
             .state
@@ -159,6 +160,7 @@ impl Group {
         Membership {
             session: Rc::clone(&self.session),
             deps: deps.clone(),
+            guest: self.session.guest().is_some(),
             key,
             member_id: reg.member_id,
             gen: reg.gen,
@@ -753,6 +755,9 @@ impl server::group::Handler for Group {
     ) -> Result<(), capnp::Error> {
         let out = results.get().init_result();
         let listed = async {
+            if self.session.guest().is_some() {
+                return Err(self.session.refuse_guest("group.list"));
+            }
             let (user, deps) = self.open().await?;
             if !sync_play_allows(&user, SyncPlayNeed::Join, "rpc_list") {
                 return Err(Denial::NotPermitted { what: "syncplay" });
@@ -790,6 +795,9 @@ impl server::group::Handler for Group {
         let position_ms = params.get_position_ms();
         let sink = params.get_sink()?;
         let made = async {
+            if self.session.guest().is_some() {
+                return Err(self.session.refuse_guest("group.create"));
+            }
             let (user, deps) = self.open().await?;
             if device.is_empty() {
                 return Err(Denial::Invalid { field: "ctx.device" });
@@ -867,6 +875,19 @@ impl server::group::Handler for Group {
         let sink = params.get_sink()?;
         let made = async {
             let (user, deps) = self.open().await?;
+            // A guest joins only its pass's group, as the pass's own device,
+            // whatever `ctx.device` says (ADR-0173 T1, T10).
+            let device = match self.session.guest() {
+                Some(guest) => {
+                    let asked = uuid::Uuid::parse_str(&id).ok().map(GroupId);
+                    if asked.is_none() || asked != guest.group() {
+                        self.session.refuse_guest("group.join(other group)");
+                        return Err(Denial::NotFound { what: "group" });
+                    }
+                    guest.device()
+                }
+                None => device,
+            };
             if device.is_empty() {
                 return Err(Denial::Invalid { field: "ctx.device" });
             }
@@ -902,7 +923,7 @@ impl server::group::Handler for Group {
         let client_ms = params.get()?.get_client_ms();
         let recv = now_ms();
         let out = results.get().init_result();
-        match self.session.current_user().await {
+        match self.session.member_user().await {
             Ok(_) => {
                 let mut sample = out.init_sample();
                 sample.set_client_ms_echo(client_ms);
@@ -920,6 +941,9 @@ impl server::group::Handler for Group {
 pub(super) struct Membership {
     session: Rc<Session>,
     deps: SyncDeps,
+    /// A guest's membership (ADR-0173): it may pause, unpause, seek and
+    /// report, and nothing that changes the queue or the group's tracks.
+    guest: bool,
     /// The device's key in the hub (user and `ctx.device`).
     key: String,
     member_id: MemberId,
@@ -1029,6 +1053,31 @@ fn write_done(out: done::Builder<'_>, result: Result<(), Denial>) {
 }
 
 impl Membership {
+    /// Refuses `call` to a guest's membership, counted (ADR-0173 T5).
+    fn not_guest(&self, call: &'static str) -> Result<(), Denial> {
+        if self.guest {
+            return Err(self.session.refuse_guest(call));
+        }
+        Ok(())
+    }
+
+    /// The full-account member behind this membership, while it is still in
+    /// its group: what may mint, list and revoke the group's guest passes.
+    async fn pass_holder(&self, call: &'static str) -> Result<pharos_core::User, Denial> {
+        self.not_guest(call)?;
+        let user = self.session.current_user().await?;
+        let in_group = !self.left.get()
+            && self.deps.hub.resolve(&self.key).is_some_and(|s| {
+                s.group
+                    .as_ref()
+                    .is_some_and(|g| g.group_id == self.group.group_id)
+            });
+        if !in_group {
+            return Err(Denial::NotFound { what: "group" });
+        }
+        Ok(user)
+    }
+
     /// Sends the group a command from this member through the routing the
     /// Jellyfin handlers use, so the command metric and persisted-membership
     /// recovery apply to it too.
@@ -1051,7 +1100,7 @@ impl Membership {
         if self.left.get() {
             return Err(Denial::NotFound { what: "group" });
         }
-        self.session.current_user().await?;
+        self.session.member_user().await?;
         // The hub entry is the device's, not this membership's: a later
         // create or join on the device moved it to another group.
         if let Some(sess) = self.deps.hub.resolve(&self.key) {
@@ -1093,6 +1142,7 @@ impl Membership {
     /// most one past the cap, and the log and the refusal report the real
     /// count.
     async fn seen_for(&self, ids: &[WireId], asked: usize) -> Result<Vec<MemberSeen>, Denial> {
+        self.not_guest("membership.seen")?;
         let user = self.session.current_user().await?;
         let group = self.group.group_id.to_string();
         let record = |outcome: Outcome, answered: usize, members: usize| {
@@ -1145,7 +1195,7 @@ impl Membership {
     /// whether or not the server still had it in a group (B25), then out of
     /// the hub. Idempotent.
     async fn leave_group(&self) -> Result<(), Denial> {
-        let user = self.session.current_user().await?;
+        let user = self.session.member_user().await?;
         if self.left.replace(true) {
             return Ok(());
         }
@@ -1301,6 +1351,10 @@ impl server::membership::Handler for Membership {
         let audio = read_choice(params.get_audio()?);
         let subtitle = read_choice(params.get_subtitle()?);
         let playlist_item_id = playlist_item_id(params.get_playlist_item_id()?.to_string()?);
+        if let Err(denial) = self.not_guest("membership.set_tracks") {
+            write_done(results.get().init_result(), Err(denial));
+            return Ok(());
+        }
         let done = self
             .command("set_tracks", |sender| GroupMsg::SetTracks {
                 sender,
@@ -1323,6 +1377,7 @@ impl server::membership::Handler for Membership {
         let position_ms = params.get_position_ms();
         let from = playlist_item_id(params.get_playlist_item_id()?.to_string()?);
         let done = async {
+            self.not_guest("membership.set_item")?;
             let WireId::Real(item) = item else {
                 return Err(Denial::Invalid { field: "item" });
             };
@@ -1362,6 +1417,10 @@ impl server::membership::Handler for Membership {
         results: &mut member_wire::HoldNextResults,
     ) -> Result<(), capnp::Error> {
         let playlist_item_id = playlist_item_id(params.get()?.get_playlist_item_id()?.to_string()?);
+        if let Err(denial) = self.not_guest("membership.hold_next") {
+            write_done(results.get().init_result(), Err(denial));
+            return Ok(());
+        }
         let done = self
             .command("hold_next", |sender| GroupMsg::HoldNext {
                 sender,
@@ -1445,6 +1504,171 @@ impl server::membership::Handler for Membership {
         write_done(results.get().init_result(), done);
         Ok(())
     }
+
+    async fn mint_guest_pass(
+        self: Rc<Self>,
+        params: member_wire::MintGuestPassParams,
+        results: &mut member_wire::MintGuestPassResults,
+    ) -> Result<(), capnp::Error> {
+        let name = params.get()?.get_name()?.to_string().unwrap_or_default();
+        let minted = async {
+            let user = self.pass_holder("membership.mint_guest_pass").await?;
+            guest_pass::mint(&self.session.state, &user, &self.group, &name)
+                .await
+                .map(|minted| (user, minted))
+                .map_err(|refusal| mint_denial(&refusal))
+        }
+        .await;
+        let out = results.get().init_result();
+        match minted {
+            Ok((user, minted)) => {
+                let mut out = out.init_minted();
+                write_guest_pass(out.reborrow().init_pass(), &minted.record, &user.name);
+                out.set_link(minted.link.expose());
+            }
+            Err(denial) => denial.write(out.init_error()),
+        }
+        Ok(())
+    }
+
+    async fn guest_passes(
+        self: Rc<Self>,
+        _params: member_wire::GuestPassesParams,
+        results: &mut member_wire::GuestPassesResults,
+    ) -> Result<(), capnp::Error> {
+        let listed = async {
+            self.pass_holder("membership.guest_passes").await?;
+            if !self.session.state.guest_passes.enabled() {
+                return Err(Denial::NotPermitted {
+                    what: GUEST_PASSES_OFF,
+                });
+            }
+            let gid = self.group.group_id.to_string();
+            let passes = guest_pass::live_passes(&self.session.state, Some(&gid))
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "guest passes: store unavailable");
+                    Denial::Unavailable {
+                        dependency: "guest pass store",
+                    }
+                })?;
+            Ok(with_minter_names(&self.session.state, passes).await)
+        }
+        .await;
+        let out = results.get().init_result();
+        match listed {
+            Ok(passes) => {
+                let mut list = out.init_passes(u32::try_from(passes.len()).unwrap_or(u32::MAX));
+                for (i, (pass, minter)) in (0u32..).zip(&passes) {
+                    write_guest_pass(list.reborrow().get(i), pass, minter);
+                }
+            }
+            Err(denial) => denial.write(out.init_error()),
+        }
+        Ok(())
+    }
+
+    async fn revoke_guest_pass(
+        self: Rc<Self>,
+        params: member_wire::RevokeGuestPassParams,
+        results: &mut member_wire::RevokeGuestPassResults,
+    ) -> Result<(), capnp::Error> {
+        let id = params.get()?.get_id()?.to_string().unwrap_or_default();
+        let done = async {
+            let user = self.pass_holder("membership.revoke_guest_pass").await?;
+            let gid = self.group.group_id.to_string();
+            guest_pass::revoke_by_member(&self.session.state, &user, Some(&gid), &id)
+                .await
+                .map_err(|refusal| match refusal {
+                    guest_pass::RevokeRefusal::NotFound => Denial::NotFound { what: "guest pass" },
+                    guest_pass::RevokeRefusal::Unavailable(detail) => {
+                        tracing::warn!(error = %detail, "guest pass revoke: store unavailable");
+                        Denial::Unavailable {
+                            dependency: "guest pass store",
+                        }
+                    }
+                })
+        }
+        .await;
+        write_done(results.get().init_result(), done);
+        Ok(())
+    }
+}
+
+/// What a refused mint or list says when the switch is off.
+const GUEST_PASSES_OFF: &str = "guest passes are switched off";
+
+fn mint_denial(refusal: &guest_pass::MintRefusal) -> Denial {
+    use guest_pass::MintRefusal;
+    match refusal {
+        MintRefusal::Disabled => Denial::NotPermitted {
+            what: GUEST_PASSES_OFF,
+        },
+        MintRefusal::NotPermitted => Denial::NotPermitted {
+            what: "guest passes",
+        },
+        MintRefusal::Name(_) => Denial::Invalid { field: "name" },
+        MintRefusal::Limit { name, held, max } => Denial::Limit {
+            name,
+            value: *held,
+            max: *max,
+        },
+        MintRefusal::Rate { retry_after_secs } => Denial::Throttled {
+            name: "guest_pass_mints_retry_after_secs",
+            retry_after_secs: *retry_after_secs,
+        },
+        MintRefusal::GroupGone => Denial::NotFound { what: "group" },
+        MintRefusal::Unavailable(detail) => {
+            tracing::warn!(error = %detail, "guest pass mint: dependency unavailable");
+            Denial::Unavailable {
+                dependency: "guest pass store",
+            }
+        }
+    }
+}
+
+/// Each pass with its minter's name; an unreadable minter is listed by id.
+async fn with_minter_names(
+    state: &crate::state::AppState,
+    passes: Vec<pharos_core::GuestPassRecord>,
+) -> Vec<(pharos_core::GuestPassRecord, String)> {
+    use pharos_core::UserStore as _;
+    let mut names: HashMap<pharos_core::UserId, String> = HashMap::new();
+    let mut out = Vec::with_capacity(passes.len());
+    for pass in passes {
+        let name = match names.get(&pass.minter) {
+            Some(n) => n.clone(),
+            None => {
+                let n = state
+                    .stores
+                    .get(pass.minter)
+                    .await
+                    .map_or_else(|_| pass.minter.0.simple().to_string(), |r| r.name);
+                names.insert(pass.minter, n.clone());
+                n
+            }
+        };
+        out.push((pass, name));
+    }
+    out
+}
+
+fn write_guest_pass(
+    mut out: pharos_api::pharos_capnp::guest_pass::Builder<'_>,
+    pass: &pharos_core::GuestPassRecord,
+    minted_by: &str,
+) {
+    out.set_id(pass.id.to_string().as_str());
+    out.set_name(pass.name.as_str());
+    out.set_group_id(pass.group_id.as_str());
+    out.set_minted_by(minted_by);
+    out.set_created_at_ms(pass.created_at.saturating_mul(1000));
+    let expires = pass.redeemed_at.map_or(pass.expires_at, |at| {
+        at.saturating_add(guest_pass::REDEEMED_TTL_SECS)
+    });
+    out.set_expires_at_ms(expires.saturating_mul(1000));
+    out.set_redeemed(pass.redeemed_at.is_some());
+    out.set_member_id(guest_pass::guest_member_id(pass.minter, pass.id).as_str());
 }
 
 /// The queue entry a report is for: empty names none.

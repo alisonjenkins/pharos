@@ -24,9 +24,10 @@ use super::user_data::UserData;
 use super::ConnectionCtx;
 use crate::auth::LoginRefusal;
 use crate::services::auth::{
-    change_own_password, revoke_token, user_for_token, ChangePasswordError, RevokeCause,
-    TokenRefusal,
+    change_own_password, revoke_token, scoped_user_for_token, user_for_token, ChangePasswordError,
+    RevokeCause, TokenRefusal,
 };
+use crate::services::guest_pass::{guest_caller, GuestCaller};
 use crate::state::AppState;
 
 /// How long a session trusts the diagnostics opt-in it last read. A batch
@@ -49,6 +50,9 @@ pub(super) struct Session {
     pub(super) report_read_bucket: RefCell<MessageBucket>,
     /// The user's `diagnostics.opt_in` and when it was read.
     opt_in_cache: RefCell<Option<(Instant, bool)>>,
+    /// Set when the session was resumed with a guest token (ADR-0173): it
+    /// is served by [`GuestSession`], and reaches only its own group.
+    guest: Option<GuestCaller>,
 }
 
 impl Session {
@@ -63,6 +67,7 @@ impl Session {
         conn: Rc<Connection>,
         user: User,
         token: String,
+        guest: Option<GuestCaller>,
     ) -> Self {
         Self {
             state,
@@ -70,6 +75,7 @@ impl Session {
             conn,
             user,
             token,
+            guest,
             telemetry_bucket: RefCell::new(MessageBucket::with_rate(
                 Instant::now(),
                 TELEMETRY_BATCH_BURST,
@@ -87,6 +93,53 @@ impl Session {
             )),
             opt_in_cache: RefCell::new(None),
         }
+    }
+
+    /// The guest this session serves, when it was resumed with a guest token.
+    pub(super) fn guest(&self) -> Option<&GuestCaller> {
+        self.guest.as_ref()
+    }
+
+    /// Counts and logs a call a guest session may not make, and answers the
+    /// denial it gets: `notPermitted{what "guest"}` (ADR-0173 T4).
+    pub(super) fn refuse_guest(&self, call: &'static str) -> Denial {
+        let pass = self.guest.as_ref().map(|g| g.pass.to_string());
+        metrics::counter!("pharos_token_scope_refused_total", "scope" => "guest").increment(1);
+        tracing::warn!(
+            scope = "guest",
+            call,
+            pass_id = pass.as_deref().unwrap_or(""),
+            "guest session may not make this call; refusing"
+        );
+        Denial::NotPermitted { what: "guest" }
+    }
+
+    /// The caller as a member of a group, checked now: the session's user,
+    /// or for a guest session the minter labelled "<name> (guest)", while
+    /// its pass still checks out. What `Group` and `Membership` act as.
+    pub(super) async fn member_user(&self) -> Result<User, Denial> {
+        let Some(guest) = &self.guest else {
+            return self.current_user().await;
+        };
+        if let Some(denial) = self.ended() {
+            return Err(denial);
+        }
+        let refusal = |refusal: TokenRefusal| {
+            if let TokenRefusal::Unavailable(detail) = &refusal {
+                tracing::warn!(error = %detail, "native guest session: store unavailable");
+            }
+            token_denial(&refusal)
+        };
+        let (user, scope) = scoped_user_for_token(&self.state.stores, &self.token)
+            .await
+            .map_err(refusal)?;
+        if scope.guest_pass() != Some(guest.pass) {
+            return Err(token_denial(&TokenRefusal::InvalidToken));
+        }
+        guest_caller(&self.state, user, guest.pass)
+            .await
+            .map(|g| g.user)
+            .map_err(refusal)
     }
 
     /// `Some` once `logout` ended this session's token on the connection:
@@ -961,6 +1014,96 @@ fn write_reader_password(
 const MEDIA_TOKEN_DEVICE_ID: &str = "pharos-native:media";
 
 /// `pharos_media_token_issued_total`. A dashboard contract: bounded, stable.
+/// What a session resumed with a guest token serves (ADR-0173): `me` (the
+/// guest's label, no account), and `group`, whose calls reach only the
+/// guest's own group. Every other call is refused `notPermitted{what
+/// "guest"}`, counted under `pharos_token_scope_refused_total{scope="guest"}`;
+/// a capability getter answers a capability whose every call is refused so.
+pub(super) struct GuestSession(pub(super) Rc<Session>);
+
+impl GuestSession {
+    fn refused(&self, call: &'static str) -> Rc<server::session::Refused> {
+        let denial = self.0.refuse_guest(call);
+        Rc::new(server::session::Refused(self.0.conn(), Rc::new(denial)))
+    }
+}
+
+/// A [`GuestSession`] method that refuses, through the generated `Refused`
+/// handler so every result shape is filled with the same denial.
+macro_rules! guest_refuses {
+    ($($method:ident($params:ident, $results:ident);)*) => {
+        $(
+            async fn $method(
+                self: Rc<Self>,
+                params: wire::$params,
+                results: &mut wire::$results,
+            ) -> Result<(), capnp::Error> {
+                server::session::Handler::$method(self.refused(stringify!($method)), params, results)
+                    .await
+            }
+        )*
+    };
+}
+
+impl server::session::Handler for GuestSession {
+    /// The guest as the group knows them: no account id, never an admin.
+    async fn me(
+        self: Rc<Self>,
+        _params: wire::MeParams,
+        results: &mut wire::MeResults,
+    ) -> Result<(), capnp::Error> {
+        match self.0.member_user().await {
+            Ok(user) => {
+                let mut me = results.get().init_result().init_me();
+                me.reborrow()
+                    .init_id()
+                    .set_uuid(uuid::Uuid::nil().as_bytes());
+                me.set_name(user.name.as_str());
+                me.set_is_admin(false);
+                me.set_avatar_tag("");
+            }
+            Err(denial) => denial.write(results.get().init_result().init_error()),
+        }
+        Ok(())
+    }
+
+    /// Each `Group` call checks the guest itself: only `join` of its own
+    /// group and `clock` are served.
+    async fn group(
+        self: Rc<Self>,
+        _params: wire::GroupParams,
+        results: &mut wire::GroupResults,
+    ) -> Result<(), capnp::Error> {
+        let conn = self.0.conn();
+        results
+            .get()
+            .set_group(server::group::client(Group::new(Rc::clone(&self.0)), &conn));
+        Ok(())
+    }
+
+    guest_refuses! {
+        library(LibraryParams, LibraryResults);
+        user_data(UserDataParams, UserDataResults);
+        playback(PlaybackParams, PlaybackResults);
+        events(EventsParams, EventsResults);
+        prefs(PrefsParams, PrefsResults);
+        telemetry(TelemetryParams, TelemetryResults);
+        admin(AdminParams, AdminResults);
+        logout(LogoutParams, LogoutResults);
+        change_password(ChangePasswordParams, ChangePasswordResults);
+        set_avatar(SetAvatarParams, SetAvatarResults);
+        remove_avatar(RemoveAvatarParams, RemoveAvatarResults);
+        quick_connect_authorize(QuickConnectAuthorizeParams, QuickConnectAuthorizeResults);
+        media_token(MediaTokenParams, MediaTokenResults);
+        manage_token(ManageTokenParams, ManageTokenResults);
+        my_devices(MyDevicesParams, MyDevicesResults);
+        set_device_converted_audio(SetDeviceConvertedAudioParams, SetDeviceConvertedAudioResults);
+        reader_passwords(ReaderPasswordsParams, ReaderPasswordsResults);
+        create_reader_password(CreateReaderPasswordParams, CreateReaderPasswordResults);
+        revoke_reader_password(RevokeReaderPasswordParams, RevokeReaderPasswordResults);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaTokenOutcome {
     /// A token was issued.

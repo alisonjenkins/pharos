@@ -8,12 +8,12 @@ use pharos_api::{server, Connection, Denial};
 
 use pharos_core::{SecretString, User};
 
-use super::session::Session;
+use super::session::{GuestSession, Session};
 use super::ConnectionCtx;
 use crate::auth::LoginRefusal;
 use crate::quick_connect::{QcMsg, QcRefusal};
 use crate::services::auth::{
-    password_login, quick_connect_login, user_for_token, LoginTransport, PasswordLoginError,
+    password_login, quick_connect_login, session_credential, LoginTransport, PasswordLoginError,
     QuickConnectLoginError, TokenRefusal,
 };
 use crate::state::AppState;
@@ -46,6 +46,18 @@ impl Bootstrap {
     /// The token is re-checked while the connection lives (T025a) and is the
     /// one `Session.logout` revokes.
     fn open_session(&self, user: User, token: String) -> pharos_capnp::session::Client {
+        self.open_session_as(user, token, None)
+    }
+
+    /// [`Self::open_session`], for a guest when `guest` is set: the session
+    /// is then served by [`GuestSession`] (ADR-0173). The guest counts
+    /// against its minter's connections, as `user` is the minter.
+    fn open_session_as(
+        &self,
+        user: User,
+        token: String,
+        guest: Option<crate::services::guest_pass::GuestCaller>,
+    ) -> pharos_capnp::session::Client {
         // A concurrent failed sign-in on this connection may have settled
         // the slot meanwhile; the session's user holds it (already counted
         // by `admit`, so this cannot exceed the cap by more than that).
@@ -55,13 +67,18 @@ impl Bootstrap {
             .sign_in(&mut self.ctx.slot.borrow_mut(), user.id, u32::MAX);
         self.ctx.remember_token(token.clone(), user.id);
         self.conn.set_user(&user.name);
+        let is_guest = guest.is_some();
         let session = Session::new(
             self.state.clone(),
             Rc::clone(&self.ctx),
             Rc::clone(&self.conn),
             user,
             token,
+            guest,
         );
+        if is_guest {
+            return server::session::client(GuestSession(Rc::new(session)), &self.conn);
+        }
         server::session::client(session, &self.conn)
     }
 }
@@ -175,23 +192,23 @@ impl server::bootstrap::Handler for Bootstrap {
             Err(_) => Err(Refusal::Token(TokenRefusal::InvalidToken)),
         };
         let user = match &token {
-            Ok(token) => user_for_token(&self.state.stores, token)
+            Ok(token) => session_credential(&self.state, token)
                 .await
                 .map_err(Refusal::Token),
             Err(refusal) => Err(refusal.clone()),
         };
         // `user` is only `Ok` when `token` is.
         let opened = user
-            .and_then(|user| {
+            .and_then(|(user, guest)| {
                 self.admit_user(&user)
-                    .map(|()| user)
+                    .map(|()| (user, guest))
                     .map_err(|(held, max)| Refusal::TooManyConnections { held, max })
             })
-            .and_then(|user| token.map(|token| (user, token)));
+            .and_then(|(user, guest)| token.map(|token| (user, guest, token)));
         let mut result = results.get().init_result();
         match opened {
-            Ok((user, token)) => {
-                result.set_session(self.open_session(user, token));
+            Ok((user, guest, token)) => {
+                result.set_session(self.open_session_as(user, token, guest));
                 result.init_status().set_ok(());
             }
             Err(refusal) => {

@@ -2298,6 +2298,7 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
     let per_address_limits = !trusted_proxies.is_empty();
     state = state.with_login_throttle(cfg.server.login_throttle, trusted_proxies);
     state.login_throttle.record_state();
+    state.guest_passes.set_enabled(cfg.together.guest_passes);
     // 009 — the TV sessions `/Sessions` lists. Absent unless `[[cast.tvs]]` is
     // configured, which leaves `/Sessions` exactly as it was.
     let cast_directory = (!cfg.cast.tvs.is_empty()).then(|| {
@@ -2518,6 +2519,8 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
         sinks: member_sinks.clone(),
         socket_loss_grace: pharos_server::group_ops::SOCKET_LOSS_GRACE,
     });
+    // ADR-0173 — guest passes end with their group, their window or evening.
+    pharos_server::services::guest_pass::spawn_sweeper(app_state.clone());
     let member_sinks_data = web::Data::new(member_sinks);
     let token_resolver_data = web::Data::new(token_resolver);
 

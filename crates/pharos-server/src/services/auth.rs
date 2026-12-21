@@ -58,6 +58,35 @@ pub async fn user_for_token(stores: &Stores, token: &str) -> Result<User, TokenR
     Ok(user)
 }
 
+/// The credential a native session may be resumed with and kept on: a full
+/// token's user, or a guest token's guest while its pass checks out
+/// (ADR-0173), with the [`GuestCaller`](crate::services::guest_pass::GuestCaller)
+/// the session then serves. Any other restricted token is refused as
+/// [`user_for_token`] refuses it.
+pub async fn session_credential(
+    state: &AppState,
+    token: &str,
+) -> Result<(User, Option<crate::services::guest_pass::GuestCaller>), TokenRefusal> {
+    let (user, scope) = scoped_user_for_token(&state.stores, token).await?;
+    match scope {
+        TokenScope::Full => Ok((user, None)),
+        TokenScope::Guest { pass } => {
+            let guest = crate::services::guest_pass::guest_caller(state, user, pass).await?;
+            Ok((guest.user.clone(), Some(guest)))
+        }
+        TokenScope::Playback | TokenScope::Media => {
+            metrics::counter!("pharos_token_scope_refused_total", "scope" => scope.label())
+                .increment(1);
+            tracing::warn!(
+                scope = scope.label(),
+                user.id = %user.id,
+                "token scope does not permit a native session; refusing"
+            );
+            Err(TokenRefusal::ScopeRestricted)
+        }
+    }
+}
+
 /// [`user_for_token`], with the scope the token was issued with: what an
 /// HTTP request checks its route against.
 pub async fn scoped_user_for_token(
@@ -281,6 +310,9 @@ pub enum RevokeCause {
     PasswordChanged,
     /// Too many wrong passwords disabled the account (V577).
     LockedOut,
+    /// A guest pass the user minted ended (ADR-0173): its guest's token went
+    /// with the pass's root.
+    GuestPassEnded,
 }
 
 impl RevokeCause {
@@ -293,6 +325,7 @@ impl RevokeCause {
             RevokeCause::PolicyChanged => "policy_changed",
             RevokeCause::PasswordChanged => "password_changed",
             RevokeCause::LockedOut => "locked_out",
+            RevokeCause::GuestPassEnded => "guest_pass_ended",
         }
     }
 }
@@ -913,6 +946,7 @@ mod tests {
             RevokeCause::PolicyChanged,
             RevokeCause::PasswordChanged,
             RevokeCause::LockedOut,
+            RevokeCause::GuestPassEnded,
         ];
         let unique: std::collections::HashSet<_> = causes.iter().map(|c| c.label()).collect();
         assert_eq!(unique.len(), causes.len());

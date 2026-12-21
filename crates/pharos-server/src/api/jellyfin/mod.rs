@@ -195,6 +195,18 @@ pub(crate) async fn optional_bearer(
                 );
                 return Ok(None);
             }
+            // A guest token reaches only its group's queued items: another
+            // item is refused, not served as to an anonymous caller.
+            let user = auth_extractor::admit_scope(
+                state,
+                user,
+                scope,
+                req.method().as_str(),
+                pattern.as_deref(),
+                Some(id),
+            )
+            .await
+            .map_err(auth_extractor::ScopeDenied::into_error)?;
             auth_extractor::note_header_credential(req);
             Ok(Some(user))
         }

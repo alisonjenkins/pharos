@@ -5,6 +5,7 @@
 //! here is, so a pharos-only body cannot drift onto a path a stock client
 //! already has assumptions about.
 
+pub mod guest;
 pub mod remote_items;
 pub mod rpc;
 pub mod session_cookie;
