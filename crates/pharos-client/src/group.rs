@@ -171,7 +171,7 @@ pub enum GroupUpdate {
         playlist_item_id: String,
         by: String,
     },
-    /// Another member, `by`, reacted (FR-907). Since schemaVersion 58.
+    /// Another member, `by`, reacted (FR-907). Since schemaVersion 59.
     Reacted {
         reaction: Reaction,
         by: String,
@@ -404,7 +404,7 @@ impl NativeMembership {
 
     /// Sends a reaction to the rest of the group (FR-907). The server passes
     /// on at most one per member every 750 ms and drops the rest quietly.
-    /// Since schemaVersion 58.
+    /// Since schemaVersion 59.
     pub async fn react(&self, call: &CallInfo, reaction: Reaction) -> Result<(), ClientError> {
         command!(self, call, react_request, |p| {
             p.set_reaction(reaction.to_wire());
