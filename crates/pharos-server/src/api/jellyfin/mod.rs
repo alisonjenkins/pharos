@@ -108,6 +108,7 @@ pub(crate) fn access_error(hidden: crate::services::access::ItemHidden) -> actix
         | ItemHidden::NoLibrary
         | ItemHidden::ParentalRating
         | ItemHidden::Tag
+        | ItemHidden::OwnerHidden
         | ItemHidden::NotFound => actix_web::error::ErrorNotFound("not found"),
         ItemHidden::Unauthenticated => actix_web::error::ErrorUnauthorized("missing token"),
         ItemHidden::OutOfScope => {

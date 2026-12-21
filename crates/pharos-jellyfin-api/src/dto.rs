@@ -451,6 +451,10 @@ pub struct BaseItemDto {
     pub kind: &'static str,
     pub media_type: &'static str,
     pub is_folder: bool,
+    /// FR-906 — Jellyfin's `ExtraType` (`Trailer`, `Featurette`, …) for an
+    /// extra of a film or show; omitted for anything else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_type: Option<&'static str>,
     pub user_data: UserItemDataDto,
     pub run_time_ticks: u64,
     pub location_type: &'static str,
@@ -1795,6 +1799,7 @@ impl BaseItemDto {
             kind,
             media_type,
             is_folder: false,
+            extra_type: item.extra.as_ref().map(|e| e.kind.jellyfin_extra_type()),
             // FR-003 — a BOOK carries its Path unconditionally; every other kind
             // stays `Fields`-gated (`with_path`).
             //

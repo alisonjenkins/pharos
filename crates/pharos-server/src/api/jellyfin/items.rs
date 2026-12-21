@@ -124,11 +124,22 @@ pub fn register(cfg: &mut web::ServiceConfig) {
     // so jellyfin-web's ThemeMediaPlayer hit `ThemeSongsResult.OwnerId` on
     // undefined and threw — an unhandled TypeError on the detail page that
     // broke the play flow.
-    for path in [
+    // FR-906 — a film's or show's extras. Jellyfin answers both with a bare
+    // array of items, not a query result.
+    cfg.route(
         "/items/{id}/specialfeatures",
-        "/users/{user_id}/items/{item_id}/intros",
-        "/shows/upcoming",
-    ] {
+        web::get().to(special_features),
+    )
+    .route(
+        "/users/{user_id}/items/{id}/specialfeatures",
+        web::get().to(user_special_features),
+    )
+    .route("/items/{id}/localtrailers", web::get().to(local_trailers))
+    .route(
+        "/users/{user_id}/items/{id}/localtrailers",
+        web::get().to(user_local_trailers),
+    );
+    for path in ["/users/{user_id}/items/{item_id}/intros", "/shows/upcoming"] {
         cfg.route(path, web::get().to(empty_items_result));
     }
     cfg.route("/items/{id}/similar", web::get().to(items_similar));
@@ -636,6 +647,87 @@ async fn items_similar(
     fill_parent_ids(&state, &mut dtos, &picks);
     let total = dtos.len() as u32;
     Ok(crate::api::jellyfin::wire::query_result(dtos, total, 0))
+}
+
+/// FR-906 — `GET /Items/{id}/SpecialFeatures`: every extra of the film or
+/// show `id` names that the caller may see, trailers first.
+async fn special_features(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> Result<HttpResponse, actix_web::Error> {
+    extras_response(&state, &user.0, &path.into_inner(), false).await
+}
+
+async fn user_special_features(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, String)>,
+) -> Result<HttpResponse, actix_web::Error> {
+    extras_response(&state, &user.0, &path.into_inner().1, false).await
+}
+
+/// FR-906 — `GET /Items/{id}/LocalTrailers`: the trailers among them.
+async fn local_trailers(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> Result<HttpResponse, actix_web::Error> {
+    extras_response(&state, &user.0, &path.into_inner(), true).await
+}
+
+async fn user_local_trailers(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, String)>,
+) -> Result<HttpResponse, actix_web::Error> {
+    extras_response(&state, &user.0, &path.into_inner().1, true).await
+}
+
+async fn extras_response(
+    state: &AppState,
+    user: &pharos_core::User,
+    id_str: &str,
+    trailers_only: bool,
+) -> Result<HttpResponse, actix_web::Error> {
+    // The owner first: its extras are shown exactly when it is (V1608).
+    if let Some(id) = pharos_jellyfin_api::dto::parse_item_id(id_str) {
+        crate::api::jellyfin::require_item_access(state, user, id, "extras").await?;
+    } else if !crate::services::library::parent_has_visible_items(state, user, id_str)
+        .await
+        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?
+    {
+        return Err(error::ErrorNotFound("not found"));
+    }
+    let mut extras = crate::services::extras::extras_of(state, user, id_str)
+        .await
+        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+    if trailers_only {
+        extras.retain(|e| {
+            e.extra
+                .as_ref()
+                .is_some_and(|x| x.kind == pharos_core::ExtraKind::Trailer)
+        });
+    }
+    let ids: Vec<u64> = extras.iter().map(|i| i.id).collect();
+    let user_data = state
+        .stores
+        .user_data_bulk(user.id, &ids)
+        .await
+        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+    let dtos: Vec<BaseItemDto> = extras
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let ud = user_data.get(i).copied().unwrap_or_default();
+            BaseItemDto::from_domain_with_user_data(item, &state.server_id, ud).with_trickplay(
+                &item.probe,
+                &state.generated_trickplay_widths(item.id),
+                state.trickplay_interval_ms,
+            )
+        })
+        .collect();
+    Ok(HttpResponse::Ok().json(dtos))
 }
 
 /// "More Like This" for the synth MusicAlbum / MusicArtist detail pages.
