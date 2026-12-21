@@ -1373,12 +1373,26 @@ pub fn AdminPane(
         | AdminTab::ShowIdentity
         | AdminTab::Metadata => None,
     };
-    let fetch_err = tab_error.map(|e| {
-        format!(
-            "Couldn't load {}: {e}",
-            active_tab.read().label().to_lowercase()
-        )
-    });
+    let fetch_err = tab_error
+        .map(|e| {
+            format!(
+                "Couldn't load {}: {e}",
+                active_tab.read().label().to_lowercase()
+            )
+        })
+        .or_else(|| {
+            // The age-limit picker needs the rating list; without it the
+            // picker offers only "No limit", so say why (B1590 review).
+            (*active_tab.read() == AdminTab::Users)
+                .then(|| {
+                    ratings_resource
+                        .read_unchecked()
+                        .as_ref()
+                        .and_then(|(_, r)| r.as_ref().err().cloned())
+                })
+                .flatten()
+                .map(|e| crate::views::admin::rating_list_error(&e))
+        });
     let users: Vec<AdminUser> = match users_resource.read_unchecked().as_ref() {
         Some((_, Ok(v))) => v.clone(),
         _ => Vec::new(),
