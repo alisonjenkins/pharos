@@ -61,6 +61,7 @@ pub mod prefetch_registry;
 pub mod progress_writes;
 pub mod quick_connect;
 pub mod ratings;
+pub mod reader_open;
 pub mod remote;
 pub mod router;
 #[cfg(unix)]
