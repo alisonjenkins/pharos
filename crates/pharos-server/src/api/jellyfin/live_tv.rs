@@ -78,18 +78,25 @@ async fn channel_image_primary(
 pub(crate) enum LiveTvWithheld {
     /// The user's `EnableLiveTvAccess` is off.
     SwitchOff,
+    /// The account has an age rating limit that also hides unrated titles,
+    /// and live channels carry no rating (FR-903, V1602).
+    UnratedBlocked,
 }
 
 impl LiveTvWithheld {
     pub(crate) fn label(self) -> &'static str {
         match self {
             LiveTvWithheld::SwitchOff => "switch_off",
+            LiveTvWithheld::UnratedBlocked => "unrated_blocked",
         }
     }
 
     fn why(self) -> &'static str {
         match self {
             LiveTvWithheld::SwitchOff => "EnableLiveTvAccess is off",
+            LiveTvWithheld::UnratedBlocked => {
+                "the account's age limit hides unrated titles and live channels carry no rating"
+            }
         }
     }
 }
@@ -98,6 +105,11 @@ impl LiveTvWithheld {
 pub(crate) fn live_tv_withheld(policy: &pharos_core::UserPolicy) -> Option<LiveTvWithheld> {
     if !policy.enable_live_tv_access {
         return Some(LiveTvWithheld::SwitchOff);
+    }
+    // The same rule `apply_policy_scope` applies to library items: unrated
+    // titles are hidden only under a limit that asks for it.
+    if policy.max_parental_rating.is_some() && !policy.block_unrated_items.is_empty() {
+        return Some(LiveTvWithheld::UnratedBlocked);
     }
     None
 }
@@ -631,7 +643,7 @@ mod stream_tests {
 
     #[test]
     fn withheld_reason_labels_are_distinct() {
-        let all = [LiveTvWithheld::SwitchOff];
+        let all = [LiveTvWithheld::SwitchOff, LiveTvWithheld::UnratedBlocked];
         let labels: std::collections::HashSet<_> = all.iter().map(|o| o.label()).collect();
         assert_eq!(labels.len(), all.len());
     }
