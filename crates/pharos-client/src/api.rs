@@ -7,12 +7,14 @@ use std::fmt;
 use std::str::FromStr;
 
 use pharos_api::pharos_capnp::{
-    avatar_result, capabilities, created_reader_password_result, decision_result, detail_result,
-    done, home_result, index_result, item_id, item_query, item_summary, items_result, library,
-    lyrics, lyrics_result, me_result, media_token_result, my_devices_result, negotiate_result,
-    opt_u16, opt_u32, playback, playback_grant, pref_result, prefs, reader_passwords_result,
+    annotation, annotation_result, annotations_result, avatar_result, capabilities,
+    created_reader_password_result, decision_result, detail_result, done, home_result,
+    index_result, item_id, item_query, item_summary, items_result, library, lyrics, lyrics_result,
+    me_result, media_token_result, my_devices_result, negotiate_result, new_annotation, opt_u16,
+    opt_u32, playback, playback_grant, pref_result, prefs, reader_passwords_result,
     report_document_result, report_list_result, report_result, session, start_tracks_result,
-    stream_choice, telemetry, track, user_data, user_state_result, BookFormat as WireBookFormat,
+    stream_choice, telemetry, track, user_data, user_state_result,
+    AnnotationKind as WireAnnotationKind, BookFormat as WireBookFormat,
     CreditKind as WireCreditKind, Kind, LibraryKind as WireLibraryKind,
     SegmentKind as WireSegmentKind, Stereo3d as WireStereo, StereoFilter, SubtitleDelivery,
     UnreadableFilter,
@@ -834,6 +836,83 @@ impl fmt::Debug for MediaToken {
     }
 }
 
+/// What an [`Annotation`] marks (spec 051).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnnotationKind {
+    Bookmark,
+    Highlight,
+    Note,
+}
+
+/// Where an annotation sits: a book reader's locator (the same format as
+/// [`ReadPosition::locator`]), or a time in an audiobook track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotationPlace {
+    Locator(String),
+    TimeMs(u64),
+}
+
+/// One of the signed-in user's bookmarks, highlights or notes, from
+/// [`NativeApi::annotations`]. Empty text means none.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Annotation {
+    /// What [`NativeApi::edit_annotation`] and
+    /// [`NativeApi::remove_annotation`] take.
+    pub id: u64,
+    pub item: ItemRef,
+    pub kind: AnnotationKind,
+    pub place: AnnotationPlace,
+    /// Where a highlight ends.
+    pub end_locator: String,
+    /// The highlighted text. Never log it.
+    pub quote: String,
+    /// The reader's own words. Never log them.
+    pub note: String,
+    /// In ms since the Unix epoch, the server's clock.
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl fmt::Debug for Annotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Annotation")
+            .field("id", &self.id)
+            .field("item", &self.item)
+            .field("kind", &self.kind)
+            .field("place", &self.place)
+            .field("end_locator", &self.end_locator)
+            .field("quote_bytes", &self.quote.len())
+            .field("note_bytes", &self.note.len())
+            .field("created_at_ms", &self.created_at_ms)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .finish()
+    }
+}
+
+/// An annotation to add with [`NativeApi::add_annotation`]. Empty text means
+/// none. A highlight needs `end_locator`, a note a `note`; an audiobook track
+/// takes only a bookmark at a time.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewAnnotation {
+    pub kind: AnnotationKind,
+    pub place: AnnotationPlace,
+    pub end_locator: String,
+    pub quote: String,
+    pub note: String,
+}
+
+impl fmt::Debug for NewAnnotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewAnnotation")
+            .field("kind", &self.kind)
+            .field("place", &self.place)
+            .field("end_locator", &self.end_locator)
+            .field("quote_bytes", &self.quote.len())
+            .field("note_bytes", &self.note.len())
+            .finish()
+    }
+}
+
 /// An e-reader password as listed, from [`NativeApi::reader_passwords`]:
 /// never the password itself (045).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1012,6 +1091,90 @@ impl NativeApi {
             user_state_result::State(s) => Ok(s?.get_played()),
             user_state_result::Error(e) => Err(ClientError::from_api(e?)),
         }
+    }
+
+    /// The signed-in user's annotations on `id`, a book or an audiobook
+    /// track, oldest first. Never another user's.
+    pub async fn annotations(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+    ) -> Result<Vec<Annotation>, ClientError> {
+        let mut req = self.user_data.annotations_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            annotations_result::Annotations(list) => Ok(list?
+                .iter()
+                .map(read_annotation)
+                .collect::<Result<_, _>>()?),
+            annotations_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// Adds `new` to `id` for the signed-in user and answers it as stored.
+    /// The server refuses a locator, end locator or quote over 1024 bytes, a
+    /// note over 4096 (limits named `*_bytes`) and a 2001st on one item
+    /// (`annotations_per_item`).
+    pub async fn add_annotation(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        new: &NewAnnotation,
+    ) -> Result<Annotation, ClientError> {
+        let mut req = self.user_data.add_annotation_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+            write_new_annotation(p.init_annotation(), new);
+        }
+        let reply = req.send().promise.await?;
+        read_annotation_result(reply.get()?.get_result()?)
+    }
+
+    /// Replaces the note on the signed-in user's annotation `annotation_id`;
+    /// an empty note clears it. An id they hold none by answers notFound.
+    pub async fn edit_annotation(
+        &self,
+        call: &CallInfo,
+        annotation_id: u64,
+        note: &str,
+    ) -> Result<Annotation, ClientError> {
+        let mut req = self.user_data.edit_annotation_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_annotation_id(annotation_id);
+            p.set_note(note);
+        }
+        let reply = req.send().promise.await?;
+        read_annotation_result(reply.get()?.get_result()?)
+    }
+
+    /// Removes the signed-in user's annotation `annotation_id`.
+    pub async fn remove_annotation(
+        &self,
+        call: &CallInfo,
+        annotation_id: u64,
+    ) -> Result<(), ClientError> {
+        let mut req = self.user_data.remove_annotation_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_annotation_id(annotation_id);
+        }
+        let reply = req.send().promise.await?;
+        crate::read_done(reply.get()?.get_result()?)
     }
 
     /// Marks `id` one of the signed-in user's favourites (`true`) or not; a
@@ -2472,6 +2635,57 @@ fn read_book(
         author: text(b.get_author())?,
         page_count: b.get_page_count(),
     }))
+}
+
+fn annotation_kind_to_wire(kind: AnnotationKind) -> WireAnnotationKind {
+    match kind {
+        AnnotationKind::Bookmark => WireAnnotationKind::Bookmark,
+        AnnotationKind::Highlight => WireAnnotationKind::Highlight,
+        AnnotationKind::Note => WireAnnotationKind::Note,
+    }
+}
+
+fn write_new_annotation(mut out: new_annotation::Builder<'_>, new: &NewAnnotation) {
+    out.set_kind(annotation_kind_to_wire(new.kind));
+    match &new.place {
+        AnnotationPlace::Locator(l) => out.reborrow().init_place().set_locator(l.as_str()),
+        AnnotationPlace::TimeMs(ms) => out.reborrow().init_place().set_position_ms(*ms),
+    }
+    out.set_end_locator(new.end_locator.as_str());
+    out.set_quote(new.quote.as_str());
+    out.set_note(new.note.as_str());
+}
+
+fn read_annotation(a: annotation::Reader<'_>) -> Result<Annotation, capnp::Error> {
+    let kind = match a.get_kind()? {
+        WireAnnotationKind::Bookmark => AnnotationKind::Bookmark,
+        WireAnnotationKind::Highlight => AnnotationKind::Highlight,
+        WireAnnotationKind::Note => AnnotationKind::Note,
+    };
+    let place = match a.get_place().which()? {
+        annotation::place::Locator(l) => AnnotationPlace::Locator(text(l)?),
+        annotation::place::PositionMs(ms) => AnnotationPlace::TimeMs(ms),
+    };
+    Ok(Annotation {
+        id: a.get_id(),
+        item: read_item_ref(a.get_item()?)?,
+        kind,
+        place,
+        end_locator: text(a.get_end_locator())?,
+        quote: text(a.get_quote())?,
+        note: text(a.get_note())?,
+        created_at_ms: a.get_created_at_ms(),
+        updated_at_ms: a.get_updated_at_ms(),
+    })
+}
+
+fn read_annotation_result(
+    result: annotation_result::Reader<'_>,
+) -> Result<Annotation, ClientError> {
+    match result.which().map_err(capnp::Error::from)? {
+        annotation_result::Annotation(a) => Ok(read_annotation(a?)?),
+        annotation_result::Error(e) => Err(ClientError::from_api(e?)),
+    }
 }
 
 fn read_read_position(
