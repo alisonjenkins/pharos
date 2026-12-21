@@ -4,7 +4,7 @@
 //! show descriptions are shown in (ADR-0062).
 
 use dioxus::prelude::*;
-use pharos_client::api::{Me, PASSWORD_CHANGED_REVOKE_FAILED};
+use pharos_client::api::{HeldLanguage, Me, PASSWORD_CHANGED_REVOKE_FAILED};
 use pharos_client::ClientError;
 
 use super::account::Avatar;
@@ -98,6 +98,28 @@ pub const DESCRIPTION_LANGUAGES: [(&str, &str); 10] = [
     ("zho", "Chinese"),
     ("OriginalLanguage", "Original language"),
 ];
+
+/// The description languages offered, as (stored value, label): the fixed
+/// nine first, then every other language the library holds (`held`, by
+/// name; 051 FR-405), then the show's original language. A provider can be
+/// asked for a description in any of them.
+pub fn description_language_options(held: &[HeldLanguage]) -> Vec<(String, String)> {
+    let (original, fixed) = DESCRIPTION_LANGUAGES
+        .split_last()
+        .unwrap_or((&("", ""), &[]));
+    let mut out: Vec<(String, String)> = fixed
+        .iter()
+        .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+        .collect();
+    for l in held {
+        // English is the default, stored empty.
+        if l.code != "eng" && !out.iter().any(|(v, _)| *v == l.code) {
+            out.push((l.code.clone(), l.name.clone()));
+        }
+    }
+    out.push((original.0.to_owned(), original.1.to_owned()));
+    out
+}
 
 /// The selector value for a stored description language. jellyfin-web saves
 /// the field unchecked, so it may hold an alias the server accepts (`fr`,
@@ -194,7 +216,12 @@ pub fn AccountView(
     /// shows the value kept (FR-211).
     #[props(default)]
     description_language_failed: Option<String>,
+    /// The languages the library holds, offered after the fixed nine
+    /// (051 FR-405); empty until they load, or if they cannot.
+    #[props(default)]
+    held_languages: Vec<HeldLanguage>,
 ) -> Element {
+    let description_languages = description_language_options(&held_languages);
     let name = me.as_ref().map(|me| me.name.clone());
     let has_avatar = me.as_ref().is_some_and(|me| me.avatar_url.is_some());
     let mut current = use_signal(String::new);
@@ -257,7 +284,7 @@ pub fn AccountView(
                         aria_labelledby: "description-language-label",
                         aria_describedby: "description-language-help",
                         onchange: move |e| on_description_language.call(e.value()),
-                        for (value, label) in DESCRIPTION_LANGUAGES {
+                        for (value, label) in description_languages {
                             option {
                                 value: "{value}",
                                 selected: value == description_language,
@@ -345,6 +372,43 @@ mod tests {
     use super::*;
 
     /// An alias jellyfin-web stored selects its option.
+    /// V1585: the fixed nine first, then the library's other languages by
+    /// name, then the show's original; English, the default, not twice.
+    #[test]
+    fn the_description_languages_add_the_librarys_after_the_fixed_nine() {
+        let held = |code: &str, name: &str| HeldLanguage {
+            code: code.to_owned(),
+            name: name.to_owned(),
+        };
+        let got = description_language_options(&[
+            held("nld", "Dutch"),
+            held("eng", "English"),
+            held("jpn", "Japanese"),
+        ]);
+        let values: Vec<&str> = got.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "",
+                "jpn",
+                "fra",
+                "deu",
+                "spa",
+                "ita",
+                "por",
+                "kor",
+                "zho",
+                "nld",
+                "OriginalLanguage"
+            ]
+        );
+        assert_eq!(got[9].1, "Dutch");
+        assert_eq!(
+            description_language_options(&[]).len(),
+            DESCRIPTION_LANGUAGES.len()
+        );
+    }
+
     #[test]
     fn a_stored_alias_selects_its_description_language_option() {
         assert_eq!(description_language_option("fr"), "fra");
