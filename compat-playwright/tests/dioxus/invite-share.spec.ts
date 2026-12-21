@@ -7,6 +7,8 @@ import { PHAROS_URL, groupLaunchOptions, seededMovie, signIn } from "../lib/toge
 // Headless Chromium on Linux has no `navigator.share`, so each case stubs one
 // before the page loads; the stub records what it was given and answers as
 // the case asks (`__shareAnswer`): resolve, or reject with a named error.
+// The clipboard is stubbed the same way (`__copies`, `__copyAnswer`), so a
+// refused share's fallback is checked to receive the invite link.
 //
 // Needs the server `just compat-dioxus-full` starts (native API, seeded users,
 // `fixture-1.webm`).
@@ -19,10 +21,12 @@ declare global {
   interface Window {
     __shares: Shared[];
     __shareAnswer: string;
+    __copies: string[];
+    __copyAnswer: string;
   }
 }
 
-async function stubShare(context: BrowserContext) {
+async function stubSheetAndClipboard(context: BrowserContext) {
   await context.addInitScript(() => {
     window.__shares = [];
     window.__shareAnswer = "resolve";
@@ -33,6 +37,19 @@ async function stubShare(context: BrowserContext) {
         const answer = window.__shareAnswer;
         if (answer === "resolve") return Promise.resolve();
         return Promise.reject(new DOMException("stubbed", answer));
+      },
+    });
+    window.__copies = [];
+    window.__copyAnswer = "resolve";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: (text: string) => {
+          window.__copies.push(text);
+          const answer = window.__copyAnswer;
+          if (answer === "resolve") return Promise.resolve();
+          return Promise.reject(new DOMException("stubbed", answer));
+        },
       },
     });
   });
@@ -54,24 +71,54 @@ test.describe("pharos Dioxus UI invite share", () => {
     open = [];
   });
 
-  for (const { answer, outcome, note } of [
-    { answer: "resolve", outcome: "share=shared reason=none fallback=none", note: null },
-    { answer: "AbortError", outcome: "share=cancelled reason=none fallback=none", note: null },
+  for (const { answer, copy, outcome, note, copied } of [
+    {
+      answer: "resolve",
+      copy: "resolve",
+      outcome: "share=shared reason=none fallback=none",
+      note: null,
+      copied: false,
+    },
+    {
+      answer: "AbortError",
+      copy: "resolve",
+      outcome: "share=cancelled reason=none fallback=none",
+      note: null,
+      copied: false,
+    },
     {
       answer: "NotAllowedError",
-      outcome: "share=failed reason=rejected:NotAllowedError fallback=",
-      note: /^(Link copied|Could not share the link)$/,
+      copy: "resolve",
+      outcome: "share=failed reason=rejected:NotAllowedError fallback=copied",
+      note: "Link copied",
+      copied: true,
+    },
+    {
+      answer: "NotAllowedError",
+      copy: "NotAllowedError",
+      outcome: "share=failed reason=rejected:NotAllowedError fallback=copy_refused",
+      note: "Could not share the link",
+      copied: true,
     },
   ]) {
-    test(`Share hands the invite to the sheet (${answer})`, async ({ browser, request }) => {
+    test(`Share hands the invite to the sheet (share ${answer}, copy ${copy})`, async ({
+      browser,
+      request,
+    }) => {
       test.setTimeout(90_000);
       const { nativeId } = await seededMovie(request, "/fixture-1.webm");
       const a = await signIn(browser, "A");
       open.push(a);
-      await stubShare(a.context);
+      await stubSheetAndClipboard(a.context);
       try {
         await a.page.goto(`${PHAROS_URL}/ui/watch/${nativeId}`);
-        await a.page.evaluate((v) => (window.__shareAnswer = v), answer);
+        await a.page.evaluate(
+          ([s, c]) => {
+            window.__shareAnswer = s;
+            window.__copyAnswer = c;
+          },
+          [answer, copy],
+        );
         await a.page.mouse.move(200, 200);
         await a.page.getByRole("button", { name: "Watch together" }).click();
         const link = a.page.getByRole("textbox", { name: "Invite link" });
@@ -89,6 +136,8 @@ test.describe("pharos Dioxus UI invite share", () => {
             timeout: 5_000,
           })
           .toContain(outcome);
+        // Only a refused share falls back, and the fallback gets the invite.
+        expect(await a.page.evaluate(() => window.__copies)).toEqual(copied ? [url] : []);
         if (note) {
           await expect(a.page.locator(".pharos-invite-note")).toHaveText(note);
         } else {
