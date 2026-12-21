@@ -2,6 +2,7 @@
 //! controller's worth of routes (see `docs/jellyfin-mapping.md` §3).
 
 pub mod admin;
+pub mod annotations;
 pub mod auth_extractor;
 pub mod channels;
 pub mod ci_query;
@@ -69,6 +70,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     channels::register(cfg);
     search::register(cfg);
     user_data::register(cfg);
+    annotations::register(cfg);
     images::register(cfg);
     user_images::register(cfg);
     stream::register(cfg);
