@@ -22,11 +22,11 @@ use pharos_core::{
 use crate::common::Fixture;
 use crate::telemetry::{connect, counter, session_for, subscriber, Captured};
 
-const BOOK: u64 = 7101;
-const TRACK: u64 = 7102;
+pub(crate) const BOOK: u64 = 7101;
+pub(crate) const TRACK: u64 = 7102;
 
 /// A Books library holding one EPUB and one audiobook track.
-async fn seed(fx: &Fixture) {
+pub(crate) async fn seed(fx: &Fixture) {
     let stores = &fx.state.stores;
     stores
         .upsert_library("Reading", "/libBooks", LibraryKind::Books, &"e".repeat(32))
