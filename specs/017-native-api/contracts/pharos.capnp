@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 56;
+const schemaVersion :UInt32 = 58;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -462,7 +462,7 @@ interface UserData {
   # `readAt` is when the page was read, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now. The server keeps the newest reading: an older one is not stored and the state answers with the stored position. Since schemaVersion 36.
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
   # The caller's own bookmarks, highlights and notes on one book or audiobook
-  # track, oldest first; no other user's ever. Since schemaVersion 56.
+  # track, oldest first; no other user's ever. Since schemaVersion 58.
   annotations @3 (ctx :CallContext, id :ItemId) -> (result :AnnotationsResult);
   # Adds one on a readable book (a `locator` place) or an audiobook's track (a
   # `positionMs` place, bookmarks only: else invalid on `kind`). Any other item
@@ -472,19 +472,19 @@ interface UserData {
   # over 1024 bytes or a note over 4096 answers a limit named `locator_bytes`,
   # `end_locator_bytes`, `quote_bytes` or `note_bytes` whose value is the size
   # sent; 2000 already held on the item a limit named `annotations_per_item`.
-  # Since schemaVersion 56.
+  # Since schemaVersion 58.
   addAnnotation @4 (ctx :CallContext, id :ItemId, annotation :NewAnnotation) -> (result :AnnotationResult);
   # Replaces the note on one of the caller's annotations; empty clears it (a
   # `note` kind cannot be emptied: invalid on `note`; over 4096 bytes a limit
   # named `note_bytes`). An id the caller holds no annotation by answers
-  # notFound. Since schemaVersion 56.
+  # notFound. Since schemaVersion 58.
   editAnnotation @5 (ctx :CallContext, annotationId :UInt64, note :Text $secret) -> (result :AnnotationResult);
   # Removes one of the caller's annotations; an id they hold none by answers
-  # notFound. Since schemaVersion 56.
+  # notFound. Since schemaVersion 58.
   removeAnnotation @6 (ctx :CallContext, annotationId :UInt64) -> (result :Done);
 }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
-# Spec 051 (FR-504, FR-505, FR-905). Since schemaVersion 56.
+# Spec 051 (FR-504, FR-505, FR-905). Since schemaVersion 58.
 enum AnnotationKind { bookmark @0; highlight @1; note @2; }
 # A book's place is the reader's opaque locator (the readLocator format); an
 # audiobook track's is a time in the track. Empty text means none.

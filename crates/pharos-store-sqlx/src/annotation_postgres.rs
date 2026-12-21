@@ -1,6 +1,6 @@
 //! `AnnotationStore` impl for `PostgresStore` (spec 051).
 //!
-//! Schema: `migrations/postgres/0085_annotations.sql`. Every statement is
+//! Schema: `migrations/postgres/0086_annotations.sql`. Every statement is
 //! scoped by `user_id`, so an id another user owns reads as absent.
 
 use crate::annotation_row::{AnnotationRow, COLUMNS};

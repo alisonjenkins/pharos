@@ -4857,7 +4857,7 @@ pub enum AddedAnnotation {
     },
 }
 
-/// A user's bookmarks, highlights and notes (spec 051, migration 0085). Every
+/// A user's bookmarks, highlights and notes (spec 051, migration 0086). Every
 /// call is scoped by the user: an id another user owns reads as absent.
 /// Deleting the user or the item deletes their rows.
 pub trait AnnotationStore: Send + Sync {
