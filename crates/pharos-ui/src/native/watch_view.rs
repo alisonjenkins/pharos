@@ -608,7 +608,8 @@ pub fn WatchView(
     guests: Option<GuestsView>,
     #[props(default)] on_guest: EventHandler<GuestAction>,
     /// The viewer is a guest on the guest page (FR-902): no Back, no small
-    /// window, nothing that leads out of the group's player.
+    /// window, nothing that leads out of the group's player, and no Quality
+    /// or Tracks menu, which the guest page does not act on.
     #[props(default)]
     guest_viewer: bool,
 ) -> Element {
@@ -1275,7 +1276,11 @@ pub fn WatchView(
                                     platform::focus_by_id(SETTINGS_TOGGLE_ID);
                                 }
                             },
-                        TrackMode { in_group, own_tracks, on_change: on_own_tracks }
+                        // A guest follows the group's tracks; it has no
+                        // pick of its own to switch to (FR-902).
+                        if !guest_viewer {
+                            TrackMode { in_group, own_tracks, on_change: on_own_tracks }
+                        }
                         TrackPicker {
                             label: "Audio",
                             tracks: c.audio.clone(),
@@ -1349,10 +1354,14 @@ pub fn WatchView(
                             }
                         }
                         }
-                        QualityPicker {
-                            quality: c.quality.clone(),
-                            height: media.video_height,
-                            on_pick: move |control| on_control.call(control),
+                        // A guest plays the one stream the guest page
+                        // negotiated; it has no other quality to switch to.
+                        if !guest_viewer {
+                            QualityPicker {
+                                quality: c.quality.clone(),
+                                height: media.video_height,
+                                on_pick: move |control| on_control.call(control),
+                            }
                         }
                         SheetMute { media, on_control }
                         // The window-size controls sit together at the end of
@@ -3987,6 +3996,14 @@ mod tests {
         assert!(!guest.contains(r#"aria-label="Small window""#), "{guest}");
         assert!(!guest.contains("pharos-together-start"), "{guest}");
         assert!(guest.contains(">Leave<"), "{guest}");
+        // The guest page plays the one stream it negotiated and follows the
+        // group's tracks (`guest_page::guest_control` ignores Quality, and
+        // the guest has no own-tracks handler), so neither menu is offered:
+        // a pick there did nothing.
+        assert!(member.contains(r#"aria-label="Quality""#), "{member}");
+        assert!(member.contains(r#"aria-label="Tracks""#), "{member}");
+        assert!(!guest.contains(r#"aria-label="Quality""#), "{guest}");
+        assert!(!guest.contains(r#"aria-label="Tracks""#), "{guest}");
     }
 
     /// V479: the player offers Watch together while alone, and Invite once
