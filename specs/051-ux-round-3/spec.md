@@ -312,7 +312,9 @@ none blocks G1–G8.
 
 Signal: `pharos_guest_pass_total{outcome}` and an audit line per pass
 minted, used, refused and expired; `pharos_rating_limit_total{outcome}`
-for a refused read; `ui_action` for the rest.
+for a refused read; for FR-906 `pharos_scan_extra_total{kind}`,
+`pharos_extras_backfill_total{verdict}`, `pharos_extras_listed_total{outcome}`
+and the access reason `owner_hidden`; `ui_action` for the rest.
 
 Still open: **[ALISON]** FR-403, a touch gesture for the tile menu.
 
