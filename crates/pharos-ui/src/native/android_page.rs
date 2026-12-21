@@ -425,6 +425,20 @@ pub fn on_pop_state(on_path: impl FnMut(String) + 'static) -> PopState {
     PopState(listen(Listener::Pop(Box::new(on_path))))
 }
 
+/// A listener for links the phone app is opened with while it runs (FR-603),
+/// removed on drop. It hears the path once it is on top of the history.
+pub struct OpenedLink(u64);
+
+impl Drop for OpenedLink {
+    fn drop(&mut self) {
+        unlisten(self.0);
+    }
+}
+
+pub fn on_opened_link(on_path: impl FnMut(String) + 'static) -> OpenedLink {
+    OpenedLink(listen(Listener::Link(Box::new(on_path))))
+}
+
 /// A Back guard, removed on drop.
 pub struct BackWatch(u64);
 
@@ -2544,6 +2558,8 @@ enum Listener {
     Visualiser(u64, Box<dyn FnMut(String)>),
     /// The page went hidden: the app left the screen.
     Hidden(Box<dyn FnMut()>),
+    /// A link the app was opened with, its path now on top (FR-603).
+    Link(Box<dyn FnMut(String)>),
     /// The browse grid's place settled (`GRID_PLACE`).
     Settled(Box<dyn FnMut()>),
     /// The browse grid's geometry, as it scrolls.
@@ -3143,6 +3159,18 @@ fn on_bridge(message: Bridge) {
                 current_path()
             );
             if !hidden {
+                // A link opens the app by bringing it forward, which shows
+                // the page (FR-603, ADR 0172).
+                if let Some(path) = super::link_in::take("shown") {
+                    push(&path);
+                    for f in &listeners {
+                        if let Ok(mut f) = f.try_lock() {
+                            if let Listener::Link(f) = &mut f.0 {
+                                f(super::route::split_query(&path).0.to_owned());
+                            }
+                        }
+                    }
+                }
                 return;
             }
             for f in &listeners {

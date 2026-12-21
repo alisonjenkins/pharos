@@ -369,6 +369,14 @@ pub fn on_back_at_root(_on_back: impl FnMut() -> bool + 'static) -> BackAtRoot {
     BackAtRoot
 }
 
+/// A link the app was opened with while running (the phone app only): a
+/// browser opens a link as a page load.
+pub struct OpenedLink;
+
+pub fn on_opened_link(_on_path: impl FnMut(String) + 'static) -> OpenedLink {
+    OpenedLink
+}
+
 /// Call `on_path` with the new path whenever Back or Forward moves history.
 pub fn on_pop_state(mut on_path: impl FnMut(String) + 'static) -> PopState {
     let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| on_path(current_path()));
