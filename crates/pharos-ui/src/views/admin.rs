@@ -726,7 +726,7 @@ fn AgeLimitRow(
                     let next = ev.value().parse::<i32>().ok();
                     on_action.call(AdminAction::SetUserPolicy {
                         user_id: id_for_limit.clone(),
-                        edit: PolicyEdit::AgeLimit { max: next, block_unrated: blocks_unrated },
+                        edit: PolicyEdit::AgeLimit(next),
                     });
                 },
                 for (score, label) in options {
@@ -749,7 +749,7 @@ fn AgeLimitRow(
                     aria_labelledby: "{unrated_id}",
                     onclick: move |_| on_action.call(AdminAction::SetUserPolicy {
                         user_id: id_for_unrated.clone(),
-                        edit: PolicyEdit::AgeLimit { max, block_unrated: !blocks_unrated },
+                        edit: PolicyEdit::HideUnrated(!blocks_unrated),
                     }),
                 }
             }

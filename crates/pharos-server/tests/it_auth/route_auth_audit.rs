@@ -94,6 +94,8 @@ fn audit_rows() -> Vec<(Method, &'static str, Expect)> {
         (Method::GET, "/Users/Me", Auth),
         (Method::GET, "/Users", Auth),
         (Method::POST, "/Users/New", Auth),
+        (Method::POST, "/Users/1/Policy", Auth),
+        (Method::PATCH, "/Users/1/Policy", Auth),
         (Method::POST, "/Library/Refresh", Auth),
         (Method::GET, "/Library/MediaFolders", Auth),
         (Method::GET, "/Library/VirtualFolders", Auth),

@@ -181,6 +181,69 @@ async fn a_policy_read_and_written_back_is_unchanged() {
     assert_eq!(read["IsDisabled"], true);
 }
 
+/// PATCH the named policy fields for `uid` as `token`; the HTTP status.
+async fn patch_policy(f: &common::Fixture, token: &str, uid: &str, patch: Value) -> u16 {
+    let app = test::init_service(build_app(f.state.clone())).await;
+    let req = test::TestRequest::patch()
+        .uri(&format!("/Users/{uid}/Policy"))
+        .insert_header(("X-Emby-Token", token))
+        .set_json(&patch)
+        .to_request();
+    test::call_service(&app, req).await.status().as_u16()
+}
+
+/// V1603 (B1590): `PATCH /Users/{id}/Policy` changes only the fields it
+/// names, so Manage's age controls cannot replay an admin bit, a library
+/// wall, a disabled flag or the other age field from an earlier read. An
+/// unknown field is refused rather than ignored, and only an admin may patch.
+/// Disarm check: treating the patch as a POST body (defaults for the rest)
+/// drops `IsDisabled` and `EnabledFolders`.
+#[actix_web::test]
+async fn a_policy_patch_changes_only_the_fields_it_names() {
+    let f = seed_rich().await;
+    let g = guest(&f);
+    assert_eq!(
+        patch_policy(&f, &f.user_token, &g, json!({ "IsAdministrator": true })).await,
+        403,
+        "only an admin patches"
+    );
+    let restricted = json!({
+        "IsDisabled": true,
+        "EnableAllFolders": false,
+        "EnabledFolders": [f.lib_a_wire.clone()],
+        "MaxParentalRating": 13,
+        "BlockUnratedItems": ["Movie"],
+    });
+    assert_eq!(post_policy(&f, &g, restricted).await, 204);
+    let before = read_policy(&f, &g).await;
+
+    assert_eq!(
+        patch_policy(&f, &f.admin_token, &g, json!({ "MaxParentalRating": 10 })).await,
+        204
+    );
+    let mut expected = before.clone();
+    expected["MaxParentalRating"] = 10.into();
+    assert_eq!(read_policy(&f, &g).await, expected);
+
+    assert_eq!(
+        patch_policy(&f, &f.admin_token, &g, json!({ "BlockUnratedItems": [] })).await,
+        204
+    );
+    expected["BlockUnratedItems"] = json!([]);
+    assert_eq!(read_policy(&f, &g).await, expected);
+
+    assert_eq!(
+        patch_policy(&f, &f.admin_token, &g, json!({ "MaxParentalRatin": 1 })).await,
+        400,
+        "a misspelt field is refused"
+    );
+    assert_eq!(
+        read_policy(&f, &g).await,
+        expected,
+        "the refusal changed nothing"
+    );
+}
+
 // ---- backlog T68: persist the full policy field set ----
 
 #[actix_web::test]
