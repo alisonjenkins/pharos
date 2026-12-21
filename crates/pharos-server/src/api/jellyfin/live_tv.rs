@@ -72,26 +72,62 @@ async fn channel_image_primary(
         .finish()
 }
 
+/// Why live TV is withheld from a user. The `reason` label of
+/// `pharos_live_tv_access_denied_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveTvWithheld {
+    /// The user's `EnableLiveTvAccess` is off.
+    SwitchOff,
+}
+
+impl LiveTvWithheld {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LiveTvWithheld::SwitchOff => "switch_off",
+        }
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            LiveTvWithheld::SwitchOff => "EnableLiveTvAccess is off",
+        }
+    }
+}
+
+/// Whether `policy` withholds live TV, and why.
+pub(crate) fn live_tv_withheld(policy: &pharos_core::UserPolicy) -> Option<LiveTvWithheld> {
+    if !policy.enable_live_tv_access {
+        return Some(LiveTvWithheld::SwitchOff);
+    }
+    None
+}
+
 /// The live TV backend as `user` may see it: `None` when none is configured
-/// or the user's `EnableLiveTvAccess` is off, so a denied user meets the same
+/// or [`live_tv_withheld`] withholds it, so a denied user meets the same
 /// "not configured" answers (empty lists, 404 by id) jellyfin-web already
 /// renders. A denial counts under
-/// `pharos_live_tv_access_denied_total{route}` and logs a WARN (DEBUG for
-/// `info`).
+/// `pharos_live_tv_access_denied_total{route,reason}` and logs a WARN (DEBUG
+/// for `info`) naming the reason.
 fn backend_for<'a>(
     state: &'a AppState,
     user: &AuthUser,
     route: &'static str,
 ) -> Option<&'a M3uXmltvBackend> {
     let backend = state.live_tv.as_ref()?;
-    if !user.0.policy.enable_live_tv_access {
-        metrics::counter!("pharos_live_tv_access_denied_total", "route" => route).increment(1);
+    if let Some(withheld) = live_tv_withheld(&user.0.policy) {
+        metrics::counter!(
+            "pharos_live_tv_access_denied_total",
+            "route" => route,
+            "reason" => withheld.label(),
+        )
+        .increment(1);
+        let max_parental_rating = user.0.policy.max_parental_rating;
         // jellyfin-web asks for info on every page load; the data routes
         // are what a denied user reaching for live TV hits.
         if route == "info" {
-            tracing::debug!(user = %user.0.name, route, "live tv withheld: EnableLiveTvAccess is off");
+            tracing::debug!(user = %user.0.name, route, reason = withheld.label(), ?max_parental_rating, "live tv withheld: {}", withheld.why());
         } else {
-            tracing::warn!(user = %user.0.name, route, "live tv withheld: EnableLiveTvAccess is off");
+            tracing::warn!(user = %user.0.name, route, reason = withheld.label(), ?max_parental_rating, "live tv withheld: {}", withheld.why());
         }
         return None;
     }
@@ -592,6 +628,13 @@ fn ymd_hms_to_unix(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i6
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn withheld_reason_labels_are_distinct() {
+        let all = [LiveTvWithheld::SwitchOff];
+        let labels: std::collections::HashSet<_> = all.iter().map(|o| o.label()).collect();
+        assert_eq!(labels.len(), all.len());
+    }
 
     #[test]
     fn stream_outcome_labels_are_distinct() {
