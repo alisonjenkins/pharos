@@ -12,6 +12,7 @@ pub mod browser;
 pub mod byte_stream;
 pub mod events;
 pub mod group;
+pub mod guest;
 pub mod mix;
 pub mod tv_auth;
 
