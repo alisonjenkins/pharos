@@ -1,7 +1,7 @@
 # ADR-0173: Guest passes for watching together, and their threat review
 
-- **Status:** Proposed
-- **Date:** 2026-12-21T09:45:00Z
+- **Status:** Accepted
+- **Date:** 2026-12-21T09:45:00Z (accepted 2026-12-21T09:38Z, with guests allowed to pause and seek)
 - **Deciders:** Alison (to accept), Claude
 
 ## Context
@@ -43,7 +43,7 @@ someone the link was forwarded to.
 | T2 | Guessing a pass | 256-bit secret, stored only as SHA-256; redeem throttled per IP and per pass id; 5 wrong secrets lock the pass |
 | T3 | The secret leaks through logs, Referer or the WAF | The secret travels in the URL fragment (never sent by the browser) and then in a POST body; server logs carry the pass id only |
 | T4 | A guest reaches the library (browse, search, item pages, images of other items, downloads, OPDS, admin) | New `Guest` scope, deny by default; an `{id}` on an allowed route must be in the group's queue at request time; a test walks every registered route (as `route_auth_audit` does) and fails on any route the scope reaches that is not on the list |
-| T5 | A guest starts other playback, or changes the queue to something else | Guests join as viewers: no queue, play/pause/seek or ready commands are taken from them; playback negotiation refuses an item not playing in the group |
+| T5 | A guest starts other playback, or changes the queue to something else | A guest may pause, unpause and seek, and reports buffering and ready, as any member does (Alison, on acceptance); no queue command (add, remove, move, next, previous, play-now) is taken from a guest; playback negotiation refuses an item not playing in the group |
 | T6 | A member queues something the guest should not see | Visibility is the minter's: V201's queue check counts the guest as the minter, so a queue the minter cannot see is refused for the whole group |
 | T7 | The guest outlives the group | Guest token is a child of a per-pass root revoked when the group dissolves, when the pass is revoked, when the minter loses access or is deleted, and at `expires_at`; revocation is announced so sockets close |
 | T8 | Abuse of capacity (many guests, many transcodes) | Live passes: 3 per minter per group, 8 per group; minting 10 per user per hour; a guest's stream counts against the minter's `max_active_sessions` and `max_connections_per_user` |
@@ -63,9 +63,10 @@ We will add guest passes as follows.
   guest's token expires at the earlier of 8 h after redemption and the group's
   end. One redemption per pass.
 - **Identity**: redeeming creates a token of scope `Guest { pass }` whose
-  parent is the pass's root token; the guest joins the group as a viewer
-  member whose `user` is the minter for every visibility check and whose label
-  is "<name> (guest)".
+  parent is the pass's root token; the guest joins the group as a
+  member whose `user` is the minter for every visibility check and whose
+  label is "<name> (guest)". The guest may pause, unpause and seek like any
+  member, but never changes the queue (T5).
 - **Scope**: the group's join/state/leave calls (SyncPlay and native), the
   playback routes and images for items in the group's queue, playback
   reporting, `/System/Info/Public`. Nothing else.
