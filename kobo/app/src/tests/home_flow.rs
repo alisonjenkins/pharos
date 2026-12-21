@@ -58,6 +58,7 @@ fn record(memory: &str) -> Vec<u8> {
                 memory: String::new(),
             },
         ],
+        ..books::Shelf::default()
     }
     .encode()
 }

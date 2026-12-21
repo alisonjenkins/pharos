@@ -8,6 +8,7 @@
 
 use crate::api::{query_escape, Account, PAGE};
 use crate::filters::Narrow;
+use crate::sync::Ledger;
 use kobo_json::{ObjectBuilder, Value};
 
 /// The store key of the downloaded-books record.
@@ -224,6 +225,12 @@ pub fn download_url(server: &str, book: &str) -> String {
     format!("{server}/Items/{}/Download", query_escape(book))
 }
 
+/// The place Pharos keeps for a book: read with GET, told with POST.
+#[must_use]
+pub fn place_url(server: &str, book: &str) -> String {
+    format!("{server}/Items/{}/ReadPosition", query_escape(book))
+}
+
 /// A PDF's pages drawn by Pharos as pictures fitting a `width` x `height`
 /// panel, in grey throughout when the panel shows no colour (V1460). Fetched
 /// in pieces like [`download_url`]; each piece names the same box, so each
@@ -351,6 +358,8 @@ pub struct Saved {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Shelf {
     pub saved: Vec<Saved>,
+    /// Places to tell Pharos again, and what was answered about each book.
+    pub sync: Ledger,
 }
 
 impl Shelf {
@@ -422,6 +431,7 @@ impl Shelf {
         ObjectBuilder::new()
             .set("version", "1")
             .set("books", Value::Array(books))
+            .set("sync", self.sync.to_value())
             .build()
             .to_json()
             .into_bytes()
@@ -443,6 +453,9 @@ impl Shelf {
             return None;
         }
         let mut shelf = Self::default();
+        if let Some(sync) = record.get("sync") {
+            shelf.sync = Ledger::from_value(sync);
+        }
         for book in books {
             let text = |key: &str| book.get(key).and_then(Value::as_str);
             let saved = Saved {

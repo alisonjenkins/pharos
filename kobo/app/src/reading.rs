@@ -12,6 +12,7 @@ use crate::api::{self, Account};
 use crate::books::{self, Book, Kind, Piece, Saved, Shelf, Support};
 use crate::filters::{self, Narrow, Order, ReadState};
 use crate::shelf;
+use crate::sync::{self, Answer, Place};
 use crate::MAX_JSON;
 use kobo_bookview::comic::Outcome as ComicOutcome;
 use kobo_bookview::shelf_comic::{ComicStep, ShelfComic};
@@ -158,6 +159,25 @@ pub struct Reading {
     /// show it rather than a book of the list.
     home_book: Option<Book>,
     opening: Opening,
+    /// The device's wall clock in unix milliseconds, 0 when it has none.
+    wall: fn() -> u64,
+    /// The last place sent for the open book: its id, when, and where.
+    last_sent: Option<(String, u64, String)>,
+    /// Places on their way to Pharos, with the book each is for.
+    reports: Vec<(TaskId, String, Place)>,
+    /// The ask for the open book's place on Pharos.
+    place_task: Option<(TaskId, String)>,
+    /// Pharos's place, offered on the open book and not yet answered.
+    offer: Option<(String, Answer)>,
+}
+
+/// Places sent at once when the ones kept are sent again.
+const MAX_SENDING: usize = 4;
+
+/// The device's clock in unix milliseconds; 0 when it has none to give.
+fn system_millis() -> u64 {
+    use kobo_sdk::clock::{Clock, SystemClock};
+    SystemClock::reader().now().map_or(0, |now| now.unix_millis)
 }
 
 impl Reading {
@@ -192,6 +212,11 @@ impl Reading {
             from_home: false,
             home_book: None,
             opening: Opening::None,
+            wall: system_millis,
+            last_sent: None,
+            reports: Vec::new(),
+            place_task: None,
+            offer: None,
         }
     }
 
@@ -523,6 +548,9 @@ impl Reading {
                 .map_or("Book", |book| book.title.as_str());
             if let Some(screen) = self.comic.screen() {
                 return screen.with_own_back(true);
+            }
+            if let Some((_, answer)) = &self.offer {
+                return place_prompt(title, answer);
             }
             if let Some(screen) = self.view.screen(title) {
                 // Back closes the book onto the list; left to the platform it
@@ -986,6 +1014,7 @@ impl Reading {
                 }
                 self.opened = true;
                 self.notice = None;
+                self.ask_place(context);
                 return true;
             }
             ShelfStep::Failed(fault) => {
@@ -1137,6 +1166,7 @@ impl Reading {
         if opened {
             self.opened = true;
             self.notice = None;
+            self.ask_place(context);
         } else {
             refused(context, &book.id, kind, bytes, &why);
             self.damaged_copy(
@@ -1187,6 +1217,16 @@ impl Reading {
                 TaskOutcome::Failed(_) | TaskOutcome::Cancelled => self.subjects_failed = true,
             }
             return Some(Leave::Stay);
+        }
+        if let Some(at) = self.reports.iter().position(|(task, ..)| *task == id) {
+            let (_, book, place) = self.reports.remove(at);
+            return Some(self.reported(context, &book, &place, outcome));
+        }
+        if let Some((task, book)) = self.place_task.clone() {
+            if task == id {
+                self.place_task = None;
+                return Some(self.place_arrived(context, &book, outcome));
+            }
         }
         if self.known_task == Some(id) {
             self.known_task = None;
@@ -1710,6 +1750,10 @@ impl Reading {
     }
 
     fn act_in_book(&mut self, context: &mut Context, action: ActionId) {
+        if self.offer.is_some() {
+            self.answer_offer(context, action);
+            return;
+        }
         if self.comic.is_open() {
             let before = self.comic.memory();
             match self.comic.act(context, action) {
@@ -1734,26 +1778,310 @@ impl Reading {
     }
 
     fn close_book(&mut self, context: &mut Context) {
-        self.keep_place(context);
+        self.keep(context, true);
+        if let Some((task, _)) = self.place_task.take() {
+            context.cancel(task);
+        }
+        self.offer = None;
+        self.last_sent = None;
         self.view.close(context);
         self.comic.close(context);
         self.opened = false;
     }
 
     fn keep_place(&mut self, context: &mut Context) {
-        let Some(book) = &self.current else {
+        self.keep(context, false);
+    }
+
+    /// Keeps where the reader stopped, and tells Pharos (`closing` sends
+    /// whatever has not been sent, however recently the last one went).
+    fn keep(&mut self, context: &mut Context, closing: bool) {
+        let Some(id) = self.current.as_ref().map(|book| book.id.clone()) else {
             return;
         };
+        let now = (self.wall)();
         if let Some(memory) = self.comic.memory() {
             let encoded = String::from_utf8(memory).unwrap_or_default();
-            self.shelf.remember(&book.id, encoded);
+            self.shelf.remember(&id, encoded);
             self.save(context);
         } else if let Some(memory) = self.view.memory() {
             let encoded = String::from_utf8(memory.encode()).unwrap_or_default();
-            self.shelf.remember(&book.id, encoded);
+            let due = self.due_place(&id, now, closing);
+            self.shelf.remember(&id, encoded);
+            self.shelf.sync.saved(&id, now);
+            // One write holds the place, the note and the place to send.
+            self.save(context);
+            if let Some(place) = due {
+                self.post_place(context, &id, place);
+            }
+        }
+    }
+
+    /// The place to tell Pharos of the open prose book, when it moved and the
+    /// last telling is not too recent; kept for sending at once. Page books
+    /// are not told: their viewer gives no page count to measure by.
+    fn due_place(&mut self, id: &str, now: u64, closing: bool) -> Option<Place> {
+        let reader = self.view.reader()?;
+        // This app never marks a book truncated: it opens whole files only.
+        let fraction = sync::fraction_of(
+            reader.page_number(),
+            reader.page_count(),
+            reader.can_go_forward(),
+            false,
+        );
+        let place = Place::new(sync::locator(reader.memory()), fraction, now);
+        let last = self.last_sent.as_ref().filter(|(sent, ..)| sent == id);
+        if last.is_some_and(|(_, _, locator)| *locator == place.locator) {
+            return None;
+        }
+        if !closing && last.is_some_and(|(_, at, _)| now.saturating_sub(*at) < sync::EVERY_MS) {
+            return None;
+        }
+        self.last_sent = Some((id.to_owned(), now, place.locator.clone()));
+        self.shelf.sync.queue(id, place.clone());
+        Some(place)
+    }
+
+    /// Sends one place. `false` when no request could be made now; the place
+    /// stays kept.
+    fn post_place(&mut self, context: &mut Context, id: &str, place: Place) -> bool {
+        if self.account.is_none() {
+            return false;
+        }
+        let task = context.spawn(Task::Post {
+            url: books::place_url(self.server, id),
+            body: place.body(),
+            content_type: "application/json".to_owned(),
+            credential: None,
+            headers: self.headers(),
+            max_bytes: MAX_JSON,
+        });
+        if let Some(task) = task {
+            self.reports.push((task, id.to_owned(), place));
+            true
+        } else {
+            context.log(
+                LogLevel::Info,
+                format!(
+                    "pharos: read place id={id} fraction={:.2} verdict=failed why=no_lane kept=true",
+                    place.fraction()
+                ),
+            );
+            false
+        }
+    }
+
+    /// Sends again the places kept, after a call to Pharos worked or the
+    /// app started.
+    pub fn flush(&mut self, context: &mut Context) {
+        if self.load != Load::Ready || self.account.is_none() {
+            return;
+        }
+        let waiting: Vec<_> = self
+            .shelf
+            .sync
+            .pending
+            .iter()
+            .filter(|pending| !self.reports.iter().any(|(_, id, _)| *id == pending.id))
+            .cloned()
+            .collect();
+        for pending in waiting {
+            if self.reports.len() >= MAX_SENDING
+                || !self.post_place(context, &pending.id, pending.place)
+            {
+                break;
+            }
+        }
+    }
+
+    /// Pharos answered, or did not, for a place sent.
+    fn reported(
+        &mut self,
+        context: &mut Context,
+        book: &str,
+        place: &Place,
+        outcome: &TaskOutcome,
+    ) -> Leave {
+        let fraction = place.fraction();
+        let verdict = match outcome {
+            TaskOutcome::Completed(bytes) => match sync::parse_answer(bytes) {
+                Some(answer) if !answer.stored => "older",
+                _ => "stored",
+            },
+            // Pharos refuses what it will never take (a bad place, not a
+            // book) and no longer knows a book that is gone: both are dropped.
+            TaskOutcome::Failed(TaskError::NotFound) => "refused",
+            TaskOutcome::Failed(TaskError::Unauthorized) => return Leave::SignOut,
+            TaskOutcome::Failed(_) | TaskOutcome::Cancelled => "failed",
+        };
+        let kept = verdict == "failed";
+        context.log(
+            LogLevel::Info,
+            format!("pharos: read place id={book} fraction={fraction:.2} verdict={verdict}"),
+        );
+        if !kept && self.shelf.sync.settle(book, place) {
+            self.save(context);
+        }
+        if matches!(outcome, TaskOutcome::Completed(_)) {
+            self.flush(context);
+        }
+        Leave::Stay
+    }
+
+    /// Asks Pharos where the book just opened was read to (FR-106).
+    fn ask_place(&mut self, context: &mut Context) {
+        self.offer = None;
+        self.last_sent = None;
+        if let Some((task, _)) = self.place_task.take() {
+            context.cancel(task);
+        }
+        let (Some(book), true) = (&self.current, self.view.is_open()) else {
+            return;
+        };
+        if self.account.is_none() {
+            return;
+        }
+        let id = book.id.clone();
+        let task = context.spawn(Task::Fetch {
+            url: books::place_url(self.server, &id),
+            offset: 0,
+            max_bytes: MAX_JSON,
+            credential: None,
+            headers: self.headers(),
+        });
+        self.place_task = task.map(|task| (task, id));
+    }
+
+    /// Pharos's place for the open book arrived: offer it when it is
+    /// clearly further on and newer than what this reader last saved.
+    fn place_arrived(&mut self, context: &mut Context, book: &str, outcome: &TaskOutcome) -> Leave {
+        let bytes = match outcome {
+            TaskOutcome::Completed(bytes) => bytes,
+            TaskOutcome::Failed(TaskError::Unauthorized) => return Leave::SignOut,
+            TaskOutcome::Failed(_) | TaskOutcome::Cancelled => return Leave::Stay,
+        };
+        self.flush(context);
+        let Some(answer) = sync::parse_answer(bytes) else {
+            context.log(
+                LogLevel::Info,
+                format!("pharos: read place id={book} verdict=none"),
+            );
+            return Leave::Stay;
+        };
+        let open_here = self.opened && self.current.as_ref().is_some_and(|b| b.id == book);
+        let Some(reader) = self.view.reader().filter(|_| open_here) else {
+            return Leave::Stay;
+        };
+        let own = sync::fraction_of(
+            reader.page_number(),
+            reader.page_count(),
+            reader.can_go_forward(),
+            false,
+        );
+        let note = self.shelf.sync.note(book);
+        let (saved_at, answered) = note.map_or((0, 0), |note| (note.saved_at, note.answered));
+        let offered = sync::worth_offering(&answer, own, saved_at, answered);
+        let verdict = if offered {
+            "offered"
+        } else if answer.read_at <= answered {
+            "answered_before"
+        } else if answer.fraction <= own + sync::AHEAD {
+            "nearer"
+        } else {
+            "not_newer"
+        };
+        context.log(
+            LogLevel::Info,
+            format!(
+                "pharos: read place id={book} fraction={:.2} own={own:.2} verdict={verdict}",
+                answer.fraction
+            ),
+        );
+        if offered {
+            self.offer = Some((book.to_owned(), answer));
+        }
+        Leave::Stay
+    }
+
+    /// An action while Pharos's place is on offer: Go moves there, Stay (or
+    /// Back) stays. Nothing else is taken, and the book never moves unasked.
+    fn answer_offer(&mut self, context: &mut Context, action: ActionId) {
+        let go = action == action_id("book-place-go");
+        if !go && action != action_id("book-place-stay") && action != ActionId::BACK {
+            return;
+        }
+        let Some((book, answer)) = self.offer.take() else {
+            return;
+        };
+        self.shelf.sync.answered(&book, answer.read_at);
+        if go {
+            self.go_to_place(context, &answer);
+            context.log(
+                LogLevel::Info,
+                format!(
+                    "pharos: read place id={book} fraction={:.2} verdict=went",
+                    answer.fraction
+                ),
+            );
+            self.keep_place(context);
+        } else {
+            context.log(
+                LogLevel::Info,
+                format!("pharos: read place id={book} verdict=stayed"),
+            );
             self.save(context);
         }
     }
+
+    /// Moves the open book to Pharos's place: a locator this reader wrote
+    /// names the place exactly, any other goes to the page at that fraction.
+    fn go_to_place(&mut self, context: &mut Context, answer: &Answer) {
+        if let Some((at, within)) = sync::parse_locator(&answer.locator) {
+            if let Some(mut memory) = self.view.memory().cloned() {
+                memory.at = at;
+                memory.within = within;
+                self.view.restore(context, memory);
+            }
+            return;
+        }
+        let Some(reader) = self.view.reader_mut() else {
+            return;
+        };
+        let count = reader.page_count();
+        if count == 0 {
+            return;
+        }
+        // The page `fraction_of` would call this fraction.
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let target = ((answer.fraction * count as f32).floor() as usize).min(count - 1);
+        while reader.page_number() - 1 < target && reader.forward() {}
+        while reader.page_number() - 1 > target && reader.backward() {}
+        let memory = reader.memory().clone();
+        self.view.restore(context, memory);
+    }
+}
+
+/// The question put over an open book when Pharos holds a further place.
+fn place_prompt(title: &str, answer: &Answer) -> Screen {
+    own(ScreenBuilder::new("pharos-book-place")
+        .top_bar(title)
+        .text(format!(
+            "Another device reached {}%. Go there?",
+            percent(answer.fraction)
+        ))
+        .primary_button("book-place-go", "Go")
+        .button("book-place-stay", "Stay"))
+}
+
+/// A fraction as a whole percent for the prompt.
+fn percent(fraction: f32) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let percent = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+    percent
 }
 
 /// Records how long a step took on the main thread, for the frame log.
@@ -1804,5 +2132,460 @@ fn task_words(error: TaskError) -> &'static str {
         TaskError::NotFound => "Pharos has no file for this book.",
         TaskError::TooLarge => books::TOO_BIG,
         _ => "Pharos could not be reached. Try again.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kobo_sdk::Command;
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn clock() -> u64 {
+        NOW.with(Cell::get)
+    }
+
+    fn at(ms: u64) {
+        NOW.with(|now| now.set(ms));
+    }
+
+    fn story() -> String {
+        (0..400)
+            .map(|n| format!("Paragraph {n} of an invented tale, with enough words in it to take up a few lines of the page and make the story long. ").repeat(3))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// A reader with Book One, a text, open on its first page and the
+    /// commands that opening sent drained.
+    fn open_book() -> (Reading, Context) {
+        let mut reading = Reading::new("https://p.test", "0.0");
+        let mut context = Context::default();
+        reading.wall = clock;
+        reading.account = Some(Account {
+            user_id: "u1".to_owned(),
+            token: "t0k".to_owned(),
+        });
+        reading.loaded(&StoreResult::Loaded {
+            key: books::KEY.to_owned(),
+            value: None,
+        });
+        let text = story();
+        let book = Book {
+            id: "b1".to_owned(),
+            title: "Book One".to_owned(),
+            author: "Author A".to_owned(),
+            support: Support::Reads(Kind::Text),
+            kindle: false,
+            image_tag: None,
+            overview: String::new(),
+        };
+        assert!(reading.shelf.insert(Saved {
+            id: "b1".to_owned(),
+            file: book.file().expect("file"),
+            size: text.len(),
+            memory: String::new(),
+        }));
+        reading.current = Some(book);
+        at(1_000);
+        reading.read_local(&mut context, text.as_bytes());
+        assert!(reading.opened, "{:?}", reading.notice);
+        (reading, context)
+    }
+
+    /// The app started again and the book opened: what was kept in the
+    /// record is all that is left of the last reading.
+    fn restart(reading: &Reading) -> (Reading, Context, TaskId) {
+        let (mut fresh, mut context) = open_book();
+        let _ = spawned(&mut context);
+        fresh.view.close(&mut context);
+        fresh.opened = false;
+        fresh.loaded(&StoreResult::Loaded {
+            key: books::KEY.to_owned(),
+            value: Some(reading.shelf.encode()),
+        });
+        fresh.read_local(&mut context, story().as_bytes());
+        assert!(fresh.opened);
+        let ask = ask_of(&mut context);
+        (fresh, context, ask)
+    }
+
+    fn spawned(context: &mut Context) -> Vec<(TaskId, Task)> {
+        context
+            .take_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Spawn { task, work } => Some((task, work)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The bodies posted to Pharos's place for Book One, with the task.
+    fn posts(spawned: &[(TaskId, Task)]) -> Vec<(TaskId, String)> {
+        spawned
+            .iter()
+            .filter_map(|(id, task)| match task {
+                Task::Post { url, body, .. } if url == "https://p.test/Items/b1/ReadPosition" => {
+                    Some((*id, body.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The fraction the page `number` of `count` stands for, as sent.
+    #[allow(clippy::cast_precision_loss)]
+    fn four_places(number: usize, count: usize) -> String {
+        format!("{:.4}", (number - 1) as f32 / count as f32)
+    }
+
+    fn turn(reading: &mut Reading, pages: usize) {
+        let reader = reading.view.reader_mut().expect("open");
+        for _ in 0..pages {
+            assert!(reader.forward());
+        }
+    }
+
+    fn here(reading: &Reading) -> (String, usize, usize) {
+        let reader = reading.view.reader().expect("open");
+        (
+            sync::locator(reader.memory()),
+            reader.page_number(),
+            reader.page_count(),
+        )
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // reads best with the outcome inline
+    fn done(reading: &mut Reading, context: &mut Context, task: TaskId, outcome: TaskOutcome) {
+        assert_eq!(reading.task(context, task, &outcome), Some(Leave::Stay));
+    }
+
+    const STORED: &str =
+        r#"{"Locator":"kobo1:0:0","Fraction":0.1,"ReadAt":1,"Played":false,"Stored":true}"#;
+
+    fn stored() -> TaskOutcome {
+        TaskOutcome::Completed(STORED.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_page_turn_then_close_posts_the_place_once_and_at_close() {
+        let (mut reading, mut context) = open_book();
+        assert!(here(&reading).2 > 20, "the story is long");
+        turn(&mut reading, 3);
+        at(5_000);
+        reading.keep_place(&mut context);
+        let first = posts(&spawned(&mut context));
+        let (locator, number, count) = here(&reading);
+        assert_eq!(first.len(), 1);
+        let fraction = four_places(number, count);
+        let expected = format!(r#"{{"Locator":"{locator}","Fraction":{fraction},"ReadAt":5000}}"#);
+        assert_eq!(first[0].1, expected);
+        assert!(locator.starts_with("kobo1:"));
+        // Another turn within thirty seconds is not sent...
+        turn(&mut reading, 2);
+        at(20_000);
+        reading.keep_place(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty());
+        // ...but closing sends it.
+        at(21_000);
+        let (locator, number, count) = here(&reading);
+        reading.close_book(&mut context);
+        let last = posts(&spawned(&mut context));
+        assert_eq!(last.len(), 1);
+        assert!(last[0].1.contains(&format!("\"Locator\":\"{locator}\"")));
+        assert!(last[0]
+            .1
+            .contains(&format!("\"Fraction\":{}", four_places(number, count))));
+        assert!(last[0].1.ends_with("\"ReadAt\":21000}"));
+        // A later turn after thirty seconds is sent without closing.
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        at(2_000);
+        reading.keep_place(&mut context);
+        turn(&mut reading, 1);
+        at(40_000);
+        reading.keep_place(&mut context);
+        assert_eq!(posts(&spawned(&mut context)).len(), 2);
+    }
+
+    #[test]
+    fn a_place_that_did_not_move_is_not_sent_again() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 2);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let _ = spawned(&mut context);
+        at(90_000);
+        reading.close_book(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty());
+    }
+
+    #[test]
+    fn the_last_page_posts_the_whole_book() {
+        let (mut reading, mut context) = open_book();
+        while reading.view.reader_mut().expect("open").forward() {}
+        assert!(!reading.view.reader().expect("open").can_go_forward());
+        at(3_000);
+        reading.close_book(&mut context);
+        let sent = posts(&spawned(&mut context));
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("\"Fraction\":1.0000"), "{}", sent[0].1);
+    }
+
+    #[test]
+    fn a_send_that_failed_offline_is_kept_and_sent_again_after_the_next_call() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 4);
+        at(2_000);
+        reading.close_book(&mut context);
+        let sent = posts(&spawned(&mut context));
+        let body = sent[0].1.clone();
+        done(
+            &mut reading,
+            &mut context,
+            sent[0].0,
+            TaskOutcome::Failed(TaskError::Offline),
+        );
+        assert_eq!(reading.shelf.sync.pending.len(), 1);
+        // It is in the record the store keeps, so a restart still has it.
+        let kept = Shelf::decode(&reading.shelf.encode()).expect("record");
+        assert_eq!(kept.sync.pending, reading.shelf.sync.pending);
+        // A later call that worked sends it again, the same place.
+        reading.flush(&mut context);
+        let again = posts(&spawned(&mut context));
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].1, body);
+        done(&mut reading, &mut context, again[0].0, stored());
+        assert!(reading.shelf.sync.pending.is_empty());
+        reading.flush(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty());
+    }
+
+    #[test]
+    fn the_newest_failed_place_of_a_book_replaces_the_older() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let first = posts(&spawned(&mut context));
+        done(
+            &mut reading,
+            &mut context,
+            first[0].0,
+            TaskOutcome::Failed(TaskError::Unreachable),
+        );
+        turn(&mut reading, 5);
+        at(60_000);
+        reading.keep_place(&mut context);
+        let second = posts(&spawned(&mut context));
+        done(
+            &mut reading,
+            &mut context,
+            second[0].0,
+            TaskOutcome::Failed(TaskError::TimedOut),
+        );
+        assert_eq!(reading.shelf.sync.pending.len(), 1);
+        assert_eq!(reading.shelf.sync.pending[0].place.read_at, 60_000);
+    }
+
+    #[test]
+    fn an_answer_of_refusal_or_gone_drops_the_place() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 4);
+        at(2_000);
+        reading.close_book(&mut context);
+        let sent = posts(&spawned(&mut context));
+        // The runtime reports a 400 or a 404 alike as not found.
+        done(
+            &mut reading,
+            &mut context,
+            sent[0].0,
+            TaskOutcome::Failed(TaskError::NotFound),
+        );
+        assert!(reading.shelf.sync.pending.is_empty());
+        reading.flush(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty());
+    }
+
+    fn server_place(fraction: &str, read_at: u64, locator: &str) -> TaskOutcome {
+        TaskOutcome::Completed(
+            format!(
+                "{{\"Locator\":\"{locator}\",\"Fraction\":{fraction},\"ReadAt\":{read_at},\"Played\":false,\"Stored\":true}}"
+            )
+            .into_bytes(),
+        )
+    }
+
+    /// The ask for the place that opening the book sent.
+    fn ask_of(context: &mut Context) -> TaskId {
+        let fetches: Vec<TaskId> = spawned(context)
+            .into_iter()
+            .filter_map(|(id, task)| match task {
+                Task::Fetch { url, .. } if url == "https://p.test/Items/b1/ReadPosition" => {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches.len(), 1);
+        fetches[0]
+    }
+
+    fn prompt(reading: &Reading, context: &Context) -> bool {
+        format!("{:?}", reading.screen(context, &|_| None)).contains("Another device reached")
+    }
+
+    fn open_asking() -> (Reading, Context, TaskId) {
+        let (reading, mut context) = open_book();
+        let ask = ask_of(&mut context);
+        (reading, context, ask)
+    }
+
+    #[test]
+    fn a_further_place_is_offered_once_and_moves_only_after_go() {
+        let (mut reading, mut context, ask) = open_asking();
+        let before = here(&reading);
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.63", 9_000, "kobo1:250:0"),
+        );
+        assert!(prompt(&reading, &context));
+        assert!(format!("{:?}", reading.screen(&context, &|_| None)).contains("63%"));
+        // Turning the page does nothing while it is asked.
+        reading.action(&mut context, action_id("page-next"));
+        assert_eq!(here(&reading), before);
+        reading.action(&mut context, action_id("book-place-go"));
+        assert!(!prompt(&reading, &context));
+        let moved = reading.view.memory().expect("open").at;
+        assert!(moved > 100 && moved <= 250, "moved to block {moved}");
+        assert!(here(&reading).1 > 1);
+        // Going is kept as a place, and told.
+        assert_eq!(
+            reading.shelf.get("b1").map(|saved| saved.memory.is_empty()),
+            Some(false)
+        );
+        // The same reading is not offered again on the next open.
+        reading.close_book(&mut context);
+        let (mut reading, mut context, ask) = restart(&reading);
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.63", 9_000, "kobo1:250:0"),
+        );
+        assert!(!prompt(&reading, &context));
+    }
+
+    #[test]
+    fn staying_keeps_the_place_and_the_offer_is_not_repeated() {
+        let (mut reading, mut context, ask) = open_asking();
+        let before = here(&reading);
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.63", 9_000, "kobo1:250:0"),
+        );
+        assert!(prompt(&reading, &context));
+        reading.action(&mut context, action_id("book-place-stay"));
+        assert!(!prompt(&reading, &context));
+        assert_eq!(here(&reading), before);
+        reading.close_book(&mut context);
+        let (mut reading, mut context, ask) = restart(&reading);
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.63", 9_000, "kobo1:250:0"),
+        );
+        assert!(!prompt(&reading, &context));
+        // A newer reading elsewhere is offered again.
+        reading.close_book(&mut context);
+        let (mut reading, mut context, ask) = restart(&reading);
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.70", 9_500, "kobo1:300:0"),
+        );
+        assert!(prompt(&reading, &context));
+    }
+
+    #[test]
+    fn a_stranger_locator_goes_to_the_page_at_that_fraction() {
+        let (mut reading, mut context, ask) = open_asking();
+        let count = here(&reading).2;
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.5", 9_000, "epubcfi(/6/4)"),
+        );
+        assert!(prompt(&reading, &context));
+        reading.action(&mut context, action_id("book-place-go"));
+        assert_eq!(here(&reading).1 - 1, count / 2);
+    }
+
+    #[test]
+    fn a_nearer_older_or_missing_place_is_not_offered() {
+        // Within two percent of where this reader is.
+        let (mut reading, mut context, ask) = open_asking();
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.01", 9_000, "kobo1:3:0"),
+        );
+        assert!(!prompt(&reading, &context));
+        // Further on, but not newer than the last save here.
+        let (mut reading, mut context, ask) = open_asking();
+        turn(&mut reading, 1);
+        at(50_000);
+        reading.keep_place(&mut context);
+        let _ = spawned(&mut context);
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            server_place("0.9", 40_000, "kobo1:350:0"),
+        );
+        assert!(!prompt(&reading, &context));
+        // Nothing stored (204).
+        let (mut reading, mut context, ask) = open_asking();
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            TaskOutcome::Completed(Vec::new()),
+        );
+        assert!(!prompt(&reading, &context));
+        // The ask failed.
+        let (mut reading, mut context, ask) = open_asking();
+        done(
+            &mut reading,
+            &mut context,
+            ask,
+            TaskOutcome::Failed(TaskError::Offline),
+        );
+        assert!(!prompt(&reading, &context));
+    }
+
+    #[test]
+    fn an_answer_for_a_book_already_closed_offers_nothing() {
+        let (mut reading, mut context, ask) = open_asking();
+        reading.close_book(&mut context);
+        let _ = reading.task(
+            &mut context,
+            ask,
+            &server_place("0.63", 9_000, "kobo1:250:0"),
+        );
+        assert!(reading.offer.is_none());
     }
 }
