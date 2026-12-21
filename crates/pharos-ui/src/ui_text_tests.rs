@@ -43,6 +43,120 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The Kobo app's sources, read the same way: its words are the fourth
+/// app's (FR-701).
+fn kobo_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kobo/app/src");
+    let Ok(dir) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = dir
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let body = match text.find("\n#[cfg(test)]\nmod tests") {
+                Some(at) => text[..at].to_owned(),
+                None => text,
+            };
+            (
+                format!("kobo/{}", p.file_name().unwrap().to_string_lossy()),
+                body,
+            )
+        })
+        .collect()
+}
+
+/// The string literals in `body` outside line comments, with their line.
+fn literals(body: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (n, line) in body.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find('"') {
+            let after = &rest[at + 1..];
+            let mut end = None;
+            let mut escaped = false;
+            for (i, c) in after.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    end = Some(i);
+                    break;
+                }
+            }
+            let Some(end) = end else { break };
+            out.push((n + 1, after[..end].to_owned()));
+            rest = &after[end + 1..];
+        }
+    }
+    out
+}
+
+/// Words FR-701 retired for copies on the device: the apps say Download,
+/// Downloads, "Remove download" and "On this device" (FR-904).
+const RETIRED: &[&str] = &[
+    "keep offline",
+    "keep for offline",
+    "kept for offline",
+    "keeping books",
+    "kept by hand",
+    "kept on this",
+    "books kept",
+    "offline music",
+    "remove from device",
+    "download and read",
+    "on this reader",
+    "couldn't keep it",
+];
+
+/// V1595 (FR-701): no string in the web, phone, TV or Kobo UI uses a
+/// retired word for a download.
+#[test]
+fn no_ui_string_uses_a_retired_download_word() {
+    let mut found = Vec::new();
+    let mut strings = 0;
+    for (file, body) in sources().into_iter().chain(kobo_sources()) {
+        for (line, text) in literals(&body) {
+            strings += 1;
+            // Log lines are not the UI's words.
+            if text.starts_with("pharos:") || text.starts_with("palette:") {
+                continue;
+            }
+            let lower = text.to_lowercase();
+            if let Some(word) = RETIRED.iter().find(|w| lower.contains(*w)) {
+                found.push(format!("{file}:{line} \"{text}\" ({word})"));
+            } else if text == "Kept" || text == "Not kept" {
+                found.push(format!("{file}:{line} \"{text}\""));
+            }
+        }
+    }
+    assert!(found.is_empty(), "retired words:\n{}", found.join("\n"));
+    assert!(strings > 5_000, "read {strings} strings");
+    assert!(
+        kobo_sources().len() > 3,
+        "the Kobo app's sources are read too"
+    );
+}
+
+#[test]
+fn literals_are_read_outside_comments() {
+    let body = "// \"Keep offline\"\nlet a = \"one\"; f(\"t\\\"wo\");";
+    assert_eq!(
+        literals(body),
+        [(2, "one".to_owned()), (2, "t\\\"wo".to_owned())]
+    );
+}
+
 /// The attribute names of the rsx element whose `{` opens at `open`:
 /// `name: value,` pairs up to its first child.
 fn attributes(body: &str, open: usize) -> Vec<String> {

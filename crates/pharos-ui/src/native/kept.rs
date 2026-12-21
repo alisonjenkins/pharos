@@ -68,7 +68,7 @@ impl KeptFormat {
     }
 }
 
-/// Why a book is on the device. A book kept by hand stays `Hand` however
+/// Why a book is on the device. A book downloaded by you stays `Hand` however
 /// often it is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +83,7 @@ pub enum Reason {
 impl Reason {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hand => "kept by hand",
+            Self::Hand => "downloaded by you",
             Self::Reading => "reading now",
             Self::Recent => "recent",
         }
@@ -208,7 +208,7 @@ impl KeptStore {
     }
 
     /// Notes that the book was opened at `now_ms`, and why it is kept now
-    /// when an automatic policy applies: a book kept by hand stays so.
+    /// when an automatic policy applies: a book downloaded by you stays so.
     /// Returns whether the book is kept.
     pub fn note_open(&mut self, id: &str, now_ms: i64, reason: Option<Reason>) -> bool {
         let Some(book) = self.books.iter_mut().find(|b| b.id == id) else {
@@ -285,7 +285,7 @@ pub fn keep_refusal(bytes: u64, cap: Option<u64>) -> Option<String> {
     let cap = cap?;
     (bytes > cap).then(|| {
         format!(
-            "This book is {}, more than the {} this device keeps offline.",
+            "This book is {}, more than the {} this device can download.",
             size_label(bytes),
             size_label(cap)
         )
@@ -430,7 +430,7 @@ pub struct Plan {
     pub relabel: Vec<(String, Reason)>,
 }
 
-/// What the automatic books need now. Books kept by hand are never in it
+/// What the automatic books need now. Books downloaded by you are never in it
 /// and do not count toward the budget.
 ///
 /// A book stays while either active policy wants it: "reading" wants every
@@ -776,7 +776,10 @@ mod tests {
         assert_eq!(keep_refusal(CAP, Some(CAP)), None);
         assert_eq!(keep_refusal(CAP * 10, None), None);
         let line = keep_refusal(CAP + 1, Some(CAP)).expect("over the cap");
-        assert!(line.contains("64 MB") && line.contains("offline"), "{line}");
+        assert!(
+            line.contains("64 MB") && line.contains("can download"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -800,7 +803,7 @@ mod tests {
 
     #[test]
     fn the_reason_reads_as_the_spec_words_it() {
-        assert_eq!(Reason::Hand.label(), "kept by hand");
+        assert_eq!(Reason::Hand.label(), "downloaded by you");
         assert_eq!(Reason::Reading.label(), "reading now");
         assert_eq!(Reason::Recent.label(), "recent");
         assert_eq!(Reason::Reading.word(), "reading");

@@ -264,7 +264,7 @@ fn a_pdf_offers_no_opening_since_pharos_reads_one_only_from_an_epub() {
     let (mut runner, _) = books_from(PDF_LIST);
     let detail = last_screen(&runner.action(action_id("book-0"))).expect("a screen");
     let text = screen_text(&detail);
-    assert!(text.contains("Download and read"), "{text}");
+    assert!(text.contains("Download"), "{text}");
     assert!(!text.contains("Read the opening"), "{text}");
 }
 
@@ -607,7 +607,7 @@ fn a_tap_opens_the_book_s_detail_page_before_anything_downloads() {
     );
     let detail = last_screen(&commands).expect("a screen");
     let text = screen_text(&detail);
-    for part in ["Book One", "Author A", "Download and read"] {
+    for part in ["Book One", "Author A", "Download"] {
         assert!(text.contains(part), "{part} missing from {text}");
     }
     assert!(!text.contains("Remove download"), "not downloaded: {text}");

@@ -192,7 +192,7 @@ pub fn PlaybackView(
                     div { class: "pharos-setting-text",
                         p { class: "pharos-setting-name", id: "episode-turn-label", "Episode transitions" }
                         p { id: "episode-turn-help", class: "pharos-setting-help",
-                            "Opening an episode, or moving to the next, turns like a cube that follows the load, landing as the video starts. Off, or with reduced motion on, the video simply appears. Kept on this device."
+                            "Opening an episode, or moving to the next, turns like a cube that follows the load, landing as the video starts. Off, or with reduced motion on, the video simply appears. Saved on this device."
                         }
                     }
                     Choices {
@@ -340,7 +340,7 @@ pub fn PlaybackView(
                     div { class: "pharos-setting-text",
                         p { class: "pharos-setting-name", id: "crossfade-label", "Crossfade between songs" }
                         p { id: "crossfade-help", class: "pharos-setting-help",
-                            "Off by default. When on, the next song in the queue starts under the end of this one as it fades out. Kept on this device."
+                            "Off by default. When on, the next song in the queue starts under the end of this one as it fades out. Saved on this device."
                         }
                     }
                     Choices {

@@ -90,7 +90,7 @@ fn read_checked() -> Result<Option<KeptStore>, ()> {
 }
 
 /// What keep and remove say when the record of kept books cannot be read.
-const UNREADABLE: &str = "The record of books kept on this device could not be read.";
+const UNREADABLE: &str = "The record of books downloaded on this device could not be read.";
 
 fn write(store: &KeptStore) {
     let result = local_storage().and_then(|s| {
@@ -725,21 +725,21 @@ fn refresh(mut store: Signal<KeptStore>) {
     }
 }
 
-/// Settings, On this device: the kept books, why, their size and a Remove
+/// Settings, Downloads, Books: the downloaded books, why, their size and a Remove
 /// for each.
 #[component]
 pub fn OnThisDevice() -> Element {
     let (store, on_remove, failed) = use_store();
     let mut auto = use_signal(settings);
     rsx! {
-        section { class: "pharos-settings-page pharos-offline-page",
-            h2 { "On this device" }
-            p { class: "pharos-settings-lede",
-                "Books kept to read with no connection. They are removed when you sign out."
-            }
-            h3 { "Keeping books automatically" }
+        section { class: "pharos-downloads pharos-offline-page", aria_labelledby: "books-downloads-title",
+            h3 { id: "books-downloads-title", "Books" }
             p { class: "pharos-setting-help",
-                "These settings are for this device only. Turning one off removes the books it kept the next time the list or a book opens."
+                "Books downloaded to read with no connection. They are removed when you sign out."
+            }
+            h4 { "Automatic downloads" }
+            p { class: "pharos-setting-help",
+                "These settings are for this device only. Turning one off removes the books it downloaded the next time the list or a book opens."
             }
             AutoKeepSettings {
                 settings: auto(),
@@ -748,7 +748,7 @@ pub fn OnThisDevice() -> Element {
                     auto.set(next);
                 },
             }
-            h3 { "Books on this device" }
+            h4 { "On this device" }
             KeptList { store: store(), on_remove, failed: failed() }
         }
     }
