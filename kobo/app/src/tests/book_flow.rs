@@ -421,6 +421,11 @@ fn a_downloaded_book_reopens_from_the_shelf_and_its_menu_removes_it() {
     let screen = screen_text(&reader);
     assert!(screen.contains("Some prose to read"), "{screen}");
     assert!(reader.owns_back, "Back in a book must stay in Pharos");
+    // Opening it asked for its annotation sync record (V1589).
+    let _ = runner.store_result(StoreResult::Loaded {
+        key: "ann-b1".to_owned(),
+        value: None,
+    });
     let commands = runner.action(ActionId::BACK);
     let screen = screen_text(&last_screen(&commands).expect("a screen"));
     assert!(

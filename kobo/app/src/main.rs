@@ -17,6 +17,7 @@ mod letters;
 mod reading;
 mod search;
 mod shelf;
+mod sync;
 
 use api::{Account, Cover, CoverCache, Entry, Kind, Page, Report, Resumed, Section};
 use kobo_sdk::audio::{AudioMetadata, AudioPlayer};
@@ -2156,6 +2157,13 @@ impl KoboApp for Pharos {
     }
 
     fn on_load(&mut self, context: &mut Context, key: &str, result: StoreResult) {
+        if self.reading.sync_loaded(context, key, &result) {
+            // A sync that took marks into the open book changes its page.
+            if matches!(self.view, View::Books) {
+                self.show_if_changed(context);
+            }
+            return;
+        }
         if key == books::KEY {
             self.reading.loaded(&result);
             self.reading.fetch_known(context);
@@ -2173,6 +2181,9 @@ impl KoboApp for Pharos {
     }
 
     fn on_save(&mut self, context: &mut Context, key: &str, result: StoreResult) {
+        if Reading::sync_saved(context, key, &result) {
+            return;
+        }
         if key == books::KEY {
             self.reading.saved(context, &result);
             self.show(context);
