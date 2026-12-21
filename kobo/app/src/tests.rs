@@ -1,6 +1,17 @@
 use super::*;
 use kobo_sdk::{AppRunner, Command, PictureFormat, PictureHandle, StoreRequest, CLARA_BW_METRICS};
 
+/// The server the tests' app talks to.
+const SERVER: &str = "https://pharos.test";
+
+/// The app with its server already chosen, as after the saved one was read.
+fn app() -> Pharos {
+    let mut app = Pharos::default();
+    app.use_server(SERVER.to_owned());
+    app.server_known = true;
+    app
+}
+
 /// Every task a batch of commands spawned, with what it asked for.
 fn spawns(commands: &[Command]) -> Vec<(TaskId, Task)> {
     commands
@@ -71,7 +82,7 @@ fn started(saved: Option<&Account>) -> (AppRunner<Pharos>, Vec<Command>) {
 
 /// A runner that has drawn its opening screen, with what it sent.
 fn opened() -> (AppRunner<Pharos>, Vec<Command>) {
-    let mut runner = AppRunner::new(Pharos::default());
+    let mut runner = AppRunner::new(app());
     let commands = runner.start();
     (runner, commands)
 }
@@ -791,7 +802,7 @@ fn art_shelf(colour: bool, count: usize) -> (AppRunner<Pharos>, Vec<Command>) {
 
 /// A runner on a home screen that has everything it shows.
 fn settled_home(colour: bool) -> AppRunner<Pharos> {
-    let mut runner = AppRunner::new(Pharos::default()).showing_colour(colour);
+    let mut runner = AppRunner::new(app()).showing_colour(colour);
     let _ = runner.start();
     let commands = runner.store_result(StoreResult::Loaded {
         key: ACCOUNT_KEY.to_owned(),
@@ -1269,7 +1280,7 @@ const BOOKS: &str = r#"{"Items":[
 
 /// The audiobooks shelf, loaded.
 fn books_shelf(colour: bool) -> (AppRunner<Pharos>, Vec<Command>) {
-    let mut runner = AppRunner::new(Pharos::default()).showing_colour(colour);
+    let mut runner = AppRunner::new(app()).showing_colour(colour);
     let _ = runner.start();
     let commands = runner.store_result(StoreResult::Loaded {
         key: ACCOUNT_KEY.to_owned(),
@@ -1454,6 +1465,7 @@ mod about_flow;
 mod book_flow;
 mod filter_flow;
 mod home_flow;
+mod server_flow;
 
 /// `count` albums with covers from `start`, out of `total` on the server.
 fn album_block(start: usize, count: usize, total: usize) -> String {

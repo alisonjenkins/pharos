@@ -113,7 +113,7 @@ enum Job {
 
 #[allow(clippy::struct_excessive_bools)] // independent flags, each documented
 pub struct Reading {
-    server: &'static str,
+    server: String,
     version: &'static str,
     account: Option<Account>,
     load: Load,
@@ -162,9 +162,9 @@ pub struct Reading {
 
 impl Reading {
     #[must_use]
-    pub fn new(server: &'static str, version: &'static str) -> Self {
+    pub fn new(server: &str, version: &'static str) -> Self {
         Self {
-            server,
+            server: server.to_owned(),
             version,
             account: None,
             load: Load::Unloaded,
@@ -195,6 +195,21 @@ impl Reading {
         }
     }
 
+    /// Takes `server` as the one the books come from.
+    pub fn set_server(&mut self, server: &str) {
+        server.clone_into(&mut self.server);
+    }
+
+    /// Removes every downloaded book and the record of them, as they belong
+    /// to the server being left. Books whose record has not loaded are not
+    /// known to remove.
+    pub fn forget_downloads(&mut self, context: &mut Context) {
+        for saved in &self.shelf.saved {
+            context.shelf().remove(saved.file.clone());
+        }
+        context.store().forget(books::KEY);
+    }
+
     /// Forgets everything of the signed-in account.
     pub fn reset(&mut self, context: &mut Context) {
         match &self.job {
@@ -209,7 +224,7 @@ impl Reading {
         }
         self.view.close(context);
         self.comic.close(context);
-        *self = Self::new(self.server, self.version);
+        *self = Self::new(&self.server.clone(), self.version);
     }
 
     /// Shows the Books screens for `account`, loading what they need once.
@@ -287,7 +302,7 @@ impl Reading {
             return;
         }
         self.known_task = context.spawn(Task::Fetch {
-            url: books::by_ids_url(self.server, account, &missing),
+            url: books::by_ids_url(&self.server, account, &missing),
             offset: 0,
             max_bytes: MAX_JSON,
             credential: None,
@@ -357,7 +372,7 @@ impl Reading {
             return;
         }
         let task = context.spawn(Task::Fetch {
-            url: books::list_url(self.server, account, start, &self.narrow, &downloaded),
+            url: books::list_url(&self.server, account, start, &self.narrow, &downloaded),
             offset: 0,
             max_bytes: MAX_JSON,
             credential: None,
@@ -702,7 +717,7 @@ impl Reading {
         };
         self.subjects_failed = false;
         self.subjects_task = context.spawn(Task::Fetch {
-            url: filters::subjects_url(self.server, &account.user_id),
+            url: filters::subjects_url(&self.server, &account.user_id),
             offset: 0,
             max_bytes: MAX_JSON,
             credential: None,
@@ -1400,14 +1415,14 @@ impl Reading {
         let url = if book.support == Support::Reads(Kind::Pages) {
             let metrics = context.metrics();
             books::pages_url(
-                self.server,
+                &self.server,
                 &book.id,
                 u32::try_from(metrics.width.min(metrics.height)).unwrap_or(1),
                 u32::try_from(metrics.width.max(metrics.height)).unwrap_or(1),
                 context.panel_shows_colour(),
             )
         } else {
-            books::download_url(self.server, &book.id)
+            books::download_url(&self.server, &book.id)
         };
         let task = context.spawn(Task::Fetch {
             url,
@@ -1586,7 +1601,7 @@ impl Reading {
         let Some(book) = self.detail_book(index) else {
             return;
         };
-        let url = books::opening_url(self.server, &book.id);
+        let url = books::opening_url(&self.server, &book.id);
         let task = context.spawn(Task::Fetch {
             url,
             offset: 0,
