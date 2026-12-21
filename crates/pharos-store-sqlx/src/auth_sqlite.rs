@@ -2,8 +2,8 @@
 
 use crate::sqlite::SqliteStore;
 use pharos_core::{
-    AuthError, AuthResult, AuthToken, IssuedToken, ResolvedToken, SecretString, TokenId,
-    TokenScope, TokenSelector, TokenStore, UserId, UserPolicy, UserRecord, UserStore,
+    AdminCensus, AuthError, AuthResult, AuthToken, IssuedToken, ResolvedToken, SecretString,
+    TokenId, TokenScope, TokenSelector, TokenStore, UserId, UserPolicy, UserRecord, UserStore,
 };
 use uuid::Uuid;
 
@@ -40,6 +40,30 @@ pub(crate) fn policy_from_parts(admin: i64, json: Option<&str>) -> UserPolicy {
         .unwrap_or_default();
     policy.admin = admin != 0;
     policy
+}
+
+/// Count the enabled admins among `(admin, policy_json)` rows already
+/// narrowed to admins other than the account being written (V1603). Shared
+/// by both backends.
+pub(crate) fn census_from_rows(rows: &[(i64, Option<String>)]) -> AdminCensus {
+    AdminCensus {
+        other_enabled_admins: rows
+            .iter()
+            .filter(|(admin, json)| policy_from_parts(*admin, json.as_deref()).is_enabled_admin())
+            .count(),
+    }
+}
+
+/// The [`AdminCensus`] for a write to `id`, read inside `tx` (which holds
+/// the database write lock, so no other write changes it before commit).
+async fn admin_census(tx: &mut sqlx::SqliteConnection, id_bytes: &[u8]) -> AuthResult<AdminCensus> {
+    let rows: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT admin, policy_json FROM users WHERE admin <> 0 AND id <> ?")
+            .bind(id_bytes.to_vec())
+            .fetch_all(tx)
+            .await
+            .map_err(map_sqlx)?;
+    Ok(census_from_rows(&rows))
 }
 
 impl UserStore for SqliteStore {
@@ -161,14 +185,15 @@ impl UserStore for SqliteStore {
     #[tracing::instrument(skip(self, patch), fields(user.id = %id))]
     async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
     where
-        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
         E: From<AuthError> + Send,
     {
         let id_bytes = id.0.as_bytes().to_vec();
         // IMMEDIATE takes the database write lock before the read, so no
         // other writer (another patch, `disable_user`) commits between the
         // read and the write; they wait on busy_timeout instead (V1603). A
-        // deferred transaction would read first and could not upgrade.
+        // deferred transaction would read first and could not upgrade. The
+        // lock is database-wide, so it also holds the admin census still.
         let mut tx = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -181,7 +206,8 @@ impl UserStore for SqliteStore {
                 .await
                 .map_err(map_sqlx)?;
         let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
-        let policy = patch(policy_from_parts(admin, json.as_deref()))?;
+        let census = admin_census(&mut tx, &id_bytes).await?;
+        let policy = patch(policy_from_parts(admin, json.as_deref()), census)?;
         sqlx::query("UPDATE users SET admin = ?, policy_json = ? WHERE id = ?")
             .bind(i64::from(policy.admin))
             .bind(policy_to_json(&policy))
@@ -191,6 +217,38 @@ impl UserStore for SqliteStore {
             .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(policy)
+    }
+
+    #[tracing::instrument(skip(self, check), fields(user.id = %id))]
+    async fn delete_checked<F, E>(&self, id: UserId, check: F) -> Result<(), E>
+    where
+        F: FnOnce(&UserPolicy, AdminCensus) -> Result<(), E> + Send,
+        E: From<AuthError> + Send,
+    {
+        let id_bytes = id.0.as_bytes().to_vec();
+        // Same database write lock as `update_policy` (V1603).
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx)?;
+        let row: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT admin, policy_json FROM users WHERE id = ?")
+                .bind(id_bytes.clone())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
+        let census = admin_census(&mut tx, &id_bytes).await?;
+        check(&policy_from_parts(admin, json.as_deref()), census)?;
+        // Cascades as in `delete`.
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id_bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(())
     }
 
     async fn set_password(

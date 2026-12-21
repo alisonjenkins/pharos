@@ -5118,7 +5118,7 @@ where
     .unwrap();
 
     // Two patches of different fields: both survive.
-    let after = UserStore::update_policy(&store, uid, |mut p| {
+    let after = UserStore::update_policy(&store, uid, |mut p, _| {
         p.max_parental_rating = Some(10);
         Ok::<_, AuthError>(p)
     })
@@ -5129,7 +5129,7 @@ where
         Some(10),
         "returns what it stored"
     );
-    UserStore::update_policy(&store, uid, |mut p| {
+    UserStore::update_policy(&store, uid, |mut p, _| {
         p.block_unrated_items.clear();
         Ok::<_, AuthError>(p)
     })
@@ -5141,7 +5141,7 @@ where
 
     // A patch after a disable sees, and keeps, the disabled flag.
     UserStore::disable_user(&store, uid).await.unwrap();
-    UserStore::update_policy(&store, uid, |mut p| {
+    UserStore::update_policy(&store, uid, |mut p, _| {
         p.max_parental_rating = Some(7);
         Ok::<_, AuthError>(p)
     })
@@ -5155,7 +5155,7 @@ where
     assert_eq!(p.max_parental_rating, Some(7));
 
     // An Err from the patch writes nothing and comes back unchanged.
-    let refused = UserStore::update_policy(&store, uid, |mut p| {
+    let refused = UserStore::update_policy(&store, uid, |mut p, _| {
         p.max_parental_rating = Some(1);
         Err::<UserPolicy, _>(AuthError::Backend("refused".into()))
     })
@@ -5171,7 +5171,7 @@ where
         "a refused patch is rolled back"
     );
     assert!(matches!(
-        UserStore::update_policy(&store, UserId::new(), Ok::<_, AuthError>).await,
+        UserStore::update_policy(&store, UserId::new(), |p, _| Ok::<_, AuthError>(p)).await,
         Err(AuthError::UserNotFound)
     ));
 
@@ -5187,7 +5187,7 @@ where
         let a = tokio::spawn({
             let s = Arc::clone(&store);
             async move {
-                UserStore::update_policy(&*s, uid, |mut p| {
+                UserStore::update_policy(&*s, uid, |mut p, _| {
                     p.max_parental_rating = Some(10);
                     Ok::<_, AuthError>(p)
                 })
@@ -5197,7 +5197,7 @@ where
         let b = tokio::spawn({
             let s = Arc::clone(&store);
             async move {
-                UserStore::update_policy(&*s, uid, |mut p| {
+                UserStore::update_policy(&*s, uid, |mut p, _| {
                     p.block_unrated_items.clear();
                     Ok::<_, AuthError>(p)
                 })
@@ -5246,4 +5246,150 @@ async fn postgres_policy_update_conformance() {
         .await
         .expect("connect postgres");
     run_policy_update_conformance(p).await;
+}
+
+/// V1603 (B1590 review): the [`pharos_core::AdminCensus`] that
+/// `update_policy` and `delete_checked` hand their closure counts only
+/// enabled admins other than the target, and is read under a lock every
+/// guarded write takes, so two admins removing themselves or each other at
+/// once cannot both see the other still there: with a last-admin check in
+/// the closure, every round ends with one enabled admin. Raced as two
+/// self-demotions, and as a demotion against a delete. Disarm check: on
+/// postgres, dropping `lock_admins` (row locks only) lets both through
+/// within a few rounds.
+async fn run_last_admin_conformance<S>(store: S)
+where
+    S: UserStore + Send + Sync + 'static,
+{
+    use pharos_core::{AdminCensus, AuthError};
+    use std::sync::Arc;
+
+    fn admin() -> UserPolicy {
+        UserPolicy {
+            admin: true,
+            ..Default::default()
+        }
+    }
+    // The handler's rule: refuse taking away the last enabled admin.
+    fn demote(p: UserPolicy, census: AdminCensus) -> Result<UserPolicy, AuthError> {
+        if p.is_enabled_admin() && census.other_enabled_admins == 0 {
+            return Err(AuthError::Conflict);
+        }
+        Ok(UserPolicy { admin: false, ..p })
+    }
+
+    let a = user_record("census-a");
+    let b = user_record("census-b");
+    let (a_id, b_id) = (a.id, b.id);
+    UserStore::create(&store, a).await.unwrap();
+    UserStore::create(&store, b).await.unwrap();
+    let plain = user_record("census-plain");
+    let plain_id = plain.id;
+    UserStore::create(&store, plain).await.unwrap();
+
+    // A disabled admin is not counted; neither is the target itself.
+    UserStore::set_policy(&store, a_id, admin()).await.unwrap();
+    UserStore::set_policy(
+        &store,
+        b_id,
+        UserPolicy {
+            is_disabled: true,
+            ..admin()
+        },
+    )
+    .await
+    .unwrap();
+    let mut seen = None;
+    UserStore::update_policy(&store, a_id, |p, c| {
+        seen = Some(c);
+        Ok::<_, AuthError>(p)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        seen,
+        Some(AdminCensus {
+            other_enabled_admins: 0
+        })
+    );
+    let mut seen = None;
+    UserStore::delete_checked(&store, plain_id, |_, c| {
+        seen = Some(c);
+        Err::<(), _>(AuthError::Conflict)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        seen,
+        Some(AdminCensus {
+            other_enabled_admins: 1
+        })
+    );
+    assert!(
+        UserStore::get(&store, plain_id).await.is_ok(),
+        "a refused delete deletes nothing"
+    );
+    assert!(matches!(
+        UserStore::delete_checked(&store, UserId::new(), |_, _| Ok::<_, AuthError>(())).await,
+        Err(AuthError::UserNotFound)
+    ));
+
+    let store = Arc::new(store);
+    for round in 0..25 {
+        UserStore::set_policy(&*store, a_id, admin()).await.unwrap();
+        UserStore::set_policy(&*store, b_id, admin()).await.unwrap();
+        let first = tokio::spawn({
+            let s = Arc::clone(&store);
+            async move { UserStore::update_policy(&*s, a_id, demote).await.is_ok() }
+        });
+        let second = tokio::spawn({
+            let s = Arc::clone(&store);
+            async move {
+                if round % 2 == 0 {
+                    UserStore::update_policy(&*s, b_id, demote).await.is_ok()
+                } else {
+                    UserStore::delete_checked(&*s, b_id, |p, c| demote(p.clone(), c).map(|_| ()))
+                        .await
+                        .is_ok()
+                }
+            }
+        });
+        let won = [first.await.unwrap(), second.await.unwrap()];
+        let left = UserStore::list(&*store)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|u| u.policy.is_enabled_admin())
+            .count();
+        assert_eq!(left, 1, "round {round}: {won:?} left {left} enabled admins");
+        if round % 2 == 1 && won[1] {
+            // b was deleted: put it back for the next round.
+            let mut again = user_record("census-b");
+            again.id = b_id;
+            UserStore::create(&*store, again).await.unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_last_admin_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_last_admin_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_last_admin_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_last_admin_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "last_admin").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_last_admin_conformance(p).await;
 }

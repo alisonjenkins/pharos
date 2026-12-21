@@ -1100,6 +1100,15 @@ mod tests {
         failed: Mutex<HashMap<UserId, i32>>,
     }
 
+    fn mem_census(g: &HashMap<String, UserRecord>, id: UserId) -> pharos_core::AdminCensus {
+        pharos_core::AdminCensus {
+            other_enabled_admins: g
+                .values()
+                .filter(|r| r.id != id && r.policy.is_enabled_admin())
+                .count(),
+        }
+    }
+
     impl UserStore for MemUsers {
         async fn create(&self, record: UserRecord) -> AuthResult<()> {
             let mut g = self.by_name.lock().await;
@@ -1165,16 +1174,32 @@ mod tests {
         }
         async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
         where
-            F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+            F: FnOnce(UserPolicy, pharos_core::AdminCensus) -> Result<UserPolicy, E> + Send,
             E: From<AuthError> + Send,
         {
             let mut g = self.by_name.lock().await;
+            let census = mem_census(&g, id);
             let rec = g
                 .values_mut()
                 .find(|r| r.id == id)
                 .ok_or(AuthError::UserNotFound)?;
-            rec.policy = patch(rec.policy.clone())?;
+            rec.policy = patch(rec.policy.clone(), census)?;
             Ok(rec.policy.clone())
+        }
+        async fn delete_checked<F, E>(&self, id: UserId, check: F) -> Result<(), E>
+        where
+            F: FnOnce(&UserPolicy, pharos_core::AdminCensus) -> Result<(), E> + Send,
+            E: From<AuthError> + Send,
+        {
+            let mut g = self.by_name.lock().await;
+            let census = mem_census(&g, id);
+            let Some((key, rec)) = g.iter().find(|(_, r)| r.id == id) else {
+                return Err(AuthError::UserNotFound.into());
+            };
+            check(&rec.policy, census)?;
+            let key = key.clone();
+            g.remove(&key);
+            Ok(())
         }
         async fn set_password(&self, id: UserId, password_hash: SecretString) -> AuthResult<()> {
             let mut g = self.by_name.lock().await;

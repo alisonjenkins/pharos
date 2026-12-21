@@ -79,6 +79,12 @@ pub struct UserPolicy {
 const DEFAULT_LOGIN_ATTEMPTS_BEFORE_LOCKOUT: i32 = 3;
 
 impl UserPolicy {
+    /// An administrator who can sign in: the accounts that keep the
+    /// dashboard reachable (V1603).
+    pub fn is_enabled_admin(&self) -> bool {
+        self.admin && !self.is_disabled
+    }
+
     /// Whether this user may see the library with `wire_id`
     /// (`EnableAllFolders` / `EnabledFolders`).
     pub fn allows_library(&self, wire_id: &str) -> bool {
@@ -231,6 +237,15 @@ pub enum AuthError {
 
 pub type AuthResult<T> = Result<T, AuthError>;
 
+/// What a guarded user write sees of the other accounts, counted inside the
+/// store's admin-wide lock, so two writes racing to remove the last admins
+/// see each other's result (V1603).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminCensus {
+    /// Enabled administrators other than the account being written.
+    pub other_enabled_admins: usize,
+}
+
 /// Persistence of users (incl. password hashes).
 pub trait UserStore: Send + Sync {
     fn create(
@@ -277,13 +292,32 @@ pub trait UserStore: Send + Sync {
     /// between the read and the write and be overwritten (V1603). `patch`
     /// changes only the fields it means to; an `Err` from it rolls back and
     /// is returned as is. Returns the stored policy.
+    ///
+    /// `patch` also gets the [`AdminCensus`], counted inside an admin-wide
+    /// lock that every `update_policy` and [`Self::delete_checked`] takes
+    /// (postgres `pg_advisory_xact_lock`, sqlite's database write lock), so
+    /// a last-admin check made in `patch` cannot pass on a count another
+    /// in-flight write is about to change.
     fn update_policy<F, E>(
         &self,
         id: UserId,
         patch: F,
     ) -> impl std::future::Future<Output = Result<UserPolicy, E>> + Send
     where
-        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
+        E: From<AuthError> + Send;
+
+    /// [`Self::delete`] under the same admin-wide lock as
+    /// [`Self::update_policy`]: `check` sees the user's stored policy and the
+    /// [`AdminCensus`], and an `Err` from it deletes nothing and is returned
+    /// as is (V1603).
+    fn delete_checked<F, E>(
+        &self,
+        id: UserId,
+        check: F,
+    ) -> impl std::future::Future<Output = Result<(), E>> + Send
+    where
+        F: FnOnce(&UserPolicy, AdminCensus) -> Result<(), E> + Send,
         E: From<AuthError> + Send;
 
     /// Atomically replace a user's password hash (single UPDATE). The
