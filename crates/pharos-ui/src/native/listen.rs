@@ -210,6 +210,10 @@ pub fn ListenView(
     /// When the lyrics' word times are expected ([`super::lyrics::eta_deadline`]).
     #[props(default)]
     words_eta_at: Option<f64>,
+    /// Where flagging this song's lyrics stands (051 FR-303); `None` offers
+    /// no flag.
+    #[props(default)]
+    lyrics_flag: Option<super::lyrics::FlagState>,
     /// What plays after this song (B435/V375).
     #[props(default)]
     queue: Vec<Entry>,
@@ -451,6 +455,8 @@ pub fn ListenView(
                     on_seek: move |ms| on_control.call(Control::Seek(ms)),
                     karaoke: karaoke(),
                     words_eta_at,
+                    flag: lyrics_flag.clone(),
+                    on_flag: move |reason| on_control.call(Control::FlagLyrics(reason)),
                 }
             }
             // Not while the screen is out of sight: the compact player docks

@@ -469,6 +469,9 @@ pub enum Control {
     Version(usize),
     /// Draw subtitles at this size (the Playback page's choice).
     SubtitleSize(SubtitleSize),
+    /// Flag the playing song's lyrics as wrong (051 FR-303). Changes
+    /// nothing about what plays.
+    FlagLyrics(pharos_client::api::LyricsFlagReason),
     /// Draw plain subtitles in this colour, on this background, at this
     /// height (the Playback page's choice, 051 FR-301).
     SubtitleLook(super::subtitle_look::SubtitleLook),

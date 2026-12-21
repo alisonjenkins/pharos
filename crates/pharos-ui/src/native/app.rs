@@ -5454,6 +5454,61 @@ fn WhatsNew(route: Route) -> Element {
     }
 }
 
+/// Sends the listener's flag on song `id`'s lyrics (051 FR-303), showing it
+/// as sending, then sent or failed. A second flag of a song already flagged
+/// is not sent: the server would keep only the first. What plays does not
+/// change (FR-304). The server counts it as `pharos_lyrics_flag_total`; the
+/// outcome is logged here too, success and failure alike.
+fn flag_lyrics(
+    ctx: Ctx,
+    mut state: Signal<Option<(ItemRef, super::lyrics::FlagState)>>,
+    id: ItemRef,
+    reason: pharos_client::api::LyricsFlagReason,
+) {
+    use super::lyrics::{flag_label, FlagState};
+    let label = flag_label(reason);
+    let already = state.peek().as_ref().is_some_and(|(for_id, s)| {
+        *for_id == id && matches!(s, FlagState::Sending | FlagState::Sent(_))
+    });
+    if already {
+        platform::info(&format!(
+            "pharos: lyrics flag item={id} reason={label} outcome=skipped already=true"
+        ));
+        return;
+    }
+    let Some(api) = ctx.api.peek().clone() else {
+        state.set(Some((id, FlagState::Failed("not signed in".to_owned()))));
+        platform::warn(&format!(
+            "pharos: lyrics flag item={id} reason={label} outcome=failed error=not signed in"
+        ));
+        return;
+    };
+    report::note(&format!("lyrics: flag {label}"));
+    state.set(Some((id, FlagState::Sending)));
+    spawn(async move {
+        let sent = api
+            .flag_lyrics(&call("library", "flag_lyrics"), id, reason)
+            .await;
+        let next = match settle(ctx.machine, sent) {
+            Ok(()) => {
+                platform::info(&format!(
+                    "pharos: lyrics flag item={id} reason={label} outcome=sent"
+                ));
+                FlagState::Sent(reason)
+            }
+            Err(e) => {
+                platform::warn(&format!(
+                    "pharos: lyrics flag item={id} reason={label} outcome=failed error={e}"
+                ));
+                FlagState::Failed(e)
+            }
+        };
+        // The listener may have moved to another song meanwhile; the state
+        // is keyed to this one, so it shows only here.
+        state.set(Some((id, next)));
+    });
+}
+
 /// Opens "Report a problem" from a playback failure panel, the failure
 /// noted first so the report says what the viewer saw and quotes its trace
 /// id (038 FR-403/404).
@@ -8128,6 +8183,9 @@ fn Player(
     // ask; the lyrics shown meanwhile keep their estimate. Kept with the
     // song they are for, so they never outlive it on screen.
     let mut aligned = use_signal(|| None::<(ItemRef, pharos_client::api::Lyrics)>);
+    // Where flagging a song's lyrics stands, for the song it was for
+    // (051 FR-303).
+    let lyrics_flag = use_signal(|| None::<(ItemRef, super::lyrics::FlagState)>);
     // When the server expects them by, set on each answer that says so.
     let mut words_eta_at = use_signal(|| None::<(ItemRef, f64)>);
     // The one word-times poll; a refreshed lookup (a reconnect) replaces it,
@@ -9651,6 +9709,9 @@ fn Player(
                     }
                     sub_size.set(size);
                 }
+                Control::FlagLyrics(reason) => {
+                    flag_lyrics(ctx, lyrics_flag, p.detail.item.id, reason);
+                }
                 Control::SubtitleLook(look) => {
                     if let Err(e) = set_subtitle_look(look) {
                         platform::warn(&format!("pharos: subtitle_look not kept error={e}"));
@@ -10447,6 +10508,14 @@ fn Player(
                     .filter(|(for_id, _)| *for_id == p.detail.item.id)
                     .map(|(_, l)| l)
                     .or_else(|| lyrics.read().clone().and_then(Result::ok).flatten()),
+                lyrics_flag: Some(
+                    lyrics_flag
+                        .read()
+                        .as_ref()
+                        .filter(|(for_id, _)| *for_id == p.detail.item.id)
+                        .map(|(_, state)| state.clone())
+                        .unwrap_or_default(),
+                ),
                 lyrics_loading: lyrics.read().is_none(),
                 lyrics_failed: matches!(*lyrics.read(), Some(Err(()))),
                 words_eta_at: words_eta_at()
