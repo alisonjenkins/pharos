@@ -55,6 +55,25 @@ fn main() {
             "already_registered"
         }
     );
+    // Spec 051 FR-603: invite and title links the app was opened with.
+    let links = pharos_ui::native::link_in::register(pharos_ui::native::link_in::LinkHost {
+        take: pharos_android::take_link,
+        signed_in: || pharos_ui::native::android::load_token().is_some(),
+        server: || {
+            pharos_ui::native::tv_page::server_base(
+                pharos_ui::native::android::load_server().as_deref(),
+            )
+        },
+        open_in_browser: activity::open_in_browser,
+    });
+    log::info!(
+        "pharos: link host verdict={}",
+        if links.is_ok() {
+            "registered"
+        } else {
+            "already_registered"
+        }
+    );
     let config = dioxus::mobile::Config::new()
         .with_background_color((0x0e, 0x11, 0x16, 0xff))
         .with_custom_head(format!(

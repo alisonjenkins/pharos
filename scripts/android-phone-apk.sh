@@ -13,6 +13,9 @@
 #   PHAROS_ANDROID_APK_OUT             output path (default target/pharos-phone-<profile>.apk)
 #   PHAROS_ANDROID_VERSION_CODE        versionCode (default minutes since 2026-01-01 UTC)
 #   PHAROS_ANDROID_VERSION_NAME        versionName (default dx's, from the crate version)
+#   PHAROS_TV_SERVER                   the server the build points at, as the UI's
+#                                      DEFAULT_SERVER reads it; its host is the one
+#                                      whose links the app opens (ADR 0172)
 
 set -euo pipefail
 
@@ -101,6 +104,23 @@ echo "android-phone-apk: 3/6 laying the Pharos resources over dx's" >&2
 cp -r crates/pharos-ui/android/res/. "$main_dir/res/"
 cp -r crates/pharos-phone/android/res/. "$main_dir/res/"
 rm -f "$main_dir/res/README.md"
+
+# FR-603 / ADR 0172: the app opens links to the server it was built for.
+# The default matches tv_page.rs's DEFAULT_SERVER.
+link_server=${PHAROS_TV_SERVER:-https://prototype.aliflix.alison-jenkins.com}
+link_host=${link_server#https://}
+link_host=${link_host%%/*}
+link_host=${link_host%%:*}
+case $link_server in
+  https://?*) ;;
+  *) echo "android-phone-apk: PHAROS_TV_SERVER '$link_server' is not an https:// address" >&2; exit 1 ;;
+esac
+sed -i "s/pharos-link-host\.invalid/$link_host/" "$main_dir/AndroidManifest.xml"
+grep -q "android:host=\"$link_host\"" "$main_dir/AndroidManifest.xml" || {
+  echo "android-phone-apk: could not set the link host $link_host in $main_dir/AndroidManifest.xml" >&2
+  exit 1
+}
+echo "android-phone-apk: links to $link_host open in the app" >&2
 
 # dx writes versionCode 1 every build; count minutes since 2026-01-01 UTC so
 # every build installs as newer (as the TV script does).

@@ -549,6 +549,21 @@ pub fn android_auto_classes(lib: &str) -> Vec<ClassSpec> {
                 hook: "nativeOnCreate".into(),
             }],
         },
+        // The phone's App Link entry (spec 051 FR-603, ADR 0172): a verified
+        // link to the server lands here. It has no UI; Rust keeps the link
+        // for the page, brings the app forward and finishes it.
+        ClassSpec {
+            name: format!("{PKG}/PharosLinkActivity"),
+            superclass: "android/app/Activity".into(),
+            init: "()V".into(),
+            load_library: Some(lib.into()),
+            interfaces: Vec::new(),
+            methods: vec![Method::SuperThenNative {
+                name: "onCreate".into(),
+                descriptor: "(Landroid/os/Bundle;)V".into(),
+                hook: "nativeOnCreate".into(),
+            }],
+        },
     ]
 }
 
