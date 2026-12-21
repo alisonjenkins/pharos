@@ -27,8 +27,8 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [ ] T051-103 Server accepts dated records and keeps the newer (FR-102, FR-103); `just test-postgres`.
 - [ ] T051-104 ADR 0167: how positions saved offline are merged.
 - [ ] T051-105 Send on reconnect and refresh the rails (FR-102, FR-104).
-- [ ] T051-106 Kobo reports reading position and marks read (FR-105). Install on a Kobo only on Alison's go.
-- [ ] T051-107 "Furthest place" offer when opening a book (FR-106).
+- [x] T051-106 Kobo reports reading position and marks read (FR-105). Install on a Kobo only on Alison's go.
+- [x] T051-107 "Furthest place" offer when opening a book (FR-106).
 - [ ] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
 
 ## G2 — Playback with nobody watching
