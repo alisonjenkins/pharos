@@ -1,4 +1,5 @@
 pub mod api;
+pub mod app_links;
 #[cfg(all(unix, feature = "ffmpeg-lib"))]
 pub mod audio_analysis;
 pub mod auth;
