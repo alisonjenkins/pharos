@@ -973,6 +973,23 @@ pub fn focus_out_of(within: &str, to: &str) {
     ));
 }
 
+/// See the browser's `focus_page_start`. The WebView answers later, so this
+/// says only that it asked (`asked`); the phone uses it, never the TV.
+pub fn focus_page_start(main_id: &str) -> &'static str {
+    run(format!(
+        "const m = document.getElementById({}); \
+         const a = document.activeElement; \
+         if (m && !(a && a !== m && m.contains(a))) {{ \
+           const h = m.querySelector('h1, h2'); \
+           const t = h || m; \
+           if (h && !h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
+           t.focus({{preventScroll: true}}); \
+         }}",
+        js_str(main_id)
+    ));
+    "asked"
+}
+
 pub fn focus_by_id(id: &str) {
     run(format!(
         "const el = document.getElementById({}); if (el) el.focus();",

@@ -2653,6 +2653,32 @@ body:has(.pharos-stage.is-full .pharos-stage-slot:not([inert]) .pharos-connectio
   white-space: nowrap;
   border: 0;
 }
+/* FR-704: "Skip to content", first in the tab order, shown only when the
+   keyboard lands on it. */
+.pharos-skip-link {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 100;
+  padding: 0.6rem 1rem;
+  border-radius: var(--px-radius);
+  background: var(--px-color-accent);
+  color: var(--px-color-accent-fg);
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(calc(-100% - 1rem));
+}
+.pharos-skip-link:focus {
+  transform: none;
+  outline: 2px solid var(--px-color-focus);
+  outline-offset: 2px;
+}
+/* A page change gives its heading (or the page) the focus for screen
+   readers; a pointer user sees no ring for it. */
+.pharos-main:focus:not(:focus-visible),
+.pharos-main :is(h1, h2)[tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
+}
 .pharos-controls {
   position: absolute;
   inset: auto 0 0 0;

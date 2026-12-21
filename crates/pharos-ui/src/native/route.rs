@@ -144,10 +144,20 @@ impl Route {
     /// The browser tab's title: the page's name, or `name` (the item on the
     /// page, once loaded), then the app's.
     pub fn page_title(&self, name: Option<&str>) -> String {
-        if let Route::Moved { to, .. } = self {
-            return to.page_title(name);
+        match self.page_name(name) {
+            Some(page) => format!("{page} · {APP_NAME}"),
+            None => APP_NAME.to_owned(),
         }
-        let page = match self {
+    }
+
+    /// The page's own name, as the tab and the page-change announcement say
+    /// it: `name` for an item's page, `None` for Home and sign-in, or while
+    /// an item's name has not loaded.
+    pub fn page_name<'a>(&self, name: Option<&'a str>) -> Option<&'a str> {
+        if let Route::Moved { to, .. } = self {
+            return to.page_name(name);
+        }
+        match self {
             Route::Home | Route::SignIn => None,
             Route::Browse(_)
             | Route::Title(_)
@@ -166,10 +176,6 @@ impl Route {
             Route::Together | Route::TogetherGroup(_) => Some("Watch together"),
             Route::NotFound(_) => Some("Not found"),
             Route::Moved { .. } => None,
-        };
-        match page {
-            Some(page) => format!("{page} · {APP_NAME}"),
-            None => APP_NAME.to_owned(),
         }
     }
 

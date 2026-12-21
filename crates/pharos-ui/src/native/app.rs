@@ -130,11 +130,58 @@ pub fn Root() -> Element {
     // The tab names the page, and the item on it once that has loaded.
     let names = use_signal(HashMap::<ItemRef, String>::new);
     use_context_provider(|| PageNames(names));
+    // Page changes since the page loaded: the first page is not announced.
+    let mut page_changes = use_signal(|| 0u32);
+    let mut announced = use_signal(String::new);
     use_effect(move || {
         let at = route();
         let names = names.read();
         let name = at.item().and_then(|id| names.get(&id)).map(String::as_str);
         platform::set_title(&at.page_title(name));
+        // FR-704: a page change names the new page in the live line, once
+        // its name is known.
+        if page_changes() > 0 {
+            if let Some(said) = super::page_focus::spoken(&at, name) {
+                if *announced.peek() != said {
+                    announced.set(said);
+                }
+            }
+        }
+    });
+    // FR-704: a page change moves the focus to the new page's heading, so a
+    // keyboard or screen reader starts there and not at the top of the frame.
+    // The page last focused for: a route set again to the same page (a
+    // library's filter rides in its address) is no page change.
+    let mut focused_for = use_signal(|| route.peek().clone());
+    use_effect(move || {
+        let at = route();
+        if *focused_for.peek() == at {
+            return;
+        }
+        focused_for.set(at.clone());
+        page_changes.with_mut(|n| *n += 1);
+        let decision =
+            super::page_focus::on_page_change(&at, super::shell::current().remote_driven());
+        if decision != super::page_focus::Decision::Move {
+            platform::info(&format!(
+                "pharos: page focus route={} verdict={} reason={}",
+                at.name(),
+                decision.label(),
+                decision.reason()
+            ));
+            return;
+        }
+        spawn(async move {
+            // After the render that puts the new page in.
+            platform::sleep_ms(0).await;
+            let landed = platform::focus_page_start(super::views::MAIN_ID);
+            platform::info(&format!(
+                "pharos: page focus route={} verdict={} reason={} landed={landed}",
+                at.name(),
+                decision.label(),
+                decision.reason()
+            ));
+        });
     });
     // One player for the session (spec 020): the stage follows the route,
     // and a play while it is compact stays where the listener is.
@@ -265,6 +312,12 @@ pub fn Root() -> Element {
             Backdrop {}
         }
         NativeApp { route }
+        p {
+            id: super::page_focus::ANNOUNCER_ID,
+            class: "pharos-visually-hidden",
+            role: "status",
+            "{announced}"
+        }
     }
 }
 
