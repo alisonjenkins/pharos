@@ -175,7 +175,28 @@ pub(crate) async fn optional_bearer(
     id: &str,
     route: &'static str,
 ) -> Result<Option<pharos_core::User>, actix_web::Error> {
-    use crate::services::{access::ItemHidden, auth::TokenRefusal};
+    use crate::services::access::ItemHidden;
+    match resolve_optional_bearer(state, req, id, route).await {
+        Ok(user) => Ok(user),
+        Err(detail) => {
+            let hidden = ItemHidden::Unavailable(detail);
+            metrics::counter!("pharos_item_access_denied_total", "reason" => hidden.label())
+                .increment(1);
+            tracing::warn!(item_id = id, route, reason = hidden.label(), detail = %hidden, "item withheld: credential not checked");
+            Err(access_error(hidden))
+        }
+    }
+}
+
+/// [`optional_bearer`] without its answer to a store that could not say:
+/// `Err` carries the store's detail, for a route that answers it otherwise.
+pub(crate) async fn resolve_optional_bearer(
+    state: &crate::state::AppState,
+    req: &actix_web::HttpRequest,
+    id: &str,
+    route: &'static str,
+) -> Result<Option<pharos_core::User>, String> {
+    use crate::services::auth::TokenRefusal;
     let Some(token) = auth_extractor::media_token(Some(state), req).await else {
         tracing::debug!(item_id = id, route, "anonymous image request");
         return Ok(None);
@@ -198,13 +219,7 @@ pub(crate) async fn optional_bearer(
             auth_extractor::note_header_credential(req);
             Ok(Some(user))
         }
-        Err(TokenRefusal::Unavailable(detail)) => {
-            let hidden = ItemHidden::Unavailable(detail);
-            metrics::counter!("pharos_item_access_denied_total", "reason" => hidden.label())
-                .increment(1);
-            tracing::warn!(item_id = id, route, reason = hidden.label(), detail = %hidden, "item withheld: credential not checked");
-            Err(access_error(hidden))
-        }
+        Err(TokenRefusal::Unavailable(detail)) => Err(detail),
         Err(refusal) => {
             tracing::debug!(
                 item_id = id,

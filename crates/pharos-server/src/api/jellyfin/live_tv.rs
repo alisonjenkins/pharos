@@ -52,19 +52,42 @@ pub fn register(cfg: &mut web::ServiceConfig) {
 /// ADR 0040). A request that does carry a credential (a header, or the
 /// web UIs' cookie) answers for that account: one whose live TV is withheld
 /// gets the 404 of an unknown channel, as on every other live TV route
-/// (V1602). An anonymous request names nobody to withhold from.
+/// (V1602). An anonymous request names nobody to withhold from; a
+/// credential that does not resolve is served as anonymous, as on the item
+/// image routes, and so is one the store could not check: the route is
+/// public, so the anonymous answer gives away nothing, and a store hiccup
+/// must not cost the grid its logos. That fallback counts under
+/// `pharos_live_tv_logo_unchecked_total` and logs a WARN.
 async fn channel_image_primary(
     state: web::Data<AppState>,
     req: actix_web::HttpRequest,
     path: web::Path<String>,
-) -> Result<HttpResponse, actix_web::Error> {
+) -> HttpResponse {
     let id = path.into_inner();
-    let user = crate::api::jellyfin::optional_bearer(&state, &req, &id, "channel_logo").await?;
+    let user = match crate::api::jellyfin::resolve_optional_bearer(
+        &state,
+        &req,
+        &id,
+        "channel_logo",
+    )
+    .await
+    {
+        Ok(user) => user,
+        Err(detail) => {
+            metrics::counter!("pharos_live_tv_logo_unchecked_total").increment(1);
+            tracing::warn!(
+                channel = %id,
+                error = %detail,
+                "channel logo served anonymously: the credential could not be checked"
+            );
+            None
+        }
+    };
     let backend = match &user {
         Some(user) => backend_for(&state, user, "channel_logo"),
         None => state.live_tv.as_ref(),
     };
-    Ok(channel_logo(backend, &id).await)
+    channel_logo(backend, &id).await
 }
 
 /// The logo redirect for channel `id` of `backend` (`None`: no live TV for
