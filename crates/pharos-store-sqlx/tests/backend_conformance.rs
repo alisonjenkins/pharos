@@ -4143,7 +4143,7 @@ where
         + Send
         + Sync,
 {
-    use pharos_core::{AddedAnnotation, AnnotationKind, AnnotationStore, NewAnnotation};
+    use pharos_core::{AddedAnnotation, AnnotationKind, NewAnnotation};
     let mut ids = Vec::new();
     for name in ["annotator", "stranger"] {
         let rec = user_record(name);
