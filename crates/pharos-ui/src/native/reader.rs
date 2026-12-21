@@ -759,6 +759,31 @@ pub fn book_action(book: &Book, position: Option<&ReadPosition>) -> BookAction {
 }
 
 /// The saved locator, if it is one this reader wrote.
+/// Where to open an EPUB from a saved place: its locator when this reader
+/// wrote it, else the share of the book another reader saved with it (a
+/// Kobo's `kobo1:` place, spec 051 FR-105/FR-106). Nothing for the start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    At(Locator),
+    Fraction(f64),
+}
+
+pub fn resume_target(locator: &str, fraction: f32) -> Option<Place> {
+    if let Some(at) = saved_locator(locator) {
+        return Some(Place::At(at));
+    }
+    let f = f64::from(fraction);
+    (f.is_finite() && f > 0.0).then_some(Place::Fraction(f.min(1.0)))
+}
+
+/// The offer of another device's further place (spec 051 FR-106).
+pub fn offer_label(fraction: f32) -> String {
+    format!(
+        "Another device reached {}. Go there?",
+        percent_label(f64::from(fraction))
+    )
+}
+
 pub fn saved_locator(text: &str) -> Option<Locator> {
     text.parse().ok()
 }
@@ -1047,6 +1072,24 @@ mod tests {
         assert!((ReaderSettings::default().line_height() - 1.5).abs() < f64::EPSILON);
         let names: Vec<&str> = MARGINS.iter().map(|m| margin_label(*m)).collect();
         assert_eq!(names, ["None", "Narrow", "Medium", "Wide"]);
+    }
+
+    #[test]
+    fn a_place_this_reader_cannot_read_opens_at_its_fraction() {
+        assert_eq!(
+            resume_target("epub1:3:40", 0.5),
+            Some(Place::At(Locator {
+                spine: 3,
+                offset: 40
+            }))
+        );
+        assert_eq!(
+            resume_target("kobo1:40:300", 0.63),
+            Some(Place::Fraction(f64::from(0.63f32)))
+        );
+        assert_eq!(resume_target("kobo1:0:0", 0.0), None);
+        assert_eq!(resume_target("", f32::NAN), None);
+        assert_eq!(offer_label(0.63), "Another device reached 63%. Go there?");
     }
 
     #[test]

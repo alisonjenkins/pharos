@@ -60,6 +60,8 @@ pub enum Start {
     Offset(u32),
     /// An element id.
     Fragment(String),
+    /// This share of the section's text, in millionths (spec 051 FR-106).
+    Within(u32),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +243,12 @@ impl View {
             Start::End => (self.pages().saturating_sub(1), None),
             Start::Offset(o) => (self.0.page_of_offset(o as usize), Some(o as usize)),
             Start::Fragment(id) => (self.0.page_of_fragment(&id), None),
+            Start::Within(millionths) => {
+                let len = self.0.state.borrow().len as u64;
+                let share = u64::from(millionths.min(1_000_000));
+                let offset = usize::try_from(len.saturating_mul(share) / 1_000_000).unwrap_or(0);
+                (self.0.page_of_offset(offset), Some(offset))
+            }
         };
         self.0.show(page, anchor);
         Ok(())
@@ -249,6 +257,15 @@ impl View {
     /// Opens the place a locator names.
     pub async fn go_to(&self, at: Locator) -> Result<(), ViewError> {
         self.open(at.spine as usize, Start::Offset(at.offset)).await
+    }
+
+    /// Opens the place `fraction` of the way through the whole book, for a
+    /// place saved by a reader whose locators this one cannot read.
+    pub async fn go_to_fraction(&self, fraction: f64) -> Result<(), ViewError> {
+        let (spine, within) = self.0.book.place_at(fraction);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let millionths = (within.clamp(0.0, 1.0) * 1_000_000.0) as u32;
+        self.open(spine, Start::Within(millionths)).await
     }
 
     /// Opens a link or table-of-contents target, and says whether the

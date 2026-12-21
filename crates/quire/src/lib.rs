@@ -187,6 +187,29 @@ impl Publication {
         };
         ((before as f64 + here * within) / total as f64).clamp(0.0, 1.0)
     }
+
+    /// The place `fraction` of the way through the whole book, as
+    /// [`Self::progress`] weighs it: the section and how far through it. The
+    /// inverse of `progress`, for a place another reader saved in a form this
+    /// one cannot read (spec 051 FR-106). An empty book is its start.
+    pub fn place_at(&self, fraction: f64) -> (usize, f64) {
+        let total: u64 = self.weights.iter().fold(0u64, |a, w| a.saturating_add(*w));
+        if total == 0 || !fraction.is_finite() {
+            return (0, 0.0);
+        }
+        let target = fraction.clamp(0.0, 1.0) * total as f64;
+        let mut before = 0.0;
+        for (spine, weight) in self.weights.iter().enumerate() {
+            let here = *weight as f64;
+            if here > 0.0 && target < before + here {
+                return (spine, ((target - before) / here).clamp(0.0, 1.0));
+            }
+            before += here;
+        }
+        // The very end: the last section that has any weight, at its end.
+        let last = self.weights.iter().rposition(|w| *w > 0).unwrap_or(0);
+        (last, 1.0)
+    }
 }
 
 /// Media types [`Publication::resource`] passes through.
