@@ -602,8 +602,10 @@ pub fn AdminPane(
     let policy_saving =
         use_signal::<std::collections::BTreeMap<String, Option<u64>>>(Default::default);
     let policy_save_seq = use_signal(|| 0u64);
-    // An age limit the server refused as picked from a stale rating list.
-    let policy_alert = use_signal::<Option<String>>(|| None);
+    // An age limit the server refused as picked from a stale rating list:
+    // the user's name and the policy-save sequence number it finished at.
+    // The alert's words follow the rating list's reload (B1590 review).
+    let policy_alert = use_signal::<Option<(String, u64)>>(|| None);
     let users_resource = {
         let base = server_base.clone();
         let token = access_token;
@@ -639,7 +641,10 @@ pub fn AdminPane(
             let _bust = reload_signal.read();
             let base = base.clone();
             let token = token.peek().clone();
-            async move { fetch_rating_choices(&base, &token).await }
+            // Tells a load begun after a stale-rating refusal from the
+            // stale answer it replaces (see policy_alert).
+            let started_at = *policy_save_seq.peek();
+            async move { (started_at, fetch_rating_choices(&base, &token).await) }
         })
     };
     // Counts this page's successful sound-format saves (see device_deny_saved).
@@ -1110,8 +1115,7 @@ pub fn AdminPane(
                                 if crate::views::admin::is_stale_rating_refusal(&edit, status) =>
                             {
                                 status_signal.set(None);
-                                policy_alert_signal
-                                    .set(Some(crate::views::admin::stale_rating_message(&subject)));
+                                policy_alert_signal.set(Some((subject.clone(), seq)));
                             }
                             Err((_, e)) => status_signal.set(Some(match &edit {
                                 PolicyEdit::Admin(_) => {
@@ -1387,9 +1391,22 @@ pub fn AdminPane(
             .map(|(started_at, _)| *started_at),
     );
     let rating_choices: Vec<RatingChoice> = match ratings_resource.read_unchecked().as_ref() {
-        Some(Ok(v)) => v.clone(),
+        Some((_, Ok(v))) => v.clone(),
         _ => Vec::new(),
     };
+    let policy_alert_now = policy_alert.read().as_ref().map(|(subject, refused_at)| {
+        let ratings = ratings_resource.read_unchecked();
+        crate::views::admin::stale_rating_message(
+            subject,
+            *refused_at,
+            ratings.as_ref().map(|(started_at, answer)| {
+                (
+                    *started_at,
+                    answer.as_ref().map(|_| ()).map_err(String::as_str),
+                )
+            }),
+        )
+    });
     let libraries: Vec<LibraryFolder> = match libraries_resource.read_unchecked().as_ref() {
         Some(Ok(v)) => v.clone(),
         _ => Vec::new(),
@@ -1467,7 +1484,7 @@ pub fn AdminPane(
             rating_choices: rating_choices,
             current_user_id: current_user_id,
             status: combined_status,
-            policy_alert: policy_alert.read().clone(),
+            policy_alert: policy_alert_now,
             on_action: action_handler,
             active_tab: tab_now,
             loading: loading,
