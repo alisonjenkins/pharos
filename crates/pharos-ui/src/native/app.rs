@@ -124,6 +124,12 @@ pub fn Root() -> Element {
             platform::replace(&path);
         }
     });
+    // A guest's link opens the app in guest mode (FR-902): the group's player
+    // and nothing of the signed-in app. Decided once, as the page loads, so
+    // the hooks below run on every render or on none.
+    if use_hook(|| super::guest_page::is_guest_path(&platform::current_path())) {
+        return rsx! { super::guest_page::GuestRoot {} };
+    }
     let mut route = use_signal(|| Route::parse(&platform::current_path()));
     // What Home and title pages last showed, and where each page was left,
     // for Back to draw them at once (FR-206).
@@ -3594,6 +3600,9 @@ fn Screen(route: Route) -> Element {
         Route::Together => rsx! { TogetherScreen {} },
         Route::TogetherGroup(id) => rsx! { InviteScreen { id } },
         Route::Playlist(id) => rsx! { super::playlists::PlaylistScreen { id } },
+        // Guest mode is chosen as the page loads (`Root`); reached from inside
+        // a signed-in app, the guest page has nothing for a member.
+        Route::Guest => rsx! { Redirect { to: Route::Together } },
         Route::NotFound(path) => rsx! { NotFoundView { path } },
     }
 }
@@ -8478,6 +8487,8 @@ fn Player(
     let invite_for = use_signal(|| None::<String>);
     // What the last invite copy did, for the invite panel.
     let invite_note = use_signal(|| None::<String>);
+    // The invite panel's guest half and the strip's Remove guest (FR-902).
+    let (guests, on_guest) = super::guest_invite::use_guest_invites(together.clone(), &group);
     let invite_open = group.active && group.id.is_some() && *invite_for.read() == group.id;
     let invite = group
         .id
@@ -11618,6 +11629,8 @@ fn Player(
                 invite_open,
                 invite_note: invite_note(),
                 invite_share: platform::can_share(),
+                guests: guests.filter(|_| group.active),
+                on_guest,
                 queue: video_queue.filter(|_| !grouped).map(|VideoQueueCtx(q, shown)| {
                     let q = q.read();
                     VideoQueueView {

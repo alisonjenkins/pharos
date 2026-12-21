@@ -24,6 +24,8 @@ pub mod find;
 pub mod gapless;
 pub mod grid_window;
 pub mod group_app;
+pub mod guest_invite;
+pub mod guest_page;
 // 014: the network Together client, shared by the browser and the TV app.
 pub mod download_driver;
 pub mod download_queue;
