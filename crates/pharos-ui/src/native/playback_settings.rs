@@ -107,6 +107,10 @@ pub fn PlaybackView(
     #[props(default)]
     next_episode: String,
     #[props(default)] on_next_episode: EventHandler<String>,
+    /// Reactions show and can be sent when watching together (FR-907).
+    #[props(default = true)]
+    reactions: bool,
+    #[props(default)] on_reactions: EventHandler<bool>,
 ) -> Element {
     let next_episode_choices = vec![
         ("true".to_owned(), "On".to_owned()),
@@ -350,6 +354,23 @@ pub fn PlaybackView(
                         options: fades,
                         selected: crossfade_s.to_string(),
                         on_pick: move |value: String| on_crossfade.call(parse_crossfade(&value)),
+                    }
+                }
+                div { class: "pharos-setting pharos-reactions-setting",
+                    div { class: "pharos-setting-text",
+                        p { class: "pharos-setting-name", id: "reactions-label", "Reactions when watching together" }
+                        p { class: "pharos-setting-help",
+                            "Show what others in your group react with, and offer the reaction buttons. Off hides both on this device."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        id: "reactions",
+                        class: "pharos-switch",
+                        role: "switch",
+                        aria_checked: if reactions { "true" } else { "false" },
+                        aria_labelledby: "reactions-label",
+                        onclick: move |_| on_reactions.call(!reactions),
                     }
                 }
             }
