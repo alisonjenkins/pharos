@@ -4397,6 +4397,7 @@ fn Redirect(to: Route) -> Element {
 #[component]
 fn AccountScreen() -> Element {
     let ctx = use_context::<Ctx>();
+    let held = use_held_languages(ctx);
     let mut account = use_context::<AccountMe>();
     let mut busy = use_signal(|| false);
     let mut outcome = use_signal(|| None::<account_settings::Outcome>);
@@ -4440,6 +4441,18 @@ fn AccountScreen() -> Element {
     rsx! {
         account_settings::AccountView {
             me,
+            held_languages: {
+                // A description can be asked for in any language a track is in.
+                let h = held.read();
+                let mut all = h.audio.clone();
+                for l in &h.subtitle {
+                    if !all.iter().any(|a| a.code == l.code) {
+                        all.push(l.clone());
+                    }
+                }
+                all.sort_by(|a, b| a.name.cmp(&b.name));
+                all
+            },
             busy: busy(),
             outcome: outcome(),
             avatar_busy: avatar_busy(),
@@ -5102,11 +5115,43 @@ impl AccountPref {
     }
 }
 
+/// The languages the library holds, for the language selects (051
+/// FR-405): empty until they load. A failure keeps the fixed lists and
+/// says so in the log.
+fn use_held_languages(ctx: Ctx) -> Signal<pharos_client::api::LibraryLanguages> {
+    let mut held = use_signal(pharos_client::api::LibraryLanguages::default);
+    use_hook(move || {
+        let Some(api) = ctx.api.peek().clone() else {
+            return;
+        };
+        spawn(async move {
+            match api
+                .library_languages(&call("settings", "library_languages"))
+                .await
+            {
+                Ok(langs) => {
+                    platform::info(&format!(
+                        "pharos: library languages verdict=loaded audio={} subtitle={}",
+                        langs.audio.len(),
+                        langs.subtitle.len()
+                    ));
+                    held.set(langs);
+                }
+                Err(e) => platform::warn(&format!(
+                    "pharos: library languages verdict=failed error={e}; offering the fixed lists"
+                )),
+            }
+        });
+    });
+    held
+}
+
 /// The Playback page: this device's quality ceiling, subtitle size and
 /// crossfade, each kept in local storage.
 #[component]
 fn PlaybackScreen() -> Element {
     let ctx = use_context::<Ctx>();
+    let held = use_held_languages(ctx);
     let notice = use_signal(|| None::<Notice>);
     let audio_language = use_account_pref(
         ctx,
@@ -5134,6 +5179,7 @@ fn PlaybackScreen() -> Element {
     rsx! {
         playback_settings::PlaybackView {
             notice: notice.read().clone(),
+            held: held.read().clone(),
             audio_language: audio_language.value.read().clone(),
             on_audio_language: move |value: String| {
                 audio_language.pick(ctx, notice, playback_settings::AUDIO_LANGUAGE_PREF, "audio language", value)
