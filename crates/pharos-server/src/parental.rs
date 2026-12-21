@@ -107,6 +107,16 @@ impl ParentalRatingMap {
             .collect()
     }
 
+    /// The score `label` carries now, matched as the gate matches it (ASCII
+    /// case folded); `None` when the table has no such rating.
+    pub fn score_of(&self, label: &str) -> Option<i32> {
+        self.entries
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(label))
+            .map(|(_, score)| *score)
+            .max()
+    }
+
     /// The table entries in order (`rating`, `score`). For projection / tests.
     pub fn entries(&self) -> &[(String, i32)] {
         &self.entries
