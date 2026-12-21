@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 51;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -223,6 +223,8 @@ struct ItemQuery {
   unreadable @11 :UnreadableFilter; # books no client can open (DRM): kept, left out, or the
                                     # only ones (B1420). Other kinds are untouched. Since schemaVersion 46.
 }
+# Why a listener flags a song's lyrics (spec 051 FR-303): they are another song's, or out of time with the music. Since schemaVersion 51.
+enum LyricsFlagReason { wrongSong @0; outOfTime @1; }
 enum StereoFilter { any @0; only3d @1; only2d @2; }
 enum UnreadableFilter { show @0; hide @1; only @2; }
 
@@ -265,6 +267,12 @@ interface Library {
   # styled track is made from reports under the styled track's index too.
   # Since schemaVersion 50.
   subtitleTiming @12 (ctx :CallContext, id :ItemId) -> (result :TimingResult);
+  # Flags a song's lyrics as another song's or out of time (spec 051 FR-303);
+  # an admin reads the flags. Flagging twice does nothing more, and nothing
+  # about what plays or what the lyrics say changes (FR-304). Refused with
+  # Error for an item that is not a song or that the caller cannot see.
+  # Since schemaVersion 51.
+  flagLyrics @13 (ctx :CallContext, id :ItemId, reason :LyricsFlagReason) -> (result :Done);
 }
 struct ItemDetail {
   summary @0 :ItemSummary; overview @1 :Text; genres @2 :List(Text); chapters @3 :List(Chapter);

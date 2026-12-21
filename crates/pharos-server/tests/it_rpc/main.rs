@@ -25,6 +25,7 @@ mod library;
 mod limits;
 mod login;
 mod lyrics;
+mod lyrics_flag;
 mod manage_token;
 mod media_token;
 mod mix;
