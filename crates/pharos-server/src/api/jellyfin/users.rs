@@ -349,6 +349,12 @@ fn session_device_id(auth: &super::auth_extractor::AuthHeader) -> Result<String,
             "DeviceId must not start with apikey:",
         ));
     }
+    // The ids a session's media and manage tokens carry: a full session
+    // under one would pass for a child token (051 G8, CR on #1604).
+    if crate::api::pharos::rpc::is_child_token_device(&device_id.to_ascii_lowercase()) {
+        tracing::warn!(device_id = %device_id, "session refused: device id reserved for child tokens");
+        return Err(actix_web::error::ErrorBadRequest("DeviceId is reserved"));
+    }
     Ok(device_id)
 }
 
@@ -393,6 +399,15 @@ async fn authenticate_by_name(
         .await
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
     drop(slot);
+    crate::services::auth::record_client(
+        &state,
+        token.0.expose(),
+        &crate::services::auth::client_from_jellyfin(
+            auth.client.as_deref(),
+            auth.device.as_deref(),
+        ),
+    )
+    .await;
 
     let user_id_str = user.id.0.simple().to_string();
     // T73 — record the login for the dashboard Activity panel.
@@ -524,6 +539,15 @@ async fn authenticate_with_quick_connect(
     drop(slot);
 
     let auth = auth_header_from_request(&req);
+    crate::services::auth::record_client(
+        &state,
+        token.0.expose(),
+        &crate::services::auth::client_from_jellyfin(
+            auth.client.as_deref(),
+            auth.device.as_deref(),
+        ),
+    )
+    .await;
     let user_id_str = user.id.0.simple().to_string();
     state.record_activity(
         &format!("{} logged in via Quick Connect", user.name),

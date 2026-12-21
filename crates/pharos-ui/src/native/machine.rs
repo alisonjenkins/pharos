@@ -496,7 +496,7 @@ fn probe_detail(probe: &Probe) -> String {
 const NOT_VALID_YET: &str = "certificate not valid yet";
 
 /// The sign-in form's error for a reply, or none when it succeeded.
-fn sign_in_error(reply: &SignInReply) -> Option<String> {
+pub(crate) fn sign_in_error(reply: &SignInReply) -> Option<String> {
     match reply {
         SignInReply::Status { status: 204, .. } => None,
         SignInReply::Status { status: 401, .. } => Some("Wrong name or password.".into()),

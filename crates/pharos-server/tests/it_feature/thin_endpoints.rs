@@ -127,3 +127,64 @@ async fn delete_device_accepts_repeated_ids() {
     assert_eq!(send(&f, "GET", "/System/Info", &b).await, 401);
     assert_eq!(send(&f, "GET", "/System/Info", &c).await, 200);
 }
+
+fn revoked_by(snapshotter: &pharos_test_metrics::CumulativeSnapshotter, by: &str) -> u64 {
+    use metrics_util::debugging::DebugValue;
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find_map(|(key, _, _, value)| match value {
+            DebugValue::Counter(n)
+                if key.key().name() == "pharos_session_revoked_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "by" && l.value() == by) =>
+            {
+                Some(n)
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// 051 G8 (V1597): an admin's delete counts each live session it removed as
+/// `by=admin`, and the admin's own device as `by=user`; an API key or a
+/// device nobody was signed in on counts nothing. Before #1604's CR fix,
+/// counting every id the delete named, it read admin 3 and user 0.
+#[actix_web::test]
+async fn delete_device_counts_only_the_sessions_it_removed() {
+    use metrics_util::debugging::DebuggingRecorder;
+    use pharos_core::{TokenStore, UserStore};
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let f = seed_rich().await;
+    let uid = f.state.stores.list().await.unwrap()[0].id;
+    f.state.stores.issue(uid, "dev-a").await.unwrap();
+    f.state.stores.issue(uid, "apikey:cli").await.unwrap();
+    let own = f
+        .state
+        .stores
+        .device_for_token(f.admin_token.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    // The delete names the admin's own device last, after the others.
+    let uri = format!("/Devices?id=dev-a&id=apikey:cli&id=nobody&id={own}");
+    assert_eq!(send(&f, "DELETE", &uri, f.admin_token.as_str()).await, 204);
+
+    // The fixture signs both accounts in on one device id: the other
+    // account's session there is an admin revoke, the admin's own is not.
+    assert_eq!(
+        revoked_by(&snapshotter, "admin"),
+        2,
+        "dev-a, and the other account on the admin's device id"
+    );
+    assert_eq!(
+        revoked_by(&snapshotter, "user"),
+        1,
+        "the admin's own device"
+    );
+}

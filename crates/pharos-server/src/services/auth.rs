@@ -68,7 +68,9 @@ pub async fn scoped_user_for_token(
         .resolve_scoped(token)
         .await
         .map_err(|e| classify(e, TokenRefusal::InvalidToken))?;
-    Ok((live_user(stores, resolved.user).await?, resolved.scope))
+    let user = live_user(stores, resolved.user).await?;
+    stamp_last_used(stores, token);
+    Ok((user, resolved.scope))
 }
 
 /// [`user_for_token`] for a token known only by its
@@ -281,6 +283,9 @@ pub enum RevokeCause {
     PasswordChanged,
     /// Too many wrong passwords disabled the account (V577).
     LockedOut,
+    /// The account's owner signed one of their other devices out, or all
+    /// of them (051 FR-802, ADR-0169).
+    SignedOutByOwner,
 }
 
 impl RevokeCause {
@@ -293,7 +298,71 @@ impl RevokeCause {
             RevokeCause::PolicyChanged => "policy_changed",
             RevokeCause::PasswordChanged => "password_changed",
             RevokeCause::LockedOut => "locked_out",
+            RevokeCause::SignedOutByOwner => "signed_out_by_owner",
         }
+    }
+
+    /// Who ended a device's session, when this cause ends one that someone
+    /// other than the device itself chose to end: the `by` of
+    /// `pharos_session_revoked_total`. `None` for a device signing itself
+    /// out, an API key, or a cause that removes no session token.
+    pub fn session_revoked_by(self) -> Option<RevokedBy> {
+        match self {
+            RevokeCause::SignedOutByOwner => Some(RevokedBy::User),
+            RevokeCause::PasswordChanged => Some(RevokedBy::PasswordChange),
+            RevokeCause::DeviceDeleted => Some(RevokedBy::Admin),
+            RevokeCause::Logout
+            | RevokeCause::ApiKeyRevoked
+            | RevokeCause::UserDeleted
+            | RevokeCause::PolicyChanged
+            | RevokeCause::LockedOut => None,
+        }
+    }
+}
+
+/// Who ended a device's session (051 G8). The label is the `by` of
+/// `pharos_session_revoked_total`, a dashboard contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokedBy {
+    /// The account's owner, from another of their devices.
+    User,
+    /// A password change, which ends every other session (B235).
+    PasswordChange,
+    /// An admin, deleting the device.
+    Admin,
+}
+
+impl RevokedBy {
+    pub fn label(self) -> &'static str {
+        match self {
+            RevokedBy::User => "user",
+            RevokedBy::PasswordChange => "password_change",
+            RevokedBy::Admin => "admin",
+        }
+    }
+}
+
+/// Counts `pharos_session_revoked_total{by}` once per device whose session
+/// went, and writes the audit line naming the account and each device
+/// (051 G8 signal). `devices` are `(device_id, app)` as listed before the
+/// revoke, so the line says what the owner saw.
+pub fn record_sessions_revoked(
+    account: &str,
+    user: UserId,
+    by: RevokedBy,
+    devices: &[pharos_core::SessionRecord],
+) {
+    metrics::counter!("pharos_session_revoked_total", "by" => by.label())
+        .increment(devices.len() as u64);
+    for d in devices {
+        tracing::info!(
+            account,
+            user_id = %user.0.simple(),
+            device.id = %d.device_id,
+            device.app = d.client.as_deref().unwrap_or("unknown"),
+            by = by.label(),
+            "audit: session revoked"
+        );
     }
 }
 
@@ -420,16 +489,52 @@ pub async fn revoke_device(
     device_id: &str,
     cause: RevokeCause,
 ) -> Result<u64, AuthError> {
+    Ok(revoke_device_sessions(state, user, device_id, cause)
+        .await?
+        .rows)
+}
+
+/// [`revoke_device`], answering what the delete itself removed: the
+/// metric and audit line name only those sessions, so two racing revokes
+/// never both count the same device.
+pub async fn revoke_device_sessions(
+    state: &AppState,
+    user: UserId,
+    device_id: &str,
+    cause: RevokeCause,
+) -> Result<pharos_core::Revoked, AuthError> {
     let children = count_children(state, user, TokenSelector::Device(device_id), cause).await;
-    let dropped = state
+    let revoked = state
         .stores
         .revoke_tokens_by_device(user, device_id)
         .await?;
     record_children_revoked(user, cause, children);
-    if dropped > 0 {
+    if revoked.rows > 0 {
+        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
         state.revocations.announce(user, cause);
     }
-    Ok(dropped)
+    Ok(revoked)
+}
+
+/// [`record_sessions_revoked`] for a revoke with `cause`, naming the account.
+async fn record_revoked_sessions(
+    state: &AppState,
+    user: UserId,
+    cause: RevokeCause,
+    sessions: &[pharos_core::SessionRecord],
+) {
+    let Some(by) = cause.session_revoked_by() else {
+        return;
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    let account = match state.stores.get(user).await {
+        Ok(record) => record.name,
+        // Deleted since: the id still names it.
+        Err(_) => user.0.simple().to_string(),
+    };
+    record_sessions_revoked(&account, user, by, sessions);
 }
 
 /// How a native sign-in arrived. The label is the `transport` of
@@ -533,6 +638,14 @@ impl PasswordLoginError {
     }
 }
 
+/// The device a sign-in makes: its id, and the app it signed in from as
+/// Settings → Devices shows it (051 FR-801).
+#[derive(Debug, Clone, Copy)]
+pub struct NewDevice<'a> {
+    pub id: &'a str,
+    pub client: &'a str,
+}
+
 /// A native password sign-in: the shared throttle checks the password
 /// (V174), `admit` may still refuse the user (`Err((held, max))`, a
 /// connection cap), then a device token is issued for `device_id` in the one
@@ -544,9 +657,13 @@ pub async fn password_login(
     name: &str,
     password: &pharos_core::SecretString,
     client_ip: std::net::IpAddr,
-    device_id: &str,
+    device: NewDevice<'_>,
     admit: impl FnOnce(&User) -> Result<(), (u32, u32)>,
 ) -> Result<(User, pharos_core::AuthToken), PasswordLoginError> {
+    let NewDevice {
+        id: device_id,
+        client,
+    } = device;
     let result: Result<_, PasswordLoginError> = async {
         // An empty password is never a valid native credential: refuse it
         // before any hash, with the same answer as a wrong password (B271).
@@ -574,6 +691,7 @@ pub async fn password_login(
             .issue(user.id, device_id)
             .await
             .map_err(PasswordLoginError::Issue)?;
+        record_client(state, token.0.expose(), client).await;
         Ok((user, token))
     }
     .await;
@@ -642,19 +760,36 @@ pub async fn revoke_other_tokens(
     keep_token: Option<&str>,
     cause: RevokeCause,
 ) -> Result<u64, AuthError> {
+    Ok(revoke_other_sessions(state, user, keep_token, cause)
+        .await?
+        .rows)
+}
+
+/// [`revoke_other_tokens`], answering what the delete itself removed. The
+/// kept session's own media and manage tokens stay with it.
+pub async fn revoke_other_sessions(
+    state: &AppState,
+    user: UserId,
+    keep_token: Option<&str>,
+    cause: RevokeCause,
+) -> Result<pharos_core::Revoked, AuthError> {
     let children = count_children(state, user, TokenSelector::AllExcept(keep_token), cause).await;
     let revoked = state
         .stores
         .revoke_sessions_except(user, keep_token)
         .await?;
     record_children_revoked(user, cause, children);
+    if revoked.rows > 0 {
+        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
+    }
     tracing::info!(
         user_id = %user.0,
         cause = cause.label(),
-        revoked,
+        revoked = revoked.rows,
+        sessions = revoked.sessions.len(),
         "auth: user tokens revoked"
     );
-    if revoked > 0 {
+    if revoked.rows > 0 {
         state.revocations.announce(user, cause);
     }
     Ok(revoked)
@@ -781,6 +916,7 @@ pub async fn quick_connect_login(
     state: &AppState,
     transport: LoginTransport,
     secret: &str,
+    client: &str,
     admit: impl FnOnce(&User) -> Result<(), (u32, u32)>,
 ) -> Result<(User, pharos_core::AuthToken), QuickConnectLoginError> {
     use crate::quick_connect::QcMsg;
@@ -827,6 +963,7 @@ pub async fn quick_connect_login(
             .issue(user.id, &entry.device_id)
             .await
             .map_err(|e| E::Unavailable(e.to_string()))?;
+        record_client(state, token.0.expose(), client).await;
         Ok((user, token))
     }
     .await;
@@ -857,6 +994,159 @@ pub async fn quick_connect_login(
         }
     }
     result
+}
+
+/// How long a token's "last used" stamp may lag (051 FR-801): one write per
+/// token per this many seconds, however many requests it makes.
+pub const LAST_USED_GRANULARITY_SECS: i64 = 300;
+
+/// Tokens stamped this process within [`LAST_USED_GRANULARITY_SECS`], by
+/// token id (the hash, never the secret). Past this many it is pruned of
+/// stale entries, so a burst of one-off tokens cannot grow it without end.
+const LAST_USED_REMEMBERED: usize = 4_096;
+
+static LAST_USED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether `token_id` is due a stamp at `now`, remembering that it got one.
+fn last_used_due(token_id: &str, now: i64) -> bool {
+    let Ok(mut seen) = LAST_USED.lock() else {
+        return false;
+    };
+    if seen
+        .get(token_id)
+        .is_some_and(|at| now.saturating_sub(*at) < LAST_USED_GRANULARITY_SECS)
+    {
+        return false;
+    }
+    if seen.len() >= LAST_USED_REMEMBERED {
+        seen.retain(|_, at| now.saturating_sub(*at) < LAST_USED_GRANULARITY_SECS);
+    }
+    seen.insert(token_id.to_owned(), now);
+    true
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Stamps a token that just resolved as used, at most once per
+/// [`LAST_USED_GRANULARITY_SECS`] (051 FR-801), in a task of its own: the
+/// request never waits on the write, so a slow or locked database delays
+/// "last used", never authentication. Counted by outcome in
+/// `pharos_token_last_used_total{outcome}`; a failed stamp is logged: "last
+/// used" is a hint, not a gate.
+fn stamp_last_used(stores: &Stores, token: &str) {
+    let now = now_unix_secs();
+    if !last_used_due(&stores.token_id(token), now) {
+        return;
+    }
+    let stores = stores.clone();
+    let token = token.to_owned();
+    tokio::spawn(async move {
+        let outcome = match stores.touch_token(&token, now).await {
+            Ok(()) => "written",
+            Err(e) => {
+                tracing::warn!(error = %e, "auth: could not stamp a token as used");
+                "failed"
+            }
+        };
+        metrics::counter!("pharos_token_last_used_total", "outcome" => outcome).increment(1);
+    });
+}
+
+/// What app a sign-in came from, as Settings → Devices shows it (051
+/// FR-801): browser and system read from the `User-Agent`, from a small
+/// fixed set, so neither the raw header nor anything unbounded is stored.
+/// `fallback` names the app when there is no header to read.
+pub fn client_from_user_agent(user_agent: Option<&str>, fallback: &str) -> String {
+    let Some(ua) = user_agent.map(str::trim).filter(|ua| !ua.is_empty()) else {
+        return fallback.to_owned();
+    };
+    if ua.contains("Kobo") {
+        return "Kobo".to_owned();
+    }
+    let tv = [
+        "Android TV",
+        "AFT",
+        "SHIELD",
+        "BRAVIA",
+        "SmartTV",
+        "GoogleTV",
+        "; TV",
+    ]
+    .iter()
+    .any(|m| ua.contains(m));
+    let system = if tv {
+        "Android TV"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        "iOS"
+    } else if ua.contains("CrOS") {
+        "ChromeOS"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Mac OS X") || ua.contains("Macintosh") {
+        "macOS"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        ""
+    };
+    let browser = if ua.contains("; wv)") {
+        // An app's own web view: the app, not a browser, signed in.
+        "Pharos app"
+    } else if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("OPR/") {
+        "Opera"
+    } else if ua.contains("Chrome/") || ua.contains("Chromium/") {
+        "Chrome"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        fallback
+    };
+    if system.is_empty() {
+        browser.to_owned()
+    } else {
+        format!("{browser} on {system}")
+    }
+}
+
+/// What a Jellyfin client called itself at sign-in (`Client` and `Device`
+/// of its authorization header), cleaned for Settings → Devices: control
+/// characters dropped, each part cut to 32 characters.
+pub fn client_from_jellyfin(client: Option<&str>, device: Option<&str>) -> String {
+    let clean = |s: Option<&str>| -> String {
+        s.unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(32)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    match (clean(client), clean(device)) {
+        (c, d) if c.is_empty() && d.is_empty() => "Jellyfin app".to_owned(),
+        (c, d) if d.is_empty() => c,
+        (c, d) if c.is_empty() => d,
+        (c, d) => format!("{c} on {d}"),
+    }
+}
+
+/// Records the app a fresh sign-in token came from. A failure is logged:
+/// the sign-in stands, its device shows no app.
+pub async fn record_client(state: &AppState, token: &str, client: &str) {
+    if let Err(e) = state.stores.set_token_client(token, client).await {
+        tracing::warn!(client, error = %e, "auth: could not record the app a sign-in came from");
+    }
 }
 
 #[cfg(test)]
@@ -913,9 +1203,100 @@ mod tests {
             RevokeCause::PolicyChanged,
             RevokeCause::PasswordChanged,
             RevokeCause::LockedOut,
+            RevokeCause::SignedOutByOwner,
         ];
         let unique: std::collections::HashSet<_> = causes.iter().map(|c| c.label()).collect();
         assert_eq!(unique.len(), causes.len());
+    }
+
+    /// 051 G8: the `by` labels are the dashboard's, and only a cause that
+    /// ends someone else's device session counts.
+    #[test]
+    fn session_revoked_by_labels_are_the_dashboards() {
+        let by = [RevokedBy::User, RevokedBy::PasswordChange, RevokedBy::Admin];
+        let labels: Vec<_> = by.iter().map(|b| b.label()).collect();
+        assert_eq!(labels, ["user", "password_change", "admin"]);
+        assert_eq!(
+            RevokeCause::SignedOutByOwner.session_revoked_by(),
+            Some(RevokedBy::User)
+        );
+        assert_eq!(
+            RevokeCause::PasswordChanged.session_revoked_by(),
+            Some(RevokedBy::PasswordChange)
+        );
+        assert_eq!(
+            RevokeCause::DeviceDeleted.session_revoked_by(),
+            Some(RevokedBy::Admin)
+        );
+        for own_or_none in [
+            RevokeCause::Logout,
+            RevokeCause::ApiKeyRevoked,
+            RevokeCause::LockedOut,
+        ] {
+            assert_eq!(own_or_none.session_revoked_by(), None, "{own_or_none:?}");
+        }
+    }
+
+    #[test]
+    fn last_used_is_written_once_per_window_per_token() {
+        let now = 1_900_000_000;
+        assert!(last_used_due("g8-a", now));
+        assert!(!last_used_due("g8-a", now + 1));
+        assert!(last_used_due("g8-b", now + 1), "another token is its own");
+        assert!(!last_used_due("g8-a", now + LAST_USED_GRANULARITY_SECS - 1));
+        assert!(last_used_due("g8-a", now + LAST_USED_GRANULARITY_SECS));
+    }
+
+    #[test]
+    fn a_user_agent_names_the_browser_and_system_from_a_fixed_set() {
+        let cases = [
+            (
+                "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+                "Firefox on Linux",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 Edg/140.0",
+                "Edge on Windows",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36",
+                "Chrome on Android",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 11; SHIELD Android TV; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/140.0 Safari/537.36",
+                "Pharos app on Android TV",
+            ),
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+                "Safari on iOS",
+            ),
+            ("Mozilla/5.0 (Linux; U; Kobo Libra) AppleWebKit", "Kobo"),
+            ("curl/8.0", "Web browser"),
+        ];
+        for (ua, want) in cases {
+            assert_eq!(
+                client_from_user_agent(Some(ua), "Web browser"),
+                want,
+                "{ua}"
+            );
+        }
+        assert_eq!(client_from_user_agent(None, "Pharos app"), "Pharos app");
+        assert_eq!(
+            client_from_user_agent(Some("  "), "Pharos app"),
+            "Pharos app"
+        );
+    }
+
+    #[test]
+    fn a_jellyfin_client_is_named_by_its_header_cleaned() {
+        assert_eq!(
+            client_from_jellyfin(Some("Jellyfin Web"), Some("Firefox")),
+            "Jellyfin Web on Firefox"
+        );
+        assert_eq!(client_from_jellyfin(Some("Infuse"), None), "Infuse");
+        assert_eq!(client_from_jellyfin(None, None), "Jellyfin app");
+        let long = client_from_jellyfin(Some(&"x".repeat(100)), Some("a\nb"));
+        assert_eq!(long, format!("{} on ab", "x".repeat(32)));
     }
 
     /// The announcement is queryable: an operator can see revocations happen

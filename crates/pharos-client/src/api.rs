@@ -11,11 +11,11 @@ use pharos_api::pharos_capnp::{
     done, home_result, index_result, item_id, item_query, item_summary, items_result, library,
     lyrics, lyrics_result, me_result, media_token_result, my_devices_result, negotiate_result,
     opt_u16, opt_u32, playback, playback_grant, pref_result, prefs, reader_passwords_result,
-    report_document_result, report_list_result, report_result, session, start_tracks_result,
-    stream_choice, telemetry, track, user_data, user_state_result, BookFormat as WireBookFormat,
-    CreditKind as WireCreditKind, Kind, LibraryKind as WireLibraryKind,
-    SegmentKind as WireSegmentKind, Stereo3d as WireStereo, StereoFilter, SubtitleDelivery,
-    UnreadableFilter,
+    report_document_result, report_list_result, report_result, session, signed_out_result,
+    start_tracks_result, stream_choice, telemetry, track, user_data, user_state_result,
+    BookFormat as WireBookFormat, CreditKind as WireCreditKind, Kind,
+    LibraryKind as WireLibraryKind, SegmentKind as WireSegmentKind, Stereo3d as WireStereo,
+    StereoFilter, SubtitleDelivery, UnreadableFilter,
 };
 pub use pharos_api::pharos_capnp::{EventKind as ClientEventKind, Level as ClientLevel};
 pub use pharos_api::PASSWORD_CHANGED_REVOKE_FAILED;
@@ -814,6 +814,12 @@ pub struct MyDevice {
     pub current: bool,
     /// The sound formats it is sent converted rather than as they are.
     pub converted_audio: Vec<String>,
+    /// The app it signed in from; empty when the server does not know
+    /// (051 FR-801).
+    pub app: String,
+    /// Unix ms of its latest use, else of its sign-in; 0 from a server
+    /// before schemaVersion 56.
+    pub last_used_at_ms: i64,
 }
 
 /// A token from [`NativeApi::media_token`].
@@ -1246,6 +1252,8 @@ impl NativeApi {
                         name: text(d.get_name())?,
                         current: d.get_current(),
                         converted_audio,
+                        app: text(d.get_app())?,
+                        last_used_at_ms: d.get_last_used_at_ms(),
                     });
                 }
                 Ok(out)
@@ -1275,6 +1283,41 @@ impl NativeApi {
         }
         let reply = req.send().promise.await?;
         crate::read_done(reply.get()?.get_result()?)
+    }
+
+    /// Signs the user out of another of their devices at once (051
+    /// FR-802): `notFound` when they hold no sign-in there, `notPermitted`
+    /// for this device.
+    pub async fn sign_out_device(
+        &self,
+        call: &CallInfo,
+        device_id: &str,
+    ) -> Result<(), ClientError> {
+        let mut req = self.session.sign_out_device_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_device_id(device_id);
+        }
+        let reply = req.send().promise.await?;
+        crate::read_done(reply.get()?.get_result()?)
+    }
+
+    /// Signs the user out of every device but this one (051 FR-802);
+    /// answers how many went.
+    pub async fn sign_out_other_devices(&self, call: &CallInfo) -> Result<u32, ClientError> {
+        let mut req = self.session.sign_out_other_devices_request();
+        call.write(req.get().init_ctx());
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            signed_out_result::Count(n) => Ok(n),
+            signed_out_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
     }
 
     /// The signed-in user's live e-reader passwords, newest first (045).

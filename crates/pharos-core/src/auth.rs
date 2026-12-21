@@ -478,24 +478,26 @@ pub trait TokenStore: Send + Sync {
     ) -> impl std::future::Future<Output = AuthResult<Vec<TokenRecord>>> + Send;
 
     /// Revoke every token belonging to `user` whose `device_id` matches
-    /// the supplied value. Returns the number of rows dropped so the
-    /// caller can 404 on a stale id.
+    /// the supplied value. Returns what the delete itself removed (rows,
+    /// so the caller can 404 on a stale id, and the live sessions among
+    /// them, for the audit).
     fn revoke_tokens_by_device(
         &self,
         user: UserId,
         device_id: &str,
-    ) -> impl std::future::Future<Output = AuthResult<u64>> + Send;
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// Revoke every session token `user` holds except `keep` (all of them
     /// when `keep` is `None`). API keys (`device_id` starting with
     /// [`API_KEY_DEVICE_PREFIX`]) are not sessions and are never touched.
-    /// Returns the number of rows dropped. A `keep` that is not one of the
-    /// user's tokens spares nothing.
+    /// `keep`'s own child tokens (the media and manage tokens of the kept
+    /// session) stay with it. Returns what the delete itself removed. A
+    /// `keep` that is not one of the user's tokens spares nothing.
     fn revoke_sessions_except(
         &self,
         user: UserId,
         keep: Option<&str>,
-    ) -> impl std::future::Future<Output = AuthResult<u64>> + Send;
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// How many sessions `user` holds besides the one on `device_id`: the
     /// distinct devices with a live full-scope login token, API keys and
@@ -506,6 +508,59 @@ pub trait TokenStore: Send + Sync {
         user: UserId,
         device_id: &str,
     ) -> impl std::future::Future<Output = AuthResult<u32>> + Send;
+
+    /// Records which app `token` signed in from (051 FR-801): a short,
+    /// bounded label the sign-in path computed. Unknown token: `Ok`.
+    fn set_token_client(
+        &self,
+        token: &str,
+        client: &str,
+    ) -> impl std::future::Future<Output = AuthResult<()>> + Send;
+
+    /// Stamps `token`, and its parent when it is a child (a media token
+    /// streaming for a session), as used at `at_unix_secs` (051 FR-801);
+    /// never moves a stamp back. The caller throttles: this is one write.
+    /// Unknown token: `Ok`.
+    fn touch_token(
+        &self,
+        token: &str,
+        at_unix_secs: i64,
+    ) -> impl std::future::Future<Output = AuthResult<()>> + Send;
+
+    /// The devices `user` is signed in on (051 FR-801): one entry per
+    /// `device_id` holding a live, full-scope, parentless token that is not
+    /// an API key. Most recently used first.
+    fn sessions_for(
+        &self,
+        user: UserId,
+    ) -> impl std::future::Future<Output = AuthResult<Vec<SessionRecord>>> + Send;
+}
+
+/// One device a user is signed in on, as [`TokenStore::sessions_for`]
+/// answers it. Never carries a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub device_id: String,
+    /// The app its newest token signed in from; `None` before 051.
+    pub client: Option<String>,
+    /// When its newest token was issued, unix seconds.
+    pub signed_in_at_unix_secs: i64,
+    /// When any of its tokens was last used, unix seconds; `None` when
+    /// none has been since 051 began recording it.
+    pub last_used_unix_secs: Option<i64>,
+}
+
+/// What a revoke removed, read from the delete itself (`RETURNING`), so a
+/// count or audit line never names a token a concurrent request took first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Revoked {
+    /// Rows the delete removed (children cascading with a parent not
+    /// counted).
+    pub rows: u64,
+    /// The live sessions among them, one per device, as
+    /// [`TokenStore::sessions_for`] would have listed them: full-scope,
+    /// parentless, unexpired, not API keys.
+    pub sessions: Vec<SessionRecord>,
 }
 
 /// Per-token metadata exposed to admin endpoints. The actual token

@@ -2172,14 +2172,22 @@ impl TokenStore for AnyStore {
         }
     }
 
-    async fn revoke_tokens_by_device(&self, user: UserId, device_id: &str) -> AuthResult<u64> {
+    async fn revoke_tokens_by_device(
+        &self,
+        user: UserId,
+        device_id: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_tokens_by_device(user, device_id).await,
             AnyStore::Postgres(p) => p.revoke_tokens_by_device(user, device_id).await,
         }
     }
 
-    async fn revoke_sessions_except(&self, user: UserId, keep: Option<&str>) -> AuthResult<u64> {
+    async fn revoke_sessions_except(
+        &self,
+        user: UserId,
+        keep: Option<&str>,
+    ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_sessions_except(user, keep).await,
             AnyStore::Postgres(p) => p.revoke_sessions_except(user, keep).await,
@@ -2194,6 +2202,27 @@ impl TokenStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => s.count_sessions_excluding_device(user, device_id).await,
             AnyStore::Postgres(p) => p.count_sessions_excluding_device(user, device_id).await,
+        }
+    }
+
+    async fn set_token_client(&self, token: &str, client: &str) -> AuthResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.set_token_client(token, client).await,
+            AnyStore::Postgres(p) => p.set_token_client(token, client).await,
+        }
+    }
+
+    async fn touch_token(&self, token: &str, at_unix_secs: i64) -> AuthResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.touch_token(token, at_unix_secs).await,
+            AnyStore::Postgres(p) => p.touch_token(token, at_unix_secs).await,
+        }
+    }
+
+    async fn sessions_for(&self, user: UserId) -> AuthResult<Vec<pharos_core::SessionRecord>> {
+        match self {
+            AnyStore::Sqlite(s) => s.sessions_for(user).await,
+            AnyStore::Postgres(p) => p.sessions_for(user).await,
         }
     }
 }

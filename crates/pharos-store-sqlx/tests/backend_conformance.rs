@@ -289,6 +289,54 @@ where
     assert_eq!(sessions("dev-a").await, 1, "dev-b only");
     assert_eq!(sessions("dev-new").await, 2, "dev-a and dev-b");
 
+    // 051 FR-801 (V1597): the device list is the same set, one entry per
+    // device, with the app it signed in from and its latest use.
+    let listed = TokenStore::sessions_for(&store, cid).await.unwrap();
+    let ids: Vec<&str> = listed.iter().map(|d| d.device_id.as_str()).collect();
+    assert_eq!(listed.len(), 2, "dev-a and dev-b only: {ids:?}");
+    assert!(listed
+        .iter()
+        .all(|d| d.client.is_none() && d.last_used_unix_secs.is_none()));
+    let used = TokenStore::issue(&store, cid, "dev-b").await.unwrap();
+    TokenStore::set_token_client(&store, used.0.expose(), "Pharos TV")
+        .await
+        .unwrap();
+    TokenStore::touch_token(&store, used.0.expose(), 4_000_000_000)
+        .await
+        .unwrap();
+    // An older stamp never moves the time back.
+    TokenStore::touch_token(&store, used.0.expose(), 3_000_000_000)
+        .await
+        .unwrap();
+    // An unknown token is no error.
+    TokenStore::touch_token(&store, "no-such-token", 1)
+        .await
+        .unwrap();
+    let listed = TokenStore::sessions_for(&store, cid).await.unwrap();
+    assert_eq!(listed[0].device_id, "dev-b", "most recently used first");
+    assert_eq!(listed[0].client.as_deref(), Some("Pharos TV"));
+    assert_eq!(listed[0].last_used_unix_secs, Some(4_000_000_000));
+    assert_eq!(listed[1].device_id, "dev-a");
+    // A child token (a session's media token) in use keeps its parent's
+    // device fresh, and is never a device of its own.
+    let parent = pharos_core::TokenId(TokenStore::token_id(&store, used.0.expose()));
+    let child = TokenStore::issue_child_with_ttl(
+        &store,
+        cid,
+        "media",
+        3600,
+        pharos_core::TokenScope::Media,
+        &parent,
+    )
+    .await
+    .unwrap();
+    TokenStore::touch_token(&store, child.secret.0.expose(), 4_100_000_000)
+        .await
+        .unwrap();
+    let listed = TokenStore::sessions_for(&store, cid).await.unwrap();
+    assert_eq!(listed.len(), 2, "the child is not a device: {listed:?}");
+    assert_eq!(listed[0].last_used_unix_secs, Some(4_100_000_000));
+
     // Login lookup: case-insensitive, every case variant returned, exact first.
     UserStore::create(&store, user_record("Mixed-Case"))
         .await
@@ -343,8 +391,17 @@ where
         .await
         .unwrap();
     assert_eq!(
-        revoked, 1,
+        revoked.rows, 1,
         "revoke_tokens_by_device must report 1 row dropped"
+    );
+    assert_eq!(
+        revoked
+            .sessions
+            .iter()
+            .map(|d| d.device_id.as_str())
+            .collect::<Vec<_>>(),
+        ["conformance-device"],
+        "the revoke names the session it removed"
     );
     assert!(
         TokenStore::resolve(&store, token.0.expose()).await.is_err(),
@@ -403,8 +460,19 @@ where
         .await
         .unwrap();
     assert_eq!(
-        dropped, 2,
+        dropped.rows, 2,
         "revoke_sessions_except must drop only the others"
+    );
+    let mut named: Vec<_> = dropped
+        .sessions
+        .iter()
+        .map(|d| d.device_id.as_str())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        ["APIKEY:conformance", "other-device"],
+        "the sessions removed, not the key or the kept one"
     );
     assert!(TokenStore::resolve(&store, lookalike.0.expose())
         .await
@@ -417,7 +485,7 @@ where
     let dropped = TokenStore::revoke_sessions_except(&store, uid, None)
         .await
         .unwrap();
-    assert_eq!(dropped, 1, "None keeps nothing");
+    assert_eq!(dropped.rows, 1, "None keeps nothing");
     assert!(TokenStore::resolve(&store, keep.0.expose()).await.is_err());
     TokenStore::resolve(&store, api_key.0.expose())
         .await
@@ -490,7 +558,8 @@ where
         assert_eq!(
             TokenStore::revoke_tokens_by_device(&store, uid, "p-device")
                 .await
-                .unwrap(),
+                .unwrap()
+                .rows,
             1
         );
         assert!(
@@ -503,7 +572,11 @@ where
             .await
             .unwrap();
         let child = child_of(parent.id.clone()).await;
-        let keep = TokenStore::issue(&store, uid, "p-keep").await.unwrap();
+        let keep = TokenStore::issue_with_ttl(&store, uid, "p-keep", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let keep_id = keep.id.clone();
+        let keep = keep.secret;
         assert_eq!(
             TokenStore::count_live_children(
                 &store,
@@ -525,11 +598,23 @@ where
             0,
             "the kept parent's child is not counted"
         );
-        TokenStore::revoke_sessions_except(&store, uid, Some(keep.0.expose()))
+        let kept_child = child_of(keep_id).await;
+        let swept = TokenStore::revoke_sessions_except(&store, uid, Some(keep.0.expose()))
             .await
             .unwrap();
         assert!(!live(&child.secret).await, "the sweep takes the child");
         assert!(live(&keep).await);
+        // The kept session goes on streaming: its own child stays (CR on
+        // #1604), and a child is never counted as a session removed.
+        assert!(
+            live(&kept_child.secret).await,
+            "the kept session's child survives the sweep"
+        );
+        assert!(
+            swept.sessions.iter().all(|d| d.device_id == "p-sweep"),
+            "only parent sessions are named: {:?}",
+            swept.sessions
+        );
 
         // An expired child is not counted; a missing parent is refused; a
         // child of one parent survives another parent's revoke.

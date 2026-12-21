@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 56;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -179,14 +179,25 @@ interface Session {
   # Revokes one of the user's e-reader passwords at once; an id they hold no
   # live password by answers notFound. Since schemaVersion 47.
   revokeReaderPassword @20 (ctx :CallContext, id :Text) -> (result :Done);
+  # Signs the user out of one of their other devices at once (051 FR-802,
+  # ADR 0169): its next call answers revoked. A device they hold no live
+  # sign-in on (or an API key) answers notFound; this session's own device
+  # answers notPermitted (that is logout). Since schemaVersion 56.
+  signOutDevice @21 (ctx :CallContext, deviceId :Text) -> (result :Done);
+  # Signs the user out of every device but this one; API keys stay. Answers
+  # how many devices went. Since schemaVersion 56.
+  signOutOtherDevices @22 (ctx :CallContext) -> (result :SignedOutResult);
   # Capability getters return a capability, never fail; a revoked session makes
   # every call on the returned capability fail with Error.kind.revoked.
   # Sessions, Queue, RemoteSources arrive with specs 013/014 (append-only).
 }
 struct AdminResult { union { admin @0 :Admin; error @1 :Error; } }
 # One device the user is signed in on. `current` marks the one this session
-# runs on. Since schemaVersion 38.
-struct MyDevice { id @0 :Text; name @1 :Text; current @2 :Bool; convertedAudio @3 :List(Text); }
+# runs on. Since schemaVersion 38. `app` is the app it signed in from, empty
+# when unknown; `lastUsedAtMs` is unix ms of its latest use (to within a few
+# minutes), else of its sign-in. Both since schemaVersion 56.
+struct MyDevice { id @0 :Text; name @1 :Text; current @2 :Bool; convertedAudio @3 :List(Text); app @4 :Text; lastUsedAtMs @5 :Int64; }
+struct SignedOutResult { union { count @0 :UInt32; error @1 :Error; } }
 struct MyDevicesResult { union { devices @0 :List(MyDevice); error @1 :Error; } }
 struct AvatarResult { union { tag @0 :Text; error @1 :Error; } }
 # An e-reader password as listed; `lastUsedAtMs` 0 = never used. Since

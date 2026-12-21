@@ -16,8 +16,14 @@ use crate::state::AppState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedDevice {
     pub id: String,
-    /// The name an admin or the owner gave it, else its id.
+    /// The name an admin or the owner gave it, else the app it signed in
+    /// from, else its id.
     pub name: String,
+    /// The app it signed in from (051 FR-801); empty when it signed in
+    /// before Pharos recorded that.
+    pub app: String,
+    /// When it was last used, else when it signed in, unix seconds.
+    pub last_used_unix_secs: i64,
     /// The audio codecs it is sent converted, normalised and sorted.
     pub denied_audio_codecs: Vec<String>,
 }
@@ -34,8 +40,8 @@ pub enum SetConvertedAudioError {
     Store(String),
 }
 
-/// The name shown for `device_id`: the stored custom name, else the id.
-pub async fn display_name(state: &AppState, device_id: &str) -> String {
+/// The name an admin or the owner gave `device_id`, if any.
+async fn custom_name(state: &AppState, device_id: &str) -> Option<String> {
     use pharos_store_sqlx::ServerConfigStore as _;
     state
         .stores
@@ -44,6 +50,12 @@ pub async fn display_name(state: &AppState, device_id: &str) -> String {
         .ok()
         .flatten()
         .filter(|s| !s.is_empty())
+}
+
+/// The name shown for `device_id`: the stored custom name, else the id.
+pub async fn display_name(state: &AppState, device_id: &str) -> String {
+    custom_name(state, device_id)
+        .await
         .unwrap_or_else(|| device_id.to_string())
 }
 
@@ -66,29 +78,151 @@ pub async fn is_signed_in_on(
     Ok(tokens.iter().any(|t| t.device_id == device_id))
 }
 
-/// The devices `user` is signed in on, once each, in the order first seen.
+/// The devices `user` is signed in on, once each, most recently used first
+/// (051 FR-801): every device with a live sign-in, never an API key, a cast
+/// TV's playback pass or a session's media token.
 pub async fn devices_of(state: &AppState, user: UserId) -> Result<Vec<OwnedDevice>, String> {
-    let tokens = state
+    let sessions = state
         .stores
-        .tokens_for(user)
+        .sessions_for(user)
         .await
         .map_err(|e| e.to_string())?;
-    let mut out: Vec<OwnedDevice> = Vec::new();
-    for t in tokens {
-        if crate::api::pharos::rpc::is_child_token_device(&t.device_id)
-            || out.iter().any(|d| d.id == t.device_id)
-        {
-            continue;
-        }
+    let mut out: Vec<OwnedDevice> = Vec::with_capacity(sessions.len());
+    // `sessions_for` lists only parentless full-scope tokens, so a media or
+    // manage token never shows; a full session under a reserved child id
+    // (refused at sign-in since 051) still shows, so it can be signed out.
+    for s in sessions {
+        let app = s.client.unwrap_or_default();
+        let name = match custom_name(state, &s.device_id).await {
+            Some(name) => name,
+            None if !app.is_empty() => app.clone(),
+            None => s.device_id.clone(),
+        };
         out.push(OwnedDevice {
-            name: display_name(state, &t.device_id).await,
-            denied_audio_codecs: try_denied_audio_codecs(state, &t.device_id)
+            name,
+            app,
+            last_used_unix_secs: s.last_used_unix_secs.unwrap_or(s.signed_in_at_unix_secs),
+            denied_audio_codecs: try_denied_audio_codecs(state, &s.device_id)
                 .await
-                .map_err(|e| format!("sound formats of device {}: {e}", t.device_id))?,
-            id: t.device_id,
+                .map_err(|e| format!("sound formats of device {}: {e}", s.device_id))?,
+            id: s.device_id,
         });
     }
     Ok(out)
+}
+
+/// Why a device could not be signed out (051 FR-802).
+#[derive(Debug, thiserror::Error)]
+pub enum SignOutError {
+    /// The caller has no live sign-in on that device (or it is an API key,
+    /// which is not a device): the same answer either way.
+    #[error("not signed in on device {0}")]
+    NotFound(String),
+    /// The device is the caller's own: that is Sign out, not this.
+    #[error("device {0} is this device")]
+    ThisDevice(String),
+    #[error("token store unavailable: {0}")]
+    Store(String),
+}
+
+/// The device the session holding `token` runs on, if the token is live.
+async fn device_of_token(state: &AppState, token: &str) -> Result<Option<String>, SignOutError> {
+    state
+        .stores
+        .device_for_token(token)
+        .await
+        .map_err(|e| SignOutError::Store(e.to_string()))
+}
+
+/// Signs `user` out of `device_id` at once (051 FR-802, V1597): every token
+/// of theirs on it goes, with its media tokens, and its open connections
+/// are told to re-check. Only `user`'s own tokens are ever touched, an API
+/// key or a device they are not signed in on is `NotFound`, and the
+/// caller's own device (the one `token` belongs to) is refused.
+pub async fn sign_out_device(
+    state: &AppState,
+    user: UserId,
+    user_name: &str,
+    token: &str,
+    device_id: &str,
+) -> Result<(), SignOutError> {
+    let refuse = |reason: &'static str, e: SignOutError| {
+        metrics::counter!("pharos_device_sign_out_refused_total", "reason" => reason).increment(1);
+        tracing::info!(
+            account = user_name,
+            device.id = device_id,
+            reason,
+            "device sign-out refused"
+        );
+        Err(e)
+    };
+    // An API key is not a signed-in device (V1597), even the caller's own.
+    if device_id.starts_with(pharos_core::API_KEY_DEVICE_PREFIX) {
+        return refuse(
+            "not_signed_in",
+            SignOutError::NotFound(device_id.to_owned()),
+        );
+    }
+    if device_of_token(state, token).await?.as_deref() == Some(device_id) {
+        return refuse(
+            "this_device",
+            SignOutError::ThisDevice(device_id.to_owned()),
+        );
+    }
+    let listed = devices_of(state, user)
+        .await
+        .map_err(SignOutError::Store)?
+        .iter()
+        .any(|d| d.id == device_id);
+    if !listed {
+        return refuse(
+            "not_signed_in",
+            SignOutError::NotFound(device_id.to_owned()),
+        );
+    }
+    let revoked = crate::services::auth::revoke_device_sessions(
+        state,
+        user,
+        device_id,
+        crate::services::auth::RevokeCause::SignedOutByOwner,
+    )
+    .await
+    .map_err(|e| SignOutError::Store(e.to_string()))?;
+    if revoked.sessions.is_empty() {
+        // Gone between the list and the revoke: someone else got there.
+        return refuse(
+            "not_signed_in",
+            SignOutError::NotFound(device_id.to_owned()),
+        );
+    }
+    Ok(())
+}
+
+/// Signs `user` out of every device but the one `token` belongs to (051
+/// FR-802, "Sign out everywhere else"). API keys stay, and so do this
+/// session's media and manage tokens. Returns how many other devices the
+/// revoke itself removed (a device another request signed out first is
+/// not counted).
+pub async fn sign_out_other_devices(
+    state: &AppState,
+    user: UserId,
+    token: &str,
+) -> Result<usize, SignOutError> {
+    let here = device_of_token(state, token).await?;
+    let revoked = crate::services::auth::revoke_other_sessions(
+        state,
+        user,
+        Some(token),
+        crate::services::auth::RevokeCause::SignedOutByOwner,
+    )
+    .await
+    .map_err(|e| SignOutError::Store(e.to_string()))?;
+    // An older token of this device went too, but this device stays.
+    Ok(revoked
+        .sessions
+        .iter()
+        .filter(|d| here.as_deref() != Some(d.device_id.as_str()))
+        .count())
 }
 
 /// Sets the sound formats `device_id` is sent converted, for `user`, who must
