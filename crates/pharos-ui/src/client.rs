@@ -133,19 +133,17 @@ struct AdminUserPolicyDto {
     block_unrated_items: Vec<String>,
 }
 
-/// One change Manage makes to a user's policy. The server's
-/// `POST /Users/{id}/Policy` replaces the WHOLE policy, defaulting every field
-/// the body leaves out, so an edit is applied to the policy just read
-/// ([`apply_policy_edit`]) and the whole object is sent back (B1590).
+/// One change Manage makes to a user's policy, one field per control. Sent
+/// as `PATCH /Users/{id}/Policy` naming only that field, so a save never
+/// replays another field from an earlier render: the old admin switch posted
+/// a whole-policy replace that defaulted everything it left out (B1590).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyEdit {
     Admin(bool),
-    /// Set or lift the age rating limit; `block_unrated` hides titles with
-    /// no rating and only applies under a limit.
-    AgeLimit {
-        max: Option<i32>,
-        block_unrated: bool,
-    },
+    /// Set or lift the age rating limit.
+    AgeLimit(Option<i32>),
+    /// Hide titles with no rating; the server applies it only under a limit.
+    HideUnrated(bool),
 }
 
 /// Jellyfin's `UnratedItem` kinds. The server treats any entry as "every
@@ -162,27 +160,15 @@ pub const UNRATED_KINDS: &[&str] = &[
     "Other",
 ];
 
-/// Apply `edit` to a `Policy` object read from `/Users/{id}`, changing only
-/// the fields the edit names (V1603).
-pub fn apply_policy_edit(policy: &mut serde_json::Value, edit: &PolicyEdit) {
-    let Some(obj) = policy.as_object_mut() else {
-        return;
-    };
+/// The `PATCH /Users/{id}/Policy` body for `edit`: the one field it changes
+/// (V1603).
+pub fn policy_patch(edit: &PolicyEdit) -> serde_json::Value {
     match edit {
-        PolicyEdit::Admin(on) => {
-            obj.insert("IsAdministrator".into(), (*on).into());
-        }
-        PolicyEdit::AgeLimit { max, block_unrated } => {
-            obj.insert(
-                "MaxParentalRating".into(),
-                max.map_or(serde_json::Value::Null, Into::into),
-            );
-            let unrated: Vec<serde_json::Value> = if max.is_some() && *block_unrated {
-                UNRATED_KINDS.iter().map(|k| (*k).into()).collect()
-            } else {
-                Vec::new()
-            };
-            obj.insert("BlockUnratedItems".into(), unrated.into());
+        PolicyEdit::Admin(on) => serde_json::json!({ "IsAdministrator": on }),
+        PolicyEdit::AgeLimit(max) => serde_json::json!({ "MaxParentalRating": max }),
+        PolicyEdit::HideUnrated(on) => {
+            let kinds: &[&str] = if *on { UNRATED_KINDS } else { &[] };
+            serde_json::json!({ "BlockUnratedItems": kinds })
         }
     }
 }
@@ -1729,30 +1715,11 @@ pub mod web {
         user_id: &str,
         edit: &PolicyEdit,
     ) -> Result<(), ClientError> {
-        // Read, change one field, write the whole policy back: the POST
-        // replaces every field it is not given (B1590).
-        let resp = Request::get(&format!("{base}/Users/{user_id}"))
-            .header("X-Emby-Token", token)
-            .send()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        if !resp.ok() {
-            return Err(ClientError::Status(resp.status()));
-        }
-        let user: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| ClientError::Parse(e.to_string()))?;
-        let mut policy = user
-            .get("Policy")
-            .cloned()
-            .filter(serde_json::Value::is_object)
-            .ok_or_else(|| ClientError::Parse("user has no Policy".into()))?;
-        apply_policy_edit(&mut policy, edit);
-        let resp = Request::post(&format!("{base}/Users/{user_id}/Policy"))
+        // One field, merged by the server into the stored policy (V1603).
+        let resp = Request::patch(&format!("{base}/Users/{user_id}/Policy"))
             .header("X-Emby-Token", token)
             .header("Content-Type", "application/json")
-            .body(policy.to_string())
+            .body(policy_patch(edit).to_string())
             .map_err(|e| ClientError::Http(e.to_string()))?
             .send()
             .await
@@ -2857,56 +2824,34 @@ mod tests {
 
     use super::*;
 
-    /// B1590 / V1603: a Manage edit changes only its own fields. The server's
-    /// policy POST defaults whatever the body leaves out, so the old body
-    /// `{"IsAdministrator": …}` lifted a rating limit, opened every library
-    /// and re-enabled a disabled account.
-    /// Disarm check: building the body from the edit alone drops
-    /// `IsDisabled`, `EnabledFolders` and `MaxParentalRating`.
+    /// B1590 / V1603: each Manage control sends only its own field, so a
+    /// save cannot replay another field from an earlier render. The old
+    /// admin switch posted a whole-policy replace, which the server fills
+    /// with defaults: it lifted a rating limit, opened every library and
+    /// re-enabled a disabled account.
     #[test]
-    fn a_policy_edit_keeps_every_other_field() {
-        let read = serde_json::json!({
-            "IsAdministrator": false,
-            "IsDisabled": true,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["lib-a"],
-            "MaxParentalRating": 13,
-            "BlockUnratedItems": ["Movie"],
-            "BlockedTags": ["x"],
-        });
-        let mut admin = read.clone();
-        apply_policy_edit(&mut admin, &PolicyEdit::Admin(true));
-        let mut expected = read.clone();
-        expected["IsAdministrator"] = true.into();
-        assert_eq!(admin, expected);
-
-        let mut lifted = read.clone();
-        apply_policy_edit(
-            &mut lifted,
-            &PolicyEdit::AgeLimit {
-                max: None,
-                block_unrated: true,
-            },
-        );
-        let mut expected = read.clone();
-        expected["MaxParentalRating"] = serde_json::Value::Null;
-        expected["BlockUnratedItems"] = serde_json::json!([]);
-        assert_eq!(lifted, expected, "no limit, so nothing unrated is hidden");
-
-        let mut capped = read;
-        apply_policy_edit(
-            &mut capped,
-            &PolicyEdit::AgeLimit {
-                max: Some(10),
-                block_unrated: true,
-            },
-        );
-        assert_eq!(capped["MaxParentalRating"], 10);
+    fn each_policy_edit_names_only_its_own_field() {
         assert_eq!(
-            capped["BlockUnratedItems"].as_array().unwrap().len(),
-            UNRATED_KINDS.len()
+            policy_patch(&PolicyEdit::Admin(true)),
+            serde_json::json!({ "IsAdministrator": true })
         );
-        assert_eq!(capped["EnabledFolders"], serde_json::json!(["lib-a"]));
+        assert_eq!(
+            policy_patch(&PolicyEdit::AgeLimit(Some(13))),
+            serde_json::json!({ "MaxParentalRating": 13 })
+        );
+        assert_eq!(
+            policy_patch(&PolicyEdit::AgeLimit(None)),
+            serde_json::json!({ "MaxParentalRating": null })
+        );
+        assert_eq!(
+            policy_patch(&PolicyEdit::HideUnrated(false)),
+            serde_json::json!({ "BlockUnratedItems": [] })
+        );
+        let hide = policy_patch(&PolicyEdit::HideUnrated(true));
+        assert_eq!(
+            hide["BlockUnratedItems"].as_array().map(Vec::len),
+            Some(UNRATED_KINDS.len())
+        );
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub fn register(cfg: &mut web::ServiceConfig) {
         .route("/users/{user_id}", web::delete().to(delete_user))
         .route("/users/{user_id}/policy", web::post().to(set_user_policy))
         .route(
+            "/users/{user_id}/policy",
+            web::patch().to(patch_user_policy),
+        )
+        .route(
             "/users/{user_id}/password",
             web::post().to(set_user_password),
         )
@@ -546,6 +550,12 @@ async fn delete_user(
     }
 }
 
+/// Serialises policy writes in this process, so a `PATCH` reads and writes
+/// the policy with no other write between (V1603).
+static POLICY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `POST /Users/{id}/Policy` — Jellyfin's whole-policy replace: every field
+/// the body leaves out takes its default. jellyfin-web sends the whole policy.
 async fn set_user_policy(
     state: web::Data<AppState>,
     user: AuthUser,
@@ -555,6 +565,72 @@ async fn set_user_policy(
     require_admin(&user)?;
     let target = parse_user_id(&path.into_inner())?;
     let policy = body.to_domain();
+    // An admin saving an enabled user starts them from a clean count (V577);
+    // otherwise the next typo would lock a re-enabled user out again. The
+    // reset is idempotent, so it does not depend on reading the old state.
+    let reset_logins = !policy.is_disabled;
+    let _write = POLICY_WRITE.lock().await;
+    write_policy(&state, &user, target, policy, reset_logins).await
+}
+
+/// `PATCH /Users/{id}/Policy` — a pharos extension (spec 051 FR-903, V1603):
+/// the body names only the policy fields to change, in the same PascalCase
+/// shape as the POST; every other field keeps its stored value. Manage sends
+/// one field per control, so a save never replays a companion field it read
+/// earlier (B1590). An unknown field is refused (400), as a typo would
+/// otherwise change nothing and answer 204. The failed-login count resets
+/// only when the patch itself enables the account.
+async fn patch_user_policy(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+    body: web::Json<serde_json::Value>,
+) -> Result<impl Responder, actix_web::Error> {
+    require_admin(&user)?;
+    let target = parse_user_id(&path.into_inner())?;
+    let Some(patch) = body.as_object() else {
+        return Err(error::ErrorBadRequest("a policy patch is a JSON object"));
+    };
+    let _write = POLICY_WRITE.lock().await;
+    let current = match state.stores.get(target).await {
+        Ok(record) => record.policy,
+        Err(AuthError::UserNotFound) => return Err(error::ErrorNotFound("user not found")),
+        Err(e) => return Err(error::ErrorInternalServerError(e.to_string())),
+    };
+    let mut merged = serde_json::to_value(UserPolicyDto::from_domain(&current))
+        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+    let Some(fields) = merged.as_object_mut() else {
+        return Err(error::ErrorInternalServerError("policy is not an object"));
+    };
+    for (key, value) in patch {
+        if !fields.contains_key(key) {
+            return Err(error::ErrorBadRequest(format!(
+                "unknown policy field {key}"
+            )));
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+    let dto: UserPolicyDto = serde_json::from_value(merged)
+        .map_err(|e| error::ErrorBadRequest(format!("policy patch: {e}")))?;
+    let policy = dto.to_domain();
+    let reset_logins = patch.get("IsDisabled") == Some(&serde_json::Value::Bool(false));
+    tracing::info!(
+        admin = %user.0.name, user.id = %target,
+        fields = ?patch.keys().collect::<Vec<_>>(),
+        "policy patched"
+    );
+    write_policy(&state, &user, target, policy, reset_logins).await
+}
+
+/// Store `policy` for `target` after the last-admin guard, then tell its
+/// open native connections to re-check.
+async fn write_policy(
+    state: &AppState,
+    user: &AuthUser,
+    target: UserId,
+    policy: UserPolicy,
+    reset_logins: bool,
+) -> Result<HttpResponse, actix_web::Error> {
     // Symmetric to the self-delete guard: refuse a self-demotion if
     // it would leave zero admins. Otherwise the dashboard is bricked.
     if target == user.0.id && !policy.admin {
@@ -573,13 +649,9 @@ async fn set_user_policy(
             ));
         }
     }
-    // An admin saving an enabled user starts them from a clean count (V577);
-    // otherwise the next typo would lock a re-enabled user out again. The
-    // reset is idempotent, so it does not depend on reading the old state.
-    let enabled = !policy.is_disabled;
     match state.stores.set_policy(target, policy).await {
         Ok(()) => {
-            if enabled {
+            if reset_logins {
                 if let Err(e) = state.stores.reset_failed_logins(target).await {
                     tracing::error!(user.id = %target, error = %e, "could not reset failed-login counter on re-enable");
                 }

@@ -614,12 +614,16 @@ pub fn AdminPane(
             async move { fetch_virtual_folders(&base, &token).await }
         })
     };
-    // FR-903: the rating table for the age limit picker. Read once; the
-    // table is server configuration.
+    // FR-903: the rating table for the age limit picker. The table is server
+    // configuration, so it is read with the user list.
     let ratings_resource = {
         let base = server_base.clone();
         let token = access_token;
+        let reload_signal = reload;
         use_resource(move || {
+            // Reload refetches it too, after a failed read or a restart that
+            // changed the table.
+            let _bust = reload_signal.read();
             let base = base.clone();
             let token = token.peek().clone();
             async move { fetch_rating_choices(&base, &token).await }
@@ -1048,18 +1052,24 @@ pub fn AdminPane(
                                 PolicyEdit::Admin(false) => {
                                     format!("{subject} is no longer an admin.")
                                 }
-                                PolicyEdit::AgeLimit { max: None, .. } => {
+                                PolicyEdit::AgeLimit(None) => {
                                     format!("{subject} has no age limit now.")
                                 }
-                                PolicyEdit::AgeLimit { .. } => {
+                                PolicyEdit::AgeLimit(Some(_)) => {
                                     format!("Changed {subject}'s age limit.")
+                                }
+                                PolicyEdit::HideUnrated(true) => {
+                                    format!("{subject} no longer sees titles with no rating.")
+                                }
+                                PolicyEdit::HideUnrated(false) => {
+                                    format!("{subject} sees titles with no rating again.")
                                 }
                             })),
                             Err(e) => status_signal.set(Some(match &edit {
                                 PolicyEdit::Admin(_) => {
                                     format!("Couldn't change {subject}'s admin rights: {e}")
                                 }
-                                PolicyEdit::AgeLimit { .. } => {
+                                PolicyEdit::AgeLimit(_) | PolicyEdit::HideUnrated(_) => {
                                     format!("Couldn't change {subject}'s age limit: {e}")
                                 }
                             })),
