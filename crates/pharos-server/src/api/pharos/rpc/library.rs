@@ -6,13 +6,13 @@ use std::rc::Rc;
 use pharos_api::pharos_capnp::{
     credit, home_result, item_detail, item_id, item_summary, items_result, library as wire,
     person_credit, person_result, track, track_timing, user_state, version, CreditKind, Kind,
-    LibraryKind as WireKind, SegmentKind, Stereo3d, StereoFilter, SubtitleDelivery, TimingState,
-    UnreadableFilter,
+    LibraryKind as WireKind, LyricsFlagReason as WireFlagReason, SegmentKind, Stereo3d,
+    StereoFilter, SubtitleDelivery, TimingState, UnreadableFilter,
 };
 use pharos_api::{server, Denial};
 use pharos_core::{
-    BookFormat, BookMeta, LibraryKind, MediaItem, MediaKind, MediaProbe, ReadPosition,
-    ReadPositionStore as _, UserItemData, Video3DFormat,
+    BookFormat, BookMeta, LibraryKind, LyricsFlagReason, MediaItem, MediaKind, MediaProbe,
+    ReadPosition, ReadPositionStore as _, UserItemData, Video3DFormat,
 };
 use pharos_jellyfin_api::dto::{BaseItemDto, WireId};
 use pharos_jellyfin_api::image_tag_sig::ImageTagKey;
@@ -20,10 +20,12 @@ use pharos_jellyfin_api::image_tag_sig::ImageTagKey;
 use super::session::Session;
 use crate::api::jellyfin::items::SynthPage;
 use crate::api::jellyfin::media_source;
+use crate::metadata_backfill::now_secs;
 use crate::services::library::{
     self, DetailError, GroupError, Grouping, ItemQuery, KindFilter, LibraryView, ListError,
     ListPage, QueryPage, QUERY_DEFAULT, QUERY_MAX,
 };
+use crate::services::lyrics::flag as lyrics_flag;
 use crate::services::person::{self, PersonError};
 use crate::services::search::Hit;
 use crate::services::user_data::FolderMarks;
@@ -747,6 +749,49 @@ impl server::library::Handler for Library {
             let mut w = list.reborrow().get(i);
             w.set_index(*index);
             write_timing(w.init_timing(), t);
+        }
+        Ok(())
+    }
+
+    async fn flag_lyrics(
+        self: Rc<Self>,
+        params: wire::FlagLyricsParams,
+        results: &mut wire::FlagLyricsResults,
+    ) -> Result<(), capnp::Error> {
+        let p = params.get()?;
+        let id = read_item_id(p.get_id()?)?;
+        let reason = match p.get_reason()? {
+            WireFlagReason::WrongSong => LyricsFlagReason::WrongSong,
+            WireFlagReason::OutOfTime => LyricsFlagReason::OutOfTime,
+        };
+        let user = match self.session.current_user().await {
+            Ok(user) => user,
+            Err(denial) => {
+                denial.write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let mut out = results.get().init_result();
+        // Only a stored song is flagged, and no song has a synthetic id.
+        let WireId::Real(id) = id else {
+            lyrics_flag::refuse_synthetic(&id.to_string(), &user, reason);
+            Denial::NotFound { what: "item" }.write(out.init_error());
+            return Ok(());
+        };
+        match lyrics_flag::flag(&self.session.state, &user, id, reason, now_secs()).await {
+            Ok(_) => out.set_ok(()),
+            Err(lyrics_flag::FlagError::Item(e)) => {
+                item_denial(id, &e, "flag_lyrics").write(out.init_error());
+            }
+            Err(lyrics_flag::FlagError::NotSong(_)) => {
+                Denial::NotFound { what: "item" }.write(out.init_error());
+            }
+            Err(lyrics_flag::FlagError::Store(_)) => {
+                Denial::Unavailable {
+                    dependency: "media store",
+                }
+                .write(out.init_error());
+            }
         }
         Ok(())
     }
