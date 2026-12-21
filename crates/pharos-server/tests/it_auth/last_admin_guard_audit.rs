@@ -133,3 +133,151 @@ async fn admin_can_demote_self_when_another_admin_exists() {
     let r = state.stores.get(admin_id).await.unwrap();
     assert!(!r.policy.admin, "self-demotion succeeds when peers remain");
 }
+
+/// Create another admin account; its token.
+async fn add_admin(state: &web::Data<AppState>, name: &str, disabled: bool) -> (UserId, String) {
+    let auth = BuiltinAuth::new(state.stores.clone());
+    let hash = auth.hash_password(&SecretString::new("p")).unwrap();
+    let id = UserId::new();
+    state
+        .stores
+        .create(UserRecord {
+            id,
+            name: name.into(),
+            password_hash: hash,
+            policy: UserPolicy {
+                admin: true,
+                is_disabled: disabled,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let token = state
+        .stores
+        .issue(id, name)
+        .await
+        .unwrap()
+        .0
+        .expose()
+        .to_string();
+    (id, token)
+}
+
+fn policy_req(method: &str, id: UserId, token: &str, body: &str) -> test::TestRequest {
+    let req = match method {
+        "PATCH" => test::TestRequest::patch(),
+        _ => test::TestRequest::post(),
+    };
+    req.uri(&format!("/Users/{}/Policy", id.0.simple()))
+        .insert_header(("X-Emby-Token", token))
+        .insert_header(("content-type", "application/json"))
+        .set_payload(body.to_string())
+}
+
+/// V1603 (B1590 review): a disabled admin cannot sign in, so it does not
+/// keep the dashboard reachable: the last enabled admin can neither demote
+/// nor disable themselves, by POST or PATCH, while the only other admin is
+/// disabled. Disarm check: counting disabled admins answers 204 here.
+#[actix_web::test]
+async fn a_disabled_admin_does_not_count_as_another_admin() {
+    let (state, admin_id, token) = seed_single_admin().await;
+    add_admin(&state, "dormant", true).await;
+    let app = test::init_service(build_app(state.clone())).await;
+    for (method, body) in [
+        ("POST", r#"{"IsAdministrator":false}"#),
+        ("PATCH", r#"{"IsAdministrator":false}"#),
+        ("POST", r#"{"IsAdministrator":true,"IsDisabled":true}"#),
+        ("PATCH", r#"{"IsDisabled":true}"#),
+    ] {
+        let resp = test::call_service(
+            &app,
+            policy_req(method, admin_id, &token, body).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400, "{method} {body}");
+        let p = state.stores.get(admin_id).await.unwrap().policy;
+        assert!(
+            p.is_enabled_admin(),
+            "{method} {body} removed the last enabled admin"
+        );
+    }
+}
+
+/// V1603 (B1590 review): the last-admin check runs inside the store's
+/// transaction, so two admins demoting themselves, or each other, at the
+/// same moment cannot both pass it and leave no admin; one of the pair is
+/// refused (400, or 403 once the other has demoted its caller). Raced over POST, PATCH and DELETE. Disarm check: the old guard
+/// (list the users, then write) lets both through in the first round.
+#[actix_web::test]
+async fn concurrent_demotions_never_leave_no_admin() {
+    let (state, a, a_token) = seed_single_admin().await;
+    let (b, b_token) = add_admin(&state, "second", false).await;
+    let app = test::init_service(build_app(state.clone())).await;
+    let demote = r#"{"IsAdministrator":false}"#;
+    for round in 0..12 {
+        for id in [a, b] {
+            let mut p = state.stores.get(id).await.unwrap().policy;
+            p.admin = true;
+            state.stores.set_policy(id, p).await.unwrap();
+        }
+        // Self, self; then each other; then a PATCH racing a POST.
+        let (ma, mb, ta, tb) = match round % 3 {
+            0 => ("PATCH", "PATCH", a, b),
+            1 => ("PATCH", "POST", b, a),
+            _ => ("POST", "PATCH", a, b),
+        };
+        let (ra, rb) = tokio::join!(
+            test::call_service(&app, policy_req(ma, ta, &a_token, demote).to_request()),
+            test::call_service(&app, policy_req(mb, tb, &b_token, demote).to_request()),
+        );
+        let ok = [ra.status().as_u16(), rb.status().as_u16()];
+        let admins = state
+            .stores
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|u| u.policy.is_enabled_admin())
+            .count();
+        assert_eq!(
+            admins, 1,
+            "round {round}: statuses {ok:?} left {admins} admins"
+        );
+        // The loser is refused by the guard (400), or, when the winner
+        // demoted it first, by the admin check (403).
+        assert!(
+            ok.contains(&204) && (ok.contains(&400) || ok.contains(&403)),
+            "round {round}: {ok:?}"
+        );
+    }
+}
+
+/// V1603 (B1590 review): two admins deleting each other at once leave one.
+/// Disarm check: a plain `delete` (no census) removes both.
+#[actix_web::test]
+async fn admins_deleting_each_other_leave_one() {
+    let (state, a, a_token) = seed_single_admin().await;
+    let (b, b_token) = add_admin(&state, "second", false).await;
+    let app = test::init_service(build_app(state.clone())).await;
+    let del = |id: UserId, token: &str| {
+        test::TestRequest::delete()
+            .uri(&format!("/Users/{}", id.0.simple()))
+            .insert_header(("X-Emby-Token", token))
+            .to_request()
+    };
+    let (ra, rb) = tokio::join!(
+        test::call_service(&app, del(b, &a_token)),
+        test::call_service(&app, del(a, &b_token)),
+    );
+    let ok = [ra.status().as_u16(), rb.status().as_u16()];
+    let admins = state
+        .stores
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|u| u.policy.is_enabled_admin())
+        .count();
+    assert_eq!(admins, 1, "statuses {ok:?} left {admins} admins");
+}
