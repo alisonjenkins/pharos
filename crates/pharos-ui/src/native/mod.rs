@@ -51,6 +51,7 @@ mod kept_web;
 pub mod keymap;
 pub mod keys;
 pub mod letters;
+pub mod link_in;
 pub mod listen;
 pub mod live;
 pub mod lyrics;

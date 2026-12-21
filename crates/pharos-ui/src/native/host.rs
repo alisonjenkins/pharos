@@ -138,6 +138,13 @@ pub fn on_pop_state(_on_path: impl FnMut(String) + 'static) -> PopState {
     PopState
 }
 
+/// A link the app was opened with while running (the phone app only).
+pub struct OpenedLink;
+
+pub fn on_opened_link(_on_path: impl FnMut(String) + 'static) -> OpenedLink {
+    OpenedLink
+}
+
 pub fn plays_hls() -> bool {
     false
 }
