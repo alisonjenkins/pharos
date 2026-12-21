@@ -489,6 +489,8 @@ pub enum Control {
     StartTogether,
     /// Open (`true`) or close the invite panel.
     ShowInvite(bool),
+    /// Send a reaction to the group (FR-907).
+    React(super::together::Reaction),
     /// Put the group's invite link on the clipboard.
     CopyInvite,
     /// Open (`true`) or close the video queue (V853).
@@ -547,6 +549,10 @@ pub fn WatchView(
     #[props(default)]
     members: Vec<Member>,
     #[props(default)] on_leave: EventHandler<()>,
+    /// The viewer shows and sends group reactions (FR-907); off hides the
+    /// reaction buttons.
+    #[props(default = true)]
+    reactions: bool,
     /// Each member's mark on this item, for the member strip.
     #[props(default)]
     seen: Vec<SeenRow>,
@@ -1122,7 +1128,14 @@ pub fn WatchView(
                         }
                     }
                     if !members.is_empty() {
-                        MemberStrip { members, on_leave, seen, own_tracks: own_track_members, activity }
+                        MemberStrip {
+                            members,
+                            on_leave,
+                            seen,
+                            own_tracks: own_track_members,
+                            activity,
+                            on_react: reactions.then_some(EventHandler::new(move |r| on_control.call(Control::React(r)))),
+                        }
                     }
                     if in_group && invite.is_some() {
                         button {

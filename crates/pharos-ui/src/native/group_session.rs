@@ -161,6 +161,11 @@ pub trait Env {
     /// A decision the group took, for the console and the field logs.
     fn info(&self, message: &str);
     fn warn(&self, message: &str);
+    /// Whether this viewer shows other members' reactions (FR-907); read as
+    /// each one arrives, so turning them off takes hold at once.
+    fn reactions_shown(&self) -> bool {
+        true
+    }
 }
 
 /// The `<video>` the group drives.
@@ -482,7 +487,11 @@ impl GroupState {
                 events
             }
             GroupUpdate::NextHeld { by, .. } => vec![by_member(by, activity::Action::HeldNext)],
-            GroupUpdate::Joined(_) | GroupUpdate::Item { .. } | GroupUpdate::Ended => Vec::new(),
+            // A reaction goes to the toast only (`apply_labelled`).
+            GroupUpdate::Joined(_)
+            | GroupUpdate::Item { .. }
+            | GroupUpdate::Reacted { .. }
+            | GroupUpdate::Ended => Vec::new(),
         }
     }
 
@@ -615,6 +624,14 @@ impl GroupState {
                 playlist_item_id, ..
             } => {
                 self.next_held = Some(playlist_item_id);
+                Vec::new()
+            }
+            GroupUpdate::Reacted { reaction, by } => {
+                let event = Event {
+                    by: self.name_of(by.as_deref()),
+                    action: activity::Action::Reacted { reaction },
+                };
+                self.log.react(&event, at);
                 Vec::new()
             }
             GroupUpdate::Ended => {
@@ -1500,6 +1517,15 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
     /// An update from the membership of `epoch`; dropped once that one is
     /// over.
     fn deliver_in(&self, epoch: u64, update: GroupUpdate) {
+        if let GroupUpdate::Reacted { reaction, .. } = &update {
+            if !self.env.reactions_shown() {
+                self.env.info(&format!(
+                    "pharos: group reaction hidden reaction={} reason=turned_off",
+                    super::together::reaction_label(*reaction)
+                ));
+                return;
+            }
+        }
         let now = self.env.now_ms();
         let ended = update == GroupUpdate::Ended;
         let is_play = matches!(update, GroupUpdate::Play { .. });
@@ -1909,6 +1935,29 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         true
     }
 
+    /// Send a reaction to the rest of the group (FR-907); `false` out of a
+    /// group. The sender sees their own at once, as the others will.
+    pub fn react(&self, reaction: super::together::Reaction) -> bool {
+        if !self.active() {
+            return false;
+        }
+        {
+            let now = u64::try_from(self.env.now_ms()).unwrap_or(0);
+            let mut inner = self.inner.borrow_mut();
+            let event = Event {
+                by: Some("You".to_owned()),
+                action: activity::Action::Reacted { reaction },
+            };
+            inner.state.log.react(&event, now);
+        }
+        let client = self.client.clone();
+        self.command(
+            format!("react({})", super::together::reaction_label(reaction)),
+            async move { client.react(reaction).await },
+        );
+        true
+    }
+
     /// The viewer cancelled "Up next": the group keeps watching this entry's
     /// end, so every member's countdown stops too (B1027). `false` when the
     /// group does not drive the stage, where the cancel is this player's.
@@ -2302,6 +2351,8 @@ mod tests {
         /// Whether the command timeout has run out; it never does until a
         /// test says so, so a held RPC stays held.
         timeout_elapsed: Rc<Cell<bool>>,
+        /// The viewer turned group reactions off.
+        reactions_off: Rc<Cell<bool>>,
     }
 
     impl Env for TestEnv {
@@ -2341,6 +2392,9 @@ mod tests {
         }
         fn warn(&self, message: &str) {
             self.logs.borrow_mut().push(message.to_owned());
+        }
+        fn reactions_shown(&self) -> bool {
+            !self.reactions_off.get()
         }
     }
 
@@ -4819,6 +4873,52 @@ mod tests {
             position_ms: 0,
             playing: true,
         });
+    }
+
+    /// V1605: another member's reaction shows on the toast as "name face",
+    /// without taking one of the log's lines; the viewer's own shows at once
+    /// and goes to the group; with reactions off, one that arrives is dropped
+    /// and logged, and the toast stays as it was.
+    /// Disarm check: with `deliver_in` ignoring `reactions_shown`, the hidden
+    /// reaction reaches the toast.
+    #[test]
+    fn a_reaction_shows_on_the_toast_and_not_when_turned_off() {
+        use super::super::together::Reaction;
+        let rig = rig();
+        rig.session.deliver(GroupUpdate::Reacted {
+            reaction: Reaction::Laugh,
+            by: Some("me".into()),
+        });
+        let now = u64::try_from(rig.env.now.get()).unwrap_or(0);
+        let view = rig.session.view();
+        assert_eq!(view.log.toast(now), Some("ME \u{1F602}"));
+        assert!(view.log.lines().is_empty(), "{:?}", view.log.lines());
+
+        assert!(rig.session.react(Reaction::Clap));
+        rig.env.settle();
+        assert_eq!(calls_with(&rig, "react"), ["react(clap)"]);
+        assert_eq!(rig.session.view().log.toast(now), Some("You \u{1F44F}"));
+
+        rig.env.reactions_off.set(true);
+        rig.env.now.set(rig.env.now.get() + 10_000);
+        let later = u64::try_from(rig.env.now.get()).unwrap_or(0);
+        rig.session.deliver(GroupUpdate::Reacted {
+            reaction: Reaction::Wow,
+            by: Some("me".into()),
+        });
+        assert_eq!(rig.session.view().log.toast(later), None);
+        assert!(
+            rig.env
+                .logs
+                .borrow()
+                .iter()
+                .any(|l| l == "pharos: group reaction hidden reaction=wow reason=turned_off"),
+            "{:?}",
+            rig.env.logs.borrow()
+        );
+
+        let alone = Session::new(FakeGroups::default(), TestEnv::default());
+        assert!(!alone.react(Reaction::Love), "out of a group");
     }
 
     /// V986: cancelling "Up next" in a group holds the end for the group,

@@ -172,6 +172,10 @@ fn update(u: GroupUpdate) -> together::GroupUpdate {
             playlist_item_id,
             by: by(Some(who)),
         },
+        GroupUpdate::Reacted { reaction, by: who } => U::Reacted {
+            reaction,
+            by: by(Some(who)),
+        },
         GroupUpdate::Ended => U::Ended,
     }
 }
@@ -388,6 +392,11 @@ impl GroupClient for Groups {
         m.set_item(&self.call, item, position_ms, &playlist_item_id)
             .await
             .map_err(group_error)
+    }
+
+    async fn react(&self, reaction: super::together::Reaction) -> Result<(), GroupError> {
+        let m = self.membership()?;
+        m.react(&self.call, reaction).await.map_err(group_error)
     }
 
     async fn hold_next(&self, playlist_item_id: String) -> Result<(), GroupError> {

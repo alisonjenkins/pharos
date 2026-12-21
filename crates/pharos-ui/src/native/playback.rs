@@ -1586,6 +1586,15 @@ pub fn parse_volume_setting(stored: &str) -> Option<(f64, bool)> {
 /// or `0` is off, the default (opt-in).
 pub const CROSSFADE_KEY: &str = "pharos.player.crossfade";
 
+/// Local storage key for group reactions (FR-907): `"off"` hides them on this
+/// device; anything else, or nothing, shows them.
+pub const REACTIONS_KEY: &str = "pharos.together.reactions";
+
+/// Whether a stored [`REACTIONS_KEY`] value shows reactions.
+pub fn reactions_shown_from(stored: Option<&str>) -> bool {
+    stored != Some("off")
+}
+
 /// The crossfade lengths offered, in seconds; `0` is off.
 pub const CROSSFADE_CHOICES: [u32; 6] = [0, 2, 4, 6, 8, 12];
 

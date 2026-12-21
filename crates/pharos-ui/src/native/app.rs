@@ -1231,6 +1231,36 @@ fn turn_on_nav(from: &Route, to: &Route) {
     }
 }
 
+thread_local! {
+    /// Whether group reactions show, once read or set this page load.
+    static REACTIONS_SHOWN: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether this device shows and sends group reactions (FR-907). Read from
+/// storage once per page load: the watch page asks on every draw.
+pub(super) fn reactions_shown() -> bool {
+    if let Some(shown) = REACTIONS_SHOWN.get() {
+        return shown;
+    }
+    let shown = match platform::stored_theme(super::playback::REACTIONS_KEY) {
+        Ok(stored) => super::playback::reactions_shown_from(stored.as_deref()),
+        Err(e) => {
+            platform::warn(&format!("pharos: reactions storage read failed error={e}"));
+            true
+        }
+    };
+    REACTIONS_SHOWN.set(Some(shown));
+    shown
+}
+
+/// Turn group reactions on or off on this device, kept in local storage.
+fn set_reactions_shown(on: bool) -> Result<(), String> {
+    REACTIONS_SHOWN.set(Some(on));
+    let value = if on { "on" } else { "off" };
+    platform::info(&format!("pharos: reactions set={value}"));
+    platform::store_theme(super::playback::REACTIONS_KEY, value).map_err(|e| e.to_string())
+}
+
 pub(super) fn set_crossfade_seconds(seconds: u32) {
     CROSSFADE_S.set(Some(seconds));
     platform::info(&format!("pharos: crossfade set seconds={seconds}"));
@@ -4947,8 +4977,16 @@ fn PlaybackScreen() -> Element {
     let mut crossfade = use_signal(crossfade_seconds);
     let mut mse_engine = use_signal(stored_mse_engine);
     let mut episode_turn = use_signal(stored_episode_turn);
+    let mut reactions = use_signal(reactions_shown);
     rsx! {
         playback_settings::PlaybackView {
+            reactions: reactions(),
+            on_reactions: move |on: bool| {
+                if let Err(e) = set_reactions_shown(on) {
+                    show(notice, not_saved("the reactions setting", &e, Lasts::UntilReload));
+                }
+                reactions.set(on);
+            },
             notice: notice.read().clone(),
             audio_language: audio_language.value.read().clone(),
             on_audio_language: move |value: String| {
@@ -9719,6 +9757,13 @@ fn Player(
                         go(id);
                     }
                 }
+                Control::React(reaction) => {
+                    let sent = session().is_some_and(|s| s.react(reaction));
+                    platform::info(&format!(
+                        "pharos: group reaction sent={sent} reaction={}",
+                        super::together::reaction_label(reaction)
+                    ));
+                }
                 Control::ShowInvite(open) => {
                     let (mut invite_for, mut note) = (invite_for, invite_note);
                     note.set(None);
@@ -10389,6 +10434,7 @@ fn Player(
         } else {
             WatchView {
                 compact,
+                reactions: reactions_shown(),
                 title: heading.0,
                 title_detail: heading.1,
                 controls,

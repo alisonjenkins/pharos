@@ -2136,6 +2136,23 @@ body:has(.pharos-stage.is-full) .pharos-status-note {
   margin-left: auto;
   flex-shrink: 0;
 }
+/* Group reactions (FR-907): five small faces beside Leave, in the top bar. */
+.pharos-reactions {
+  display: flex;
+  gap: 0.1rem;
+}
+.pharos-reaction {
+  min-width: 2rem;
+  padding: 0 0.2rem;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+@media (max-width: 40rem) {
+  .pharos-reaction {
+    min-width: 1.75rem;
+    font-size: 1rem;
+  }
+}
 /* Start a group from the player; once in one, Invite opens its link. */
 .pharos-together-start {
   margin-left: auto;

@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 
 use super::activity::{WaitPill, LOG_LINES};
 use super::seen::{initial, SeenRow};
-use super::together::{GroupSummary, Member};
+use super::together::{reaction_face, reaction_label, GroupSummary, Member, Reaction};
 
 /// The Together page: the groups running now, what each is watching, and a
 /// Join button on each (spec 038 FR-504). The group this device is in says
@@ -166,6 +166,10 @@ pub fn MemberStrip(
     /// The activity log's lines, oldest first; the last three show.
     #[props(default)]
     activity: Vec<String>,
+    /// Sends a reaction to the group (FR-907); `None` hides the buttons, for
+    /// a viewer who turned reactions off.
+    #[props(default)]
+    on_react: Option<EventHandler<Reaction>>,
 ) -> Element {
     let shown = activity.len().saturating_sub(LOG_LINES);
     rsx! {
@@ -189,6 +193,21 @@ pub fn MemberStrip(
                         }
                         if own_tracks.contains(&member.id) {
                             span { class: "pharos-member-own-tracks", " own tracks" }
+                        }
+                    }
+                }
+            }
+            if let Some(on_react) = on_react {
+                div { class: "pharos-reactions", role: "group", aria_label: "React",
+                    for reaction in Reaction::ALL {
+                        button {
+                            key: "{reaction_label(reaction)}",
+                            class: "pharos-control pharos-reaction",
+                            r#type: "button",
+                            aria_label: "React: {reaction_face(reaction).1}",
+                            title: "{reaction_face(reaction).1}",
+                            onclick: move |_| on_react.call(reaction),
+                            "{reaction_face(reaction).0}"
                         }
                     }
                 }
@@ -489,6 +508,32 @@ mod tests {
         );
         assert!(html.contains(">Join<"), "{html}");
         assert!(!html.contains("No one is watching"), "{html}");
+    }
+
+    /// FR-907: the member strip offers the five reactions, each named for a
+    /// screen reader, and none when the viewer turned them off.
+    #[test]
+    fn the_member_strip_offers_reactions_unless_turned_off() {
+        fn strip(on: bool) -> String {
+            let mut dom = VirtualDom::new_with_props(
+                |on: bool| {
+                    rsx! {
+                        MemberStrip {
+                            members: vec![Member { id: "a".into(), name: "Sam".into(), buffering: false, own_tracks: false }],
+                            on_leave: |_| {},
+                            on_react: on.then_some(EventHandler::new(|_r: Reaction| {})),
+                        }
+                    }
+                },
+                on,
+            );
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        }
+        let html = strip(true);
+        assert_eq!(html.matches("pharos-reaction\"").count(), 5, "{html}");
+        assert!(html.contains(r#"aria-label="React: laughing""#), "{html}");
+        assert!(!strip(false).contains("pharos-reaction"));
     }
 
     /// B1361 / V1332 — the group this device is in offers Leave group, not
