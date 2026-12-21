@@ -7,9 +7,9 @@ use crate::query_metrics::timed;
 use crate::sqlite::SqliteStore;
 use crate::{RuntimeConfig, ServerConfigStore, StoreError};
 use pharos_core::{
-    AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore, DomainResult,
-    EntityCounts, Fingerprint, GenreCount, GenreStore, IssuedToken, ItemPerson, Library,
-    LibraryKind, LibraryStore, MediaFacets, MediaId, MediaItem, MediaQuery, MediaStore,
+    AdminCensus, AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore,
+    DomainResult, EntityCounts, Fingerprint, GenreCount, GenreStore, IssuedToken, ItemPerson,
+    Library, LibraryKind, LibraryStore, MediaFacets, MediaId, MediaItem, MediaQuery, MediaStore,
     PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonRef,
     PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore, PreferenceStore,
     ReadPosition, ReadPositionStore, ReaderPasswordStore, ResolvedToken, ScanState, SearchQuery,
@@ -2038,12 +2038,23 @@ impl UserStore for AnyStore {
 
     async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
     where
-        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
         E: From<AuthError> + Send,
     {
         match self {
             AnyStore::Sqlite(s) => s.update_policy(id, patch).await,
             AnyStore::Postgres(p) => p.update_policy(id, patch).await,
+        }
+    }
+
+    async fn delete_checked<F, E>(&self, id: UserId, check: F) -> Result<(), E>
+    where
+        F: FnOnce(&UserPolicy, AdminCensus) -> Result<(), E> + Send,
+        E: From<AuthError> + Send,
+    {
+        match self {
+            AnyStore::Sqlite(s) => s.delete_checked(id, check).await,
+            AnyStore::Postgres(p) => p.delete_checked(id, check).await,
         }
     }
 

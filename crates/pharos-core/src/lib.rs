@@ -24,9 +24,9 @@ pub use segment_grid::{
 };
 
 pub use auth::{
-    AccessSchedule, AuthBackend, AuthError, AuthResult, AuthToken, IssuedToken, ResolvedToken,
-    TokenId, TokenRecord, TokenScope, TokenSelector, TokenStore, User, UserId, UserPolicy,
-    UserRecord, UserStore, API_KEY_DEVICE_PREFIX,
+    AccessSchedule, AdminCensus, AuthBackend, AuthError, AuthResult, AuthToken, IssuedToken,
+    ResolvedToken, TokenId, TokenRecord, TokenScope, TokenSelector, TokenStore, User, UserId,
+    UserPolicy, UserRecord, UserStore, API_KEY_DEVICE_PREFIX,
 };
 pub use client_ids::{ClientDeviceId, PlaySessionId};
 pub use ensemble::ensemble_cast;

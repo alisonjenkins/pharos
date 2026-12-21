@@ -16,7 +16,9 @@ use crate::{
     state::AppState,
 };
 use actix_web::{error, web, HttpResponse, Responder};
-use pharos_core::{AuthError, SecretString, TokenStore, UserId, UserPolicy, UserRecord, UserStore};
+use pharos_core::{
+    AdminCensus, AuthError, SecretString, TokenStore, UserId, UserPolicy, UserRecord, UserStore,
+};
 use pharos_store_sqlx::ServerConfigStore;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -540,13 +542,23 @@ async fn delete_user(
     if target == user.0.id {
         return Err(error::ErrorBadRequest("cannot delete self"));
     }
-    match state.stores.delete(target).await {
+    // The last-admin check runs inside the store's admin-wide lock, so two
+    // admins deleting each other at once cannot both pass it (V1603).
+    let deleted = state
+        .stores
+        .delete_checked(target, |stored, census| {
+            if removes_last_admin(stored, None, census) {
+                return Err(PatchError::LastAdmin);
+            }
+            Ok(())
+        })
+        .await;
+    match deleted {
         Ok(()) => {
             state.revocations.announce(target, RevokeCause::UserDeleted);
             Ok(HttpResponse::NoContent().finish())
         }
-        Err(AuthError::UserNotFound) => Err(error::ErrorNotFound("user not found")),
-        Err(e) => Err(error::ErrorInternalServerError(e.to_string())),
+        Err(e) => Err(policy_write_refused(&user, target, "delete", &[], e)),
     }
 }
 
@@ -565,21 +577,79 @@ async fn set_user_policy(
     // otherwise the next typo would lock a re-enabled user out again. The
     // reset is idempotent, so it does not depend on reading the old state.
     let reset_logins = !policy.is_disabled;
-    guard_self_demotion(&state, &user, target, policy.admin).await?;
-    match state.stores.set_policy(target, policy).await {
-        Ok(()) => Ok(policy_written(&state, target, reset_logins).await),
-        Err(AuthError::UserNotFound) => Err(error::ErrorNotFound("user not found")),
-        Err(e) => Err(error::ErrorInternalServerError(e.to_string())),
+    // A whole replace, but through `update_policy` so the last-admin check
+    // shares the store's admin-wide lock with every PATCH and delete (V1603).
+    let written = state
+        .stores
+        .update_policy(target, |current, census| {
+            if removes_last_admin(&current, Some(&policy), census) {
+                return Err(PatchError::LastAdmin);
+            }
+            Ok(policy)
+        })
+        .await;
+    match written {
+        Ok(_) => Ok(policy_written(&state, target, reset_logins).await),
+        Err(e) => Err(policy_write_refused(&user, target, "replace", &[], e)),
     }
 }
 
-/// Why a policy `PATCH` failed inside the store's read-modify-write.
+/// Why a guarded user write failed inside the store's transaction.
 enum PatchError {
     Store(AuthError),
     /// The patch itself is wrong: 400.
     Invalid(String),
+    /// The write would leave no enabled administrator: 400.
+    LastAdmin,
     /// The stored policy could not be turned into its wire shape: 500.
     Internal(String),
+}
+
+/// Refusal text for a write that would leave no enabled administrator.
+const LAST_ADMIN: &str = "cannot remove the last enabled administrator";
+
+/// Whether writing `after` over `before` (`None`: deleting the account)
+/// takes away the last enabled administrator: `before` is one, `after` is
+/// not, and the census, counted under the store's admin-wide lock, finds no
+/// other. Disabled admins do not count: they cannot sign in (V1603).
+fn removes_last_admin(
+    before: &UserPolicy,
+    after: Option<&UserPolicy>,
+    census: AdminCensus,
+) -> bool {
+    before.is_enabled_admin()
+        && !after.is_some_and(UserPolicy::is_enabled_admin)
+        && census.other_enabled_admins == 0
+}
+
+/// Map a failed guarded write to its response, and log why (`op`: replace,
+/// patch or delete; `fields`: what a patch named), the reason carrying the
+/// store's own words.
+fn policy_write_refused(
+    user: &AuthUser,
+    target: UserId,
+    op: &'static str,
+    fields: &[&String],
+    e: PatchError,
+) -> actix_web::Error {
+    let (err, reason) = match e {
+        PatchError::Store(AuthError::UserNotFound) => (
+            error::ErrorNotFound("user not found"),
+            "user not found".to_string(),
+        ),
+        PatchError::Invalid(r) => (error::ErrorBadRequest(r.clone()), r),
+        PatchError::LastAdmin => (error::ErrorBadRequest(LAST_ADMIN), LAST_ADMIN.to_string()),
+        PatchError::Store(e) => {
+            let r = e.to_string();
+            (error::ErrorInternalServerError(r.clone()), r)
+        }
+        PatchError::Internal(r) => (error::ErrorInternalServerError(r.clone()), r),
+    };
+    tracing::warn!(
+        admin = %user.0.name, user.id = %target, op, ?fields, %reason,
+        "user write refused"
+    );
+    err
 }
 
 impl From<AuthError> for PatchError {
@@ -619,8 +689,9 @@ fn merge_policy_patch(
 /// replica, or the lockout's `disable_user`, is never overwritten: a patch
 /// that does not name `IsDisabled` cannot re-enable a locked account. An
 /// unknown field is refused (400), as a typo would otherwise change nothing
-/// and answer 204. The failed-login count resets only when the patch itself
-/// enables the account.
+/// and answer 204. A patch that would leave no enabled administrator is
+/// refused (400), checked inside the same transaction (V1603). The
+/// failed-login count resets only when the patch itself enables the account.
 async fn patch_user_policy(
     state: web::Data<AppState>,
     user: AuthUser,
@@ -632,15 +703,17 @@ async fn patch_user_policy(
     let Some(patch) = body.as_object() else {
         return Err(error::ErrorBadRequest("a policy patch is a JSON object"));
     };
-    // The caller is an admin, so only a patch naming `IsAdministrator: false`
-    // can demote them.
-    let demotes = patch.get("IsAdministrator") == Some(&serde_json::Value::Bool(false));
-    guard_self_demotion(&state, &user, target, !demotes).await?;
     let reset_logins = patch.get("IsDisabled") == Some(&serde_json::Value::Bool(false));
     let fields = patch.keys().collect::<Vec<_>>();
     match state
         .stores
-        .update_policy(target, |current| merge_policy_patch(&current, patch))
+        .update_policy(target, |current, census| {
+            let merged = merge_policy_patch(&current, patch)?;
+            if removes_last_admin(&current, Some(&merged), census) {
+                return Err(PatchError::LastAdmin);
+            }
+            Ok(merged)
+        })
         .await
     {
         Ok(_) => {
@@ -650,54 +723,8 @@ async fn patch_user_policy(
             );
             Ok(policy_written(&state, target, reset_logins).await)
         }
-        Err(e) => {
-            let (err, reason) = match e {
-                PatchError::Store(AuthError::UserNotFound) => (
-                    error::ErrorNotFound("user not found"),
-                    "user not found".to_string(),
-                ),
-                PatchError::Invalid(r) => (error::ErrorBadRequest(r.clone()), r),
-                PatchError::Store(e) => {
-                    let r = e.to_string();
-                    (error::ErrorInternalServerError(r.clone()), r)
-                }
-                PatchError::Internal(r) => (error::ErrorInternalServerError(r.clone()), r),
-            };
-            tracing::warn!(
-                admin = %user.0.name, user.id = %target, ?fields, %reason,
-                "policy patch refused"
-            );
-            Err(err)
-        }
+        Err(e) => Err(policy_write_refused(&user, target, "patch", &fields, e)),
     }
-}
-
-/// Symmetric to the self-delete guard: refuse a self-demotion if it would
-/// leave zero admins. Otherwise the dashboard is bricked.
-async fn guard_self_demotion(
-    state: &AppState,
-    user: &AuthUser,
-    target: UserId,
-    stays_admin: bool,
-) -> Result<(), actix_web::Error> {
-    if target != user.0.id || stays_admin {
-        return Ok(());
-    }
-    let users = state
-        .stores
-        .list()
-        .await
-        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
-    let other_admins = users
-        .iter()
-        .filter(|u| u.id != user.0.id && u.policy.admin)
-        .count();
-    if other_admins == 0 {
-        return Err(error::ErrorBadRequest(
-            "cannot demote self — no other admins remain",
-        ));
-    }
-    Ok(())
 }
 
 /// After a stored policy write: reset the failed-login count when the write

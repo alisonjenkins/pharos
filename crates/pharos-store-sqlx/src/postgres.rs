@@ -18,17 +18,18 @@
 
 use crate::StoreError;
 use pharos_core::{
-    AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore, DomainError,
-    DomainResult, EntityCounts, ExternalRatings, Fingerprint, Genre, GenreCount, GenreStore,
-    IssuedToken, ItemPerson, Library, LibraryKind, LibraryStore, MediaId, MediaItem, MediaKind,
-    MediaMetadata, MediaProbe, MediaQuery, MediaStore, OverrideSource, PersistedSyncGroup,
-    PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonKind, PersonRef,
-    PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore, PreferenceStore,
-    ReadPosition, ReadPositionStore, ResolvedToken, ScanState, SecretString, SeriesEpisodeRow,
-    SeriesIdentityRow, SeriesIdentityStore, SeriesInfo, SeriesKeyUpdate, SeriesMatchCandidate,
-    SeriesMetadata, SeriesMetadataStore, SeriesOverride, Studio, StudioCount, StudioStore,
-    SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenScope, TokenSelector, TokenStore,
-    TranscodeSessionStore, UserDataStore, UserId, UserItemData, UserPolicy, UserRecord, UserStore,
+    AdminCensus, AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore,
+    DomainError, DomainResult, EntityCounts, ExternalRatings, Fingerprint, Genre, GenreCount,
+    GenreStore, IssuedToken, ItemPerson, Library, LibraryKind, LibraryStore, MediaId, MediaItem,
+    MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore, OverrideSource,
+    PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonKind,
+    PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore,
+    PreferenceStore, ReadPosition, ReadPositionStore, ResolvedToken, ScanState, SecretString,
+    SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore, SeriesInfo, SeriesKeyUpdate,
+    SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride, Studio, StudioCount,
+    StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenScope, TokenSelector,
+    TokenStore, TranscodeSessionStore, UserDataStore, UserId, UserItemData, UserPolicy, UserRecord,
+    UserStore,
 };
 
 const MEDIA_COLUMNS: &str = "id, path, title, kind, size_bytes, duration_ms, container, \
@@ -3435,6 +3436,35 @@ impl LibraryStore for PostgresStore {
     }
 }
 
+/// Key of the transaction-scoped advisory lock that every guarded user
+/// write (`update_policy`, `delete_checked`) takes before it reads, so the
+/// admin census each one counts cannot change until it commits (V1603). A
+/// row lock on the target alone lets two admins demote themselves at once:
+/// each sees the other still an admin. Arbitrary but fixed: ASCII "phadmins".
+const ADMIN_LOCK_KEY: i64 = 0x7068_6164_6d69_6e73;
+
+async fn lock_admins(tx: &mut sqlx::PgConnection) -> AuthResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ADMIN_LOCK_KEY)
+        .execute(tx)
+        .await
+        .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// The [`AdminCensus`] for a write to `id`, read under [`lock_admins`].
+async fn pg_admin_census(tx: &mut sqlx::PgConnection, id_bytes: &[u8]) -> AuthResult<AdminCensus> {
+    let rows: Vec<(i32, Option<String>)> =
+        sqlx::query_as("SELECT admin, policy_json FROM users WHERE admin <> 0 AND id <> $1")
+            .bind(id_bytes.to_vec())
+            .fetch_all(tx)
+            .await
+            .map_err(map_sqlx)?;
+    let rows: Vec<(i64, Option<String>)> =
+        rows.into_iter().map(|(a, j)| (i64::from(a), j)).collect();
+    Ok(crate::auth_sqlite::census_from_rows(&rows))
+}
+
 impl UserStore for PostgresStore {
     #[tracing::instrument(skip(self, record), fields(user.name = %record.name))]
     async fn create(&self, record: UserRecord) -> AuthResult<()> {
@@ -3547,14 +3577,17 @@ impl UserStore for PostgresStore {
     #[tracing::instrument(skip(self, patch), fields(user.id = %id))]
     async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
     where
-        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
         E: From<AuthError> + Send,
     {
         let id_bytes = id.0.as_bytes().to_vec();
         // FOR UPDATE holds the row until commit: another replica's patch
         // blocks on the SELECT, and `disable_user`'s UPDATE blocks then
         // applies to the row this commits, so neither is lost (V1603).
+        // The admin lock comes first: it serialises every guarded user write
+        // so the census below cannot go stale before commit.
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        lock_admins(&mut tx).await?;
         let row: Option<(i32, Option<String>)> =
             sqlx::query_as("SELECT admin, policy_json FROM users WHERE id = $1 FOR UPDATE")
                 .bind(id_bytes.clone())
@@ -3562,10 +3595,11 @@ impl UserStore for PostgresStore {
                 .await
                 .map_err(map_sqlx)?;
         let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
-        let policy = patch(crate::auth_sqlite::policy_from_parts(
-            i64::from(admin),
-            json.as_deref(),
-        ))?;
+        let census = pg_admin_census(&mut tx, &id_bytes).await?;
+        let policy = patch(
+            crate::auth_sqlite::policy_from_parts(i64::from(admin), json.as_deref()),
+            census,
+        )?;
         sqlx::query("UPDATE users SET admin = $1, policy_json = $2 WHERE id = $3")
             .bind(i32::from(policy.admin))
             .bind(crate::auth_sqlite::policy_to_json(&policy))
@@ -3575,6 +3609,36 @@ impl UserStore for PostgresStore {
             .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(policy)
+    }
+
+    #[tracing::instrument(skip(self, check), fields(user.id = %id))]
+    async fn delete_checked<F, E>(&self, id: UserId, check: F) -> Result<(), E>
+    where
+        F: FnOnce(&UserPolicy, AdminCensus) -> Result<(), E> + Send,
+        E: From<AuthError> + Send,
+    {
+        let id_bytes = id.0.as_bytes().to_vec();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        lock_admins(&mut tx).await?;
+        let row: Option<(i32, Option<String>)> =
+            sqlx::query_as("SELECT admin, policy_json FROM users WHERE id = $1 FOR UPDATE")
+                .bind(id_bytes.clone())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
+        let census = pg_admin_census(&mut tx, &id_bytes).await?;
+        check(
+            &crate::auth_sqlite::policy_from_parts(i64::from(admin), json.as_deref()),
+            census,
+        )?;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id_bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(())
     }
 
     async fn set_password(
