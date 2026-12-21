@@ -109,6 +109,7 @@ mod subtitle_styling;
 
 /// E-reader passwords for the OPDS catalogue (045, ADR-0128).
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod guest_pass;
 mod reader_password;
 
 /// Per-language provider text for shows and episodes (ADR-0062).

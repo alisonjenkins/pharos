@@ -2202,6 +2202,81 @@ body:has(.pharos-stage.is-full) .pharos-status-note {
 .pharos-invite-note {
   font-size: var(--px-type-step--1);
 }
+/* FR-902: the invite panel's guest half, under the member invite. */
+.pharos-guest-invite {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--px-color-border);
+}
+.pharos-guest-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.pharos-guest-refusal {
+  margin: 0;
+  font-size: var(--px-type-step--1);
+  color: var(--px-color-warning);
+}
+.pharos-guest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--px-type-step--1);
+}
+.pharos-guest {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.pharos-guest-state {
+  flex: 1;
+  opacity: 0.75;
+}
+.pharos-guest-remove {
+  margin-left: 0.25rem;
+}
+/* FR-902: the guest page. A header with Leave over the group's player,
+   which sits under it rather than over the whole window. */
+.pharos-guest-page {
+  min-height: 100vh;
+  background: var(--px-color-bg);
+  color: var(--px-color-fg);
+}
+.pharos-guest-header {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 11;
+  height: 3rem;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0 1rem;
+  background: var(--px-color-surface);
+}
+.pharos-guest-heading {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pharos-guest-page .pharos-watch {
+  top: 3rem;
+}
+.pharos-guest-status,
+.pharos-guest-wait {
+  max-width: 32rem;
+  margin: 0 auto;
+  padding: 4.5rem 1.5rem 2rem;
+  text-align: center;
+}
 @media (max-width: 40rem), (pointer: coarse) {
   .pharos-together-start .pharos-control-label,
   .pharos-invite-toggle .pharos-control-label {

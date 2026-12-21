@@ -544,7 +544,8 @@ impl TokenStore for SqliteStore {
     ) -> AuthResult<u32> {
         let (n,): (i64,) = sqlx::query_as(
             "SELECT COUNT(DISTINCT device_id) FROM auth_tokens \
-             WHERE user_id = ?1 AND (scope IS NULL OR scope = ?2) AND parent_hash IS NULL \
+             WHERE user_id = ?1 AND (((scope IS NULL OR scope = ?2) AND parent_hash IS NULL) \
+                  OR (scope LIKE 'guest:%' AND parent_hash IS NOT NULL)) \
              AND (expires_at IS NULL OR expires_at > ?3) \
              AND substr(device_id, 1, length(?4)) <> ?4 AND device_id <> ?5",
         )

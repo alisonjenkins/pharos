@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 use super::limits::{ConnectionLimits, Refusal, MAX_UNAUTHENTICATED, MAX_UNAUTHENTICATED_PER_IP};
 use super::{bootstrap_client, origin, ConnectionCtx};
 use crate::config::NativeApiConfig;
-use crate::services::auth::{user_for_token, TokenRefusal};
+use crate::services::auth::{session_credential, TokenRefusal};
 use crate::state::AppState;
 
 /// The cookie `POST /pharos/session` sets (research R6).
@@ -376,7 +376,7 @@ fn is_oversized(e: &actix_ws::ProtocolError) -> bool {
 async fn still_valid(state: &AppState, tokens: &[String]) -> Verdict {
     let mut verdict = Verdict::Valid;
     for token in tokens {
-        let lookup = tokio::time::timeout(RECHECK_TIMEOUT, user_for_token(&state.stores, token));
+        let lookup = tokio::time::timeout(RECHECK_TIMEOUT, session_credential(state, token));
         let Ok(result) = lookup.await else {
             tracing::warn!("native api: token re-check timed out; keeping the connection");
             verdict = Verdict::Unsure;

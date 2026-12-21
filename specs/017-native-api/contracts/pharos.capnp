@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 59;
+const schemaVersion :UInt32 = 61;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -680,7 +680,36 @@ interface Membership {
   # on; the rest are dropped and the call still answers ok. Since
   # schemaVersion 59.
   react     @13 (ctx :CallContext, reaction :Reaction) -> (result :Done);
+  # Guest passes (spec 051 FR-902, ADR-0173). Mint a link good for THIS group
+  # only, for one evening, for a guest called `name` (1-32 printable
+  # characters, not a member's name; shown as "<name> (guest)"). The link is
+  # `/ui/guest#<id>.<secret>` relative to the server, in this result and
+  # nowhere else, ever; the guest page redeems it once with
+  # `POST /pharos/guest/redeem`. Refused `notPermitted` to a guest, to a user
+  # whose policy may not create groups, and when the server has guest passes
+  # switched off ("guest passes are switched off"); `invalid{field "name"}`
+  # for a bad name; `limit` past 3 live passes per member per group
+  # (`guest_passes_per_member`) or 8 per group (`guest_passes_per_group`);
+  # throttled (`limit` named `guest_pass_mints_retry_after_secs`) past 10 a
+  # user mints in an hour. Since schemaVersion 61.
+  mintGuestPass @14 (ctx :CallContext, name :Text) -> (result :MintedGuestPassResult);
+  # The group's live passes, redeemed or not; refused like mintGuestPass when
+  # the switch is off, so a client can tell whether to offer the button.
+  # Since schemaVersion 61.
+  guestPasses @15 (ctx :CallContext) -> (result :GuestPassesResult);
+  # End one of the group's passes at once: its guest's token stops working,
+  # its socket closes and it leaves the group. Any member but a guest may;
+  # an id that names no live pass of this group answers notFound. Since
+  # schemaVersion 61.
+  revokeGuestPass @16 (ctx :CallContext, id :Text) -> (result :Done);
 }
+# A guest pass as listed. `memberId` is the id the guest has in the group once
+# it joins (the member strip's), `redeemed` whether its link was used.
+# Since schemaVersion 61.
+struct GuestPass { id @0 :Text; name @1 :Text; groupId @2 :Text; mintedBy @3 :Text; createdAtMs @4 :Int64; expiresAtMs @5 :Int64; redeemed @6 :Bool; memberId @7 :Text; }
+struct GuestPassesResult { union { passes @0 :List(GuestPass); error @1 :Error; } }
+struct MintedGuestPass { pass @0 :GuestPass; link @1 :Text $secret; }
+struct MintedGuestPassResult { union { minted @0 :MintedGuestPass; error @1 :Error; } }
 # A small fixed set, so a reaction carries nothing a member typed (FR-907).
 enum Reaction { laugh @0; love @1; wow @2; sad @3; clap @4; }
 # For a film or episode `played` and `positionPct` (0-100, the resume point)

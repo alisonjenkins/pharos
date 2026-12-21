@@ -5036,3 +5036,195 @@ async fn postgres_reader_password_conformance() {
         .expect("connect postgres");
     run_reader_password_conformance(p).await;
 }
+
+/// 051 FR-902 (ADR-0173): guest passes round-trip; the redeem and the revoke
+/// each take once; failures count up; the minting count is by minter and
+/// time; a revoked pass leaves the group's list; a live redeemed guest token
+/// counts as one of its minter's sessions; deleting the minter takes the
+/// passes with it.
+async fn run_guest_pass_conformance<S>(store: S)
+where
+    S: pharos_core::UserStore + pharos_core::GuestPassStore + TokenStore + Send + Sync,
+{
+    use pharos_core::{GuestPassId, GuestPassRecord, TokenId, TokenScope};
+    let minter = user_record("pass-minter");
+    let uid = minter.id;
+    UserStore::create(&store, minter).await.unwrap();
+    let other = user_record("pass-other");
+    let other_id = other.id;
+    UserStore::create(&store, other).await.unwrap();
+    let record = |id: GuestPassId, group: &str, minter, created_at| GuestPassRecord {
+        id,
+        group_id: group.into(),
+        minter,
+        secret_hash: format!("hash-{id}"),
+        name: "Sam".into(),
+        created_at,
+        expires_at: created_at + 100,
+        redeemed_at: None,
+        device_id: None,
+        failed_attempts: 0,
+        revoked_at: None,
+        revoke_cause: None,
+        root_token: "root".into(),
+    };
+    let (a, b, c) = (GuestPassId::new(), GuestPassId::new(), GuestPassId::new());
+    store
+        .insert_guest_pass(record(a, "g1", uid, 100))
+        .await
+        .unwrap();
+    store
+        .insert_guest_pass(record(b, "g1", uid, 200))
+        .await
+        .unwrap();
+    store
+        .insert_guest_pass(record(c, "g2", other_id, 150))
+        .await
+        .unwrap();
+
+    let got = store.guest_pass(a).await.unwrap().unwrap();
+    assert_eq!(got, record(a, "g1", uid, 100));
+    assert!(store
+        .guest_pass(GuestPassId::new())
+        .await
+        .unwrap()
+        .is_none());
+
+    let listed: Vec<_> = store
+        .guest_passes_for_group("g1")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(listed, [a, b], "the group's passes, oldest first");
+    assert_eq!(store.unrevoked_guest_passes().await.unwrap().len(), 3);
+
+    assert_eq!(
+        store.count_guest_passes_minted_since(uid, 0).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .count_guest_passes_minted_since(uid, 150)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .count_guest_passes_minted_since(other_id, 0)
+            .await
+            .unwrap(),
+        1
+    );
+
+    assert_eq!(store.record_guest_pass_failure(a).await.unwrap(), Some(1));
+    assert_eq!(store.record_guest_pass_failure(a).await.unwrap(), Some(2));
+    assert_eq!(
+        store
+            .record_guest_pass_failure(GuestPassId::new())
+            .await
+            .unwrap(),
+        None
+    );
+
+    assert!(store.redeem_guest_pass(a, 300, "dev-a").await.unwrap());
+    assert!(
+        !store.redeem_guest_pass(a, 301, "dev-b").await.unwrap(),
+        "one redemption per pass"
+    );
+    let got = store.guest_pass(a).await.unwrap().unwrap();
+    assert_eq!(got.redeemed_at, Some(300));
+    assert_eq!(got.device_id.as_deref(), Some("dev-a"));
+    assert_eq!(got.failed_attempts, 2);
+
+    assert!(store.revoke_guest_pass(b, 400, "revoked").await.unwrap());
+    assert!(!store.revoke_guest_pass(b, 500, "expired").await.unwrap());
+    let got = store.guest_pass(b).await.unwrap().unwrap();
+    assert_eq!(
+        (got.revoked_at, got.revoke_cause.as_deref()),
+        (Some(400), Some("revoked"))
+    );
+    assert!(
+        !store.redeem_guest_pass(b, 600, "dev").await.unwrap(),
+        "a revoked pass cannot be redeemed"
+    );
+    let listed: Vec<_> = store
+        .guest_passes_for_group("g1")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(listed, [a]);
+
+    // A live guest token, the child of its pass's root, is one of the
+    // minter's sessions; the root alone is not (ADR-0173 T8).
+    let guest = TokenScope::Guest { pass: a };
+    let root = store
+        .issue_with_ttl(uid, "pharos-guestpass-root", 3600, guest)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .count_sessions_excluding_device(uid, "x")
+            .await
+            .unwrap(),
+        0,
+        "the root token is no session"
+    );
+    let child = store
+        .issue_child_with_ttl(uid, "pharos-guest-a", 3600, guest, &root.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .count_sessions_excluding_device(uid, "x")
+            .await
+            .unwrap(),
+        1
+    );
+    let resolved = store.resolve_scoped(child.secret.0.expose()).await.unwrap();
+    assert_eq!((resolved.user, resolved.scope), (uid, guest));
+    store
+        .revoke_by_id(&TokenId(root.id.0.clone()))
+        .await
+        .unwrap();
+    assert!(
+        store.resolve_scoped(child.secret.0.expose()).await.is_err(),
+        "revoking the root ends the guest token"
+    );
+
+    assert_eq!(store.prune_guest_passes(120).await.unwrap(), 1);
+    assert!(store.guest_pass(a).await.unwrap().is_none());
+
+    UserStore::delete(&store, other_id).await.unwrap();
+    assert!(
+        store.guest_pass(c).await.unwrap().is_none(),
+        "a deleted minter's passes go with them"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_guest_pass_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_guest_pass_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_guest_pass_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_guest_pass_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "guest_pass").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_guest_pass_conformance(p).await;
+}

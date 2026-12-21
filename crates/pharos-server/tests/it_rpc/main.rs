@@ -21,6 +21,8 @@ mod detail_subtitle_scripts;
 mod events;
 mod gate;
 mod group;
+mod guest_pass;
+mod guest_route_walk;
 mod library;
 mod limits;
 mod login;

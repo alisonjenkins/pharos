@@ -6,6 +6,7 @@ pub mod client_ids;
 pub mod copy_plan;
 pub mod ensemble;
 pub mod fuzzy;
+pub mod guest_pass;
 pub mod language;
 pub mod metadata_edit;
 pub mod origin;
@@ -29,6 +30,7 @@ pub use auth::{
 };
 pub use client_ids::{ClientDeviceId, PlaySessionId};
 pub use ensemble::ensemble_cast;
+pub use guest_pass::{GuestPassId, GuestPassRecord, GuestPassStore};
 pub use metadata_edit::{
     EditRejected, EditTarget, EditableField, LockedFields, MetadataEdit, MetadataEditStore,
 };

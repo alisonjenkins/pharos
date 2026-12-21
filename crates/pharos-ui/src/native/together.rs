@@ -255,6 +255,134 @@ impl GroupError {
     }
 }
 
+pub use pharos_client::group::{GuestPass, MintedGuestPass};
+
+/// The longest guest name the server takes (ADR-0173 T12).
+pub const GUEST_NAME_MAX: usize = 32;
+
+/// Why a guest pass call was refused (spec 051 FR-902), as the invite panel
+/// says it. [`GuestRefusal::Off`] hides the panel's guest half altogether.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestRefusal {
+    /// The server has guest passes switched off, or predates them.
+    Off,
+    /// This viewer may not mint here (their policy, or a scoped session).
+    NotAllowed,
+    /// The name is empty, too long, unprintable, or taken in the group.
+    BadName,
+    /// This member already holds `max` live passes for the group.
+    MemberLimit { max: u64 },
+    /// The group already holds `max` live passes.
+    GroupLimit { max: u64 },
+    /// Too many links made lately; try again in `secs`.
+    Wait { secs: u64 },
+    /// The group or the pass is gone.
+    Gone,
+    /// Anything else, as the connection said it.
+    Other(String),
+}
+
+impl GuestRefusal {
+    /// The refusal for a server `Error` of `kind` (as
+    /// `pharos_client::ClientError::Api` names it) saying `reason`.
+    pub fn from_api(kind: &str, reason: &str) -> Self {
+        // A limit's reason is `<name> is <value>, at most <max>`, a throttle's
+        // `too many failed attempts; retry in <secs> s` (pharos-api's Denial).
+        let last_number = |text: &str| {
+            text.split(|c: char| !c.is_ascii_digit())
+                .rfind(|w| !w.is_empty())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        match kind {
+            "notPermitted" if reason.contains("switched off") => Self::Off,
+            "notPermitted" => Self::NotAllowed,
+            "invalid" => Self::BadName,
+            "notFound" => Self::Gone,
+            "limit" if reason.starts_with("guest_passes_per_member") => Self::MemberLimit {
+                max: last_number(reason),
+            },
+            "limit" if reason.starts_with("guest_passes_per_group") => Self::GroupLimit {
+                max: last_number(reason),
+            },
+            "limit" => Self::Wait {
+                secs: last_number(reason),
+            },
+            _ => Self::Other(format!("{kind}: {reason}")),
+        }
+    }
+
+    /// The panel's line for it, in plain words.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Off => "Guest passes are switched off on this server.".to_owned(),
+            Self::NotAllowed => "You can't invite guests to this group.".to_owned(),
+            Self::BadName => format!(
+                "Give the guest a name of 1 to {GUEST_NAME_MAX} letters that no one in the group already has."
+            ),
+            Self::MemberLimit { max } => format!(
+                "You already have {max} guest passes for this group. Remove one to invite someone else."
+            ),
+            Self::GroupLimit { max } => format!(
+                "This group already has {max} guest passes. Remove one to invite someone else."
+            ),
+            Self::Wait { secs } => format!(
+                "You've made several guest links lately. Try again in {}.",
+                wait_words(*secs)
+            ),
+            Self::Gone => "This group or guest pass has ended.".to_owned(),
+            Self::Other(detail) => format!("Couldn't reach the server ({detail})."),
+        }
+    }
+
+    /// A stable label for the logs.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NotAllowed => "not_allowed",
+            Self::BadName => "bad_name",
+            Self::MemberLimit { .. } => "member_limit",
+            Self::GroupLimit { .. } => "group_limit",
+            Self::Wait { .. } => "wait",
+            Self::Gone => "gone",
+            Self::Other(_) => "other",
+        }
+    }
+}
+
+/// "45 seconds", "3 minutes": how long to wait, rounded up to whole minutes
+/// past one.
+pub fn wait_words(secs: u64) -> String {
+    match secs {
+        0 | 1 => "a moment".to_owned(),
+        2..=59 => format!("{secs} seconds"),
+        60..=119 => "a minute".to_owned(),
+        _ => format!("{} minutes", secs.div_ceil(60)),
+    }
+}
+
+/// `name` as a guest pass takes it: trimmed, 1 to [`GUEST_NAME_MAX`]
+/// characters, none of them a control character. The server checks again,
+/// and also that no one in the group has it.
+pub fn guest_name(name: &str) -> Result<String, GuestRefusal> {
+    let name = name.trim();
+    let count = name.chars().count();
+    if count == 0 || count > GUEST_NAME_MAX || name.chars().any(char::is_control) {
+        return Err(GuestRefusal::BadName);
+    }
+    Ok(name.to_owned())
+}
+
+/// The full link to send a guest: the server's `link` is relative
+/// (`/ui/guest#<id>.<secret>`), so it is put on `origin`, the page's on the
+/// web and the server's address in the apps. A link already absolute stays.
+pub fn guest_link_url(origin: &str, link: &str) -> String {
+    if link.starts_with("http://") || link.starts_with("https://") {
+        return link.to_owned();
+    }
+    format!("{}{link}", origin.trim_end_matches('/'))
+}
+
 /// The server's reply to `clock`: the client's timestamp echoed, then when
 /// the server received the request and when it replied (`t1`, `t2`, `t3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +577,15 @@ pub trait GroupClient {
     ) -> Result<(), GroupError>;
     /// What each member has seen of `ids` (at most 200).
     async fn seen(&self, ids: Vec<ItemRef>) -> Result<Vec<MemberSeen>, GroupError>;
+    /// This group's live guest passes (FR-902). Refused with
+    /// [`GuestRefusal::Off`] when the server has them switched off, which
+    /// hides the invite panel's guest half.
+    async fn guest_passes(&self) -> Result<Vec<GuestPass>, GuestRefusal>;
+    /// Mint a guest pass named `name` for this group; its link holds the
+    /// secret and is shown once.
+    async fn mint_guest_pass(&self, name: String) -> Result<MintedGuestPass, GuestRefusal>;
+    /// End guest pass `id` at once: its guest leaves the group.
+    async fn revoke_guest_pass(&self, id: String) -> Result<(), GuestRefusal>;
 }
 
 /// The seam's one place of construction: the screens ask for the client
@@ -483,6 +620,8 @@ pub struct FakeGroups {
     join_pushes: Rc<RefCell<Vec<GroupUpdate>>>,
     gone_joins: Rc<Cell<u32>>,
     gone_pings: Rc<Cell<bool>>,
+    guest_passes: Rc<RefCell<Vec<GuestPass>>>,
+    guest_refusal: Rc<RefCell<Option<GuestRefusal>>>,
 }
 
 impl FakeGroups {
@@ -517,6 +656,20 @@ impl FakeGroups {
     /// groups after a restart answers.
     pub fn gone_for_joins(&self, n: u32) {
         self.gone_joins.set(n);
+    }
+
+    /// Makes every guest pass call answer `refusal` (`None`: answer).
+    pub fn refuse_guests(&self, refusal: Option<GuestRefusal>) {
+        *self.guest_refusal.borrow_mut() = refusal;
+    }
+
+    /// The live guest passes the fake holds.
+    pub fn guest_pass_list(&self) -> Vec<GuestPass> {
+        self.guest_passes.borrow().clone()
+    }
+
+    fn guest_refused(&self) -> Result<(), GuestRefusal> {
+        self.guest_refusal.borrow().clone().map_or(Ok(()), Err)
     }
 
     /// Makes every `ping` answer that this member is not in the group, as
@@ -814,6 +967,47 @@ impl GroupClient for FakeGroups {
         Ok(())
     }
 
+    async fn guest_passes(&self) -> Result<Vec<GuestPass>, GuestRefusal> {
+        self.log("guest_passes".into());
+        self.guest_refused()?;
+        Ok(self.guest_passes.borrow().clone())
+    }
+
+    async fn mint_guest_pass(&self, name: String) -> Result<MintedGuestPass, GuestRefusal> {
+        self.log(format!("mint_guest_pass({name})"));
+        self.guest_refused()?;
+        let name = guest_name(&name)?;
+        let n = self.guest_passes.borrow().len() + 1;
+        let id = format!("{n:032x}");
+        let pass = GuestPass {
+            id: id.clone(),
+            name,
+            group_id: self.joined.borrow().clone().unwrap_or_default(),
+            minted_by: "You".into(),
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            redeemed: false,
+            member_id: String::new(),
+        };
+        self.guest_passes.borrow_mut().push(pass.clone());
+        Ok(MintedGuestPass {
+            pass,
+            link: format!("/ui/guest#{id}.{}", "5".repeat(64)),
+        })
+    }
+
+    async fn revoke_guest_pass(&self, id: String) -> Result<(), GuestRefusal> {
+        self.log(format!("revoke_guest_pass({id})"));
+        self.guest_refused()?;
+        let mut passes = self.guest_passes.borrow_mut();
+        let before = passes.len();
+        passes.retain(|p| p.id != id);
+        if passes.len() == before {
+            return Err(GuestRefusal::Gone);
+        }
+        Ok(())
+    }
+
     async fn react(&self, reaction: Reaction) -> Result<(), GroupError> {
         self.log(format!("react({})", reaction_label(reaction)));
         if self.with_joined(|_| ()).is_none() {
@@ -860,6 +1054,87 @@ impl GroupClient for FakeGroups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-902: a guest pass refusal from the server reads as what to do.
+    #[test]
+    fn guest_pass_refusals_read_in_plain_words() {
+        let cases = [
+            (
+                "notPermitted",
+                "guest passes are switched off",
+                GuestRefusal::Off,
+            ),
+            ("notPermitted", "guest passes", GuestRefusal::NotAllowed),
+            ("invalid", "invalid name", GuestRefusal::BadName),
+            (
+                "limit",
+                "guest_passes_per_member is 3, at most 3",
+                GuestRefusal::MemberLimit { max: 3 },
+            ),
+            (
+                "limit",
+                "guest_passes_per_group is 8, at most 8",
+                GuestRefusal::GroupLimit { max: 8 },
+            ),
+            (
+                "limit",
+                "too many failed attempts; retry in 3600 s",
+                GuestRefusal::Wait { secs: 3600 },
+            ),
+            ("notFound", "group not found", GuestRefusal::Gone),
+        ];
+        for (kind, reason, want) in cases {
+            assert_eq!(
+                GuestRefusal::from_api(kind, reason),
+                want,
+                "{kind} {reason}"
+            );
+        }
+        assert!(GuestRefusal::Wait { secs: 3600 }
+            .text()
+            .contains("60 minutes"));
+        assert!(GuestRefusal::MemberLimit { max: 3 }
+            .text()
+            .contains("3 guest passes"));
+        let labels: std::collections::HashSet<_> = [
+            GuestRefusal::Off,
+            GuestRefusal::NotAllowed,
+            GuestRefusal::BadName,
+            GuestRefusal::MemberLimit { max: 0 },
+            GuestRefusal::GroupLimit { max: 0 },
+            GuestRefusal::Wait { secs: 0 },
+            GuestRefusal::Gone,
+            GuestRefusal::Other(String::new()),
+        ]
+        .iter()
+        .map(GuestRefusal::label)
+        .collect();
+        assert_eq!(labels.len(), 8, "labels are distinct");
+    }
+
+    #[test]
+    fn a_guest_name_is_one_to_32_printable_characters() {
+        assert_eq!(guest_name("  Sam ").as_deref(), Ok("Sam"));
+        assert_eq!(
+            guest_name(&"é".repeat(32)).map(|n| n.chars().count()),
+            Ok(32)
+        );
+        assert_eq!(guest_name(&"a".repeat(33)), Err(GuestRefusal::BadName));
+        assert_eq!(guest_name("   "), Err(GuestRefusal::BadName));
+        assert_eq!(guest_name("Sa\u{7}m"), Err(GuestRefusal::BadName));
+    }
+
+    #[test]
+    fn a_guest_link_is_made_whole_on_the_origin() {
+        assert_eq!(
+            guest_link_url("https://h.example/", "/ui/guest#a.b"),
+            "https://h.example/ui/guest#a.b"
+        );
+        assert_eq!(
+            guest_link_url("", "https://x.example/ui/guest#a.b"),
+            "https://x.example/ui/guest#a.b"
+        );
+    }
 
     /// B1554 / V1564 — each button that starts a group sends its own
     /// `ui_action` on the create, so the server's log says which one it was.

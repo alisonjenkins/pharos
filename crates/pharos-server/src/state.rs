@@ -505,6 +505,9 @@ pub struct AppState {
     /// Per-user lock around a capped login's session count and token insert
     /// (V579).
     pub session_slots: crate::services::auth::SessionSlots,
+    /// Guest passes' switch and redeem throttles (ADR-0173), from
+    /// `[together] guest_passes`.
+    pub guest_passes: Arc<crate::services::guest_pass::GuestPasses>,
     /// Proxies whose `X-Forwarded-For` is believed when keying the throttle
     /// (`[server].trusted_proxies`); empty means the peer address always.
     pub trusted_proxies: crate::client_ip::TrustedProxies,
@@ -882,6 +885,7 @@ impl AppState {
             reader_passwords: crate::services::reader_password::VerifiedCache::new(),
             revocations: Default::default(),
             session_slots: Default::default(),
+            guest_passes: Default::default(),
             trusted_proxies: crate::client_ip::TrustedProxies::default(),
         }
     }
@@ -1035,6 +1039,7 @@ impl AppState {
             reader_passwords: crate::services::reader_password::VerifiedCache::new(),
             revocations: Default::default(),
             session_slots: Default::default(),
+            guest_passes: Default::default(),
             trusted_proxies: crate::client_ip::TrustedProxies::default(),
         })
     }

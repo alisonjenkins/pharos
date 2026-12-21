@@ -31,7 +31,9 @@ use super::queue::{Entry, QueueAction};
 use super::seen::SeenRow;
 use super::stage::{ICON_FULL, ICON_NEXT, ICON_PAUSE, ICON_PLAY, ICON_PREVIOUS, STAGE_EXPAND_ID};
 use super::together::Member;
-use super::together_view::{GroupNotes, InvitePanel, MemberStrip, NotesView};
+use super::together_view::{
+    GroupNotes, GuestAction, GuestsView, InvitePanel, MemberStrip, NotesView,
+};
 use super::views::{ends_at, episode_label, use_ends_at_refresh};
 
 /// The settings sheet of a narrow screen, and the button that opens it
@@ -600,6 +602,16 @@ pub fn WatchView(
     /// group picks what plays (V853).
     #[props(default)]
     queue: Option<VideoQueueView>,
+    /// The invite panel's guest half (FR-902); `None` hides it, as when the
+    /// server has guest passes off.
+    #[props(default)]
+    guests: Option<GuestsView>,
+    #[props(default)] on_guest: EventHandler<GuestAction>,
+    /// The viewer is a guest on the guest page (FR-902): no Back, no small
+    /// window, nothing that leads out of the group's player, and no Quality
+    /// or Tracks menu, which the guest page does not act on.
+    #[props(default)]
+    guest_viewer: bool,
 ) -> Element {
     #[cfg(test)]
     BODY_RENDERS.with(|n| n.set(n.get() + 1));
@@ -1076,12 +1088,14 @@ pub fn WatchView(
                     }
                 }
                 div { class: "pharos-watch-top",
-                    button {
-                        class: "pharos-button pharos-button-quiet is-icon",
-                        r#type: "button",
-                        aria_label: "Back",
-                        onclick: move |_| on_control.call(Control::Back),
-                        Icon { path: ICON_LEAVE }
+                    if !guest_viewer {
+                        button {
+                            class: "pharos-button pharos-button-quiet is-icon",
+                            r#type: "button",
+                            aria_label: "Back",
+                            onclick: move |_| on_control.call(Control::Back),
+                            Icon { path: ICON_LEAVE }
+                        }
                     }
                     div { class: "pharos-watch-heading",
                         h2 { class: "pharos-watch-title", "{title}" }
@@ -1135,6 +1149,8 @@ pub fn WatchView(
                             own_tracks: own_track_members,
                             activity,
                             on_react: reactions.then_some(EventHandler::new(move |r| on_control.call(Control::React(r)))),
+                            guests: guests.as_ref().map(|g| g.passes.clone()).unwrap_or_default(),
+                            on_remove_guest: guests.is_some().then_some(EventHandler::new(move |id: String| on_guest.call(GuestAction::Revoke(id)))),
                         }
                     }
                     if in_group && invite.is_some() {
@@ -1155,6 +1171,8 @@ pub fn WatchView(
                         note: invite_note,
                         on_copy: move |_| on_control.call(Control::CopyInvite),
                         on_close: move |_| on_control.call(Control::ShowInvite(false)),
+                        guests: guests.clone(),
+                        on_guest,
                     }
                 }
                 if let Some(q) = queue.clone().filter(|q| q.open) {
@@ -1258,7 +1276,11 @@ pub fn WatchView(
                                     platform::focus_by_id(SETTINGS_TOGGLE_ID);
                                 }
                             },
-                        TrackMode { in_group, own_tracks, on_change: on_own_tracks }
+                        // A guest follows the group's tracks; it has no
+                        // pick of its own to switch to (FR-902).
+                        if !guest_viewer {
+                            TrackMode { in_group, own_tracks, on_change: on_own_tracks }
+                        }
                         TrackPicker {
                             label: "Audio",
                             tracks: c.audio.clone(),
@@ -1332,24 +1354,30 @@ pub fn WatchView(
                             }
                         }
                         }
-                        QualityPicker {
-                            quality: c.quality.clone(),
-                            height: media.video_height,
-                            on_pick: move |control| on_control.call(control),
+                        // A guest plays the one stream the guest page
+                        // negotiated; it has no other quality to switch to.
+                        if !guest_viewer {
+                            QualityPicker {
+                                quality: c.quality.clone(),
+                                height: media.video_height,
+                                on_pick: move |control| on_control.call(control),
+                            }
                         }
                         SheetMute { media, on_control }
                         // The window-size controls sit together at the end of
                         // the row, smallest to largest: a small window, picture
                         // in picture, then fullscreen (B904).
-                        button {
-                            class: "pharos-button pharos-button-quiet is-icon pharos-shrink",
-                            r#type: "button",
-                            "data-key-action": "shrink",
-                            aria_label: "Small window",
-                            title: "Shrink to a small window",
-                            onclick: move |_| on_control.call(Control::Shrink),
-                            Icon { path: ICON_FLOAT }
-                            span { class: "pharos-sheet-label", "Small window" }
+                        if !guest_viewer {
+                            button {
+                                class: "pharos-button pharos-button-quiet is-icon pharos-shrink",
+                                r#type: "button",
+                                "data-key-action": "shrink",
+                                aria_label: "Small window",
+                                title: "Shrink to a small window",
+                                onclick: move |_| on_control.call(Control::Shrink),
+                                Icon { path: ICON_FLOAT }
+                                span { class: "pharos-sheet-label", "Small window" }
+                            }
                         }
                         if platform::pip_supported() {
                             button {
@@ -3930,6 +3958,52 @@ mod tests {
         });
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    /// FR-902: the guest's player has no Back and no small window, nothing
+    /// that leads out of the party; the member strip keeps its Leave.
+    #[test]
+    fn a_guest_viewer_has_no_way_out_of_the_player_but_leave() {
+        fn render(guest_viewer: bool) -> String {
+            let mut dom = VirtualDom::new_with_props(
+                |guest_viewer: bool| {
+                    rsx! {
+                        WatchView {
+                            title: "Pilot",
+                            controls: controls(),
+                            on_media: |_| {},
+                            on_control: |_| {},
+                            members: vec![Member {
+                                id: "a".into(),
+                                name: "Ada".into(),
+                                buffering: false,
+                                own_tracks: false,
+                            }],
+                            guest_viewer,
+                        }
+                    }
+                },
+                guest_viewer,
+            );
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        }
+        let member = render(false);
+        assert!(member.contains(r#"aria-label="Back""#), "{member}");
+        assert!(member.contains(r#"aria-label="Small window""#), "{member}");
+        let guest = render(true);
+        assert!(!guest.contains(r#"aria-label="Back""#), "{guest}");
+        assert!(!guest.contains(r#"aria-label="Small window""#), "{guest}");
+        assert!(!guest.contains("pharos-together-start"), "{guest}");
+        assert!(guest.contains(">Leave<"), "{guest}");
+        // The guest page plays the one stream it negotiated and follows the
+        // group's tracks (`guest_page::guest_control` ignores Quality, and
+        // the guest has no own-tracks handler), so neither menu is offered:
+        // a pick there did nothing.
+        assert!(member.contains(r#"aria-label="Quality""#), "{member}");
+        assert!(member.contains(r#"aria-label="Tracks""#), "{member}");
+        assert!(!guest.contains(r#"aria-label="Quality""#), "{guest}");
+        assert!(!guest.contains(r#"aria-label="Tracks""#), "{guest}");
     }
 
     /// V479: the player offers Watch together while alone, and Invite once

@@ -318,6 +318,33 @@ pub fn page_origin() -> String {
     String::new()
 }
 
+/// Where a link meant for another device starts: none on the host.
+pub fn link_origin() -> String {
+    String::new()
+}
+
+/// Only the browser opens the guest page (FR-902).
+pub fn take_guest_fragment() -> Option<String> {
+    None
+}
+
+pub async fn redeem_guest(_body: String) -> super::guest_page::RedeemReply {
+    super::guest_page::RedeemReply::Failed("the guest page opens in a browser".to_owned())
+}
+
+pub async fn open_guest(
+    _call: &pharos_client::CallInfo,
+    _token: &str,
+) -> Result<super::guest_page::GuestOpen, super::guest_page::OpenFailure> {
+    Err(super::guest_page::OpenFailure::Failed(
+        "the guest page opens in a browser".to_owned(),
+    ))
+}
+
+pub async fn guest_playback_info(_item: &str, _token: &str) -> Result<String, String> {
+    Err("the guest page opens in a browser".to_owned())
+}
+
 pub async fn copy_text(_text: &str) -> bool {
     false
 }

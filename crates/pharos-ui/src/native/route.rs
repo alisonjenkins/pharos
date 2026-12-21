@@ -45,6 +45,9 @@ pub enum Route {
     /// An invite link to one group, `/together/{id}`. The id is as the
     /// server minted it, lowercase (paths are lowercased on parse).
     TogetherGroup(String),
+    /// A guest's page, `/guest`, its pass in the fragment (spec 051 FR-902):
+    /// the group's player and nothing else. The app opens it in guest mode.
+    Guest,
     /// No route matched; carries the path for the message.
     NotFound(String),
 }
@@ -84,6 +87,7 @@ impl Route {
             ["favourites"] => Route::Favourites,
             ["together"] => Route::Together,
             ["together", g] if is_group_id(g) => Route::TogetherGroup((*g).to_owned()),
+            ["guest"] => Route::Guest,
             ["settings", "account"] => Route::Account,
             ["settings", "approve-device"] => Route::ApproveDevice,
             ["settings", "playback"] => Route::Playback,
@@ -117,6 +121,7 @@ impl Route {
             Route::Favourites => format!("{MOUNT}/favourites"),
             Route::Together => format!("{MOUNT}/together"),
             Route::TogetherGroup(id) => format!("{MOUNT}/together/{id}"),
+            Route::Guest => format!("{MOUNT}/guest"),
             Route::NotFound(path) => path.clone(),
         }
     }
@@ -154,7 +159,7 @@ impl Route {
             Route::Find => Some("Search"),
             Route::Downloads => Some("Downloads"),
             Route::Favourites => Some("Favourites"),
-            Route::Together | Route::TogetherGroup(_) => Some("Watch together"),
+            Route::Together | Route::TogetherGroup(_) | Route::Guest => Some("Watch together"),
             Route::NotFound(_) => Some("Not found"),
         };
         match page {
@@ -186,6 +191,7 @@ impl Route {
             Route::Favourites => "favourites",
             Route::Together => "together",
             Route::TogetherGroup(_) => "together_group",
+            Route::Guest => "guest",
             Route::NotFound(_) => "not_found",
         }
     }
@@ -238,6 +244,7 @@ mod tests {
             Route::Favourites,
             Route::Together,
             Route::TogetherGroup("0a1b-2c_3d".into()),
+            Route::Guest,
         ] {
             assert_eq!(Route::parse(&route.path()), route, "{route:?}");
         }

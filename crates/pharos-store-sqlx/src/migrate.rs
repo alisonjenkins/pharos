@@ -85,6 +85,10 @@ pub const NOT_COPIED: &[(&str, &str)] = &[
     ),
     ("sqlite_sequence", "SQLite's own AUTOINCREMENT bookkeeping"),
     (
+        "guest_passes",
+        "one evening's passes for live groups, which a migration's restart ends",
+    ),
+    (
         "language_codes",
         "the postgres migration seeds the same rows",
     ),

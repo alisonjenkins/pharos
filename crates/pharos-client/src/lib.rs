@@ -12,6 +12,7 @@ pub mod browser;
 pub mod byte_stream;
 pub mod events;
 pub mod group;
+pub mod guest;
 pub mod mix;
 pub mod tv_auth;
 
@@ -147,11 +148,22 @@ pub async fn resume(
     bootstrap: &bootstrap::Client,
     info: &CallInfo,
 ) -> Result<session::Client, ClientError> {
+    resume_token(bootstrap, info, "").await
+}
+
+/// `Bootstrap.resume` with `token`: a guest page's token from its redeemed
+/// pass (spec 051 FR-902), which it holds in memory only. Empty is
+/// [`resume`]'s cookie sign-in.
+pub async fn resume_token(
+    bootstrap: &bootstrap::Client,
+    info: &CallInfo,
+    token: &str,
+) -> Result<session::Client, ClientError> {
     let mut req = bootstrap.resume_request();
     {
         let mut params = req.get();
         info.write(params.reborrow().init_ctx());
-        params.set_device_token("");
+        params.set_device_token(token);
     }
     let reply = req.send().promise.await?;
     let result = reply.get()?.get_result()?;
