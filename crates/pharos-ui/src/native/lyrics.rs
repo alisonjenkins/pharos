@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use pharos_client::api::{ItemRef, LyricLine, Lyrics};
+use pharos_client::api::{ItemRef, LyricLine, Lyrics, LyricsFlagReason};
 
 use super::platform;
 
@@ -289,6 +289,11 @@ pub fn LyricsPanel(
     /// the server could not say.
     #[props(default)]
     words_eta_at: Option<f64>,
+    /// Where flagging these lyrics stands (051 FR-303); `None` offers no
+    /// flag, as when nothing here can send one.
+    #[props(default)]
+    flag: Option<FlagState>,
+    #[props(default)] on_flag: EventHandler<LyricsFlagReason>,
 ) -> Element {
     let current = current_line(&lyrics, position_ms);
     let karaoke = karaoke && lyrics.synced;
@@ -404,7 +409,100 @@ pub fn LyricsPanel(
                     }
                 }
             }
+            // After the last line, so it scrolls with the words and sits
+            // on none of them; the panel's lines keep their indexes.
+            if let Some(state) = flag {
+                LyricsFlag { state, on_flag }
+            }
         }
+    }
+}
+
+/// How flagging a song's lyrics stands (051 FR-303).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FlagState {
+    #[default]
+    Idle,
+    Sending,
+    /// The server has it; flagging again would add nothing (FR-303).
+    Sent(LyricsFlagReason),
+    /// It did not reach the server; the reason is shown and it can be sent
+    /// again.
+    Failed(String),
+}
+
+pub const FLAG_ID: &str = "pharos-lyrics-flag";
+
+/// What the listener taps to say the lyrics are wrong: a quiet button that
+/// opens the two reasons. It never changes what plays (FR-304).
+#[component]
+fn LyricsFlag(state: FlagState, on_flag: EventHandler<LyricsFlagReason>) -> Element {
+    let mut open = use_signal(|| false);
+    let busy = state == FlagState::Sending;
+    rsx! {
+        div { class: "pharos-lyrics-flag", id: FLAG_ID,
+            match &state {
+                FlagState::Sent(reason) => rsx! {
+                    p { class: "pharos-lyrics-flag-sent", role: "status",
+                        {flag_sent_text(*reason)}
+                    }
+                },
+                _ if open() || busy => rsx! {
+                    p { class: "pharos-lyrics-flag-ask", id: "pharos-lyrics-flag-ask", "What is wrong with these lyrics?" }
+                    div { class: "pharos-lyrics-flag-choices", role: "group", aria_labelledby: "pharos-lyrics-flag-ask",
+                        button {
+                            class: "pharos-button pharos-button-secondary",
+                            r#type: "button",
+                            disabled: busy,
+                            autofocus: true,
+                            onclick: move |_| on_flag.call(LyricsFlagReason::WrongSong),
+                            "Wrong song"
+                        }
+                        button {
+                            class: "pharos-button pharos-button-secondary",
+                            r#type: "button",
+                            disabled: busy,
+                            onclick: move |_| on_flag.call(LyricsFlagReason::OutOfTime),
+                            "Out of time"
+                        }
+                        button {
+                            class: "pharos-button pharos-button-quiet",
+                            r#type: "button",
+                            disabled: busy,
+                            onclick: move |_| open.set(false),
+                            "Cancel"
+                        }
+                    }
+                    if let FlagState::Failed(why) = &state {
+                        p { class: "pharos-error", role: "alert", "Could not flag the lyrics: {why}" }
+                    }
+                },
+                _ => rsx! {
+                    button {
+                        class: "pharos-button pharos-button-quiet pharos-lyrics-flag-open",
+                        r#type: "button",
+                        onclick: move |_| open.set(true),
+                        "Lyrics wrong?"
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// The thanks after a flag, naming what was flagged.
+pub fn flag_sent_text(reason: LyricsFlagReason) -> &'static str {
+    match reason {
+        LyricsFlagReason::WrongSong => "Flagged as another song's lyrics. Thanks.",
+        LyricsFlagReason::OutOfTime => "Flagged as out of time. Thanks.",
+    }
+}
+
+/// The `reason` label a flag is logged and counted under, as the server's.
+pub fn flag_label(reason: LyricsFlagReason) -> &'static str {
+    match reason {
+        LyricsFlagReason::WrongSong => "wrong_song",
+        LyricsFlagReason::OutOfTime => "out_of_time",
     }
 }
 
@@ -715,6 +813,49 @@ mod tests {
         );
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    fn render_flag(state: Option<FlagState>) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            move |()| {
+                rsx! {
+                    LyricsPanel {
+                        lyrics: synced(&[1_000, 3_000]),
+                        position_ms: 1_500,
+                        on_seek: |_| {},
+                        flag: state.clone(),
+                    }
+                }
+            },
+            (),
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    /// 051 FR-303: a quiet flag sits after the last line, not on any line;
+    /// without a way to send one there is none.
+    #[test]
+    fn the_lyrics_flag_follows_the_last_line() {
+        let html = render_flag(Some(FlagState::Idle));
+        let flag = html.find("Lyrics wrong?").expect("offered");
+        let last = html.rfind("pharos-lyrics-line").expect("lines");
+        assert!(flag > last, "after the lines: {html}");
+        assert!(!render_flag(None).contains("pharos-lyrics-flag"));
+    }
+
+    #[test]
+    fn a_sent_flag_thanks_the_listener_and_offers_no_second_one() {
+        let html = render_flag(Some(FlagState::Sent(LyricsFlagReason::OutOfTime)));
+        assert!(html.contains("Flagged as out of time"), "{html}");
+        assert!(html.contains("role=\"status\""), "{html}");
+        assert!(!html.contains("Lyrics wrong?"), "{html}");
+    }
+
+    #[test]
+    fn flag_labels_are_the_servers() {
+        assert_eq!(flag_label(LyricsFlagReason::WrongSong), "wrong_song");
+        assert_eq!(flag_label(LyricsFlagReason::OutOfTime), "out_of_time");
     }
 
     /// B1034: the TV remote passes over the lyrics lines by their class.
