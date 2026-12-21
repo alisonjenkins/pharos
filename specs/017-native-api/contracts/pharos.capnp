@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 57;
+const schemaVersion :UInt32 = 56;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -182,10 +182,10 @@ interface Session {
   # Signs the user out of one of their other devices at once (051 FR-802,
   # ADR 0169): its next call answers revoked. A device they hold no live
   # sign-in on (or an API key) answers notFound; this session's own device
-  # answers notPermitted (that is logout). Since schemaVersion 57.
+  # answers notPermitted (that is logout). Since schemaVersion 56.
   signOutDevice @21 (ctx :CallContext, deviceId :Text) -> (result :Done);
   # Signs the user out of every device but this one; API keys stay. Answers
-  # how many devices went. Since schemaVersion 57.
+  # how many devices went. Since schemaVersion 56.
   signOutOtherDevices @22 (ctx :CallContext) -> (result :SignedOutResult);
   # Capability getters return a capability, never fail; a revoked session makes
   # every call on the returned capability fail with Error.kind.revoked.

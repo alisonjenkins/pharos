@@ -56,7 +56,7 @@ them, from Settings → Devices, over the native API:
 ## Consequences
 
 - A lost or borrowed device can be ended without a password change.
-- `auth_tokens` gains two columns (migration 0086) and a write every five
+- `auth_tokens` gains two columns (migration 0085) and a write every five
   minutes per active token. The write is skipped by an in-process throttle,
   so with more than one replica each stamps on its own; the stamp is a hint,
   not a gate.
