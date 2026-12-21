@@ -17,13 +17,12 @@ use pharos_client::api::{
     Annotation, AnnotationKind, AnnotationPlace, BookFormat, ItemRef, NativeApi, NewAnnotation,
     PharosApi as _, ReadPosition,
 };
-use pharos_client::ClientError;
 use quire::{Locator, Publication, Target};
 use quire_web::{Action, Font, Selected, Settings, Start, Theme, View};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast as _;
 
-use super::annotate;
+use super::annotate::{self, note_log, Notes};
 use super::app::{call, this_device, Ctx};
 use super::comic_web::ComicView;
 use super::kept::{resume_place, server_place_to_adopt, KeptFormat};
@@ -1166,21 +1165,6 @@ fn flush(core: &RefCell<Option<Rc<Core>>>) {
 /// opened, so the Notes panel shows them with no connection.
 const NOTES_KEY: &str = "pharos.annotations.reader";
 
-fn note_log(
-    action: annotate::Action,
-    id: ItemRef,
-    kind: Option<AnnotationKind>,
-    outcome: annotate::Outcome,
-    reason: &str,
-) {
-    let line = annotate::log_line(action, id, kind, outcome, reason);
-    if outcome == annotate::Outcome::Ok {
-        platform::info(&line);
-    } else {
-        platform::warn(&line);
-    }
-}
-
 /// A note being written: on a new highlight (`selected`) or on a stored
 /// annotation (`editing`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1188,243 +1172,6 @@ struct Draft {
     editing: Option<u64>,
     selected: Option<Selected>,
     text: String,
-}
-
-/// The reader's bookmarks, highlights and notes on the open book, and the
-/// calls that change them. Every field is a signal, so it is `Copy`.
-#[derive(Clone, Copy)]
-struct Notes {
-    id: ItemRef,
-    api: Signal<Option<NativeApi>>,
-    list: Signal<Vec<Annotation>>,
-    /// The list is the device's copy: the server could not be asked.
-    stale: Signal<bool>,
-    /// The last call's failure, shown as an alert.
-    problem: Signal<Option<String>>,
-    busy: Signal<bool>,
-    loaded: Signal<bool>,
-}
-
-impl Notes {
-    fn new(id: ItemRef, api: Signal<Option<NativeApi>>) -> Self {
-        let cached = platform::stored_theme(NOTES_KEY)
-            .ok()
-            .flatten()
-            .and_then(|text| annotate::from_cache(&text, id));
-        let stale = cached.is_some();
-        Self {
-            id,
-            api,
-            list: Signal::new(cached.unwrap_or_default()),
-            stale: Signal::new(stale),
-            problem: Signal::new(None),
-            busy: Signal::new(false),
-            loaded: Signal::new(false),
-        }
-    }
-
-    fn online(&self) -> bool {
-        self.api.read().is_some() && !kept_web::is_offline()
-    }
-
-    fn api(&self) -> Option<NativeApi> {
-        self.api.peek().clone().filter(|_| !kept_web::is_offline())
-    }
-
-    /// Keeps `list` as the shown and the device's copy.
-    fn set(mut self, list: Vec<Annotation>) {
-        if let Err(e) = platform::store_theme(NOTES_KEY, &annotate::cache_text(self.id, &list)) {
-            platform::warn(&format!(
-                "pharos: annotation cache write failed item={} error={e}",
-                self.id
-            ));
-        }
-        self.list.set(list);
-    }
-
-    fn fail(mut self, action: annotate::Action, kind: Option<AnnotationKind>, e: &ClientError) {
-        note_log(
-            action,
-            self.id,
-            kind,
-            annotate::Outcome::of(e),
-            &e.to_string(),
-        );
-        self.problem.set(Some(annotate::problem(action, e)));
-    }
-
-    /// Asks the server for the list, once the connection is up.
-    fn load(mut self) {
-        if *self.loaded.peek() {
-            return;
-        }
-        let Some(api) = self.api() else {
-            note_log(
-                annotate::Action::Load,
-                self.id,
-                None,
-                annotate::Outcome::Offline,
-                "no connection; showing the device copy",
-            );
-            return;
-        };
-        self.loaded.set(true);
-        spawn(async move {
-            let ui = call("read", annotate::Action::Load.ui_action());
-            match api.annotations(&ui, self.id).await {
-                Ok(mut list) => {
-                    annotate::sort_reading_order(&mut list);
-                    note_log(
-                        annotate::Action::Load,
-                        self.id,
-                        None,
-                        annotate::Outcome::Ok,
-                        &format!("held={}", list.len()),
-                    );
-                    self.stale.set(false);
-                    self.problem.set(None);
-                    self.set(list);
-                }
-                Err(e) => {
-                    self.loaded.set(false);
-                    self.stale.set(true);
-                    self.fail(annotate::Action::Load, None, &e);
-                }
-            }
-        });
-    }
-
-    /// Adds `new`; `done` runs once it is stored.
-    fn add(mut self, new: NewAnnotation, done: impl FnOnce() + 'static) {
-        let kind = Some(new.kind);
-        let Some(api) = self.api() else {
-            note_log(
-                annotate::Action::Add,
-                self.id,
-                kind,
-                annotate::Outcome::Offline,
-                "no connection",
-            );
-            self.problem
-                .set(Some(annotate::NEEDS_CONNECTION.to_owned()));
-            return;
-        };
-        self.busy.set(true);
-        spawn(async move {
-            let ui = call("read", annotate::Action::Add.ui_action());
-            let answer = api.add_annotation(&ui, self.id, &new).await;
-            self.busy.set(false);
-            match answer {
-                Ok(stored) => {
-                    note_log(
-                        annotate::Action::Add,
-                        self.id,
-                        kind,
-                        annotate::Outcome::Ok,
-                        &format!(
-                            "id={} quote_bytes={} note_bytes={}",
-                            stored.id,
-                            new.quote.len(),
-                            new.note.len()
-                        ),
-                    );
-                    self.problem.set(None);
-                    let mut list = self.list.peek().clone();
-                    annotate::upsert(&mut list, stored);
-                    self.set(list);
-                    done();
-                }
-                Err(e) => self.fail(annotate::Action::Add, kind, &e),
-            }
-        });
-    }
-
-    fn edit(mut self, annotation: u64, note: String, done: impl FnOnce() + 'static) {
-        let kind = self
-            .list
-            .peek()
-            .iter()
-            .find(|a| a.id == annotation)
-            .map(|a| a.kind);
-        let Some(api) = self.api() else {
-            note_log(
-                annotate::Action::Edit,
-                self.id,
-                kind,
-                annotate::Outcome::Offline,
-                "no connection",
-            );
-            self.problem
-                .set(Some("Saving a note needs the connection.".to_owned()));
-            return;
-        };
-        self.busy.set(true);
-        spawn(async move {
-            let ui = call("read", annotate::Action::Edit.ui_action());
-            let answer = api.edit_annotation(&ui, annotation, &note).await;
-            self.busy.set(false);
-            match answer {
-                Ok(stored) => {
-                    note_log(
-                        annotate::Action::Edit,
-                        self.id,
-                        kind,
-                        annotate::Outcome::Ok,
-                        &format!("id={annotation} note_bytes={}", note.len()),
-                    );
-                    self.problem.set(None);
-                    let mut list = self.list.peek().clone();
-                    annotate::upsert(&mut list, stored);
-                    self.set(list);
-                    done();
-                }
-                Err(e) => self.fail(annotate::Action::Edit, kind, &e),
-            }
-        });
-    }
-
-    fn remove(mut self, annotation: u64) {
-        let kind = self
-            .list
-            .peek()
-            .iter()
-            .find(|a| a.id == annotation)
-            .map(|a| a.kind);
-        let Some(api) = self.api() else {
-            note_log(
-                annotate::Action::Remove,
-                self.id,
-                kind,
-                annotate::Outcome::Offline,
-                "no connection",
-            );
-            self.problem
-                .set(Some("Removing needs the connection.".to_owned()));
-            return;
-        };
-        self.busy.set(true);
-        spawn(async move {
-            let ui = call("read", annotate::Action::Remove.ui_action());
-            let answer = api.remove_annotation(&ui, annotation).await;
-            self.busy.set(false);
-            match answer {
-                Ok(()) => {
-                    note_log(
-                        annotate::Action::Remove,
-                        self.id,
-                        kind,
-                        annotate::Outcome::Ok,
-                        &format!("id={annotation}"),
-                    );
-                    self.problem.set(None);
-                    let mut list = self.list.peek().clone();
-                    annotate::remove(&mut list, annotation);
-                    self.set(list);
-                }
-                Err(e) => self.fail(annotate::Action::Remove, kind, &e),
-            }
-        });
-    }
 }
 
 /// The highlighted ranges of `list` that an EPUB can mark.
@@ -1497,7 +1244,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let core = use_hook(|| Rc::new(RefCell::new(None::<Rc<Core>>)));
     let started = use_hook(|| Rc::new(Cell::new(false)));
     let outbox = use_context::<OutboxCtx>().0;
-    let notes = use_hook(|| Notes::new(id, ctx.api));
+    let notes = use_hook(|| Notes::new(id, &ctx, "read", NOTES_KEY, kept_web::is_offline));
     let selection = use_signal(|| None::<Selected>);
     let mut draft = use_signal(|| None::<Draft>);
     let mut query = use_signal(String::new);

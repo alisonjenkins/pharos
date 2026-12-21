@@ -8,8 +8,17 @@
 //! `{namespace="pharos"} |= "pharos: annotation " |= "outcome=refused"`.
 //! A quote or a note is the reader's own text and is never logged.
 
-use pharos_client::api::{Annotation, AnnotationKind, AnnotationPlace, ItemRef};
+use std::rc::Rc;
+
+use dioxus::prelude::*;
+use pharos_client::api::{
+    Annotation, AnnotationKind, AnnotationPlace, ItemRef, NativeApi, NewAnnotation,
+};
 use pharos_client::ClientError;
+
+use super::app::{call, Ctx};
+use super::offline_library::OfflineLibrary;
+use super::platform;
 use quire::{Locator, PageLocator};
 use serde::{Deserialize, Serialize};
 
@@ -382,6 +391,277 @@ pub fn from_cache(text: &str, item: ItemRef) -> Option<Vec<Annotation>> {
         .collect();
     sort_reading_order(&mut list);
     Some(list)
+}
+
+/// Logs one call's end: `info` on success, `warn` on anything else.
+pub fn note_log(
+    action: Action,
+    id: ItemRef,
+    kind: Option<AnnotationKind>,
+    outcome: Outcome,
+    reason: &str,
+) {
+    let line = log_line(action, id, kind, outcome, reason);
+    if outcome == Outcome::Ok {
+        platform::info(&line);
+    } else {
+        platform::warn(&line);
+    }
+}
+
+/// A user's bookmarks, highlights and notes on one item (a book, or an
+/// audiobook's track), and the calls that change them. Every field is a
+/// signal (or plain data), so it is `Copy`.
+#[derive(Clone, Copy)]
+pub struct Notes {
+    /// The call's `ui_route`, and the device copy's key.
+    route: &'static str,
+    key: &'static str,
+    /// The app's offline library: set while the server cannot be reached.
+    device: Signal<Option<Rc<OfflineLibrary>>>,
+    /// The platform's own word that it is offline (a browser's `onLine`).
+    offline_now: fn() -> bool,
+    pub id: ItemRef,
+    api: Signal<Option<NativeApi>>,
+    pub list: Signal<Vec<Annotation>>,
+    /// The list is the device's copy: the server could not be asked.
+    pub stale: Signal<bool>,
+    /// The last call's failure, shown as an alert.
+    pub problem: Signal<Option<String>>,
+    pub busy: Signal<bool>,
+    loaded: Signal<bool>,
+}
+
+impl Notes {
+    /// Notes on `id`, with the device copy kept under `key` shown first.
+    /// Call inside a hook: it makes signals.
+    pub(super) fn new(
+        id: ItemRef,
+        ctx: &Ctx,
+        route: &'static str,
+        key: &'static str,
+        offline_now: fn() -> bool,
+    ) -> Self {
+        let api = ctx.api;
+        let cached = platform::stored_theme(key)
+            .ok()
+            .flatten()
+            .and_then(|text| from_cache(&text, id));
+        let stale = cached.is_some();
+        Self {
+            route,
+            key,
+            device: ctx.offline,
+            offline_now,
+            id,
+            api,
+            list: Signal::new(cached.unwrap_or_default()),
+            stale: Signal::new(stale),
+            problem: Signal::new(None),
+            busy: Signal::new(false),
+            loaded: Signal::new(false),
+        }
+    }
+
+    /// Whether adding, editing and removing can be sent now. Subscribes.
+    pub fn online(&self) -> bool {
+        self.api.read().is_some() && self.device.read().is_none() && !(self.offline_now)()
+    }
+
+    fn api(&self) -> Option<NativeApi> {
+        if self.device.peek().is_some() || (self.offline_now)() {
+            return None;
+        }
+        self.api.peek().clone()
+    }
+
+    /// Keeps `list` as the shown and the device's copy.
+    fn set(mut self, list: Vec<Annotation>) {
+        if let Err(e) = platform::store_theme(self.key, &cache_text(self.id, &list)) {
+            platform::warn(&format!(
+                "pharos: annotation cache write failed item={} error={e}",
+                self.id
+            ));
+        }
+        self.list.set(list);
+    }
+
+    fn fail(mut self, action: Action, kind: Option<AnnotationKind>, e: &ClientError) {
+        note_log(action, self.id, kind, Outcome::of(e), &e.to_string());
+        self.problem.set(Some(problem(action, e)));
+    }
+
+    /// Asks the server for the list, once the connection is up.
+    pub fn load(mut self) {
+        if *self.loaded.peek() {
+            return;
+        }
+        let Some(api) = self.api() else {
+            note_log(
+                Action::Load,
+                self.id,
+                None,
+                Outcome::Offline,
+                "no connection; showing the device copy",
+            );
+            return;
+        };
+        self.loaded.set(true);
+        spawn(async move {
+            let ui = call(self.route, Action::Load.ui_action());
+            match api.annotations(&ui, self.id).await {
+                Ok(mut list) => {
+                    sort_reading_order(&mut list);
+                    note_log(
+                        Action::Load,
+                        self.id,
+                        None,
+                        Outcome::Ok,
+                        &format!("held={}", list.len()),
+                    );
+                    self.stale.set(false);
+                    self.problem.set(None);
+                    self.set(list);
+                }
+                Err(e) => {
+                    self.loaded.set(false);
+                    self.stale.set(true);
+                    self.fail(Action::Load, None, &e);
+                }
+            }
+        });
+    }
+
+    /// Adds `new`; `done` runs once it is stored.
+    pub fn add(mut self, new: NewAnnotation, done: impl FnOnce() + 'static) {
+        let kind = Some(new.kind);
+        let Some(api) = self.api() else {
+            note_log(
+                Action::Add,
+                self.id,
+                kind,
+                Outcome::Offline,
+                "no connection",
+            );
+            self.problem.set(Some(NEEDS_CONNECTION.to_owned()));
+            return;
+        };
+        self.busy.set(true);
+        spawn(async move {
+            let ui = call(self.route, Action::Add.ui_action());
+            let answer = api.add_annotation(&ui, self.id, &new).await;
+            self.busy.set(false);
+            match answer {
+                Ok(stored) => {
+                    note_log(
+                        Action::Add,
+                        self.id,
+                        kind,
+                        Outcome::Ok,
+                        &format!(
+                            "id={} quote_bytes={} note_bytes={}",
+                            stored.id,
+                            new.quote.len(),
+                            new.note.len()
+                        ),
+                    );
+                    self.problem.set(None);
+                    let mut list = self.list.peek().clone();
+                    upsert(&mut list, stored);
+                    self.set(list);
+                    done();
+                }
+                Err(e) => self.fail(Action::Add, kind, &e),
+            }
+        });
+    }
+
+    pub fn edit(mut self, annotation: u64, note: String, done: impl FnOnce() + 'static) {
+        let kind = self
+            .list
+            .peek()
+            .iter()
+            .find(|a| a.id == annotation)
+            .map(|a| a.kind);
+        let Some(api) = self.api() else {
+            note_log(
+                Action::Edit,
+                self.id,
+                kind,
+                Outcome::Offline,
+                "no connection",
+            );
+            self.problem
+                .set(Some("Saving a note needs the connection.".to_owned()));
+            return;
+        };
+        self.busy.set(true);
+        spawn(async move {
+            let ui = call(self.route, Action::Edit.ui_action());
+            let answer = api.edit_annotation(&ui, annotation, &note).await;
+            self.busy.set(false);
+            match answer {
+                Ok(stored) => {
+                    note_log(
+                        Action::Edit,
+                        self.id,
+                        kind,
+                        Outcome::Ok,
+                        &format!("id={annotation} note_bytes={}", note.len()),
+                    );
+                    self.problem.set(None);
+                    let mut list = self.list.peek().clone();
+                    upsert(&mut list, stored);
+                    self.set(list);
+                    done();
+                }
+                Err(e) => self.fail(Action::Edit, kind, &e),
+            }
+        });
+    }
+
+    pub fn remove(mut self, annotation: u64) {
+        let kind = self
+            .list
+            .peek()
+            .iter()
+            .find(|a| a.id == annotation)
+            .map(|a| a.kind);
+        let Some(api) = self.api() else {
+            note_log(
+                Action::Remove,
+                self.id,
+                kind,
+                Outcome::Offline,
+                "no connection",
+            );
+            self.problem
+                .set(Some("Removing needs the connection.".to_owned()));
+            return;
+        };
+        self.busy.set(true);
+        spawn(async move {
+            let ui = call(self.route, Action::Remove.ui_action());
+            let answer = api.remove_annotation(&ui, annotation).await;
+            self.busy.set(false);
+            match answer {
+                Ok(()) => {
+                    note_log(
+                        Action::Remove,
+                        self.id,
+                        kind,
+                        Outcome::Ok,
+                        &format!("id={annotation}"),
+                    );
+                    self.problem.set(None);
+                    let mut list = self.list.peek().clone();
+                    remove(&mut list, annotation);
+                    self.set(list);
+                }
+                Err(e) => self.fail(Action::Remove, kind, &e),
+            }
+        });
+    }
 }
 
 #[cfg(test)]
