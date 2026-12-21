@@ -332,7 +332,17 @@ pub enum TokenScope {
     /// Media and image GET/HEAD endpoints only: what a native client without
     /// cookie support needs to load posters and media streams via `?api_key=`.
     Media,
+    /// A redeemed guest pass (ADR-0173): its group's join, state and leave,
+    /// and playback of what that group has queued, nothing else. The token's
+    /// user is the pass's minter, whose access every visibility check uses.
+    Guest {
+        pass: crate::guest_pass::GuestPassId,
+    },
 }
+
+/// The `scope` column's prefix for a [`TokenScope::Guest`] token; the pass
+/// id follows it.
+const GUEST_SCOPE_PREFIX: &str = "guest:";
 
 impl TokenScope {
     /// Stable string for logs and metrics labels.
@@ -341,15 +351,18 @@ impl TokenScope {
             Self::Full => "full",
             Self::Playback => "playback",
             Self::Media => "media",
+            Self::Guest { .. } => "guest",
         }
     }
 
     /// The value stored in the `scope` column. `Full` is stored as absent, so
     /// a row written by [`TokenStore::issue`] is the same row it always was.
-    pub fn to_stored(self) -> Option<&'static str> {
+    /// A guest token stores its pass: `guest:<pass id>`.
+    pub fn to_stored(self) -> Option<String> {
         match self {
             Self::Full => None,
-            Self::Playback | Self::Media => Some(self.label()),
+            Self::Playback | Self::Media => Some(self.label().to_owned()),
+            Self::Guest { pass } => Some(format!("{GUEST_SCOPE_PREFIX}{pass}")),
         }
     }
 
@@ -360,9 +373,23 @@ impl TokenScope {
             None | Some("full") => Ok(Self::Full),
             Some("playback") => Ok(Self::Playback),
             Some("media") => Ok(Self::Media),
-            Some(other) => Err(AuthError::Backend(format!(
-                "unknown token scope {other:?} in auth_tokens.scope"
-            ))),
+            Some(other) => other
+                .strip_prefix(GUEST_SCOPE_PREFIX)
+                .and_then(crate::guest_pass::GuestPassId::parse)
+                .map(|pass| Self::Guest { pass })
+                .ok_or_else(|| {
+                    AuthError::Backend(format!(
+                        "unknown token scope {other:?} in auth_tokens.scope"
+                    ))
+                }),
+        }
+    }
+
+    /// The pass a guest token was issued for; `None` for every other scope.
+    pub fn guest_pass(self) -> Option<crate::guest_pass::GuestPassId> {
+        match self {
+            Self::Guest { pass } => Some(pass),
+            _ => None,
         }
     }
 }
@@ -499,8 +526,9 @@ pub trait TokenStore: Send + Sync {
 
     /// How many sessions `user` holds besides the one on `device_id`: the
     /// distinct devices with a live full-scope login token, API keys and
-    /// restricted or child tokens excluded. What `MaxActiveSessions` caps
-    /// (T68, V579).
+    /// restricted or child tokens excluded, plus each live redeemed guest
+    /// pass the user minted, which counts against its minter (ADR-0173 T8).
+    /// What `MaxActiveSessions` caps (T68, V579).
     fn count_sessions_excluding_device(
         &self,
         user: UserId,
@@ -603,9 +631,17 @@ mod tests {
 
     #[test]
     fn token_scope_stored_roundtrip() {
-        for scope in [TokenScope::Full, TokenScope::Playback, TokenScope::Media] {
+        let guest = TokenScope::Guest {
+            pass: crate::guest_pass::GuestPassId::new(),
+        };
+        for scope in [
+            TokenScope::Full,
+            TokenScope::Playback,
+            TokenScope::Media,
+            guest,
+        ] {
             let stored = scope.to_stored();
-            let parsed = TokenScope::from_stored(stored).expect("roundtrip parse");
+            let parsed = TokenScope::from_stored(stored.as_deref()).expect("roundtrip parse");
             assert_eq!(parsed, scope);
         }
         assert_eq!(
@@ -613,5 +649,25 @@ mod tests {
             TokenScope::Full
         );
         assert!(TokenScope::from_stored(Some("bogus")).is_err());
+        assert!(TokenScope::from_stored(Some("guest:")).is_err());
+        assert!(TokenScope::from_stored(Some("guest:zz")).is_err());
+        assert_eq!(guest.label(), "guest");
+        assert!(guest.guest_pass().is_some());
+        assert!(TokenScope::Full.guest_pass().is_none());
+    }
+
+    #[test]
+    fn scope_labels_are_distinct() {
+        let labels = [
+            TokenScope::Full.label(),
+            TokenScope::Playback.label(),
+            TokenScope::Media.label(),
+            TokenScope::Guest {
+                pass: crate::guest_pass::GuestPassId::new(),
+            }
+            .label(),
+        ];
+        let set: std::collections::HashSet<_> = labels.iter().collect();
+        assert_eq!(set.len(), labels.len());
     }
 }
