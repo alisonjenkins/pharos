@@ -45,6 +45,7 @@ const MEDIA_COLUMNS: &str = "id, path, title, kind, size_bytes, duration_ms, con
     original_language, art_version, \
     book_format, book_page_count, book_author, book_publisher, book_series, \
     book_series_index, book_isbn, alternate_sources_json, video_3d_format, \
+    extra_type, extra_owner, extra_owner_stem, \
     imdb_rating, rt_tomatometer, \
     bpm_mille, tempo_source, energy_mille, audio_analysis_version, \
     audio_analysis_mtime, audio_analysis_size, file_mtime, file_size_seen, \
@@ -345,7 +346,7 @@ impl PostgresStore {
         let sql = format!(
             "SELECT {cols} FROM ({hit}) hit \
              JOIN media_items m ON m.id = hit.rid \
-             WHERE TRUE {kind_clause} \
+             WHERE m.extra_type IS NULL {kind_clause} \
              ORDER BY hit.score DESC, m.id ASC LIMIT {limit_ph} OFFSET {offset_ph}",
             cols = media_columns_prefixed_pg("m"),
             hit = Self::search_hit_subquery_pg(),
@@ -387,7 +388,7 @@ impl PostgresStore {
         };
         let sql = format!(
             "SELECT COUNT(*) FROM ({hit}) hit \
-             JOIN media_items m ON m.id = hit.rid WHERE TRUE {kind_clause}",
+             JOIN media_items m ON m.id = hit.rid WHERE m.extra_type IS NULL {kind_clause}",
             hit = Self::search_hit_subquery_pg(),
         );
         let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql))
@@ -1444,7 +1445,8 @@ impl MediaStore for PostgresStore {
     ) -> DomainResult<Vec<MediaItem>> {
         let sql = format!(
             "SELECT {MEDIA_COLUMNS} FROM media_items \
-             WHERE (match_source IS NULL OR match_source IN ('search','none','nfo_id')) \
+             WHERE extra_type IS NULL \
+               AND (match_source IS NULL OR match_source IN ('search','none','nfo_id')) \
                AND (metadata_refreshed_at IS NULL OR metadata_refreshed_at < $1) \
                AND (kind = 'movie' \
                     OR (kind = 'episode' AND EXISTS (SELECT 1 FROM series_metadata sm \
@@ -1840,7 +1842,7 @@ impl GenreStore for PostgresStore {
     async fn genres_with_counts(&self) -> DomainResult<Vec<GenreCount>> {
         let rows = sqlx::query_as::<_, (i32, String, String, i64)>(
             "SELECT g.id, g.name, g.wire_id, COUNT(ig.item_id) \
-             FROM genres g LEFT JOIN item_genres ig ON ig.genre_id = g.id \
+             FROM genres g LEFT JOIN item_genres ig ON ig.genre_id = g.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ig.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY g.id, g.name, g.wire_id ORDER BY g.name",
         )
         .fetch_all(&self.pool)
@@ -1864,7 +1866,7 @@ impl GenreStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT ig.item_id FROM item_genres ig \
              JOIN genres g ON g.id = ig.genre_id \
-             WHERE g.wire_id = $1 ORDER BY ig.item_id",
+             WHERE g.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ig.item_id AND x.extra_type IS NOT NULL) ORDER BY ig.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -2036,7 +2038,7 @@ impl PersonStore for PostgresStore {
         >(
             "SELECT p.id, p.name, p.sort_name, p.wire_id, p.provider_ids, p.thumb_url, \
                     COUNT(ip.item_id) \
-             FROM people p LEFT JOIN item_people ip ON ip.person_id = p.id \
+             FROM people p LEFT JOIN item_people ip ON ip.person_id = p.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY p.id, p.name, p.sort_name, p.wire_id, p.provider_ids, p.thumb_url \
              ORDER BY COALESCE(p.sort_name, p.name)",
         )
@@ -2136,7 +2138,7 @@ impl PersonStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT DISTINCT ip.item_id FROM item_people ip \
              JOIN people p ON p.id = ip.person_id \
-             WHERE p.wire_id = $1 ORDER BY ip.item_id",
+             WHERE p.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL) ORDER BY ip.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -2258,7 +2260,7 @@ impl PersonStore for PostgresStore {
             "SELECT ip.item_id, p.name, p.wire_id, ip.role, ip.character, ip.person_kind, \
                  ip.sort_order, p.thumb_url \
              FROM item_people ip JOIN people p ON p.id = ip.person_id \
-             WHERE p.wire_id = $1 \
+             WHERE p.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL) \
              ORDER BY ip.item_id, ip.role",
         )
         .bind(wire_id)
@@ -2299,7 +2301,7 @@ impl PersonStore for PostgresStore {
             "SELECT p.id, p.name, p.sort_name, p.wire_id, p.provider_ids, p.thumb_url \
              FROM people p \
              WHERE {} AND EXISTS (SELECT 1 FROM item_people ip \
-                 WHERE ip.person_id = p.id AND ip.person_kind IN ('Actor', 'GuestStar')) \
+                 WHERE ip.person_id = p.id AND ip.person_kind IN ('Actor', 'GuestStar') AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL)) \
              ORDER BY LENGTH(p.name), p.name LIMIT ${}",
             clauses.join(" AND "),
             words.len() + 1,
@@ -2483,7 +2485,7 @@ impl StudioStore for PostgresStore {
     async fn studios_with_counts(&self) -> DomainResult<Vec<StudioCount>> {
         let rows = sqlx::query_as::<_, (i32, String, String, i64)>(
             "SELECT s.id, s.name, s.wire_id, COUNT(is_.item_id) \
-             FROM studios s LEFT JOIN item_studios is_ ON is_.studio_id = s.id \
+             FROM studios s LEFT JOIN item_studios is_ ON is_.studio_id = s.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = is_.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY s.id, s.name, s.wire_id ORDER BY s.name",
         )
         .fetch_all(&self.pool)
@@ -2507,7 +2509,7 @@ impl StudioStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT is_.item_id FROM item_studios is_ \
              JOIN studios s ON s.id = is_.studio_id \
-             WHERE s.wire_id = $1 ORDER BY is_.item_id",
+             WHERE s.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = is_.item_id AND x.extra_type IS NOT NULL) ORDER BY is_.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -2695,7 +2697,7 @@ impl TagStore for PostgresStore {
     async fn tags_with_counts(&self) -> DomainResult<Vec<TagCount>> {
         let rows = sqlx::query_as::<_, (i32, String, String, i64)>(
             "SELECT t.id, t.name, t.wire_id, COUNT(it.item_id) \
-             FROM tags t LEFT JOIN item_tags it ON it.tag_id = t.id \
+             FROM tags t LEFT JOIN item_tags it ON it.tag_id = t.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = it.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY t.id, t.name, t.wire_id ORDER BY t.name",
         )
         .fetch_all(&self.pool)
@@ -2719,7 +2721,7 @@ impl TagStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT it.item_id FROM item_tags it \
              JOIN tags t ON t.id = it.tag_id \
-             WHERE t.wire_id = $1 ORDER BY it.item_id",
+             WHERE t.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = it.item_id AND x.extra_type IS NOT NULL) ORDER BY it.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -4552,7 +4554,7 @@ impl UserDataStore for PostgresStore {
             "SELECT u.item_id, u.played, u.play_count, u.last_played_position_ticks,
                     u.is_favorite, u.last_played_at, u.audio_stream_index, u.subtitle_stream_index
              FROM user_data u JOIN media_items m ON m.id = u.item_id
-             WHERE u.user_id = $1 AND m.kind = $2
+             WHERE u.user_id = $1 AND m.kind = $2 AND m.extra_type IS NULL
                AND (u.played <> 0 OR u.last_played_position_ticks > 0)
              ORDER BY u.last_played_at DESC, u.item_id DESC",
         )
@@ -4755,6 +4757,9 @@ struct MediaRow {
     book_series: Option<String>,
     book_series_index: Option<i64>,
     book_isbn: Option<String>,
+    extra_type: Option<String>,
+    extra_owner: Option<String>,
+    extra_owner_stem: Option<String>,
     alternate_sources_json: Option<String>,
     video_3d_format: Option<String>,
     imdb_rating: Option<f32>,
@@ -4807,7 +4812,7 @@ impl SeriesMetadataStore for PostgresStore {
                SELECT COALESCE(series_key, series_folder, series_name) AS series_key, \
                       MIN(series_name) AS series_name, MAX(series_year)::bigint AS series_year \
                FROM media_items \
-               WHERE kind = 'episode' AND series_name IS NOT NULL AND series_name <> '' \
+               WHERE extra_type IS NULL AND kind = 'episode' AND series_name IS NOT NULL AND series_name <> '' \
                  AND (match_source IS NULL OR match_source <> 'course') \
                GROUP BY COALESCE(series_key, series_folder, series_name) \
              ) s \
@@ -5571,6 +5576,21 @@ impl MediaRow {
                     series_index: self.book_series_index.map(|v| v as u32),
                     isbn: self.book_isbn,
                 }),
+            // FR-906 — an unknown `extra_type` token reads as "not an extra"
+            // rather than guessing a kind (a newer writer's row).
+            extra: match (
+                self.extra_type
+                    .as_deref()
+                    .and_then(pharos_core::ExtraKind::parse),
+                self.extra_owner,
+            ) {
+                (Some(kind), Some(owner_folder)) => Some(pharos_core::ExtraOf {
+                    kind,
+                    owner_folder,
+                    owner_stem: self.extra_owner_stem,
+                }),
+                _ => None,
+            },
             probe,
             series,
             created_at: self.created_at,

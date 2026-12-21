@@ -214,6 +214,7 @@ fn arb_item() -> impl Strategy<Value = MediaItem> {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
 }
 

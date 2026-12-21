@@ -20,7 +20,7 @@ const SERIES_DUE: &str = "SELECT sm.series_key, sm.series_name, sm.provider_ids,
 
 const FILMS_DUE: &str =
     "SELECT id, title, provider_ids, CAST(production_year AS BIGINT) FROM media_items \
-     WHERE kind = 'movie' AND (ratings_fetched_at IS NULL OR ratings_fetched_at < $1) \
+     WHERE kind = 'movie' AND extra_type IS NULL AND (ratings_fetched_at IS NULL OR ratings_fetched_at < $1) \
      ORDER BY ratings_fetched_at IS NOT NULL, ratings_fetched_at, id \
      LIMIT $2";
 
