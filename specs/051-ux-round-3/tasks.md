@@ -100,6 +100,6 @@ Ids for G9 are asked of the coordinator when each slice starts.
 - [ ] T051-900 Server address screen for the phone, TV and Kobo apps (FR-901). M
 - [ ] T051-901 Threat review for guest passes, written into its ADR (FR-902). Nothing ships before it is Accepted.
 - [ ] T051-902 Guest passes for watching together (FR-902). M
-- [x] T051-903 Limit by age rating per account, enforced on the server (FR-903). Enforcement already covered every by-id route, listing, rail, search and stream; this closed the filter facets (B1593), live TV (V1602), the rating catalogue's scores (B1592) and Manage's admin switch wiping the policy (B1590), and added the age limit picker to Manage's user cards. No SQL changed, so no postgres run is needed. Ids: B1590, B1592, B1593, V1602, V1603, V1612. M
+- [x] T051-903 Limit by age rating per account, enforced on the server (FR-903). Enforcement already covered every by-id route, listing, rail, search and stream; this closed the filter facets (B1593), live TV (V1602), the rating catalogue's scores (B1592) and Manage's admin switch wiping the policy (B1590), and added the age limit picker to Manage's user cards. No SQL changed; the match-nothing scope has a postgres conformance arm. Review added B1594 (Postgres 500 for an account with no library) and `PATCH /Users/{id}/Policy`. Ids: B1590, B1592, B1593, B1594, V1602, V1603, V1612. M
 - [ ] T051-904 Extras and trailers on the title page (FR-906). M
 - [ ] T051-905 Reactions in a group (FR-907). S
