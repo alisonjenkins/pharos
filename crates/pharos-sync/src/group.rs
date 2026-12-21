@@ -453,6 +453,12 @@ pub enum GroupMsg {
         sender: MemberId,
         playlist_item_id: Option<String>,
     },
+    /// The sender reacted (FR-907): every other member is told, at most one
+    /// reaction per member per [`REACTION_MIN_GAP`].
+    React {
+        sender: MemberId,
+        reaction: crate::messages::Reaction,
+    },
     /// `follow` false puts the member on its own tracks ("Just me"): group
     /// track changes are announced as before but are not meant for it. `true`
     /// puts it back on the group's.
@@ -677,6 +683,10 @@ pub enum RemoteCommand {
         #[serde(default)]
         playlist_item_id: Option<String>,
     },
+    React {
+        sender: MemberId,
+        reaction: crate::messages::Reaction,
+    },
     SetIgnoreWait {
         member_id: MemberId,
         ignore: bool,
@@ -888,6 +898,7 @@ impl RemoteCommand {
                 sender,
                 playlist_item_id,
             },
+            RemoteCommand::React { sender, reaction } => GroupMsg::React { sender, reaction },
             RemoteCommand::SetIgnoreWait { member_id, ignore } => {
                 GroupMsg::SetIgnoreWait { member_id, ignore }
             }
@@ -1527,6 +1538,58 @@ impl NextHoldOutcome {
     }
 }
 
+/// What became of a member's reaction (FR-907). The `outcome` label of
+/// `pharos_group_reaction_total`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReactionOutcome {
+    /// Passed on to every other member.
+    Sent,
+    /// The sender is not in the group's roster.
+    NotInGroup,
+    /// The sender reacted less than [`REACTION_MIN_GAP`] ago: dropped.
+    Throttled,
+}
+
+impl ReactionOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReactionOutcome::Sent => "sent",
+            ReactionOutcome::NotInGroup => "not_in_group",
+            ReactionOutcome::Throttled => "throttled",
+        }
+    }
+}
+
+/// The shortest gap between two reactions from one member that are both
+/// passed on, so a held key or a script cannot flood the group.
+pub const REACTION_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Pass `sender`'s reaction on to the rest of the group.
+fn react(
+    state: &mut GroupState,
+    sender: MemberId,
+    reaction: crate::messages::Reaction,
+) -> ReactionOutcome {
+    if !state.members.contains_key(&sender) {
+        return ReactionOutcome::NotInGroup;
+    }
+    let now = tokio::time::Instant::now();
+    if let Some(last) = state.last_reaction.get(&sender) {
+        if now.duration_since(*last) < REACTION_MIN_GAP {
+            return ReactionOutcome::Throttled;
+        }
+    }
+    state.last_reaction.insert(sender, now);
+    state.broadcast_except(
+        sender,
+        ServerMsg::Reacted {
+            reaction,
+            by: sender,
+        },
+    );
+    ReactionOutcome::Sent
+}
+
 fn record_next_hold_outcome(outcome: NextHoldOutcome) {
     metrics::counter!("pharos_group_next_hold_total", "outcome" => outcome.label()).increment(1);
 }
@@ -1732,6 +1795,8 @@ struct GroupState {
     /// The queue entry whose end the group keeps watching, and who asked
     /// (B1027). Only meaningful while that entry plays. Not persisted.
     next_held: Option<(String, MemberId)>,
+    /// When each member last had a reaction passed on (FR-907). Not persisted.
+    last_reaction: HashMap<MemberId, tokio::time::Instant>,
     /// `Some` while the readiness gate is open (group is `Waiting`).
     waiting: Option<WaitingGate>,
     /// Display name shown in the join dialog (set from `/SyncPlay/New`).
@@ -1772,6 +1837,7 @@ impl GroupState {
             tracks: GroupTracks::default(),
             tracks_pli: None,
             next_held: None,
+            last_reaction: HashMap::new(),
             waiting: None,
             group_name: "Watch Party".to_string(),
             delivery,
@@ -3726,6 +3792,7 @@ fn msg_member(msg: &GroupMsg) -> Option<MemberId> {
         GroupMsg::LeaderPlay { sender, .. }
         | GroupMsg::SetTracks { sender, .. }
         | GroupMsg::HoldNext { sender, .. }
+        | GroupMsg::React { sender, .. }
         | GroupMsg::LeaderPause { sender }
         | GroupMsg::LeaderSeek { sender, .. }
         | GroupMsg::Unpause { sender }
@@ -4681,6 +4748,21 @@ async fn handle(state: &mut GroupState, msg: GroupMsg) {
                 "syncplay: up next hold"
             );
             record_next_hold_outcome(outcome);
+        }
+        GroupMsg::React { sender, reaction } => {
+            let outcome = react(state, sender, reaction);
+            tracing::info!(
+                group = %state.id, member = %sender,
+                reaction = reaction.label(),
+                outcome = outcome.label(),
+                "syncplay: reaction"
+            );
+            metrics::counter!(
+                "pharos_group_reaction_total",
+                "outcome" => outcome.label(),
+                "reaction" => reaction.label(),
+            )
+            .increment(1);
         }
         GroupMsg::FollowTracks { member_id, follow } => {
             let Some(rec) = state.members.get_mut(&member_id) else {
@@ -6949,6 +7031,90 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(next_held(&mut rx1).await, None);
+    }
+
+    #[test]
+    fn reaction_labels_are_distinct_and_stable() {
+        use crate::messages::Reaction;
+        let outcomes = [
+            (ReactionOutcome::Sent, "sent"),
+            (ReactionOutcome::NotInGroup, "not_in_group"),
+            (ReactionOutcome::Throttled, "throttled"),
+        ];
+        let mut seen = HashSet::new();
+        for (outcome, label) in outcomes {
+            assert_eq!(outcome.label(), label);
+            assert!(seen.insert(label), "{label} repeated");
+        }
+        let reactions: HashSet<_> = Reaction::ALL.iter().map(|r| r.label()).collect();
+        assert_eq!(reactions.len(), Reaction::ALL.len());
+    }
+
+    async fn reacted(
+        rx: &mut mpsc::Receiver<ServerMsg>,
+    ) -> Option<(crate::messages::Reaction, MemberId)> {
+        let m = recv_matching(rx, Duration::from_millis(300), |m| {
+            matches!(m, ServerMsg::Reacted { .. })
+        })
+        .await?;
+        let ServerMsg::Reacted { reaction, by } = m else {
+            unreachable!()
+        };
+        Some((reaction, by))
+    }
+
+    /// V1604: a reaction reaches every other member, naming who sent it, and
+    /// not the sender; a second one inside `REACTION_MIN_GAP` is dropped, and
+    /// each outcome counts under `pharos_group_reaction_total{outcome,reaction}`.
+    /// Disarm check: with the gap check removed, the second reaction arrives.
+    #[tokio::test]
+    async fn a_reaction_reaches_the_others_and_a_flood_is_dropped() {
+        use crate::messages::Reaction;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let (h, sinks, mut rx1, _m1) = fresh().await;
+        let (m2, mut rx2) = add_member(&h, &sinks, "second").await;
+        let react = async |sender: MemberId, reaction: Reaction| {
+            h.tx.send(GroupMsg::React { sender, reaction })
+                .await
+                .unwrap();
+        };
+        react(m2, Reaction::Laugh).await;
+        assert_eq!(reacted(&mut rx1).await, Some((Reaction::Laugh, m2)));
+        assert_eq!(reacted(&mut rx2).await, None, "the sender is not told");
+
+        react(m2, Reaction::Clap).await; // inside the gap
+        assert_eq!(reacted(&mut rx1).await, None, "a flood is dropped");
+        react(MemberId::new(), Reaction::Wow).await; // not in the group
+        assert_eq!(reacted(&mut rx1).await, None);
+
+        tokio::time::sleep(REACTION_MIN_GAP).await;
+        react(m2, Reaction::Love).await;
+        assert_eq!(reacted(&mut rx1).await, Some((Reaction::Love, m2)));
+        let _ = snapshot_of(&h).await;
+
+        let snap = snapshotter.snapshot().into_vec();
+        let count = |outcome: &str| -> u64 {
+            snap.iter()
+                .filter(|(ck, _, _, _)| ck.key().name() == "pharos_group_reaction_total")
+                .filter(|(ck, _, _, _)| {
+                    ck.key()
+                        .labels()
+                        .any(|l| l.key() == "outcome" && l.value() == outcome)
+                })
+                .map(|(_, _, _, v)| match v {
+                    DebugValue::Counter(n) => *n,
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(count("sent"), 2, "{snap:?}");
+        assert_eq!(count("throttled"), 1, "{snap:?}");
+        assert_eq!(count("not_in_group"), 1, "{snap:?}");
     }
 
     /// V986: a member joining or coming back while the end is held is told so

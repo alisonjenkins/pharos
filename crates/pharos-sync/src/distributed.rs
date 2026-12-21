@@ -230,6 +230,7 @@ pub(crate) fn to_remote_command(msg: GroupMsg) -> Option<RemoteCommand> {
             sender,
             playlist_item_id,
         },
+        GroupMsg::React { sender, reaction } => RemoteCommand::React { sender, reaction },
         GroupMsg::SetIgnoreWait { member_id, ignore } => {
             RemoteCommand::SetIgnoreWait { member_id, ignore }
         }
@@ -428,6 +429,10 @@ mod tests {
         survives_the_bus(|| GroupMsg::FollowTracks {
             member_id: sender,
             follow: false,
+        });
+        survives_the_bus(|| GroupMsg::React {
+            sender,
+            reaction: crate::messages::Reaction::Laugh,
         });
     }
 

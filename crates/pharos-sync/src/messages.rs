@@ -79,6 +79,39 @@ pub enum TrackChoice {
     Off,
 }
 
+/// A reaction a member sends the rest of the group (spec 051 FR-907). A small
+/// fixed set, so a reaction carries no text a member typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reaction {
+    Laugh,
+    Love,
+    Wow,
+    Sad,
+    Clap,
+}
+
+impl Reaction {
+    pub const ALL: [Reaction; 5] = [
+        Reaction::Laugh,
+        Reaction::Love,
+        Reaction::Wow,
+        Reaction::Sad,
+        Reaction::Clap,
+    ];
+
+    /// Stable string for logs and metric labels.
+    pub fn label(self) -> &'static str {
+        match self {
+            Reaction::Laugh => "laugh",
+            Reaction::Love => "love",
+            Reaction::Wow => "wow",
+            Reaction::Sad => "sad",
+            Reaction::Clap => "clap",
+        }
+    }
+}
+
 /// The group's audio and subtitle choice and who made it last. Advisory:
 /// each following client applies it to its own player (ADR-0055).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +280,11 @@ pub enum ServerMsg {
         playlist_item_id: String,
         by: MemberId,
     },
+    /// `by` reacted (FR-907). Sent to every member but the sender. Native only.
+    Reacted {
+        reaction: Reaction,
+        by: MemberId,
+    },
     LeaderChange {
         leader: MemberId,
     },
@@ -325,6 +363,7 @@ impl ServerMsg {
             ServerMsg::Tracks { .. } => "tracks",
             ServerMsg::MemberTracks { .. } => "member_tracks",
             ServerMsg::NextHeld { .. } => "next_held",
+            ServerMsg::Reacted { .. } => "reacted",
             ServerMsg::LeaderChange { .. } => "leader_change",
             ServerMsg::MemberJoined { .. } => "member_joined",
             ServerMsg::MemberLeft { .. } => "member_left",
