@@ -929,6 +929,123 @@ pub fn flatten_toc(entries: &[TocEntry]) -> Vec<TocRow> {
     out
 }
 
+/// The chapter a place in reading-order item `spine` falls in: the last
+/// contents row that starts in that item or before it (the first of several
+/// starting in the same item).
+pub fn chapter_of(toc: &[TocRow], spine: u32) -> Option<&str> {
+    let mut best: Option<(usize, &str)> = None;
+    for row in toc {
+        let Some(target) = &row.target else {
+            continue;
+        };
+        let fits = u32::try_from(target.spine).is_ok_and(|s| s <= spine);
+        if fits && best.is_none_or(|(at, _)| target.spine > at) {
+            best = Some((target.spine, row.title.as_str()));
+        }
+    }
+    best.map(|(_, title)| title).filter(|t| !t.is_empty())
+}
+
+/// Where an annotation sits, as the reader reads it: the chapter of an EPUB
+/// place, a PDF's page, an audiobook's time.
+pub fn place_label(spot: super::annotate::Spot, toc: &[TocRow]) -> String {
+    use super::annotate::Spot;
+    match spot {
+        Spot::Text(l) => chapter_of(toc, l.spine).map_or_else(
+            || format!("Section {}", u64::from(l.spine) + 1),
+            str::to_owned,
+        ),
+        Spot::Page(p) => format!("Page {}", p.page()),
+        Spot::Time(ms) => super::playback::clock(ms),
+        Spot::Other => "Another reader's place".to_owned(),
+    }
+}
+
+/// One match of a search inside a section's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextHit {
+    /// Where the match starts, in UTF-16 units into the section's text, as
+    /// [`Locator::offset`] counts.
+    pub offset: u32,
+    /// The match with some words either side, on one line.
+    pub snippet: String,
+}
+
+/// Characters of context kept either side of a match.
+const SNIPPET_BEFORE: usize = 40;
+const SNIPPET_AFTER: usize = 60;
+
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// The query as it is matched: trimmed, one character per character, case
+/// folded. Empty when there is nothing to look for.
+pub fn search_query(query: &str) -> Vec<char> {
+    query.trim().chars().map(fold).collect()
+}
+
+/// Up to `cap` matches of `query` (from [`search_query`]) in `text`, case
+/// ignored, in order, none overlapping.
+pub fn find_in_text(text: &str, query: &[char], cap: usize) -> Vec<TextHit> {
+    let mut hits = Vec::new();
+    if query.is_empty() || cap == 0 {
+        return hits;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let folded: Vec<char> = chars.iter().copied().map(fold).collect();
+    let mut units = 0usize;
+    let mut unit_at = Vec::with_capacity(chars.len());
+    for c in &chars {
+        unit_at.push(units);
+        units = units.saturating_add(c.len_utf16());
+    }
+    let mut i = 0usize;
+    while i + query.len() <= folded.len() {
+        if folded.get(i..i + query.len()) == Some(query) {
+            let from = i.saturating_sub(SNIPPET_BEFORE);
+            let to = (i + query.len() + SNIPPET_AFTER).min(chars.len());
+            let piece: String = chars.get(from..to).unwrap_or_default().iter().collect();
+            let mut snippet = piece.split_whitespace().collect::<Vec<_>>().join(" ");
+            if from > 0 {
+                snippet.insert(0, '…');
+            }
+            if to < chars.len() {
+                snippet.push('…');
+            }
+            hits.push(TextHit {
+                offset: u32::try_from(unit_at.get(i).copied().unwrap_or(0)).unwrap_or(u32::MAX),
+                snippet,
+            });
+            if hits.len() >= cap {
+                break;
+            }
+            i += query.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// The line over a search's results.
+pub fn search_summary(hits: usize, capped: bool) -> String {
+    match (hits, capped) {
+        (0, _) => "No matches in this book.".to_owned(),
+        (1, _) => "1 match.".to_owned(),
+        (n, false) => format!("{n} matches."),
+        (n, true) => format!("The first {n} matches. Search for more words to narrow it."),
+    }
+}
+
+/// Search reads the book's text, which a PDF here does not expose.
+pub const PDF_SEARCH_NOTE: &str =
+    "Search works in EPUB books. This PDF is drawn as pictures of its pages, with no text to search.";
+
+/// Highlights need the book's text, which a PDF here does not expose.
+pub const PDF_HIGHLIGHT_NOTE: &str =
+    "Highlights and notes work in EPUB books. Bookmarks work here.";
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1720,5 +1837,54 @@ mod tests {
         assert_eq!(comic_page_mime("page-0002.jpg"), Some("image/jpeg"));
         assert_eq!(comic_page_mime("page-0002"), None);
         assert!(comic_page_order::<&str>(&[]).is_empty());
+    }
+
+    #[test]
+    fn search_ignores_case_and_counts_utf16_offsets() {
+        let text = "😀 Synthetic words. More synthetic WORDS here.";
+        let hits = find_in_text(text, &search_query("  words "), 10);
+        assert_eq!(hits.len(), 2);
+        // The emoji takes two units, the space one.
+        assert_eq!(hits[0].offset, 13);
+        assert!(hits[1].snippet.contains("WORDS"));
+        assert!(find_in_text(text, &search_query(""), 10).is_empty());
+        assert!(find_in_text(text, &search_query("absent"), 10).is_empty());
+    }
+
+    #[test]
+    fn search_stops_at_its_cap_and_snippets_are_one_line() {
+        let text = "ab\nab ".repeat(500);
+        let hits = find_in_text(&text, &search_query("ab"), 200);
+        assert_eq!(hits.len(), 200);
+        assert!(hits.iter().all(|h| !h.snippet.contains('\n')));
+        assert!(hits[150].snippet.starts_with('…'));
+        assert_eq!(find_in_text("aaaa", &search_query("aa"), 10).len(), 2);
+        assert_eq!(search_summary(0, false), "No matches in this book.");
+        assert!(search_summary(200, true).starts_with("The first 200"));
+    }
+
+    #[test]
+    fn a_place_is_named_by_its_chapter_page_or_time() {
+        use super::super::annotate::Spot;
+        let row = |title: &str, spine| TocRow {
+            depth: 0,
+            title: title.into(),
+            target: Some(Target {
+                spine,
+                fragment: None,
+            }),
+        };
+        let toc = vec![row("One", 1), row("One again", 1), row("Two", 4)];
+        assert_eq!(chapter_of(&toc, 0), None);
+        assert_eq!(chapter_of(&toc, 2), Some("One"));
+        assert_eq!(chapter_of(&toc, 9), Some("Two"));
+        let text = |spine| Spot::Text(Locator { spine, offset: 0 });
+        assert_eq!(place_label(text(3), &toc), "One");
+        assert_eq!(place_label(text(0), &toc), "Section 1");
+        assert_eq!(
+            place_label(Spot::Page(PageLocator::new(7).unwrap()), &[]),
+            "Page 7"
+        );
+        assert_eq!(place_label(Spot::Time(61_000), &[]), "1:01");
     }
 }
