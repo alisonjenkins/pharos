@@ -722,11 +722,22 @@ apply(20);",
 /// `None` hides them all. The WebView draws the cues itself.
 pub fn show_text_track(video_id: &str, track_id: Option<&str>) {
     set_text_track(video_id, track_id, "showing");
+    relift_cues(video_id);
 }
 
 pub fn lift_cues_as_shown(_video_id: &str) {}
 
-pub fn relift_cues(_video_id: &str) {}
+/// Raises the WebView's own cues when the viewer chose a raised height
+/// (051 FR-301), and puts back the ones it raised when they chose normal.
+/// A cue an author placed (a numeric line, a region, vertical text) is left
+/// where it was. Each showing track relifts its cues as they change, so the
+/// cues of a track still loading are raised as they show.
+pub fn relift_cues(video_id: &str) {
+    run(tv_page::relift_cues_js(
+        video_id,
+        super::subtitle_look::current().height.extra_lines(),
+    ));
+}
 
 /// Loads the text track `track_id` without drawing it, every other off.
 pub fn hide_text_track(video_id: &str, track_id: &str) {
@@ -2065,6 +2076,15 @@ pub fn note_token_user(user: &str, seen: Option<&str>) -> Result<(), String> {
 
 pub fn apply_subtitle_size(size: SubtitleSize) {
     set_root_attribute("data-subtitle-size", size.as_str());
+}
+
+/// The colour, background and height attributes `::cue` draws from
+/// (051 FR-301); the caller relifts the cues for a new height.
+pub fn apply_subtitle_look(look: super::subtitle_look::SubtitleLook) {
+    super::subtitle_look::set_current(look);
+    set_root_attribute("data-subtitle-colour", look.colour.attr());
+    set_root_attribute("data-subtitle-background", look.background.as_str());
+    set_root_attribute("data-subtitle-height", look.height.as_str());
 }
 
 pub fn apply_device(device: super::playback::DeviceClass) {

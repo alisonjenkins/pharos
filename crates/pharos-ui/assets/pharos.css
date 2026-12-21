@@ -2062,7 +2062,7 @@ input:focus-visible {
    the dark outline keeps white text readable on a white frame. */
 .pharos-video::cue,
 .pharos-cues::cue {
-  color: #fff; /* not themed: subtitles sit on the video, whose colours no theme sets */
+  color: var(--pharos-subtitle-colour);
   background: transparent;
   text-shadow: -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 0 3px #000, 0 2px 6px rgb(0 0 0 / 0.8); /* not themed: subtitles sit on the video */
   font-family: var(--px-font-ui);
@@ -2846,6 +2846,23 @@ input:focus-visible {
 :root[data-subtitle-size="extra-large"] {
   --pharos-subtitle-scale: 1.65;
 }
+/* The viewer's colour, background and height (spec 051 FR-301), set on
+   <html> by `apply_subtitle_look`. Plain text cues only: styled (ASS) and
+   image tracks keep their own look. Height moves a cue by its line
+   (`lift_cues`), not here. The yellow matches the Rust renderer's. */
+:root {
+  --pharos-subtitle-colour: #fff; /* not themed: subtitles sit on the video, whose colours no theme sets */
+  --pharos-subtitle-box: rgb(0 0 0 / 0.4); /* not themed: subtitles sit on the video */
+}
+:root[data-subtitle-colour="amber"] {
+  --pharos-subtitle-colour: #ffdd00; /* not themed: subtitles sit on the video */
+}
+:root[data-subtitle-background="none"] {
+  --pharos-subtitle-box: transparent;
+}
+:root[data-subtitle-background="solid"] {
+  --pharos-subtitle-box: #000; /* not themed: subtitles sit on the video */
+}
 /* `.pharos-cues` carries the same cue look to the non-native player's
    <video> (views/player.rs) without `.pharos-video`'s full-frame layout.
    `.pharos-video::cue`, not `video::cue`: the outline rule above has that
@@ -2854,7 +2871,7 @@ input:focus-visible {
 .pharos-video::cue,
 .pharos-cues::cue {
   font-size: calc(var(--pharos-subtitle-scale) * max(14px, min(2.8cqw, 5vh)));
-  background: rgb(0 0 0 / 0.4); /* not themed: subtitles sit on the video, whose colours no theme sets */
+  background: var(--pharos-subtitle-box);
 }
 /* The non-native player's full screen button puts the video itself in the
    top layer, out of its `.pharos-player` container, so its cues size
@@ -2868,7 +2885,7 @@ input:focus-visible {
     background: transparent;
   }
   video::-webkit-media-text-track-display {
-    background: rgb(0 0 0 / 0.4); /* not themed: subtitles sit on the video, whose colours no theme sets */
+    background: var(--pharos-subtitle-box);
     border-radius: 0.45em;
     padding: 0.05em 0.45em !important;
     width: fit-content !important;

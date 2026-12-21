@@ -68,6 +68,7 @@ struct Core {
     compositor: Box<dyn SubtitleCompositor>,
     viewport: Viewport,
     size_applied: SubtitleSize,
+    look_applied: super::subtitle_look::SubtitleLook,
     measure_due: bool,
     /// Whether the control bar showed at the last measure; `None` before the
     /// first, which sets the lift without a glide.
@@ -143,9 +144,11 @@ impl Core {
             bottom_inset: if glides { from } else { target },
         };
         let size = SIZE.with(Cell::get);
-        if size != self.size_applied {
+        let look = super::subtitle_look::current();
+        if size != self.size_applied || look != self.look_applied {
             self.size_applied = size;
-            self.renderer.set_style(style_for(size));
+            self.look_applied = look;
+            self.renderer.set_style(style_for(size, look));
         }
     }
 
@@ -327,6 +330,14 @@ pub fn set_size(size: SubtitleSize) {
     }
 }
 
+/// The viewer's colour, background and height (051 FR-301); shows on the
+/// next frame.
+pub fn set_look(look: super::subtitle_look::SubtitleLook) {
+    if super::subtitle_look::set_current(look) {
+        poke();
+    }
+}
+
 /// Whether the control bar shows; the subtitles clear it while it does.
 pub fn set_controls_visible(visible: bool) {
     if CONTROLS_VISIBLE.with(|c| c.replace(visible)) != visible {
@@ -456,7 +467,8 @@ pub async fn rust_subtitles(
         return Err(lose(reason, detail));
     }
     let size = SIZE.with(Cell::get);
-    renderer.set_style(style_for(size));
+    let look = super::subtitle_look::current();
+    renderer.set_style(style_for(size, look));
 
     let rvfc = js_sys::Reflect::get(&video, &"requestVideoFrameCallback".into())
         .ok()
@@ -470,6 +482,7 @@ pub async fn rust_subtitles(
         compositor,
         viewport: Viewport::full(1, 1),
         size_applied: size,
+        look_applied: look,
         measure_due: true,
         bar_shown: None,
         glide: None,
