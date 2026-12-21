@@ -7,7 +7,9 @@ use dioxus::prelude::*;
 
 use super::activity::{WaitPill, LOG_LINES};
 use super::seen::{initial, SeenRow};
-use super::together::{reaction_face, reaction_label, GroupSummary, Member, Reaction};
+use super::together::{
+    reaction_face, reaction_label, GroupSummary, GuestPass, Member, Reaction, GUEST_NAME_MAX,
+};
 
 /// The Together page: the groups running now, what each is watching, and a
 /// Join button on each (spec 038 FR-504). The group this device is in says
@@ -170,6 +172,14 @@ pub fn MemberStrip(
     /// a viewer who turned reactions off.
     #[props(default)]
     on_react: Option<EventHandler<Reaction>>,
+    /// The group's live guest passes (FR-902): a member whose id is a pass's
+    /// `member_id` is that pass's guest, and gets Remove guest.
+    #[props(default)]
+    guests: Vec<GuestPass>,
+    /// Ends a guest's pass (its id); `None` offers no Remove guest, as for a
+    /// guest viewer.
+    #[props(default)]
+    on_remove_guest: Option<EventHandler<String>>,
 ) -> Element {
     let shown = activity.len().saturating_sub(LOG_LINES);
     rsx! {
@@ -193,6 +203,18 @@ pub fn MemberStrip(
                         }
                         if own_tracks.contains(&member.id) {
                             span { class: "pharos-member-own-tracks", " own tracks" }
+                        }
+                        if let (Some(on_remove), Some(pass)) = (on_remove_guest, guest_of(&guests, &member.id)) {
+                            button {
+                                class: "pharos-button pharos-button-quiet is-small pharos-guest-remove",
+                                r#type: "button",
+                                aria_label: "Remove guest {member.name}",
+                                onclick: {
+                                    let id = pass.id.clone();
+                                    move |_| on_remove.call(id.clone())
+                                },
+                                "Remove guest"
+                            }
                         }
                     }
                 }
@@ -238,6 +260,11 @@ pub fn InvitePanel(
     note: Option<String>,
     on_copy: EventHandler<()>,
     on_close: EventHandler<()>,
+    /// The guest half (FR-902); `None` while the server has guest passes
+    /// off, or the viewer may not mint them.
+    #[props(default)]
+    guests: Option<GuestsView>,
+    #[props(default)] on_guest: EventHandler<GuestAction>,
 ) -> Element {
     rsx! {
         div {
@@ -270,6 +297,172 @@ pub fn InvitePanel(
                 }
                 if let Some(note) = note {
                     span { class: "pharos-invite-note", role: "status", "{note}" }
+                }
+            }
+            if let Some(guests) = guests {
+                GuestInvite { guests, on_guest }
+            }
+        }
+    }
+}
+
+/// The guest half of the invite panel as the player keeps it (FR-902).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestsView {
+    /// The group's live passes.
+    pub passes: Vec<GuestPass>,
+    /// The link just minted, whole: shown once, until Done.
+    pub link: Option<String>,
+    /// Why the last mint or remove was refused, in words.
+    pub refusal: Option<String>,
+    /// A mint is on its way.
+    pub busy: bool,
+    /// What the last copy of the link did.
+    pub note: Option<String>,
+}
+
+/// What the viewer did in the guest half.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestAction {
+    /// Make a link for a guest of this name.
+    Mint(String),
+    /// Put the minted link on the clipboard.
+    Copy,
+    /// Done with the minted link: it is not shown again.
+    Dismiss,
+    /// End this pass (its id).
+    Revoke(String),
+}
+
+/// The guest name field and the minted link's field, for focus and a manual
+/// copy.
+pub const GUEST_NAME_ID: &str = "pharos-guest-name";
+pub const GUEST_LINK_ID: &str = "pharos-guest-link";
+
+/// The pass whose guest is the member `member_id`.
+pub fn guest_of<'a>(passes: &'a [GuestPass], member_id: &str) -> Option<&'a GuestPass> {
+    passes
+        .iter()
+        .find(|p| !p.member_id.is_empty() && p.member_id == member_id)
+}
+
+/// Invite a guest (FR-902): a name, then a link that works once, on one
+/// device, for tonight; the live passes, each with Remove.
+#[component]
+pub fn GuestInvite(guests: GuestsView, on_guest: EventHandler<GuestAction>) -> Element {
+    let mut naming = use_signal(|| false);
+    let mut name = use_signal(String::new);
+    let GuestsView {
+        passes,
+        link,
+        refusal,
+        busy,
+        note,
+    } = guests;
+    rsx! {
+        section { class: "pharos-guest-invite", aria_label: "Invite a guest",
+            if let Some(link) = link {
+                p { class: "pharos-invite-text",
+                    "Send this to your guest. It works once, on one device, for tonight."
+                }
+                input {
+                    id: GUEST_LINK_ID,
+                    class: "pharos-invite-link",
+                    r#type: "text",
+                    readonly: true,
+                    aria_label: "Guest link",
+                    value: "{link}",
+                }
+                div { class: "pharos-invite-actions",
+                    button {
+                        class: "pharos-button is-small",
+                        r#type: "button",
+                        onclick: move |_| on_guest.call(GuestAction::Copy),
+                        "Copy guest link"
+                    }
+                    button {
+                        class: "pharos-button pharos-button-secondary is-small",
+                        r#type: "button",
+                        onclick: move |_| {
+                            naming.set(false);
+                            name.set(String::new());
+                            on_guest.call(GuestAction::Dismiss);
+                        },
+                        "Done"
+                    }
+                    if let Some(note) = note {
+                        span { class: "pharos-invite-note", role: "status", "{note}" }
+                    }
+                }
+            } else if naming() {
+                form {
+                    class: "pharos-guest-form",
+                    onsubmit: move |evt: FormEvent| {
+                        evt.prevent_default();
+                        on_guest.call(GuestAction::Mint(name.peek().clone()));
+                    },
+                    label { r#for: GUEST_NAME_ID, class: "pharos-invite-text", "Guest's name" }
+                    input {
+                        id: GUEST_NAME_ID,
+                        class: "pharos-invite-link",
+                        r#type: "text",
+                        maxlength: "{GUEST_NAME_MAX}",
+                        autocomplete: "off",
+                        value: "{name}",
+                        oninput: move |evt: FormEvent| name.set(evt.value()),
+                    }
+                    div { class: "pharos-invite-actions",
+                        button {
+                            class: "pharos-button is-small",
+                            r#type: "submit",
+                            disabled: busy,
+                            if busy { "Making a link…" } else { "Make guest link" }
+                        }
+                        button {
+                            class: "pharos-button pharos-button-quiet is-small",
+                            r#type: "button",
+                            onclick: move |_| naming.set(false),
+                            "Cancel"
+                        }
+                    }
+                }
+            } else {
+                div { class: "pharos-invite-actions",
+                    button {
+                        class: "pharos-button pharos-button-secondary is-small pharos-guest-start",
+                        r#type: "button",
+                        title: "A link for someone without an account here, good for tonight",
+                        onclick: move |_| {
+                            naming.set(true);
+                            super::focus_after_render(GUEST_NAME_ID.to_owned());
+                        },
+                        "Invite a guest"
+                    }
+                }
+            }
+            if let Some(refusal) = refusal {
+                p { class: "pharos-guest-refusal", role: "alert", "{refusal}" }
+            }
+            if !passes.is_empty() {
+                ul { class: "pharos-guest-list", aria_label: "Guests",
+                    for pass in passes {
+                        li { key: "{pass.id}", class: "pharos-guest",
+                            span { class: "pharos-guest-name", "{pass.name}" }
+                            span { class: "pharos-guest-state",
+                                if pass.redeemed { " joined" } else { " waiting" }
+                            }
+                            button {
+                                class: "pharos-button pharos-button-quiet is-small",
+                                r#type: "button",
+                                aria_label: "Remove {pass.name}",
+                                onclick: {
+                                    let id = pass.id.clone();
+                                    move |_| on_guest.call(GuestAction::Revoke(id.clone()))
+                                },
+                                "Remove"
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -508,6 +701,124 @@ mod tests {
         );
         assert!(html.contains(">Join<"), "{html}");
         assert!(!html.contains("No one is watching"), "{html}");
+    }
+
+    fn pass(id: &str, name: &str, member_id: &str) -> GuestPass {
+        GuestPass {
+            id: id.into(),
+            name: name.into(),
+            group_id: "g1".into(),
+            minted_by: "ali".into(),
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            redeemed: !member_id.is_empty(),
+            member_id: member_id.into(),
+        }
+    }
+
+    fn panel(guests: Option<GuestsView>) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            |guests: Option<GuestsView>| {
+                rsx! {
+                    InvitePanel {
+                        url: "http://h/ui/together/g1",
+                        note: None,
+                        on_copy: |_| {},
+                        on_close: |_| {},
+                        guests,
+                    }
+                }
+            },
+            guests,
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    /// FR-902: the invite panel offers Invite a guest only while the server
+    /// lists guest passes (`None` when it refused).
+    #[test]
+    fn the_guest_invite_shows_only_when_guest_passes_answer() {
+        let off = panel(None);
+        assert!(!off.contains("Invite a guest"), "{off}");
+        assert!(off.contains("Copy link"), "the member invite stays: {off}");
+        let on = panel(Some(GuestsView::default()));
+        assert!(on.contains(">Invite a guest<"), "{on}");
+        assert!(
+            on.contains(
+                r#"class="pharos-button pharos-button-secondary is-small pharos-guest-start""#
+            ),
+            "the button family's secondary pill: {on}"
+        );
+    }
+
+    /// A minted link shows whole, with Copy and the once-tonight note.
+    #[test]
+    fn a_minted_link_shows_with_copy_and_how_long_it_works() {
+        let html = panel(Some(GuestsView {
+            passes: vec![pass("p1", "Sam", "")],
+            link: Some("https://h.example/ui/guest#ab.cd".into()),
+            ..GuestsView::default()
+        }));
+        assert!(
+            html.contains(r#"value="https://h.example/ui/guest#ab.cd""#),
+            "{html}"
+        );
+        assert!(html.contains(">Copy guest link<"), "{html}");
+        assert!(
+            html.contains("works once, on one device, for tonight"),
+            "{html}"
+        );
+        assert!(!html.contains(">Invite a guest<"), "{html}");
+        assert!(html.contains("Sam"), "{html}");
+        assert!(html.contains(" waiting"), "{html}");
+        assert!(html.contains(r#"aria-label="Remove Sam""#), "{html}");
+    }
+
+    /// A refused mint says why as an alert.
+    #[test]
+    fn a_refused_mint_says_why_as_an_alert() {
+        let html = panel(Some(GuestsView {
+            refusal: Some(super::super::together::GuestRefusal::GroupLimit { max: 8 }.text()),
+            ..GuestsView::default()
+        }));
+        assert!(html.contains(r#"role="alert""#), "{html}");
+        assert!(html.contains("already has 8 guest passes"), "{html}");
+        let quiet = panel(Some(GuestsView::default()));
+        assert!(!quiet.contains(r#"role="alert""#), "{quiet}");
+    }
+
+    /// A joined guest on the strip gets Remove guest, matched by its member
+    /// id; no one else does, and a viewer who may not remove sees none.
+    #[test]
+    fn a_joined_guest_on_the_strip_can_be_removed() {
+        fn strip(removable: bool) -> String {
+            let mut dom = VirtualDom::new_with_props(
+                |removable: bool| {
+                    rsx! {
+                        MemberStrip {
+                            members: vec![
+                                Member { id: "a".into(), name: "Ali".into(), buffering: false, own_tracks: false },
+                                Member { id: "g".into(), name: "Sam (guest)".into(), buffering: false, own_tracks: false },
+                            ],
+                            on_leave: |_| {},
+                            guests: vec![pass("p1", "Sam", "g"), pass("p2", "Jo", "")],
+                            on_remove_guest: removable.then_some(EventHandler::new(|_id: String| {})),
+                        }
+                    }
+                },
+                removable,
+            );
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        }
+        let html = strip(true);
+        assert_eq!(html.matches(">Remove guest<").count(), 1, "{html}");
+        assert!(
+            html.contains(r#"aria-label="Remove guest Sam (guest)""#),
+            "{html}"
+        );
+        assert!(!strip(false).contains("Remove guest"));
     }
 
     /// FR-907: the member strip offers the five reactions, each named for a

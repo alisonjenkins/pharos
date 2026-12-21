@@ -1540,6 +1540,98 @@ pub fn page_origin() -> String {
         .unwrap_or_default()
 }
 
+/// Where a link meant for another device starts: the page's origin.
+pub fn link_origin() -> String {
+    page_origin()
+}
+
+/// The guest page's fragment (spec 051 FR-902), taken off the address bar
+/// at once with `history.replaceState`, so the pass's secret is not left on
+/// show or in the tab's history. `None` when there is none.
+pub fn take_guest_fragment() -> Option<String> {
+    let window = web_sys::window()?;
+    let location = window.location();
+    let hash = location.hash().ok().filter(|h| h.len() > 1)?;
+    let path = location.pathname().unwrap_or_default();
+    let search = location.search().unwrap_or_default();
+    let cleared = window.history().and_then(|h| {
+        h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{path}{search}")))
+    });
+    if let Err(e) = cleared {
+        warn(&format!(
+            "pharos: guest link fragment not cleared error={}",
+            js_message(&e)
+        ));
+    }
+    Some(hash)
+}
+
+/// `POST /pharos/guest/redeem` with the link's JSON body: same-origin, so
+/// the browser's `Origin` is the page's, which the server requires.
+pub async fn redeem_guest(body: String) -> super::guest_page::RedeemReply {
+    use super::guest_page::RedeemReply;
+    let request = Request::post(pharos_client::guest::REDEEM_PATH)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body);
+    let request = match request {
+        Ok(request) => request,
+        Err(e) => return RedeemReply::Failed(e.to_string()),
+    };
+    match request.send().await {
+        Ok(resp) => RedeemReply::Status {
+            status: resp.status(),
+            retry_after: resp
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.trim().parse().ok()),
+            body: resp.text().await.unwrap_or_default(),
+        },
+        Err(e) => RedeemReply::Failed(e.to_string()),
+    }
+}
+
+/// Opens `/pharos/rpc` and resumes the guest's `token`. The returned
+/// future holds the connection and resolves with its close reason.
+pub async fn open_guest(
+    call: &CallInfo,
+    token: &str,
+) -> Result<super::guest_page::GuestOpen, super::guest_page::OpenFailure> {
+    use super::guest_page::{GuestOpen, OpenFailure};
+    let mut conn = browser::connect(&rpc_url())
+        .await
+        .map_err(|e| OpenFailure::Failed(e.to_string()))?;
+    let session = pharos_client::resume_token(&conn.bootstrap, call, token)
+        .await
+        .map_err(|e| {
+            if e.needs_sign_in() {
+                OpenFailure::Ended
+            } else {
+                OpenFailure::Failed(e.to_string())
+            }
+        })?;
+    Ok(GuestOpen {
+        api: NativeApi::new(&session),
+        closed: Box::pin(async move { conn.closed().await.reason }),
+    })
+}
+
+/// `POST /Items/{item}/PlaybackInfo` on the guest token, which the server
+/// answers only for an item in the guest's group's queue.
+pub async fn guest_playback_info(item: &str, token: &str) -> Result<String, String> {
+    let request = Request::post(&format!("/Items/{item}/PlaybackInfo"))
+        .header("X-Emby-Token", token)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(super::guest_page::PLAYBACK_INFO_BODY)
+        .map_err(|e| e.to_string())?;
+    let resp = request.send().await.map_err(|e| e.to_string())?;
+    if !resp.ok() {
+        return Err(format!("the server answered {}", resp.status()));
+    }
+    resp.text().await.map_err(|e| e.to_string())
+}
+
 /// Puts `text` on the clipboard; `false` when the browser refused or has no
 /// clipboard (`navigator.clipboard` needs a secure context, so plain-http
 /// LAN pages have none).

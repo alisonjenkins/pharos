@@ -14,7 +14,8 @@ use pharos_client::{CallInfo, ClientError};
 use super::platform::{sleep_ms, warn};
 use super::seen::MemberSeen;
 use super::together::{
-    self, ClockReply, GroupClient, GroupError, GroupSink, GroupStart, GroupSummary, Member,
+    self, ClockReply, GroupClient, GroupError, GroupSink, GroupStart, GroupSummary, GuestPass,
+    GuestRefusal, Member, MintedGuestPass,
 };
 use super::track_follow::{GroupTracksView, TrackChoice};
 
@@ -73,6 +74,18 @@ fn group_error(e: ClientError) -> GroupError {
             ..
         } => GroupError("You can't watch together here".into()),
         other => GroupError(other.to_string()),
+    }
+}
+
+/// A guest pass call's refusal in the invite panel's terms. A server older
+/// than the methods (schema 61) answers unimplemented: no passes there.
+fn guest_error(e: ClientError) -> GuestRefusal {
+    if e.is_unimplemented() {
+        return GuestRefusal::Off;
+    }
+    match e {
+        ClientError::Api { kind, reason, .. } => GuestRefusal::from_api(kind, &reason),
+        other => GuestRefusal::Other(other.to_string()),
     }
 }
 
@@ -397,6 +410,25 @@ impl GroupClient for Groups {
     async fn react(&self, reaction: super::together::Reaction) -> Result<(), GroupError> {
         let m = self.membership()?;
         m.react(&self.call, reaction).await.map_err(group_error)
+    }
+
+    async fn guest_passes(&self) -> Result<Vec<GuestPass>, GuestRefusal> {
+        let m = self.membership().map_err(|e| GuestRefusal::Other(e.0))?;
+        m.guest_passes(&self.call).await.map_err(guest_error)
+    }
+
+    async fn mint_guest_pass(&self, name: String) -> Result<MintedGuestPass, GuestRefusal> {
+        let m = self.membership().map_err(|e| GuestRefusal::Other(e.0))?;
+        m.mint_guest_pass(&self.call, &name)
+            .await
+            .map_err(guest_error)
+    }
+
+    async fn revoke_guest_pass(&self, id: String) -> Result<(), GuestRefusal> {
+        let m = self.membership().map_err(|e| GuestRefusal::Other(e.0))?;
+        m.revoke_guest_pass(&self.call, &id)
+            .await
+            .map_err(guest_error)
     }
 
     async fn hold_next(&self, playlist_item_id: String) -> Result<(), GroupError> {
