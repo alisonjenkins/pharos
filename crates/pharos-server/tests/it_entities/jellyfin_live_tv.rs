@@ -865,3 +865,68 @@ async fn saving_an_age_limit_that_withholds_live_tv_ends_an_open_relay() {
         .sum();
     assert_eq!(counted, 1);
 }
+
+/// V1602 (B1590 review): the channel logo is public (ADR 0040), so a
+/// credential the store cannot check is served as anonymous, the redirect,
+/// not a 503, counted under `pharos_live_tv_logo_unchecked_total`; a
+/// credential that does not resolve is anonymous too, as on the item image
+/// routes. Disarm check: answering the store error as `optional_bearer`
+/// does gives the 503.
+#[actix_web::test]
+async fn a_channel_logo_whose_credential_cannot_be_checked_is_served_anonymously() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+
+    let (state, token, _td) = seed_state_with_live_tv().await;
+    let app = test::init_service(build_app(state.clone())).await;
+    let logo = |token: &str| {
+        test::TestRequest::get()
+            .uri("/LiveTv/Channels/bbc1/Images/Primary")
+            .insert_header(("X-Emby-Token", token))
+            .to_request()
+    };
+    let redirect = |resp: actix_web::dev::ServiceResponse| {
+        (
+            resp.status().as_u16(),
+            resp.headers()
+                .get("location")
+                .map(|v| v.to_str().unwrap().to_string()),
+        )
+    };
+    let expected = (302, Some("https://example/bbc.png".to_string()));
+    assert_eq!(
+        redirect(test::call_service(&app, logo("not-a-token")).await),
+        expected,
+        "an unknown credential is anonymous"
+    );
+
+    #[cfg(feature = "postgres")]
+    let sqlite = match &state.stores {
+        pharos_store_sqlx::any::AnyStore::Sqlite(s) => s,
+        pharos_store_sqlx::any::AnyStore::Postgres(_) => panic!("the fixture is sqlite"),
+    };
+    #[cfg(not(feature = "postgres"))]
+    let sqlite = &state.stores;
+    sqlx::query("DROP TABLE auth_tokens")
+        .execute(sqlite.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        redirect(test::call_service(&app, logo(&token)).await),
+        expected,
+        "a credential the store cannot check is anonymous"
+    );
+
+    let counted: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "pharos_live_tv_logo_unchecked_total")
+        .map(|(.., v)| match v {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    assert_eq!(counted, 1);
+}
