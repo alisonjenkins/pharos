@@ -700,3 +700,168 @@ async fn an_age_limit_that_hides_unrated_titles_withholds_live_tv() {
         .sum();
     assert_eq!(counted, 1);
 }
+
+/// A fake provider whose `/live/endless` sends a small TS chunk every 10 ms
+/// until the client goes away: a live channel that never ends by itself.
+fn endless_provider() -> actix_test::TestServer {
+    actix_test::start(|| {
+        App::new().route(
+            "/live/endless",
+            web::get().to(|| async {
+                let chunks = futures_util::stream::unfold((), |()| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    Some((
+                        Ok::<_, actix_web::Error>(web::Bytes::from_static(b"TS")),
+                        (),
+                    ))
+                });
+                actix_web::HttpResponse::Ok()
+                    .insert_header(("content-type", "video/mp2t"))
+                    .streaming(chunks)
+            }),
+        )
+    })
+}
+
+/// The next chunk of a streaming response body (`None` once it ended),
+/// failing after `wait`.
+async fn next_chunk<B: actix_web::body::MessageBody + Unpin>(
+    body: &mut B,
+    wait: std::time::Duration,
+) -> Result<Option<web::Bytes>, &'static str> {
+    let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_next(cx));
+    match tokio::time::timeout(wait, next).await {
+        Ok(Some(Ok(bytes))) => Ok(Some(bytes)),
+        Ok(Some(Err(_))) => Err("body error"),
+        Ok(None) => Ok(None),
+        Err(_) => Err("no chunk in time"),
+    }
+}
+
+/// V1602 (B1590 review): an admin saving an age limit that hides unrated
+/// titles ends a live TV relay that account already has open, not only its
+/// next request: the relay re-checks the account on the policy write's
+/// announcement and the stream ends, counted under
+/// `pharos_live_tv_access_denied_total{route="relay",reason="unrated_blocked"}`.
+/// A limit that leaves unrated titles in keeps the relay running. Disarm
+/// check: with the relay no longer listening for announcements, the stream
+/// keeps sending after the save.
+#[actix_web::test]
+async fn saving_an_age_limit_that_withholds_live_tv_ends_an_open_relay() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+
+    let provider = endless_provider();
+    let m3u = format!(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"live\",Live\nhttp://{}/live/endless\n",
+        provider.addr()
+    );
+    let (state, _token, _td) = seed_state_with_m3u(&m3u).await;
+    let admin = UserId::new();
+    state
+        .stores
+        .create(UserRecord {
+            id: admin,
+            name: "admin".into(),
+            password_hash: SecretString::new("x"),
+            policy: UserPolicy {
+                admin: true,
+                ..UserPolicy::default()
+            },
+        })
+        .await
+        .unwrap();
+    let admin_token = state.stores.issue(admin, "a").await.unwrap();
+    let kid = UserId::new();
+    state
+        .stores
+        .create(UserRecord {
+            id: kid,
+            name: "kid".into(),
+            password_hash: SecretString::new("x"),
+            policy: UserPolicy::default(),
+        })
+        .await
+        .unwrap();
+    let kid_token = state.stores.issue(kid, "k").await.unwrap();
+    let app = test::init_service(build_app(state)).await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/LiveTv/Channels/live/Stream")
+            .insert_header(("X-Emby-Token", kid_token.0.expose()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.into_body();
+    let wait = std::time::Duration::from_secs(5);
+    assert!(next_chunk(&mut body, wait).await.unwrap().is_some());
+
+    let patch = |policy: serde_json::Value| {
+        test::TestRequest::patch()
+            .uri(&format!("/Users/{}/Policy", kid.0.simple()))
+            .insert_header(("X-Emby-Token", admin_token.0.expose()))
+            .set_json(policy)
+            .to_request()
+    };
+    // A limit alone leaves live TV on: the relay goes on.
+    let saved = test::call_service(&app, patch(serde_json::json!({ "MaxParentalRating": 10 })))
+        .await
+        .status();
+    assert_eq!(saved, 204);
+    for _ in 0..3 {
+        assert!(
+            next_chunk(&mut body, wait).await.unwrap().is_some(),
+            "a limit that lets unrated titles in keeps the relay"
+        );
+    }
+
+    let saved = test::call_service(
+        &app,
+        patch(serde_json::json!({ "BlockUnratedItems": ["Movie"] })),
+    )
+    .await
+    .status();
+    assert_eq!(saved, 204);
+    // Chunks already read from upstream may still drain; the stream then ends.
+    let mut ended = false;
+    for _ in 0..50 {
+        match next_chunk(&mut body, wait).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                ended = true;
+                break;
+            }
+            Err(e) => panic!("relay: {e}"),
+        }
+    }
+    assert!(
+        ended,
+        "the relay kept streaming after the age limit was saved"
+    );
+
+    let counted: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| {
+            key.key().name() == "pharos_live_tv_access_denied_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "route" && l.value() == "relay")
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "reason" && l.value() == "unrated_blocked")
+        })
+        .map(|(.., v)| match v {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    assert_eq!(counted, 1);
+}
