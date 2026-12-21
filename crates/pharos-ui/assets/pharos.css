@@ -766,7 +766,8 @@ input:focus-visible {
 .pharos-poster-press {
   display: contents;
 }
-/* A held finger plays: no link callout or text selection under it. */
+/* A held finger plays: no link callout or text selection under it.
+   has-allowed: touch only, and the TV has no touch (spec 051 FR-602). */
 .pharos-rail-items > li:has(> .pharos-poster-play) > .pharos-poster {
   -webkit-touch-callout: none;
   user-select: none;
