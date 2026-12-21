@@ -30,12 +30,17 @@ pub enum Route {
     Playback,
     /// What this account shares with the server (diagnostics), under `/settings`.
     Privacy,
-    /// The books kept on this device for reading offline, under `/settings`.
-    Offline,
-    /// Music kept on the phone: cap, space used, clear. Phone app only; under `/settings`.
-    OfflineMusic,
-    /// What is kept on the phone for offline, `/downloads`. Phone app only.
+    /// Settings, Downloads: what is downloaded to this device, a part per
+    /// kind (videos, music, books), `/settings/downloads` (spec 051 FR-702).
     Downloads,
+    /// An address that moved: `from` as asked, shown as `to`, which the page
+    /// puts in the address bar in its place. The three addresses Downloads
+    /// replaced (`/downloads`, `/settings/offline`, `/settings/offline-music`)
+    /// still open it this way.
+    Moved {
+        from: String,
+        to: Box<Route>,
+    },
     /// `/find`, where the search screen was: opens the palette over home.
     Find,
     /// The viewer's favourites, a rail per kind, `/favourites` (B1083).
@@ -79,7 +84,12 @@ impl Route {
             ["signin"] => Route::SignIn,
             ["manage"] => Route::Manage,
             ["find"] => Route::Find,
-            ["downloads"] => Route::Downloads,
+            ["downloads"] | ["settings", "offline"] | ["settings", "offline-music"] => {
+                Route::Moved {
+                    from: path.to_owned(),
+                    to: Box::new(Route::Downloads),
+                }
+            }
             ["settings"] | ["settings", "appearance"] => Route::Appearance,
             ["favourites"] => Route::Favourites,
             ["together"] => Route::Together,
@@ -88,8 +98,7 @@ impl Route {
             ["settings", "approve-device"] => Route::ApproveDevice,
             ["settings", "playback"] => Route::Playback,
             ["settings", "privacy"] => Route::Privacy,
-            ["settings", "offline"] => Route::Offline,
-            ["settings", "offline-music"] => Route::OfflineMusic,
+            ["settings", "downloads"] => Route::Downloads,
             _ => not_found(path),
         }
     }
@@ -110,10 +119,9 @@ impl Route {
             Route::ApproveDevice => format!("{MOUNT}/settings/approve-device"),
             Route::Playback => format!("{MOUNT}/settings/playback"),
             Route::Privacy => format!("{MOUNT}/settings/privacy"),
-            Route::Offline => format!("{MOUNT}/settings/offline"),
-            Route::OfflineMusic => format!("{MOUNT}/settings/offline-music"),
             Route::Find => format!("{MOUNT}/find"),
-            Route::Downloads => format!("{MOUNT}/downloads"),
+            Route::Downloads => format!("{MOUNT}/settings/downloads"),
+            Route::Moved { from, .. } => from.clone(),
             Route::Favourites => format!("{MOUNT}/favourites"),
             Route::Together => format!("{MOUNT}/together"),
             Route::TogetherGroup(id) => format!("{MOUNT}/together/{id}"),
@@ -136,7 +144,20 @@ impl Route {
     /// The browser tab's title: the page's name, or `name` (the item on the
     /// page, once loaded), then the app's.
     pub fn page_title(&self, name: Option<&str>) -> String {
-        let page = match self {
+        match self.page_name(name) {
+            Some(page) => format!("{page} · {APP_NAME}"),
+            None => APP_NAME.to_owned(),
+        }
+    }
+
+    /// The page's own name, as the tab and the page-change announcement say
+    /// it: `name` for an item's page, `None` for Home and sign-in, or while
+    /// an item's name has not loaded.
+    pub fn page_name<'a>(&self, name: Option<&'a str>) -> Option<&'a str> {
+        if let Route::Moved { to, .. } = self {
+            return to.page_name(name);
+        }
+        match self {
             Route::Home | Route::SignIn => None,
             Route::Browse(_)
             | Route::Title(_)
@@ -149,17 +170,12 @@ impl Route {
             Route::ApproveDevice => Some("Approve a device"),
             Route::Playback => Some("Playback"),
             Route::Privacy => Some("Privacy"),
-            Route::Offline => Some("Offline"),
-            Route::OfflineMusic => Some("Offline music"),
             Route::Find => Some("Search"),
             Route::Downloads => Some("Downloads"),
             Route::Favourites => Some("Favourites"),
             Route::Together | Route::TogetherGroup(_) => Some("Watch together"),
             Route::NotFound(_) => Some("Not found"),
-        };
-        match page {
-            Some(page) => format!("{page} · {APP_NAME}"),
-            None => APP_NAME.to_owned(),
+            Route::Moved { .. } => None,
         }
     }
 
@@ -179,14 +195,13 @@ impl Route {
             Route::ApproveDevice => "approve_device",
             Route::Playback => "playback",
             Route::Privacy => "privacy",
-            Route::Offline => "offline",
-            Route::OfflineMusic => "offline_music",
             Route::Find => "find",
             Route::Downloads => "downloads",
             Route::Favourites => "favourites",
             Route::Together => "together",
             Route::TogetherGroup(_) => "together_group",
             Route::NotFound(_) => "not_found",
+            Route::Moved { .. } => "moved",
         }
     }
 }
@@ -233,7 +248,7 @@ mod tests {
             Route::ApproveDevice,
             Route::Playback,
             Route::Privacy,
-            Route::Offline,
+            Route::Downloads,
             Route::Find,
             Route::Favourites,
             Route::Together,
@@ -297,25 +312,41 @@ mod tests {
         assert_eq!(Route::Appearance.path(), "/ui/settings/appearance");
         assert_eq!(Route::Playback.path(), "/ui/settings/playback");
         assert_eq!(Route::Privacy.path(), "/ui/settings/privacy");
-        assert_eq!(Route::Offline.path(), "/ui/settings/offline");
-        assert_eq!(Route::OfflineMusic.path(), "/ui/settings/offline-music");
+        assert_eq!(Route::Downloads.path(), "/ui/settings/downloads");
     }
 
     #[test]
-    fn downloads_has_its_own_path() {
-        assert_eq!(Route::Downloads.path(), "/ui/downloads");
-        assert_eq!(Route::parse("/ui/downloads"), Route::Downloads);
-        assert_eq!(Route::parse("/ui/Downloads/"), Route::Downloads);
+    fn downloads_is_a_settings_page() {
+        assert_eq!(Route::parse("/ui/settings/downloads"), Route::Downloads);
+        assert_eq!(Route::parse("/ui/Settings/Downloads/"), Route::Downloads);
         assert_eq!(Route::Downloads.page_title(None), "Downloads \u{b7} Pharos");
+        assert_eq!(Route::Downloads.name(), "downloads");
     }
 
+    /// V1595 (FR-702): the addresses Settings → Downloads replaced still
+    /// open it, as a move the page then replaces in the address bar.
     #[test]
-    fn offline_music_parses_apart_from_offline_books() {
-        assert_eq!(Route::parse("/ui/settings/offline"), Route::Offline);
-        assert_eq!(
-            Route::parse("/ui/settings/offline-music"),
-            Route::OfflineMusic
-        );
+    fn the_old_download_addresses_move_to_settings_downloads() {
+        for old in [
+            "/ui/downloads",
+            "/ui/settings/offline",
+            "/ui/settings/offline-music",
+            "/Downloads/",
+        ] {
+            let route = Route::parse(old);
+            assert_eq!(
+                route,
+                Route::Moved {
+                    from: old.to_owned(),
+                    to: Box::new(Route::Downloads)
+                },
+                "{old}"
+            );
+            assert_eq!(route.path(), old, "the asked address round-trips");
+            assert_eq!(route.page_title(None), "Downloads \u{b7} Pharos");
+            assert_eq!(route.name(), "moved");
+            assert_eq!(route.item(), None);
+        }
     }
 
     #[test]

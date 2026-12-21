@@ -98,7 +98,7 @@ pub fn PrefsView(
             div {
                 class: "pharos-prefs-footer",
                 if let Some(s) = status.as_ref() {
-                    p { class: "pharos-prefs-status", "{s}" }
+                    p { class: "pharos-prefs-status", role: "status", "{s}" }
                 }
                 button {
                     class: "pharos-prefs-save",

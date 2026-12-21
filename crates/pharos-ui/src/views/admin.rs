@@ -1427,7 +1427,7 @@ fn DuplicatesSection(films: Option<Result<Vec<DuplicateFilm>, String>>) -> Eleme
             class: "pharos-manage-stack pharos-admin-section-duplicates",
             match films {
                 None => rsx! { p { class: "pharos-loading", "Looking for duplicates…" } },
-                Some(Err(e)) => rsx! { p { class: "pharos-error", "Could not list duplicates: {e}" } },
+                Some(Err(e)) => rsx! { p { class: "pharos-error", role: "alert", "Could not list duplicates: {e}" } },
                 Some(Ok(films)) if films.is_empty() => rsx! {
                     p { class: "pharos-empty", "No film is in the library more than once." }
                 },
@@ -1500,7 +1500,7 @@ fn ShowIdentitySection(
                 IdentityFocus::Loading => rsx! { p { class: "pharos-loading", "Opening the show…" } },
                 IdentityFocus::Failed(e) => rsx! {
                     div { class: "pharos-admin-identity-card",
-                        p { class: "pharos-error", "Could not open the show: {e}" }
+                        p { class: "pharos-error", role: "alert", "Could not open the show: {e}" }
                         div { class: "pharos-manage-card-actions",
                             button {
                                 r#type: "button",
@@ -1517,7 +1517,7 @@ fn ShowIdentitySection(
             }
             match identity {
                 None => rsx! { p { class: "pharos-loading", "Looking at the shows…" } },
-                Some(Err(e)) => rsx! { p { class: "pharos-error", "Could not read the show identity: {e}" } },
+                Some(Err(e)) => rsx! { p { class: "pharos-error", role: "alert", "Could not read the show identity: {e}" } },
                 Some(Ok(identity)) => rsx! {
                     p { class: "pharos-admin-identity-summary", "{identity_summary(&identity)}" }
                     if !identity.splits.is_empty() {
@@ -1584,7 +1584,7 @@ fn SplitCard(
             class: "pharos-admin-identity-card",
             "data-status": "{folder.status}",
             h4 { title: "{folder.folder}", "{folder_name(&folder.folder)}" }
-            p { class: "pharos-admin-identity-status", "{status}" }
+            p { class: "pharos-admin-identity-status", role: "status", "{status}" }
             for g in folder.groups.iter() {
                 div { key: "{g.series_key}", class: "pharos-admin-identity-group",
                     p { class: "pharos-admin-identity-group-head",
@@ -1936,7 +1936,7 @@ fn PickForm(
             }
             if mine {
                 if let Some(e) = search.error.as_deref() {
-                    p { class: "pharos-error", "Could not search: {e}" }
+                    p { class: "pharos-error", role: "alert", "Could not search: {e}" }
                 }
             }
             if mine && !search.loading && search.error.is_none() && search.hits.is_empty() {
@@ -1987,7 +1987,7 @@ fn FlaggedCard(
                     None => rsx! { "{m.name}" },
                 }
             }
-            p { class: "pharos-admin-identity-status", "{reason}" }
+            p { class: "pharos-admin-identity-status", role: "status", "{reason}" }
             p { class: "pharos-admin-identity-facts", "{flagged_facts(&m)}" }
             div { class: "pharos-manage-card-actions",
                 button {
@@ -2035,7 +2035,7 @@ fn HandFixRow(fix: HandFix, on_action: EventHandler<AdminAction>) -> Element {
     rsx! {
         article { class: "pharos-admin-identity-card",
             h4 { title: "{fix.folder}", "{folder_name(&fix.folder)}" }
-            p { class: "pharos-admin-identity-status", "{hand_fix_words(&fix)}" }
+            p { class: "pharos-admin-identity-status", role: "status", "{hand_fix_words(&fix)}" }
             p { class: "pharos-admin-identity-facts", "{hand_fix_origin(&fix)}" }
             div { class: "pharos-manage-card-actions",
                 if confirming() {
@@ -2250,7 +2250,7 @@ fn IntegritySection(
             class: "pharos-manage-stack pharos-admin-section-integrity",
             match report {
                 None => rsx! { p { class: "pharos-loading", "Checking on the files…" } },
-                Some(Err(e)) => rsx! { p { class: "pharos-error", "Could not list damaged files: {e}" } },
+                Some(Err(e)) => rsx! { p { class: "pharos-error", role: "alert", "Could not list damaged files: {e}" } },
                 Some(Ok(report)) => rsx! {
                     p { class: "pharos-admin-integrity-summary", "{integrity_summary(&report.status)}" }
                     if !report.files.is_empty() {
@@ -2363,10 +2363,10 @@ fn DamagedRow(
                 }
             }
             if let Some(e) = error {
-                p { class: "pharos-error", "Could not queue the re-check: {e}" }
+                p { class: "pharos-error", role: "alert", "Could not queue the re-check: {e}" }
             }
             if let Some(e) = deep_error {
-                p { class: "pharos-error", "Could not start the deep check: {e}" }
+                p { class: "pharos-error", role: "alert", "Could not start the deep check: {e}" }
             }
         }
     }
@@ -2404,7 +2404,7 @@ fn DeepChecksSection(
                 if search.loading {
                     p { class: "pharos-loading", "Searching…" }
                 } else if let Some(e) = search.error.as_deref() {
-                    p { class: "pharos-error", "Could not search: {e}" }
+                    p { class: "pharos-error", role: "alert", "Could not search: {e}" }
                 } else if !search.query.trim().is_empty() && deep_candidates(&search.hits).is_empty() {
                     p { class: "pharos-admin-integrity-deep-empty", "No video or audio files match." }
                 }
@@ -2422,7 +2422,7 @@ fn DeepChecksSection(
                 }
             }
             if let Some(e) = failure {
-                p { class: "pharos-error", "Could not list deep checks: {e}" }
+                p { class: "pharos-error", role: "alert", "Could not list deep checks: {e}" }
             } else if checks.is_empty() {
                 p {
                     class: "pharos-admin-integrity-deep-empty",
@@ -2503,7 +2503,7 @@ fn DeepHitRow(
                 }
             }
             if let Some(e) = error {
-                p { class: "pharos-error", "Could not start the deep check: {e}" }
+                p { class: "pharos-error", role: "alert", "Could not start the deep check: {e}" }
             }
         }
     }
@@ -2556,7 +2556,7 @@ fn MetadataSection(
                 if search.loading {
                     p { class: "pharos-loading", "Searching…" }
                 } else if let Some(e) = search.error.as_deref() {
-                    p { class: "pharos-error", "Could not search: {e}" }
+                    p { class: "pharos-error", role: "alert", "Could not search: {e}" }
                 } else if !search.query.trim().is_empty() && hits.is_empty() {
                     p {
                         class: "pharos-admin-metadata-empty",
@@ -2579,7 +2579,7 @@ fn MetadataSection(
                 p { class: "pharos-loading", "Opening…" }
             }
             if let Some(e) = state.error.as_deref() {
-                p { class: "pharos-error", "Could not open it: {e}" }
+                p { class: "pharos-error", role: "alert", "Could not open it: {e}" }
             }
             if let (Some(meta), Some(key)) = (state.open.clone(), form_key) {
                 MetadataForm {
@@ -2684,7 +2684,7 @@ fn MetadataForm(
                 span { class: "pharos-admin-integrity-kind", " · {meta.kind}" }
             }
             for (field, reason) in rest {
-                p { class: "pharos-error", "{field}: {reason}" }
+                p { class: "pharos-error", role: "alert", "{field}: {reason}" }
             }
             // Disabled while saving: the answer resets the form, so an edit
             // typed meanwhile would be lost.
@@ -2851,7 +2851,7 @@ fn MetadataField(
                 }
             }
             if let Some(e) = error {
-                p { class: "pharos-error", id: "{error_id}", "{e}" }
+                p { class: "pharos-error", role: "alert", id: "{error_id}", "{e}" }
             }
         }
     }

@@ -52,7 +52,7 @@ pub fn QuickConnectGuestView(
                         QuickConnectGuestStatus::Pending => rsx! { "Waiting for approval…" },
                         QuickConnectGuestStatus::Idle => rsx! { "Ready" },
                         QuickConnectGuestStatus::Error(ref e) => rsx! {
-                            span { class: "pharos-error", "{e}" }
+                            span { class: "pharos-error", role: "alert", "{e}" }
                         },
                     }
                 }
@@ -127,7 +127,7 @@ pub fn QuickConnectAuthorizeView(
                 }
             }
             if let Some(s) = status.as_ref() {
-                p { class: "pharos-qc-authorize-status", "{s}" }
+                p { class: "pharos-qc-authorize-status", role: "status", "{s}" }
             }
         }
     }

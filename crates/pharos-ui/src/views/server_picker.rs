@@ -51,7 +51,7 @@ pub fn ServerPickerView(
             }
 
             if let Some(msg) = status.as_ref() {
-                p { class: "pharos-server-picker-status", "{msg}" }
+                p { class: "pharos-server-picker-status", role: "status", "{msg}" }
             }
 
             if saved.is_empty() {

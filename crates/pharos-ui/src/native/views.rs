@@ -308,8 +308,23 @@ pub fn Shell(
         .map(|library| library.id);
     // Favourites and Together need the server (spec 049).
     let offline = offline_shown();
+    // FR-704: first in the tab order, a way past the bar and the library
+    // row. Not on the TV, whose remote moves between areas instead.
+    let skip_link = !super::shell::current().remote_driven();
     rsx! {
         div { class: "pharos-app", "data-keys": "page",
+            if skip_link {
+                a {
+                    class: "pharos-skip-link",
+                    href: "#{MAIN_ID}",
+                    onclick: move |e: MouseEvent| {
+                        // In place, so the address keeps no fragment.
+                        e.prevent_default();
+                        platform::focus_by_id(MAIN_ID);
+                    },
+                    {super::page_focus::SKIP_LINK}
+                }
+            }
             header { class: "pharos-banner pharos-shell",
                 div { class: "pharos-shell-bar",
                     Link { to: Route::Home, class: "pharos-brand", Brand {} }
@@ -2937,6 +2952,26 @@ mod tests {
             assert!(h1.contains(r#"class="pharos-mark-body""#), "{page}: {h1}");
             assert!(!h1.contains("fill=\"#"), "{page}: {h1}");
         }
+    }
+
+    /// V1596 (FR-704): the skip link is the first thing in the frame, ahead
+    /// of the bar, and names the page's main region.
+    #[test]
+    fn the_skip_link_comes_first_and_jumps_to_the_page() {
+        let html = render(
+            || rsx! { Shell { account: rsx! {}, search: rsx! {}, libraries: vec![], trail: vec![], p { "body" } } },
+        );
+        let link = html
+            .find(r#"class="pharos-skip-link""#)
+            .expect("a skip link");
+        assert!(link < html.find("<header").expect("the bar"), "{html}");
+        assert!(html.contains(r##"href="#pharos-main""##), "{html}");
+        assert!(html.contains(">Skip to content</a>"), "{html}");
+        let main = &html[html.find("<main").expect("a main region")..];
+        assert!(
+            main[..main.find('>').unwrap_or(0)].contains(r#"id="pharos-main""#),
+            "{html}"
+        );
     }
 
     #[test]

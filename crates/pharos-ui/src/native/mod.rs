@@ -86,6 +86,7 @@ mod platform;
 pub use platform::register_video_store as register_phone_video_store;
 #[cfg(all(feature = "mobile", target_os = "android"))]
 pub use platform::use_server_proxy;
+pub mod page_focus;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 #[path = "web.rs"]
 mod platform;

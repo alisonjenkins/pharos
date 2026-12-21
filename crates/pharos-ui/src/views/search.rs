@@ -48,7 +48,7 @@ pub fn SearchView(
                     p { class: "pharos-search-loading", "Searching…" }
                 },
                 SearchStatus::Error(err) => rsx! {
-                    p { class: "pharos-error", "{err}" }
+                    p { class: "pharos-error", role: "alert", "{err}" }
                 },
                 SearchStatus::Empty => rsx! {
                     p { class: "pharos-empty", "No matches for \"{query}\"." }

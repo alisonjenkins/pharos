@@ -1413,6 +1413,51 @@ pub fn focus_by_id(id: &str) {
     }
 }
 
+/// After a page change (spec 051 FR-704): the focus goes to the first
+/// heading in `main_id`, or to `main_id` itself when it has none, unless the
+/// new page already put the focus inside it. Says which: `heading`, `main`,
+/// `kept_in_page` or `none` (no such element). Never scrolls.
+pub fn focus_page_start(main_id: &str) -> &'static str {
+    use wasm_bindgen::JsCast;
+    let Some(doc) = document() else {
+        return "none";
+    };
+    let Some(main) = doc.get_element_by_id(main_id) else {
+        return "none";
+    };
+    if doc
+        .active_element()
+        .is_some_and(|a| a != main && main.contains(Some(&*a)))
+    {
+        return "kept_in_page";
+    }
+    let (target, verdict) = match main.query_selector("h1, h2").ok().flatten() {
+        Some(h) => {
+            if !h.has_attribute("tabindex") {
+                let _ = h.set_attribute("tabindex", "-1");
+            }
+            (h, "heading")
+        }
+        None => (main, "main"),
+    };
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"preventScroll".into(), &JsValue::TRUE);
+    let focused = js_sys::Reflect::get(&target, &"focus".into())
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .map(|f| f.call1(&target, &opts));
+    match focused {
+        Some(Ok(_)) => verdict,
+        Some(Err(e)) => {
+            warn(&format!(
+                "pharos: page focus refused target={verdict} error={e:?}"
+            ));
+            "none"
+        }
+        None => "none",
+    }
+}
+
 /// Whether the page-wide key layer has its own use for Escape: the key
 /// help is open, or the page is in browser fullscreen. A panel that closes
 /// on Escape gives way to it.

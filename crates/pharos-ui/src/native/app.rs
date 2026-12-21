@@ -55,7 +55,7 @@ use super::playback::{
     OVERLAY_EFFECT_KEY, SPEAKER_COLOURS_KEY, SUBTITLE_SIZE_KEY, TIER_DROP_KEY, VOLUME_KEY,
 };
 use super::playback_settings;
-use super::ports::{native_audio, offline_store};
+use super::ports::native_audio;
 use super::preplay::{self, PlayPicks, TrackChoices};
 use super::privacy;
 use super::quality::{self, QualityView, Watch};
@@ -130,11 +130,58 @@ pub fn Root() -> Element {
     // The tab names the page, and the item on it once that has loaded.
     let names = use_signal(HashMap::<ItemRef, String>::new);
     use_context_provider(|| PageNames(names));
+    // Page changes since the page loaded: the first page is not announced.
+    let mut page_changes = use_signal(|| 0u32);
+    let mut announced = use_signal(String::new);
     use_effect(move || {
         let at = route();
         let names = names.read();
         let name = at.item().and_then(|id| names.get(&id)).map(String::as_str);
         platform::set_title(&at.page_title(name));
+        // FR-704: a page change names the new page in the live line, once
+        // its name is known.
+        if page_changes() > 0 {
+            if let Some(said) = super::page_focus::spoken(&at, name) {
+                if *announced.peek() != said {
+                    announced.set(said);
+                }
+            }
+        }
+    });
+    // FR-704: a page change moves the focus to the new page's heading, so a
+    // keyboard or screen reader starts there and not at the top of the frame.
+    // The page last focused for: a route set again to the same page (a
+    // library's filter rides in its address) is no page change.
+    let mut focused_for = use_signal(|| route.peek().clone());
+    use_effect(move || {
+        let at = route();
+        if *focused_for.peek() == at {
+            return;
+        }
+        focused_for.set(at.clone());
+        page_changes.with_mut(|n| *n += 1);
+        let decision =
+            super::page_focus::on_page_change(&at, super::shell::current().remote_driven());
+        if decision != super::page_focus::Decision::Move {
+            platform::info(&format!(
+                "pharos: page focus route={} verdict={} reason={}",
+                at.name(),
+                decision.label(),
+                decision.reason()
+            ));
+            return;
+        }
+        spawn(async move {
+            // After the render that puts the new page in.
+            platform::sleep_ms(0).await;
+            let landed = platform::focus_page_start(super::views::MAIN_ID);
+            platform::info(&format!(
+                "pharos: page focus route={} verdict={} reason={} landed={landed}",
+                at.name(),
+                decision.label(),
+                decision.reason()
+            ));
+        });
     });
     // One player for the session (spec 020): the stage follows the route,
     // and a play while it is compact stays where the listener is.
@@ -265,6 +312,12 @@ pub fn Root() -> Element {
             Backdrop {}
         }
         NativeApp { route }
+        p {
+            id: super::page_focus::ANNOUNCER_ID,
+            class: "pharos-visually-hidden",
+            role: "status",
+            "{announced}"
+        }
     }
 }
 
@@ -3162,21 +3215,13 @@ fn Screen(route: Route) -> Element {
             rsx! { SettingsLayout { current: Section::Playback, PlaybackScreen {} } }
         }
         Route::Privacy => rsx! { SettingsLayout { current: Section::Privacy, PrivacyScreen {} } },
-        Route::Offline => rsx! { SettingsLayout { current: Section::Offline, {on_this_device()} } },
-        Route::OfflineMusic if offline_store().is_some() => {
-            rsx! { SettingsLayout { current: Section::OfflineMusic, super::offline_view::OfflineMusicSettings {} } }
+        Route::Downloads => {
+            rsx! { SettingsLayout { current: Section::Downloads, DownloadsPage {} } }
         }
-        Route::OfflineMusic => rsx! { NotFoundView { path: Route::OfflineMusic.path() } },
-        Route::Downloads
-            if offline_store().is_some()
-                || super::kept_video_view::shown_video_store().is_some() =>
-        {
-            rsx! {
-                super::offline_view::DownloadsScreen {}
-                super::kept_video_view::VideoDownloads {}
-            }
+        Route::Moved { from, to } => {
+            platform::info(&format!("pharos: route moved from={from} to={}", to.path()));
+            rsx! { Redirect { to: *to } }
         }
-        Route::Downloads => rsx! { NotFoundView { path: Route::Downloads.path() } },
         Route::Find => rsx! { FindScreen {} },
         Route::Together => rsx! { TogetherScreen {} },
         Route::TogetherGroup(id) => rsx! { InviteScreen { id } },
@@ -3214,8 +3259,24 @@ fn reconcile_kept_books(user: &str) {
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
 fn reconcile_kept_books(_user: &str) {}
 
-/// Settings, Offline: the books kept on this device. The cache is the
-/// browser's, so the other builds say so.
+/// Settings, Downloads (spec 051 FR-702): what is downloaded to this
+/// device, a part per kind. Videos and music show where their store is (the
+/// phone app); books on every build.
+#[component]
+fn DownloadsPage() -> Element {
+    rsx! {
+        section { class: "pharos-settings-page pharos-downloads-page", aria_labelledby: "downloads-page-title",
+            h2 { id: "downloads-page-title", "Downloads" }
+            super::kept_video_view::VideoDownloads {}
+            super::offline_view::DownloadsScreen {}
+            super::offline_view::OfflineMusicSettings {}
+            {on_this_device()}
+        }
+    }
+}
+
+/// Settings, Downloads, its books: the books downloaded to this device. The
+/// cache is the browser's, so the other builds say so.
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 fn on_this_device() -> Element {
     rsx! { super::kept_web::OnThisDevice {} }
@@ -3224,9 +3285,9 @@ fn on_this_device() -> Element {
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
 fn on_this_device() -> Element {
     rsx! {
-        section { class: "pharos-settings-page",
-            h2 { "On this device" }
-            p { class: "pharos-settings-lede", "Keeping books to read offline works in the browser app." }
+        section { class: "pharos-downloads", aria_labelledby: "books-downloads-title",
+            h3 { id: "books-downloads-title", "Books" }
+            p { class: "pharos-setting-help", "Downloading books works in the browser app." }
         }
     }
 }

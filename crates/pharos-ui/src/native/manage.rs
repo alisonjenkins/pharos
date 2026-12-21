@@ -269,7 +269,7 @@ pub fn ManageScreen() -> Element {
         TokenState::NotAdmin => rsx! {
             div { class: "pharos-manage-gate",
                 h2 { "Manage is for admins" }
-                p { class: "pharos-notice",
+                p { class: "pharos-notice", role: "status",
                     "Your account can't manage this server. Ask an admin if you need something changed."
                 }
             }
@@ -277,7 +277,7 @@ pub fn ManageScreen() -> Element {
         TokenState::Failed => rsx! {
             div { class: "pharos-manage-gate",
                 h2 { "Couldn't open Manage" }
-                p { class: "pharos-error", "{why}" }
+                p { class: "pharos-error", role: "alert", "{why}" }
                 button {
                     class: "pharos-button",
                     r#type: "button",
@@ -293,7 +293,7 @@ pub fn ManageScreen() -> Element {
         TokenState::Held if matches!(me, Some(None)) => rsx! {
             div { class: "pharos-manage-gate",
                 h2 { "Couldn't open Manage" }
-                p { class: "pharos-error", "Couldn't find out who is signed in." }
+                p { class: "pharos-error", role: "alert", "Couldn't find out who is signed in." }
                 button {
                     class: "pharos-button",
                     r#type: "button",
