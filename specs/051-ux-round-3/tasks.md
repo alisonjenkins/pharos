@@ -43,10 +43,14 @@ Schema and migration numbers come from the merge queue when a task needs one.
 
 ## G3 — Player extras
 
-- [ ] T051-300 Signal first: `from` label on the report counter; `pharos_lyrics_flag_total{reason}`.
-- [ ] T051-301 Subtitle colour, background and height in Settings → Playback and the player's subtitle menu (FR-301).
-- [ ] T051-302 Report a problem on the failure panel with the trace id (FR-302).
-- [ ] T051-303 Flag lyrics: control, storage, Manage list (FR-303, FR-304).
+- [x] T051-300 Signal first: `from` label on the report counter; `pharos_lyrics_flag_total{reason}`.
+- [x] T051-301 Subtitle colour, background and height in Settings → Playback and the player's subtitle menu (FR-301).
+- [x] T051-302 Report a problem on the failure panel with the trace id (FR-302).
+- [x] T051-303 Flag lyrics: control, storage, Manage list (FR-303, FR-304).
+
+G3 built 2026-12-21 (B1566–B1568, V1579–V1581, schemaVersion 51,
+migration 0084). FR-302's button and trace id were already on the failure
+panel from spec 038; T051-302 added only its `from` label (T051-300).
 
 ## G4 — Home and browse
 
