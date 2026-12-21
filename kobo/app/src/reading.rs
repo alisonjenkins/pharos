@@ -11,17 +11,21 @@ use crate::about;
 use crate::api::{self, Account};
 use crate::books::{self, Book, Kind, Piece, Saved, Shelf, Support};
 use crate::filters::{self, Narrow, Order, ReadState};
+use crate::search;
 use crate::shelf;
+use crate::sync::{self, Listed, Mark, Record, Tally, Trigger};
 use crate::MAX_JSON;
 use kobo_bookview::comic::Outcome as ComicOutcome;
 use kobo_bookview::shelf_comic::{ComicStep, ShelfComic};
 use kobo_bookview::{BookView, ShelfFault, ShelfStep, Step};
 use kobo_read::{Memory, Outcome};
+use kobo_sdk::keyboard::{TextEntry, Typing};
 use kobo_sdk::{
     action_id, ActionId, BannerLevel, Context, Glyph, Header, LogLevel, Screen, ScreenBuilder,
     ShelfDownload, ShelfProgress, StoreResult, Task, TaskError, TaskId, TaskOutcome, TilePicture,
     TileShape, TileState,
 };
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// How wide the cover is on a book's detail page, in millimetres: the same as
@@ -111,6 +115,37 @@ enum Job {
     Removing(String),
 }
 
+/// One request of a sync, sent one at a time.
+#[derive(Clone, Debug)]
+enum SyncStep {
+    /// Add this mark on pharos.
+    Add(Mark),
+    /// Send this mark's note to annotation `id`.
+    Note(u64, Mark),
+    /// Delete annotation `id`, held under this key in the record.
+    Delete(u64, String),
+}
+
+/// A sync of one book's marks with pharos (V1589), running beside reading.
+struct SyncRun {
+    book: String,
+    user: String,
+    trigger: Trigger,
+    /// Whether the store has answered for the record of the last sync.
+    record_in: bool,
+    /// That record, when there is one for this account.
+    record: Option<Record>,
+    listed: Option<Listed>,
+    list_task: Option<TaskId>,
+    steps: VecDeque<SyncStep>,
+    in_flight: Option<(TaskId, SyncStep)>,
+    /// What will be on both sides once the steps are done.
+    after: Record,
+    tally: Tally,
+    /// Why a step failed, for the log line.
+    trouble: Option<String>,
+}
+
 #[allow(clippy::struct_excessive_bools)] // independent flags, each documented
 pub struct Reading {
     server: &'static str,
@@ -158,6 +193,15 @@ pub struct Reading {
     /// show it rather than a book of the list.
     home_book: Option<Book>,
     opening: Opening,
+    /// The field Search opens on the reader's keyboard (V1588).
+    search_entry: TextEntry,
+    /// Downloaded books as pharos last described them, so a search made
+    /// offline has their titles and authors.
+    here: Vec<Book>,
+    /// The sync of a book's marks running, if one is (V1589).
+    sync: Option<SyncRun>,
+    /// A sync asked for while another ran: run once that one ends.
+    sync_next: Option<(String, Trigger)>,
 }
 
 impl Reading {
@@ -192,6 +236,10 @@ impl Reading {
             from_home: false,
             home_book: None,
             opening: Opening::None,
+            search_entry: TextEntry::new().opened_by("books-search"),
+            here: Vec::new(),
+            sync: None,
+            sync_next: None,
         }
     }
 
@@ -566,6 +614,9 @@ impl Reading {
                 ));
             }
         }
+        if self.mode == Mode::List && self.search_entry.is_open() {
+            return own(self.search_screen());
+        }
         if self.mode == Mode::Filter {
             return own(self.filter_screen());
         }
@@ -579,20 +630,7 @@ impl Reading {
                 .primary_button("books-retry", "Try again"));
         }
         if self.list.entries.is_empty() {
-            let screen = self.banner(
-                ScreenBuilder::new("pharos-books")
-                    .top_bar("Books")
-                    .top_bar_action("books-filter", "Filter"),
-            );
-            return own(if self.list_task.is_some() {
-                screen.activity("Loading your books", None)
-            } else if self.narrow.narrows() {
-                screen
-                    .text("No books match these filters.")
-                    .button("books-filter-reset", "Clear filters")
-            } else {
-                screen.text("Pharos has no books for this account.")
-            });
+            return own(self.empty_screen());
         }
         let title = match self.narrow.summary() {
             Some(summary) => format!("{summary} · {}", self.list.total),
@@ -604,7 +642,11 @@ impl Reading {
         if self.narrow.order == Order::Name {
             screen = screen.top_bar_action("letters", "A–Z");
         }
-        let mut screen = self.banner(screen.top_bar_action("books-filter", "Filter"));
+        let mut screen = self.banner(
+            screen
+                .top_bar_action("books-search", "Search")
+                .top_bar_action("books-filter", "Filter"),
+        );
         if self.load == Load::Blocked {
             screen = screen
                 .banner(
@@ -617,6 +659,36 @@ impl Reading {
             .contextual_picture_tiles(TileShape::Portrait, self.tiles(context, cover))
             .page_turns("books-page-back", "books-page-next")
             .compose(|screen| self.list.letter_picker(context, screen)))
+    }
+
+    /// The search field, on the reader's keyboard.
+    fn search_screen(&self) -> ScreenBuilder {
+        ScreenBuilder::new("pharos-books-search")
+            .top_bar("Search Books")
+            .text_entry(&self.search_entry, "Title or author", "Search")
+    }
+
+    /// The list with no books in it: loading, or why there are none.
+    fn empty_screen(&self) -> ScreenBuilder {
+        let screen = self.banner(
+            ScreenBuilder::new("pharos-books")
+                .top_bar("Books")
+                .top_bar_action("books-search", "Search")
+                .top_bar_action("books-filter", "Filter"),
+        );
+        if self.list_task.is_some() {
+            screen.activity("Loading your books", None)
+        } else if self.narrow.search.is_some() {
+            screen
+                .text("No books match this search.")
+                .button("books-search", "Search again")
+        } else if self.narrow.narrows() {
+            screen
+                .text("No books match these filters.")
+                .button("books-filter-reset", "Clear filters")
+        } else {
+            screen.text("Pharos has no books for this account.")
+        }
     }
 
     /// The filter screen: the order, the read state, the subject and
@@ -711,6 +783,35 @@ impl Reading {
         if self.subjects_task.is_none() {
             self.subjects_failed = true;
         }
+    }
+
+    /// Answers the search field, and Back from a search's results, which is
+    /// the list it was made from. Whether the action was theirs.
+    fn search_action(&mut self, context: &mut Context, action: ActionId) -> bool {
+        if self.mode != Mode::List {
+            return false;
+        }
+        if let Some(typing) = self.search_entry.handle(action) {
+            if let Typing::Submitted(typed) = typing {
+                self.search_for(context, search::clean(&typed));
+            }
+            return true;
+        }
+        if action == ActionId::BACK && self.narrow.search.is_some() {
+            self.search_for(context, None);
+            return true;
+        }
+        false
+    }
+
+    /// Lists the books whose title or author holds every word of `term`,
+    /// with the filters as they are; `None` lists them all again (V1588).
+    fn search_for(&mut self, context: &mut Context, term: Option<String>) {
+        self.notice = None;
+        self.list.stop_picking();
+        self.draft = self.narrow.clone();
+        self.draft.search = term;
+        self.apply_narrow(context);
     }
 
     /// Lists the books as [`Self::draft`] says, from the first, if that
@@ -984,8 +1085,7 @@ impl Reading {
                 if let Job::OpeningShelf(started) = std::mem::take(&mut self.job) {
                     step_taken(context, "open", started, 0);
                 }
-                self.opened = true;
-                self.notice = None;
+                self.now_open(context);
                 return true;
             }
             ShelfStep::Failed(fault) => {
@@ -1052,6 +1152,7 @@ impl Reading {
             },
             Job::Removing(file) => match result {
                 StoreResult::ShelfRemoved { name } if *name == file => {
+                    self.forget_sync_record(context, &file);
                     self.shelf.remove(&file);
                     self.mode = Mode::List;
                     self.home_book = None;
@@ -1135,8 +1236,7 @@ impl Reading {
             }
         };
         if opened {
-            self.opened = true;
-            self.notice = None;
+            self.now_open(context);
         } else {
             refused(context, &book.id, kind, bytes, &why);
             self.damaged_copy(
@@ -1176,6 +1276,9 @@ impl Reading {
         id: TaskId,
         outcome: &TaskOutcome,
     ) -> Option<Leave> {
+        if let Some(leave) = self.sync_task(context, id, outcome) {
+            return Some(leave);
+        }
         if self.subjects_task == Some(id) {
             self.subjects_task = None;
             match outcome {
@@ -1213,7 +1316,7 @@ impl Reading {
                 } else {
                     self.list.entries.len()
                 };
-                let leave = self.listed(start, outcome);
+                let leave = self.listed(context, start, outcome);
                 // The whole list, so every letter is there to jump to; a
                 // block that added nothing ends it rather than asking again.
                 let loaded = self.list.entries.len();
@@ -1231,23 +1334,58 @@ impl Reading {
         (self.view.woke(context, id, outcome) != Step::Elsewhere).then_some(Leave::Stay)
     }
 
-    fn listed(&mut self, start: usize, outcome: &TaskOutcome) -> Leave {
+    fn listed(&mut self, context: &mut Context, start: usize, outcome: &TaskOutcome) -> Leave {
+        let searched = if start == 0 {
+            self.narrow.search.clone()
+        } else {
+            None
+        };
+        let log = |context: &mut Context, results, outcome, reason: &str| {
+            if let Some(term) = &searched {
+                context.log(
+                    LogLevel::Info,
+                    search::log_line("books", term, results, outcome, reason),
+                );
+            }
+        };
         match outcome {
-            TaskOutcome::Completed(bytes) => match books::parse_page(bytes) {
-                Some(page) => {
+            TaskOutcome::Completed(bytes) => {
+                if let Some(page) = books::parse_page(bytes) {
                     if start == 0 {
                         self.list.restart();
                     }
+                    let found = if page.total == 0 {
+                        search::Outcome::Empty
+                    } else {
+                        search::Outcome::Found
+                    };
+                    log(context, page.total, found, "pharos answered");
+                    self.keep_here(&page.books);
                     let sent = page.books.len();
                     self.list
                         .take_block(start, sent, page.total, page.books, usize::MAX);
-                }
-                None => {
+                } else {
+                    log(context, 0, search::Outcome::Failed, "unreadable reply");
                     self.list_failed = Some("Pharos sent a list this app could not read.".into());
                 }
-            },
+            }
             TaskOutcome::Failed(TaskError::Unauthorized) => return Leave::SignOut,
+            TaskOutcome::Failed(TaskError::Offline) if searched.is_some() => {
+                let count = self.search_here();
+                log(
+                    context,
+                    count,
+                    search::Outcome::Offline,
+                    &format!("task error Offline: searched {count} downloaded books"),
+                );
+            }
             TaskOutcome::Failed(error) => {
+                log(
+                    context,
+                    0,
+                    search::Outcome::Failed,
+                    &format!("task error {error:?}"),
+                );
                 // A later block failing in the background keeps what loaded.
                 if start == 0 {
                     self.list_failed = Some(task_words(*error).to_owned());
@@ -1256,6 +1394,42 @@ impl Reading {
             TaskOutcome::Cancelled => {}
         }
         Leave::Stay
+    }
+
+    /// Keeps pharos's description of each downloaded book in `books`, for
+    /// a search made offline.
+    fn keep_here(&mut self, books: &[Book]) {
+        let downloaded: Vec<&Book> = books.iter().filter(|book| self.downloaded(book)).collect();
+        for book in downloaded {
+            self.here.retain(|held| held.id != book.id);
+            self.here.push(book.clone());
+        }
+        let kept = &self.shelf;
+        self.here.retain(|held| kept.get(&held.id).is_some());
+        let over = self.here.len().saturating_sub(books::MAX_DOWNLOADED);
+        self.here.drain(..over);
+    }
+
+    /// Offline: the downloaded books whose title or author holds every word
+    /// of the search, listed in its place with the offline notice. How many.
+    fn search_here(&mut self) -> usize {
+        let Some(term) = self.narrow.search.clone() else {
+            return 0;
+        };
+        let mut found: Vec<Book> = Vec::new();
+        for book in self.here.iter().chain(&self.known) {
+            if self.shelf.get(&book.id).is_some()
+                && !found.iter().any(|held| held.id == book.id)
+                && search::matches(&term, &[&book.title, &book.author])
+            {
+                found.push(book.clone());
+            }
+        }
+        let count = found.len();
+        self.list.restart();
+        self.list.take_block(0, count, count, found, usize::MAX);
+        self.say(BannerLevel::Attention, search::OFFLINE);
+        count
     }
 
     fn piece(&mut self, context: &mut Context, outcome: &TaskOutcome) -> Leave {
@@ -1454,6 +1628,9 @@ impl Reading {
             return Leave::Stay;
         }
         if self.busy() {
+            return Leave::Stay;
+        }
+        if self.search_action(context, action) {
             return Leave::Stay;
         }
         if self.pick_letter(context, action) {
@@ -1735,9 +1912,15 @@ impl Reading {
 
     fn close_book(&mut self, context: &mut Context) {
         self.keep_place(context);
+        let was_prose = self.view.memory().is_some();
         self.view.close(context);
         self.comic.close(context);
         self.opened = false;
+        // Leaving a book sends what was marked in it, from the place kept
+        // just now (V1589).
+        if was_prose {
+            self.sync_current(context, Trigger::Leave);
+        }
     }
 
     fn keep_place(&mut self, context: &mut Context) {
@@ -1752,6 +1935,443 @@ impl Reading {
             let encoded = String::from_utf8(memory.encode()).unwrap_or_default();
             self.shelf.remember(&book.id, encoded);
             self.save(context);
+        }
+    }
+}
+
+/// The most bytes of a book's annotation list taken: 2000 annotations, most
+/// of them short.
+const MAX_SYNC_LIST: u32 = 4 * 1024 * 1024;
+
+/// Keeping a book's bookmarks, highlights and notes in step with pharos
+/// (spec 051 FR-905, FR-504; V1589). See [`sync`] for how a deletion is told
+/// apart from a mark never synced, and how locators are kept apart.
+impl Reading {
+    /// A prose book is open: it is shown, and its marks are synced.
+    fn now_open(&mut self, context: &mut Context) {
+        self.opened = true;
+        self.notice = None;
+        self.sync_current(context, Trigger::Open);
+    }
+
+    /// Syncs the marks of the book open or just left, if the reader keeps
+    /// marks in it: a page book (a PDF or a comic) has none.
+    fn sync_current(&mut self, context: &mut Context, trigger: Trigger) {
+        let Some(book) = self.current.as_ref().map(|book| book.id.clone()) else {
+            return;
+        };
+        if self.current_kind() == Some(Kind::Pages) {
+            return;
+        }
+        self.start_sync(context, book, trigger);
+    }
+
+    fn sync_log(
+        context: &mut Context,
+        book: &str,
+        trigger: Trigger,
+        tally: &Tally,
+        outcome: sync::Outcome,
+        reason: &str,
+    ) {
+        context.log(
+            LogLevel::Info,
+            sync::log_line(book, trigger, tally, outcome, reason),
+        );
+    }
+
+    fn start_sync(&mut self, context: &mut Context, book: String, trigger: Trigger) {
+        if self.sync.is_some() {
+            // One at a time; the latest ask runs once this one ends.
+            self.sync_next = Some((book, trigger));
+            return;
+        }
+        let skipped = |context: &mut Context, reason: &str| {
+            Self::sync_log(
+                context,
+                &book,
+                trigger,
+                &Tally::default(),
+                sync::Outcome::Skipped,
+                reason,
+            );
+        };
+        let Some(account) = self.account.clone() else {
+            return skipped(context, "signed out");
+        };
+        let Some(key) = sync::record_key(&book) else {
+            return skipped(context, "the book's id makes no store key");
+        };
+        let task = context.spawn(Task::Fetch {
+            url: sync::list_url(self.server, &account.user_id, &book),
+            offset: 0,
+            max_bytes: MAX_SYNC_LIST,
+            credential: None,
+            headers: self.headers(),
+        });
+        let Some(task) = task else {
+            return Self::sync_log(
+                context,
+                &book,
+                trigger,
+                &Tally::default(),
+                sync::Outcome::Failed,
+                "no task slot for the list",
+            );
+        };
+        context.store().load(key);
+        self.sync = Some(SyncRun {
+            book,
+            user: account.user_id.clone(),
+            trigger,
+            record_in: false,
+            record: None,
+            listed: None,
+            list_task: Some(task),
+            steps: VecDeque::new(),
+            in_flight: None,
+            after: Record::new(&account.user_id),
+            tally: Tally::default(),
+            trouble: None,
+        });
+    }
+
+    /// Forgets the sync record of the book saved as `file`: a download made
+    /// again starts as never synced, so nothing is taken as deleted.
+    fn forget_sync_record(&self, context: &mut Context, file: &str) {
+        if let Some(key) = self
+            .shelf
+            .saved
+            .iter()
+            .find(|saved| saved.file == file)
+            .and_then(|saved| sync::record_key(&saved.id))
+        {
+            context.store().forget(key);
+        }
+    }
+
+    /// The answer to loading a sync record. `false` when `key` is no sync
+    /// record's.
+    pub fn sync_loaded(&mut self, context: &mut Context, key: &str, result: &StoreResult) -> bool {
+        if !key.starts_with(sync::RECORD_PREFIX) {
+            return false;
+        }
+        let Some(run) = self
+            .sync
+            .as_mut()
+            .filter(|run| sync::record_key(&run.book).as_deref() == Some(key))
+        else {
+            return true;
+        };
+        // A record that cannot be read is none: every mark on both sides is
+        // then kept, and nothing is taken as deleted.
+        run.record_in = true;
+        run.record = match result {
+            StoreResult::Loaded { value, .. } => value
+                .as_deref()
+                .and_then(|bytes| Record::decode(bytes, &run.user)),
+            _ => None,
+        };
+        self.sync_ready(context);
+        true
+    }
+
+    /// The answer to saving a sync record. `false` when `key` is no sync
+    /// record's.
+    pub fn sync_saved(context: &mut Context, key: &str, result: &StoreResult) -> bool {
+        if !key.starts_with(sync::RECORD_PREFIX) {
+            return false;
+        }
+        if !matches!(result, StoreResult::Saved { .. }) {
+            context.log(
+                LogLevel::Warn,
+                format!("pharos: annotation sync record {key} not saved: {result:?}"),
+            );
+        }
+        true
+    }
+
+    /// The marks the reader holds for `book`: the open book's as they are,
+    /// or a closed one's as kept on the shelf.
+    fn memory_of(&self, book: &str) -> Option<Memory> {
+        let open = self.opened && self.current.as_ref().is_some_and(|b| b.id == book);
+        if open {
+            if let Some(memory) = self.view.memory() {
+                return Some(memory.clone());
+            }
+        }
+        self.shelf
+            .get(book)
+            .map(|saved| Memory::decode(saved.memory.as_bytes()))
+    }
+
+    /// Puts changed marks back: into the open book, which keeps its place,
+    /// or into the shelf record of a closed one. `false` when they could not
+    /// be kept.
+    fn put_memory(&mut self, context: &mut Context, book: &str, memory: Memory) -> bool {
+        let encoded = String::from_utf8(memory.encode()).unwrap_or_default();
+        if encoded.len() > books::MAX_MEMORY {
+            return false;
+        }
+        let open = self.opened && self.current.as_ref().is_some_and(|b| b.id == book);
+        if open && self.view.memory().is_some() {
+            self.view.restore(context, memory);
+            self.keep_place(context);
+            return true;
+        }
+        let kept = self.shelf.set_memory(book, encoded);
+        if kept {
+            self.save(context);
+        }
+        kept
+    }
+
+    /// Plans and starts the sync once the list and the record are both in.
+    fn sync_ready(&mut self, context: &mut Context) {
+        let Some(run) = self.sync.as_ref() else {
+            return;
+        };
+        let Some(listed) = run.listed.clone().filter(|_| run.record_in) else {
+            return;
+        };
+        let record = run.record.clone();
+        let book = run.book.clone();
+        let Some(mut memory) = self.memory_of(&book) else {
+            return self.sync_end(
+                context,
+                sync::Outcome::Skipped,
+                "the book is not on the reader",
+            );
+        };
+        let device = sync::device_marks(&memory);
+        let plan = sync::plan(&device, &listed, record.as_ref());
+        let changed_here = sync::apply(&mut memory, &plan);
+        let kept_here = changed_here == 0 || self.put_memory(context, &book, memory);
+        let Some(run) = self.sync.as_mut() else {
+            return;
+        };
+        let was = |key: &str| record.as_ref().and_then(|r| r.keys.get(key)).copied();
+        for mark in &plan.agreed {
+            run.after
+                .keys
+                .insert(mark.key(), sync::fingerprint(mark.note()));
+        }
+        if kept_here {
+            for mark in plan.pull.iter().chain(&plan.pull_notes) {
+                run.after
+                    .keys
+                    .insert(mark.key(), sync::fingerprint(mark.note()));
+            }
+            run.tally.pulled = plan.pull.len() + plan.pull_notes.len();
+            run.tally.removed_here = plan.remove_here.len();
+        } else {
+            // Not taken here: the record keeps them as they were, so the
+            // next sync tries again rather than taking them as deleted.
+            for mark in &plan.remove_here {
+                if let Some(print) = was(&mark.key()) {
+                    run.after.keys.insert(mark.key(), print);
+                }
+            }
+            for mark in &plan.pull_notes {
+                if let Some(print) = was(&mark.key()) {
+                    run.after.keys.insert(mark.key(), print);
+                }
+            }
+            run.trouble = Some(format!(
+                "marks from pharos not kept: the book's memory would pass {} bytes",
+                books::MAX_MEMORY
+            ));
+        }
+        for held in &listed.held {
+            if plan.remove_there.contains(&held.id) {
+                let key = held.mark.key();
+                // Kept until the delete lands, so a failed one is tried again.
+                if let Some(print) = was(&key) {
+                    run.after.keys.insert(key.clone(), print);
+                }
+                run.steps.push_back(SyncStep::Delete(held.id, key));
+            }
+        }
+        for (id, mark) in &plan.push_notes {
+            if let Some(print) = was(&mark.key()) {
+                run.after.keys.insert(mark.key(), print);
+            }
+            run.steps.push_back(SyncStep::Note(*id, mark.clone()));
+        }
+        run.steps
+            .extend(plan.push.iter().cloned().map(SyncStep::Add));
+        run.tally.foreign = listed.foreign();
+        run.tally.refused = plan.refused;
+        run.tally.conflicts = plan.conflicts;
+        if plan.refused > 0 {
+            run.trouble = Some(format!(
+                "{} marks over pharos's {} per book",
+                plan.refused,
+                sync::SERVER_CAP
+            ));
+        }
+        self.sync_pump(context);
+    }
+
+    /// Sends the next step, one at a time; ends the sync when none is left.
+    fn sync_pump(&mut self, context: &mut Context) {
+        let headers = self.headers();
+        let server = self.server;
+        let Some(run) = self.sync.as_mut() else {
+            return;
+        };
+        if run.in_flight.is_some() {
+            return;
+        }
+        let Some(step) = run.steps.pop_front() else {
+            return self.sync_end(context, sync::Outcome::Synced, "");
+        };
+        let (url, body) = match &step {
+            SyncStep::Add(mark) => (
+                sync::list_url(server, &run.user, &run.book),
+                mark.add_body(),
+            ),
+            SyncStep::Note(id, mark) => (
+                sync::edit_url(server, &run.user, &run.book, *id),
+                sync::note_body(mark.note()),
+            ),
+            SyncStep::Delete(id, _) => (
+                sync::delete_url(server, &run.user, &run.book, *id),
+                String::new(),
+            ),
+        };
+        let task = context.spawn(Task::Post {
+            url,
+            body,
+            content_type: "application/json".to_owned(),
+            credential: None,
+            headers,
+            max_bytes: crate::MAX_JSON,
+        });
+        if let Some(task) = task {
+            run.in_flight = Some((task, step));
+        } else {
+            run.tally.failed += 1 + run.steps.len();
+            run.steps.clear();
+            run.trouble = Some("no task slot for a step".to_owned());
+            self.sync_end(context, sync::Outcome::Partial, "");
+        }
+    }
+
+    /// A task of the sync finished. `None` when it was not one.
+    fn sync_task(
+        &mut self,
+        context: &mut Context,
+        id: TaskId,
+        outcome: &TaskOutcome,
+    ) -> Option<Leave> {
+        let run = self.sync.as_mut()?;
+        if run.list_task == Some(id) {
+            run.list_task = None;
+            match outcome {
+                TaskOutcome::Completed(bytes) => match sync::parse_list(bytes) {
+                    Some(listed) => {
+                        run.listed = Some(listed);
+                        self.sync_ready(context);
+                    }
+                    None => self.sync_end(context, sync::Outcome::Failed, "unreadable list"),
+                },
+                TaskOutcome::Failed(TaskError::Unauthorized) => {
+                    self.sync = None;
+                    return Some(Leave::SignOut);
+                }
+                TaskOutcome::Failed(TaskError::Offline) => {
+                    self.sync_end(context, sync::Outcome::Offline, "task error Offline");
+                }
+                TaskOutcome::Failed(error) => {
+                    let reason = format!("list task error {error:?}");
+                    self.sync_end(context, sync::Outcome::Failed, &reason);
+                }
+                TaskOutcome::Cancelled => {
+                    self.sync_end(context, sync::Outcome::Failed, "list cancelled");
+                }
+            }
+            return Some(Leave::Stay);
+        }
+        if run.in_flight.as_ref().map(|(task, _)| *task) != Some(id) {
+            return None;
+        }
+        let Some((_, step)) = run.in_flight.take() else {
+            return Some(Leave::Stay);
+        };
+        match (step, outcome) {
+            (SyncStep::Add(mark) | SyncStep::Note(_, mark), TaskOutcome::Completed(_)) => {
+                run.after
+                    .keys
+                    .insert(mark.key(), sync::fingerprint(mark.note()));
+                run.tally.pushed += 1;
+            }
+            // Gone already is as good as deleted.
+            (
+                SyncStep::Delete(_, key),
+                TaskOutcome::Completed(_) | TaskOutcome::Failed(TaskError::NotFound),
+            ) => {
+                run.after.keys.remove(&key);
+                run.tally.removed_there += 1;
+            }
+            (_, TaskOutcome::Failed(TaskError::Unauthorized)) => {
+                self.sync = None;
+                return Some(Leave::SignOut);
+            }
+            // Pharos answers a refusal (a limit, an invalid mark) with a 4xx,
+            // which the runtime reports as not found.
+            (
+                SyncStep::Add(mark) | SyncStep::Note(_, mark),
+                TaskOutcome::Failed(TaskError::NotFound),
+            ) => {
+                run.tally.refused += 1;
+                run.trouble = Some(format!("pharos refused mark {}", mark.key()));
+            }
+            (_, TaskOutcome::Failed(error)) => {
+                run.tally.failed += 1;
+                run.trouble = Some(format!("step task error {error:?}"));
+                if error.worth_retrying() {
+                    // The rest would fail the same way; the next sync sends them.
+                    run.tally.failed += run.steps.len();
+                    run.steps.clear();
+                }
+            }
+            (_, TaskOutcome::Cancelled) => {
+                run.tally.failed += 1;
+                run.trouble = Some("step cancelled".to_owned());
+            }
+        }
+        self.sync_pump(context);
+        Some(Leave::Stay)
+    }
+
+    /// Ends the sync: keeps the record when the list was read, logs the
+    /// line, and starts the one asked for meanwhile.
+    fn sync_end(&mut self, context: &mut Context, outcome: sync::Outcome, reason: &str) {
+        let Some(run) = self.sync.take() else {
+            return;
+        };
+        let listed = run.listed.is_some() && run.record_in;
+        if listed {
+            if let Some(key) = sync::record_key(&run.book) {
+                context.store().save(key, run.after.encode());
+            }
+        }
+        let (outcome, reason) = match (&run.trouble, outcome) {
+            (Some(trouble), sync::Outcome::Synced) => (sync::Outcome::Partial, trouble.clone()),
+            (_, sync::Outcome::Synced) => (sync::Outcome::Synced, "in step".to_owned()),
+            (_, other) => (other, reason.to_owned()),
+        };
+        Self::sync_log(
+            context,
+            &run.book,
+            run.trigger,
+            &run.tally,
+            outcome,
+            &reason,
+        );
+        if let Some((book, trigger)) = self.sync_next.take() {
+            self.start_sync(context, book, trigger);
         }
     }
 }

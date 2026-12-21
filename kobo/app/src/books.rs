@@ -31,7 +31,7 @@ pub const PROGRESS_STEP: u64 = 1024 * 1024;
 /// Downloaded books kept at once, so the record below stays small.
 pub const MAX_DOWNLOADED: usize = 64;
 /// The largest a reading position may be and still be kept.
-const MAX_MEMORY: usize = 16 * 1024;
+pub const MAX_MEMORY: usize = 16 * 1024;
 /// The largest the whole downloaded-books record may be.
 const RECORD_LIMIT: usize = 192 * 1024;
 
@@ -399,6 +399,22 @@ impl Shelf {
             String::new()
         };
         self.saved.push(saved);
+    }
+
+    /// Puts `memory` in for book `id` where it stands, without moving it
+    /// among the recently read: a sync changed its marks, not its reading.
+    /// `false` when the book is not here or the memory is too big to keep.
+    pub fn set_memory(&mut self, id: &str, memory: String) -> bool {
+        if memory.len() > MAX_MEMORY {
+            return false;
+        }
+        match self.saved.iter_mut().find(|saved| saved.id == id) {
+            Some(saved) => {
+                saved.memory = memory;
+                true
+            }
+            None => false,
+        }
     }
 
     /// The books opened on this reader, the most recently read first. A book

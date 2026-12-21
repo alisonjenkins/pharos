@@ -15,10 +15,13 @@ mod books;
 mod filters;
 mod letters;
 mod reading;
+mod search;
 mod shelf;
+mod sync;
 
 use api::{Account, Cover, CoverCache, Entry, Kind, Page, Report, Resumed, Section};
 use kobo_sdk::audio::{AudioMetadata, AudioPlayer};
+use kobo_sdk::keyboard::{TextEntry, Typing};
 use kobo_sdk::prelude::*;
 use kobo_sdk::{
     Glyph, Header, LogLevel, PictureHandle, Position, Task, TaskError, TaskId, TaskOutcome,
@@ -226,6 +229,15 @@ struct Pharos {
     album_from_home: bool,
     /// Whether the home screen's top-right menu, which holds Sign out, is open.
     home_menu_open: bool,
+    /// The field a shelf's Search opens on the reader's keyboard (V1588).
+    search_entry: TextEntry,
+    /// What the shelf showing was searched for, when it is a search's results.
+    search: Option<String>,
+    /// The whole shelf, kept while a search's results show in its place, so
+    /// Back finds it as it was.
+    unsearched: Option<Shelf<Entry>>,
+    /// The search's results are what was loaded here: the reader was offline.
+    search_offline: bool,
 }
 
 impl Default for Pharos {
@@ -253,6 +265,10 @@ impl Default for Pharos {
             resume_now: false,
             album_from_home: false,
             home_menu_open: false,
+            search_entry: TextEntry::new().opened_by("search"),
+            search: None,
+            unsearched: None,
+            search_offline: false,
         }
     }
 }
@@ -869,16 +885,135 @@ impl Pharos {
             return;
         }
         self.kind = kind;
+        self.search = None;
+        self.unsearched = None;
+        self.search_offline = false;
         self.shelf.open(Self::shape(kind));
         self.view = View::Library(kind);
         self.load_shelf(context, &library, 0);
+    }
+
+    /// Shows the shelf's albums whose name or artist holds every word of
+    /// what was typed, as the same grid (V1588). The whole shelf is kept
+    /// for Back.
+    fn start_search(&mut self, context: &mut Context, typed: &str) {
+        let Some(term) = search::clean(typed) else {
+            return;
+        };
+        let Some(library) = self.shelf_library() else {
+            return;
+        };
+        let shape = Self::shape(self.kind);
+        if self.unsearched.is_none() {
+            self.unsearched = Some(std::mem::replace(&mut self.shelf, Shelf::new(shape)));
+        }
+        // A search still on its way is not wanted once another is typed.
+        let asking: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|(_, work)| matches!(work, Work::Shelf { .. }))
+            .map(|(task, _)| *task)
+            .collect();
+        for task in asking {
+            context.cancel(task);
+            self.tasks.retain(|(held, _)| *held != task);
+        }
+        self.shelf.open(shape);
+        self.search = Some(term);
+        self.search_offline = false;
+        self.load_shelf(context, &library, 0);
+    }
+
+    /// Back on a shelf or an album: out of its About pages, the album to its
+    /// shelf or home, a search's results to the whole shelf, a shelf home.
+    fn back(&mut self, context: &mut Context) {
+        match self.view {
+            View::Album(_) if self.about.is_some() => self.about = None,
+            View::Album(_) => {
+                self.album = None;
+                self.page = 0;
+                self.resume_at = None;
+                if std::mem::take(&mut self.album_from_home) {
+                    self.go_home(context);
+                } else {
+                    self.view = View::Library(self.kind);
+                }
+            }
+            View::Library(_) => {
+                if !self.end_search() {
+                    self.go_home(context);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Answers the shelf's search field. Whether the action was its.
+    fn search_typed(&mut self, context: &mut Context, action: ActionId) -> bool {
+        if !matches!(self.view, View::Library(_)) {
+            return false;
+        }
+        let Some(typing) = self.search_entry.handle(action) else {
+            return false;
+        };
+        if let Typing::Submitted(typed) = typing {
+            self.start_search(context, &typed);
+            self.refresh_covers(context);
+            self.answer_input(context, action);
+        } else {
+            self.show(context);
+        }
+        true
+    }
+
+    /// Back from a search's results: the whole shelf as it was.
+    fn end_search(&mut self) -> bool {
+        if self.search.take().is_none() {
+            return false;
+        }
+        self.search_offline = false;
+        if let Some(whole) = self.unsearched.take() {
+            self.shelf = whole;
+        }
+        true
+    }
+
+    /// Offline: the albums loaded here whose name or artist holds every
+    /// word of the search, shown in its place with the offline notice.
+    fn search_here(&mut self, context: &mut Context, error: TaskError) {
+        let Some(term) = self.search.clone() else {
+            return;
+        };
+        let found: Vec<Entry> = self
+            .unsearched
+            .iter()
+            .flat_map(|whole| whole.entries.iter())
+            .filter(|entry| search::matches(&term, &[&entry.name, &entry.by]))
+            .cloned()
+            .collect();
+        let count = found.len();
+        self.shelf.open(Self::shape(self.kind));
+        self.shelf.take_block(0, count, count, found, MAX_SHELF);
+        self.shelf.finish();
+        self.search_offline = true;
+        let kind = self.kind.label().to_ascii_lowercase();
+        context.log(
+            LogLevel::Info,
+            search::log_line(
+                &kind,
+                &term,
+                count,
+                search::Outcome::Offline,
+                &format!("task error {error:?}: searched {count} of what is loaded here"),
+            ),
+        );
     }
 
     fn load_shelf(&mut self, context: &mut Context, library: &str, start: usize) {
         let Some(account) = &self.account else {
             return;
         };
-        let url = api::albums_url(SERVER, account, library, start);
+        let url = api::albums_url(SERVER, account, library, start, self.search.as_deref());
         let kind = self.kind;
         self.fetch(context, url, Work::Shelf { kind, start });
     }
@@ -1255,14 +1390,52 @@ impl Pharos {
         {
             return;
         }
-        match api::parse_page(bytes) {
-            Some(page) => {
-                let kept = page.entries.into_iter().filter(|entry| kind.keeps(entry));
-                self.shelf
-                    .take_block(start, page.sent, page.total, kept, MAX_SHELF);
-                self.more_shelf(context);
+        let Some(page) = api::parse_page(bytes) else {
+            if start == 0 {
+                self.log_search(
+                    context,
+                    kind,
+                    0,
+                    search::Outcome::Failed,
+                    "unreadable reply",
+                );
             }
-            None => self.problem("Pharos sent a list this app could not read."),
+            return self.problem("Pharos sent a list this app could not read.");
+        };
+        if start == 0 {
+            let outcome = if page.total == 0 {
+                search::Outcome::Empty
+            } else {
+                search::Outcome::Found
+            };
+            self.log_search(context, kind, page.total, outcome, "pharos answered");
+        }
+        let kept = page.entries.into_iter().filter(|entry| kind.keeps(entry));
+        self.shelf
+            .take_block(start, page.sent, page.total, kept, MAX_SHELF);
+        self.more_shelf(context);
+    }
+
+    /// The line of a search of the shelf, when the shelf is a search's.
+    fn log_search(
+        &self,
+        context: &mut Context,
+        kind: Kind,
+        results: usize,
+        outcome: search::Outcome,
+        reason: &str,
+    ) {
+        if let Some(term) = &self.search {
+            context.log(
+                LogLevel::Info,
+                search::log_line(
+                    &kind.label().to_ascii_lowercase(),
+                    term,
+                    results,
+                    outcome,
+                    reason,
+                ),
+            );
         }
     }
 
@@ -1295,6 +1468,15 @@ impl Pharos {
             // The shelf keeps what loaded, and the rest is read when it is
             // opened again.
             (Work::Shelf { start, .. }, _) if start > 0 => self.shelf.finish(),
+            // A search made offline looks through what is loaded here.
+            (Work::Shelf { .. }, TaskError::Offline) if self.search.is_some() => {
+                self.search_here(context, TaskError::Offline);
+            }
+            (Work::Shelf { kind, .. }, error) if self.search.is_some() => {
+                let reason = format!("task error {error:?}");
+                self.log_search(context, kind, 0, search::Outcome::Failed, &reason);
+                self.problem(format!("Pharos could not search ({error:?})."));
+            }
             // A later block of tracks fails in the background, maybe while the
             // listener is in the player: keep what loaded, and opening the
             // album again fetches the rest.
@@ -1435,29 +1617,7 @@ impl Pharos {
                 )
                 .build(),
             View::Home => self.home_screen(context),
-            View::Library(kind) if self.shelf.entries.is_empty() => {
-                let screen =
-                    self.now_playing(ScreenBuilder::new("pharos-library").top_bar(kind.label()));
-                let screen = if self.shelf.is_done() {
-                    screen.text(format!("No {} here yet.", kind.noun()))
-                } else {
-                    screen.activity(format!("Loading your {}", kind.noun()), None)
-                };
-                screen.build().with_own_back(true)
-            }
-            View::Library(kind) => self
-                .now_playing(ScreenBuilder::new("pharos-library").top_bar(format!(
-                    "{} · {} {}",
-                    kind.label(),
-                    self.shelf.counted(),
-                    kind.noun()
-                )))
-                .top_bar_action("letters", "A–Z")
-                .picture_tiles(self.shelf.shape(), self.tiles(context))
-                .page_turns("page-back", "page-next")
-                .compose(|screen| self.shelf.letter_picker(context, screen))
-                .build()
-                .with_own_back(true),
+            View::Library(kind) => self.library_screen(context, *kind),
             View::Books => self.reading.screen(context, &|id| self.cover_of(id)),
             View::Album(album) if self.about.is_some() => self
                 .now_playing(about::screen(
@@ -1767,6 +1927,60 @@ impl Pharos {
 
     /// Adds the way back to the player while something plays: Back from the
     /// player keeps the track going, and choosing it again would restart it.
+    /// A shelf: its search field, a shelf with nothing yet, or its grid.
+    fn library_screen(&self, context: &Context, kind: Kind) -> Screen {
+        if self.search_entry.is_open() {
+            return ScreenBuilder::new("pharos-search")
+                .top_bar(format!("Search {}", kind.label()))
+                .text_entry(&self.search_entry, "Title or artist", "Search")
+                .build()
+                .with_own_back(true);
+        }
+        if self.shelf.entries.is_empty() {
+            let screen =
+                self.now_playing(ScreenBuilder::new("pharos-library").top_bar(kind.label()));
+            let screen = self.search_banner(screen);
+            let noun = kind.noun();
+            let screen = match (&self.search, self.shelf.is_done()) {
+                (Some(term), true) => screen
+                    .text(format!("No {noun} match \u{201c}{term}\u{201d}."))
+                    .button("search", "Search again"),
+                (None, true) => screen.text(format!("No {noun} here yet.")),
+                (Some(_), false) => screen.activity(format!("Searching your {noun}"), None),
+                (None, false) => screen.activity(format!("Loading your {noun}"), None),
+            };
+            return screen.build().with_own_back(true);
+        }
+        let title = match &self.search {
+            Some(term) => search::title(term, self.shelf.counted(), kind.noun()),
+            None => format!(
+                "{} · {} {}",
+                kind.label(),
+                self.shelf.counted(),
+                kind.noun()
+            ),
+        };
+        let screen = self
+            .now_playing(ScreenBuilder::new("pharos-library").top_bar(title))
+            .top_bar_action("search", "Search")
+            .top_bar_action("letters", "A–Z");
+        self.search_banner(screen)
+            .picture_tiles(self.shelf.shape(), self.tiles(context))
+            .page_turns("page-back", "page-next")
+            .compose(|screen| self.shelf.letter_picker(context, screen))
+            .build()
+            .with_own_back(true)
+    }
+
+    /// The offline notice over a search's results made from what is here.
+    fn search_banner(&self, screen: ScreenBuilder) -> ScreenBuilder {
+        if self.search_offline {
+            screen.banner(kobo_sdk::BannerLevel::Attention, search::OFFLINE)
+        } else {
+            screen
+        }
+    }
+
     fn now_playing(&self, screen: ScreenBuilder) -> ScreenBuilder {
         if self.playing.is_some() {
             screen.top_bar_action("now-playing", "Playing")
@@ -1943,6 +2157,13 @@ impl KoboApp for Pharos {
     }
 
     fn on_load(&mut self, context: &mut Context, key: &str, result: StoreResult) {
+        if self.reading.sync_loaded(context, key, &result) {
+            // A sync that took marks into the open book changes its page.
+            if matches!(self.view, View::Books) {
+                self.show_if_changed(context);
+            }
+            return;
+        }
         if key == books::KEY {
             self.reading.loaded(&result);
             self.reading.fetch_known(context);
@@ -1960,6 +2181,9 @@ impl KoboApp for Pharos {
     }
 
     fn on_save(&mut self, context: &mut Context, key: &str, result: StoreResult) {
+        if Reading::sync_saved(context, key, &result) {
+            return;
+        }
         if key == books::KEY {
             self.reading.saved(context, &result);
             self.show(context);
@@ -2009,27 +2233,16 @@ impl KoboApp for Pharos {
                 }
             }
         }
+        if self.search_typed(context, action) {
+            return;
+        }
         if self.home_menu(action) || self.pick_letter(context, action) {
             self.refresh_covers(context);
             self.show(context);
             return;
         }
         if action == ActionId::BACK {
-            match self.view {
-                View::Album(_) if self.about.is_some() => self.about = None,
-                View::Album(_) => {
-                    self.album = None;
-                    self.page = 0;
-                    self.resume_at = None;
-                    if std::mem::take(&mut self.album_from_home) {
-                        self.go_home(context);
-                    } else {
-                        self.view = View::Library(self.kind);
-                    }
-                }
-                View::Library(_) => self.go_home(context),
-                _ => {}
-            }
+            self.back(context);
         } else if action == action_id("retry") {
             match self.account {
                 Some(_) => self.load_views(context),

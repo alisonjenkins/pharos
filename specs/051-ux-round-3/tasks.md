@@ -62,12 +62,12 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [x] T051-500 (from Cobalt's source at the pinned commit, see [kobo-cobalt-findings.md](kobo-cobalt-findings.md); a device look is still open) Record on a Kobo what Cobalt's player offers an audiobook (FR-503). Needs Alison's go for the device.
 - [x] T051-501 Add `pharos_reader_open_total{format,outcome}` as its own commit, tested and disarmed once; then comics in the web reader (FR-501).
 - [x] T051-502 Comics on the Kobo through the page path of ADR-0144 (FR-501).
-- [ ] T051-503 Kobo search (FR-502).
+- [x] T051-503 Kobo search (FR-502). Search on the Books, Music and Audiobooks grids by title and author, offline within what is on the reader (V1588).
 - [x] T051-504 Kobo audiobook controls found missing by T051-500 (FR-503). None missing: the SDK player has speed, sleep timer and chapters.
 - [ ] T051-505 Reader bookmarks and search in the book (FR-504).
 - [ ] T051-506 Audiobook bookmarks (FR-505).
 - [x] T051-508 (from Cobalt's source, see [kobo-cobalt-findings.md](kobo-cobalt-findings.md)) Record on a Kobo whether Cobalt's reader can make, store and list highlights and notes (FR-905). Same device visit as T051-500; needs Alison's go.
-- [ ] T051-507 Highlights and notes (FR-905): web reader always, Kobo only if T051-508 says it can. L
+- [ ] T051-507 Highlights and notes (FR-905): web reader always, Kobo only if T051-508 says it can. L Kobo part built: the app syncs a book's kobo-read bookmarks, highlights and notes with the account over `/Users/{userId}/Items/{itemId}/Annotations` on opening and leaving it, with `kobo:` locators the web reader lists "From the Kobo" (V1589); a device check is still open.
 
 ## G6 — Phone and TV
 

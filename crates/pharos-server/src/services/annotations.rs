@@ -3,9 +3,16 @@
 //! the store scopes each statement by user, so an id another user holds reads
 //! as not found.
 //!
+//! Two surfaces call it: the native `UserData` methods and, for the Kobo
+//! (which speaks only Jellyfin REST), `/Users/{userId}/Items/{itemId}/Annotations`
+//! (V1589). Both go through these functions, so the limits, the owner scope,
+//! the counter and the log line are one.
+//!
 //! Signal: `pharos_annotation_total{kind,action,outcome}` and one
 //! `annotation:` log line per call, success or not, naming the user, item,
-//! kind, action, outcome and the reason with its value.
+//! kind, action, outcome, the surface it came in on and the reason with its
+//! value. The surface is a log field, not a label: the counter's labels are
+//! V1587's dashboard contract.
 
 use pharos_core::{
     AddedAnnotation, Annotation, AnnotationKind, AnnotationStore, DomainError, MediaItem,
@@ -68,6 +75,26 @@ impl Outcome {
     }
 }
 
+/// The API a call came in on: the `surface` field of the `annotation:` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// The native `UserData` methods.
+    Rpc,
+    /// The Jellyfin-style REST routes the Kobo uses (V1589).
+    Rest,
+}
+
+impl Surface {
+    pub const ALL: [Self; 2] = [Self::Rpc, Self::Rest];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rpc => "rpc",
+            Self::Rest => "rest",
+        }
+    }
+}
+
 /// The `kind` label of `pharos_annotation_total`: the annotation's kind, or
 /// `none` where the call has none (a listing, an id not found).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +141,12 @@ pub enum AnnotationError {
     NotFound {
         id: u64,
     },
+    /// The caller holds annotation `id`, but on another item than the one
+    /// the request named (a REST path names both).
+    NotOnItem {
+        id: u64,
+        item: u64,
+    },
     /// An argument is unusable; `field` names it on the wire.
     Invalid {
         field: &'static str,
@@ -140,7 +173,7 @@ impl AnnotationError {
             )))
             | Self::Item(DetailError::Store(_))
             | Self::Store(_) => Outcome::Failed,
-            Self::Item(_) | Self::NotFound { .. } => Outcome::NotFound,
+            Self::Item(_) | Self::NotFound { .. } | Self::NotOnItem { .. } => Outcome::NotFound,
             Self::Invalid { .. } | Self::TooLarge { .. } | Self::Full { .. } => Outcome::Refused,
         }
     }
@@ -152,6 +185,9 @@ impl AnnotationError {
             Self::Item(DetailError::NotFound) => "item not found".to_owned(),
             Self::Item(DetailError::Store(e)) | Self::Store(e) => format!("store: {e}"),
             Self::NotFound { id } => format!("annotation {id} not held by this user"),
+            Self::NotOnItem { id, item } => {
+                format!("annotation {id} not held by this user on item {item}")
+            }
             Self::Invalid { reason, .. } => reason.clone(),
             Self::TooLarge { name, value, max } => format!("{name} is {value}, at most {max}"),
             Self::Full { held } => {
@@ -163,6 +199,7 @@ impl AnnotationError {
 
 /// Counts and logs one call. Every path of every call ends here once.
 fn record(
+    surface: Surface,
     user: &User,
     item: Option<u64>,
     kind: KindLabel,
@@ -185,6 +222,7 @@ fn record(
             kind = kind.label(),
             action = action.label(),
             outcome = outcome.label(),
+            surface = surface.label(),
             reason,
             "annotation: {} {}",
             action.label(),
@@ -197,6 +235,7 @@ fn record(
             kind = kind.label(),
             action = action.label(),
             outcome = outcome.label(),
+            surface = surface.label(),
             reason,
             "annotation: {} {}",
             action.label(),
@@ -206,6 +245,7 @@ fn record(
 }
 
 fn record_err(
+    surface: Surface,
     user: &User,
     item: Option<u64>,
     kind: Option<AnnotationKind>,
@@ -213,6 +253,7 @@ fn record_err(
     e: &AnnotationError,
 ) {
     record(
+        surface,
         user,
         item,
         KindLabel(kind),
@@ -344,6 +385,7 @@ fn validate(id: u64, target: Target, draft: Draft) -> Result<NewAnnotation, Anno
 /// Refuses a call naming a series, season or album the server groups, which
 /// is never a book or an audiobook track (a track is its own item).
 pub fn refuse_group(
+    surface: Surface,
     user: &User,
     shown: &str,
     kind: Option<AnnotationKind>,
@@ -353,12 +395,28 @@ pub fn refuse_group(
         field: "id",
         reason: format!("item {shown} is a group, not a readable book or an audiobook track"),
     };
-    record_err(user, None, kind, action, &e);
+    record_err(surface, user, None, kind, action, &e);
+    e
+}
+
+/// Refuses a call whose request could not be read (a REST body that is not
+/// the shape asked for), counted and logged as every other refusal is.
+pub fn refuse_request(
+    surface: Surface,
+    user: &User,
+    item: Option<u64>,
+    action: Action,
+    field: &'static str,
+    reason: String,
+) -> AnnotationError {
+    let e = AnnotationError::Invalid { field, reason };
+    record_err(surface, user, item, None, action, &e);
     e
 }
 
 /// `user`'s annotations on item `id`, oldest first.
 pub async fn list(
+    surface: Surface,
     state: &AppState,
     user: &User,
     id: u64,
@@ -374,6 +432,7 @@ pub async fn list(
     .await;
     match &listed {
         Ok(found) => record(
+            surface,
             user,
             Some(id),
             KindLabel(None),
@@ -381,13 +440,14 @@ pub async fn list(
             Outcome::Ok,
             &format!("listed {}", found.len()),
         ),
-        Err(e) => record_err(user, Some(id), None, Action::List, e),
+        Err(e) => record_err(surface, user, Some(id), None, Action::List, e),
     }
     listed
 }
 
 /// Adds `draft` to item `id` for `user`; see the schema's `addAnnotation`.
 pub async fn add(
+    surface: Surface,
     state: &AppState,
     user: &User,
     id: u64,
@@ -414,6 +474,7 @@ pub async fn add(
     .await;
     match &added {
         Ok(a) => record(
+            surface,
             user,
             Some(id),
             KindLabel(Some(kind)),
@@ -421,26 +482,24 @@ pub async fn add(
             Outcome::Ok,
             &format!("stored annotation {}", a.id),
         ),
-        Err(e) => record_err(user, Some(id), Some(kind), Action::Add, e),
+        Err(e) => record_err(surface, user, Some(id), Some(kind), Action::Add, e),
     }
     added
 }
 
 /// Replaces the note on `user`'s annotation `annotation_id`; empty clears it.
+/// `on_item`, when the request named one, must be the annotation's item.
 pub async fn edit_note(
+    surface: Surface,
     state: &AppState,
     user: &User,
     annotation_id: u64,
+    on_item: Option<u64>,
     note: &str,
 ) -> Result<Annotation, AnnotationError> {
     let mut seen: Option<Annotation> = None;
     let edited = async {
-        let held = state
-            .stores
-            .annotation(user.id, annotation_id)
-            .await
-            .map_err(AnnotationError::Store)?
-            .ok_or(AnnotationError::NotFound { id: annotation_id })?;
+        let held = held_on(state, user, annotation_id, on_item).await?;
         let held = seen.insert(held);
         check_size("note_bytes", note, MAX_NOTE_BYTES)?;
         if held.kind == AnnotationKind::Note && note.is_empty() {
@@ -462,6 +521,7 @@ pub async fn edit_note(
         .map_or((None, None), |a| (Some(a.item), Some(a.kind)));
     match &edited {
         Ok(_) => record(
+            surface,
             user,
             item,
             KindLabel(kind),
@@ -469,25 +529,58 @@ pub async fn edit_note(
             Outcome::Ok,
             &format!("annotation {annotation_id} note is {} bytes", note.len()),
         ),
-        Err(e) => record_err(user, item, kind, Action::Edit, e),
+        Err(e) => record_err(surface, user, item, kind, Action::Edit, e),
     }
     edited
 }
 
-/// Removes `user`'s annotation `annotation_id`.
-pub async fn remove(
+/// `user`'s annotation `annotation_id`, which must be on `on_item` when the
+/// request named an item.
+async fn held_on(
     state: &AppState,
     user: &User,
     annotation_id: u64,
+    on_item: Option<u64>,
 ) -> Result<Annotation, AnnotationError> {
-    let removed = state
+    let held = state
         .stores
-        .remove_annotation(user.id, annotation_id)
+        .annotation(user.id, annotation_id)
         .await
-        .map_err(AnnotationError::Store)
-        .and_then(|a| a.ok_or(AnnotationError::NotFound { id: annotation_id }));
+        .map_err(AnnotationError::Store)?
+        .ok_or(AnnotationError::NotFound { id: annotation_id })?;
+    match on_item {
+        Some(item) if item != held.item => Err(AnnotationError::NotOnItem {
+            id: annotation_id,
+            item,
+        }),
+        _ => Ok(held),
+    }
+}
+
+/// Removes `user`'s annotation `annotation_id`. `on_item`, when the request
+/// named one, must be the annotation's item.
+pub async fn remove(
+    surface: Surface,
+    state: &AppState,
+    user: &User,
+    annotation_id: u64,
+    on_item: Option<u64>,
+) -> Result<Annotation, AnnotationError> {
+    let removed = async {
+        if on_item.is_some() {
+            held_on(state, user, annotation_id, on_item).await?;
+        }
+        state
+            .stores
+            .remove_annotation(user.id, annotation_id)
+            .await
+            .map_err(AnnotationError::Store)?
+            .ok_or(AnnotationError::NotFound { id: annotation_id })
+    }
+    .await;
     match &removed {
         Ok(a) => record(
+            surface,
             user,
             Some(a.item),
             KindLabel(Some(a.kind)),
@@ -495,7 +588,7 @@ pub async fn remove(
             Outcome::Ok,
             &format!("removed annotation {annotation_id}"),
         ),
-        Err(e) => record_err(user, None, None, Action::Remove, e),
+        Err(e) => record_err(surface, user, on_item, None, Action::Remove, e),
     }
     removed
 }
@@ -515,7 +608,10 @@ mod tests {
         let actions: Vec<_> = Action::ALL.iter().map(|a| a.label()).collect();
         let outcomes: Vec<_> = Outcome::ALL.iter().map(|o| o.label()).collect();
         let kinds: Vec<_> = KindLabel::ALL.iter().map(|k| k.label()).collect();
+        let surfaces: Vec<_> = Surface::ALL.iter().map(|s| s.label()).collect();
         assert!(distinct(&actions) && distinct(&outcomes) && distinct(&kinds));
+        assert!(distinct(&surfaces));
+        assert_eq!(surfaces, ["rpc", "rest"]);
         assert_eq!(actions, ["list", "add", "edit", "remove"]);
         assert_eq!(outcomes, ["ok", "refused", "not_found", "failed"]);
         assert_eq!(kinds, ["none", "bookmark", "highlight", "note"]);

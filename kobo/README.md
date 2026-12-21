@@ -58,6 +58,18 @@ Reading progress is kept on the reader only; it is not reported to Pharos.
 Books no client can open, such as a Kindle book locked with DRM, are left
 out of the grid altogether.
 
+**Search** in the top bar of Books, Music or Audiobooks opens the reader's
+keyboard: type part of a title or an author (or artist), and the grid shows
+what Pharos found, a page at a time; Back shows the whole grid again. When the
+reader is offline, only what is on it is searched, and a notice says so.
+
+Bookmarks, highlights and notes made in a book are kept with your account:
+opening a book and leaving it sends what was marked here and takes what was
+marked elsewhere, and a mark deleted on one side goes from the other. Marks
+made on the Kobo show in the web reader's Notes as "From the Kobo", without a
+jump, since the two readers place text differently; the web reader's own
+marks stay on the web. PDFs and comics keep their marks on the reader.
+
 **Filter** above the grid narrows it as the web Books sheet does: sort by
 Name, Published or Added; Unread, Reading or Read; one subject; and
 **Downloaded only** for the books on this reader. **Show books** lists them
