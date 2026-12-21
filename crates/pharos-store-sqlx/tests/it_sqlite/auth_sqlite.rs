@@ -122,13 +122,13 @@ async fn revoke_sessions_except_spares_only_the_kept_token_of_that_user() {
         .revoke_sessions_except(aid, Some(keep.0.expose()))
         .await
         .unwrap();
-    assert_eq!(n, 2);
+    assert_eq!(n.rows, 2);
     assert!(s.resolve(lookalike.0.expose()).await.is_err());
     s.resolve(keep.0.expose()).await.unwrap();
     assert!(s.resolve(other.0.expose()).await.is_err());
     s.resolve(bos.0.expose()).await.unwrap();
 
-    assert_eq!(s.revoke_sessions_except(aid, None).await.unwrap(), 1);
+    assert_eq!(s.revoke_sessions_except(aid, None).await.unwrap().rows, 1);
     assert!(s.resolve(keep.0.expose()).await.is_err());
     s.resolve(bos.0.expose()).await.unwrap();
     s.resolve(key.0.expose()).await.unwrap();
