@@ -808,6 +808,97 @@ impl ReaderPasswordStore for AnyStore {
 }
 
 // ---------------------------------------------------------------------
+// GuestPassStore
+// ---------------------------------------------------------------------
+impl pharos_core::GuestPassStore for AnyStore {
+    async fn insert_guest_pass(&self, record: pharos_core::GuestPassRecord) -> DomainResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.insert_guest_pass(record).await,
+            AnyStore::Postgres(p) => p.insert_guest_pass(record).await,
+        }
+    }
+
+    async fn guest_pass(
+        &self,
+        id: pharos_core::GuestPassId,
+    ) -> DomainResult<Option<pharos_core::GuestPassRecord>> {
+        match self {
+            AnyStore::Sqlite(s) => s.guest_pass(id).await,
+            AnyStore::Postgres(p) => p.guest_pass(id).await,
+        }
+    }
+
+    async fn guest_passes_for_group(
+        &self,
+        group_id: &str,
+    ) -> DomainResult<Vec<pharos_core::GuestPassRecord>> {
+        match self {
+            AnyStore::Sqlite(s) => s.guest_passes_for_group(group_id).await,
+            AnyStore::Postgres(p) => p.guest_passes_for_group(group_id).await,
+        }
+    }
+
+    async fn unrevoked_guest_passes(&self) -> DomainResult<Vec<pharos_core::GuestPassRecord>> {
+        match self {
+            AnyStore::Sqlite(s) => s.unrevoked_guest_passes().await,
+            AnyStore::Postgres(p) => p.unrevoked_guest_passes().await,
+        }
+    }
+
+    async fn count_guest_passes_minted_since(
+        &self,
+        minter: UserId,
+        since: i64,
+    ) -> DomainResult<u32> {
+        match self {
+            AnyStore::Sqlite(s) => s.count_guest_passes_minted_since(minter, since).await,
+            AnyStore::Postgres(p) => p.count_guest_passes_minted_since(minter, since).await,
+        }
+    }
+
+    async fn record_guest_pass_failure(
+        &self,
+        id: pharos_core::GuestPassId,
+    ) -> DomainResult<Option<i32>> {
+        match self {
+            AnyStore::Sqlite(s) => s.record_guest_pass_failure(id).await,
+            AnyStore::Postgres(p) => p.record_guest_pass_failure(id).await,
+        }
+    }
+
+    async fn redeem_guest_pass(
+        &self,
+        id: pharos_core::GuestPassId,
+        at: i64,
+        device_id: &str,
+    ) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.redeem_guest_pass(id, at, device_id).await,
+            AnyStore::Postgres(p) => p.redeem_guest_pass(id, at, device_id).await,
+        }
+    }
+
+    async fn revoke_guest_pass(
+        &self,
+        id: pharos_core::GuestPassId,
+        at: i64,
+        cause: &str,
+    ) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.revoke_guest_pass(id, at, cause).await,
+            AnyStore::Postgres(p) => p.revoke_guest_pass(id, at, cause).await,
+        }
+    }
+
+    async fn prune_guest_passes(&self, before: i64) -> DomainResult<u64> {
+        match self {
+            AnyStore::Sqlite(s) => s.prune_guest_passes(before).await,
+            AnyStore::Postgres(p) => p.prune_guest_passes(before).await,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // SubtitleStylingStore
 // ---------------------------------------------------------------------
 impl pharos_core::SubtitleStylingStore for AnyStore {
