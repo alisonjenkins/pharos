@@ -17,6 +17,7 @@ redaction. Unknown keys are kept.
 | `app` | object | `version`, `build` |
 | `browser` | object | `userAgent`, `renderer` (render mode) |
 | `route` | string | current route; logged on the server's report line |
+| `from` | string | where the sheet was opened: `palette`, `shortcut`, `privacy` or `failure_panel` (spec 051 FR-302); the `from` label of `pharos_ui_reports_total`, any other value or none counted as `unknown` |
 | `breadcrumbs` | array | last ≤ 200 `{wallMs, text}` (route changes, actions) |
 | `events` | array | last ≤ 50 client events: `kind`, `level`, `route`, `fields` |
 | `player` | object | current player timeline, when playing |
