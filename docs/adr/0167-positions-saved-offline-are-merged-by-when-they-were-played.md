@@ -1,0 +1,85 @@
+# ADR-0167: Positions saved offline are merged by when they were played
+
+- **Status:** Proposed
+- **Date:** 2026-12-21T09:00:00Z
+- **Deciders:** Alison Jenkins (approved building every gap of the 2026-12-13 UX audit, spec 051 G1, on 2026-12-13; started the build 2026-12-21)
+
+## Context
+
+A download plays without the server: the offline library's playback grant
+refuses every report (`NoGrant`), and the web and phone players keep the
+place on the device only (`KeptVideo.position_ms`, the phone's
+`resume.json`). Specs 048 and 049 left "send offline progress to the server"
+for later. A film watched on a flight stays unwatched everywhere else and
+Next Up does not move.
+
+The place cannot be sent through the playback grant later: a grant belongs
+to a play session the server opened, and the record arrives hours after,
+possibly after the same item was watched online on another device. The live
+paths (`PlaybackGrant.report`/`stop`, Jellyfin's `/Sessions/Playing/*`)
+stamp the play with the server's clock (`user_data.last_played_at`), so a
+late record sent through them would overwrite the newer evening.
+
+Book places already solve the same problem for the reader (`setReadPosition`
+carries `readAt` and the store keeps the newest, V1131).
+
+## Decision
+
+We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
+60) and merge each record by **when it was played**:
+
+- `at` is the device's unix ms at the moment of the place. The server reads
+  it to the second; 0 means now, a time ahead of the server's clock counts
+  as now, so a fast clock cannot outrank every later play.
+- Under the per-(user, item) write lock, the record is kept only when `at`
+  is strictly newer than the item's `last_played_at`. Otherwise nothing is
+  stored and the answer is `older` with the state held (V1569).
+- A kept record is stored as a stop would be: past the played threshold, or
+  `finished` from the device, marks it played (count + 1, place cleared);
+  otherwise the place is the resume point. A place under the minimum resume
+  point that is not finished stores nothing (ADR-0114). `last_played_at` is
+  set to the record's `at`, not the server's now, so a still-older record
+  arriving after it loses too.
+- An item that is gone or hidden, a book (whose place is
+  `setReadPosition`'s, V354) or a folder is refused (`notFound`/`invalid`);
+  the device drops that record and never retries it (V1570). A store fault
+  is `unavailable`; the device keeps the record for the next reconnect.
+- Every record counts once in `pharos_offline_progress_total{outcome}`
+  (kept, finished, older, below_minimum, refused, store_error) and is logged
+  with its item, the sent and held times and the verdict (V1571).
+- The device keeps at most one record per (user, item), the newest, in a
+  plain-text queue shared by every client (`pharos_client::offline_progress`),
+  at most 200, sent oldest first, and only while the user it was played as
+  is signed in.
+
+## Consequences
+
+- A late record never undoes a later play, on any device, without the
+  client having to know what the server holds.
+- A device with a wrong clock can still misorder its own records against
+  other devices' plays; the clamp to now bounds the damage to "counts as
+  now".
+- The minimum resume point and the played threshold stay the server's, so
+  an offline play and a live one of the same length end the same way.
+- `last_played_at` now sometimes holds a device's time rather than the
+  server's; it is only ever compared and sorted, never shown as "now".
+- A server older than schema 60 answers unimplemented: the record waits on
+  the device (bounded by the queue's cap) until the server is upgraded.
+
+## Alternatives considered
+
+- **Replay the records through a negotiated grant on reconnect.** Opens a
+  play session per record, transcodes nothing but still costs a negotiate,
+  and stamps the server's now: an old record wins over a newer evening.
+- **Always keep the furthest place.** Wrong after a rewatch: the second
+  viewing's early place is the one the viewer wants.
+- **Let the device decide (read the server's state, compare, then write).**
+  Races with other devices between the read and the write; the server holds
+  the lock and the stored time, so it decides.
+
+## References
+
+- specs/051-ux-round-3/spec.md G1 (FR-101–FR-104), tasks T051-102–T051-105.
+- `crates/pharos-server/src/services/offline_progress.rs`,
+  `crates/pharos-client/src/offline_progress.rs`.
+- ADR-0114 (minimum resume point), ADR-0143 (offline video).
