@@ -4133,6 +4133,276 @@ where
     );
 }
 
+/// `AnnotationStore` (spec 051, V1587): one user's bookmarks, highlights and
+/// notes, scoped by owner, capped per item, and gone with their user or item.
+async fn run_annotation_conformance<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::AnnotationStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{AddedAnnotation, AnnotationKind, AnnotationStore, NewAnnotation};
+    let mut ids = Vec::new();
+    for name in ["annotator", "stranger"] {
+        let rec = user_record(name);
+        ids.push(rec.id);
+        UserStore::create(&store, rec).await.unwrap();
+    }
+    let (owner, stranger) = (ids[0], ids[1]);
+    let (book, track, folded): (MediaId, MediaId, MediaId) = (8_201, 8_202, 8_203);
+    for (id, title) in [
+        (book, "Synthetic Book"),
+        (track, "Synthetic Track"),
+        (folded, "Synthetic Book copy"),
+    ] {
+        MediaStore::put(
+            &store,
+            MediaItem {
+                path: format!("/media/annotations/{id}.bin").into(),
+                ..media_item(id, title)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let added = |r: AddedAnnotation| match r {
+        AddedAnnotation::Added(a) => a,
+        AddedAnnotation::Full { held } => panic!("full at {held}"),
+    };
+    let new = |kind, locator: &str| NewAnnotation {
+        kind,
+        locator: locator.into(),
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: None,
+    };
+
+    assert!(store.annotations(owner, book).await.unwrap().is_empty());
+    let mark = added(
+        store
+            .add_annotation(
+                owner,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:2:0"),
+                1_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    let highlight = added(
+        store
+            .add_annotation(
+                owner,
+                book,
+                NewAnnotation {
+                    end_locator: Some("epub1:2:40".into()),
+                    quote: Some("synthetic quoted words".into()),
+                    note: Some("first thought".into()),
+                    ..new(AnnotationKind::Highlight, "epub1:2:10")
+                },
+                2_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    let at_time = added(
+        store
+            .add_annotation(
+                owner,
+                track,
+                NewAnnotation {
+                    position_ms: Some(61_500),
+                    ..new(AnnotationKind::Bookmark, "")
+                },
+                3_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        (mark.item, mark.kind, mark.created_at_ms, mark.updated_at_ms),
+        (book, AnnotationKind::Bookmark, 1_000, 1_000)
+    );
+    assert_eq!(highlight.quote.as_deref(), Some("synthetic quoted words"));
+    assert_eq!(highlight.end_locator.as_deref(), Some("epub1:2:40"));
+    assert_eq!(
+        (at_time.position_ms, at_time.locator.as_str()),
+        (Some(61_500), "")
+    );
+    // Oldest first, one item's only.
+    assert_eq!(
+        store.annotations(owner, book).await.unwrap(),
+        vec![mark.clone(), highlight.clone()]
+    );
+
+    // The cap counts one user's rows on one item.
+    added(
+        store
+            .add_annotation(
+                owner,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:3:0"),
+                4_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        store
+            .add_annotation(
+                owner,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:4:0"),
+                5_000,
+                3
+            )
+            .await
+            .unwrap(),
+        AddedAnnotation::Full { held: 3 }
+    );
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 3);
+    added(
+        store
+            .add_annotation(
+                stranger,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:9:0"),
+                5_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+
+    // Only the owner reads, edits or removes one.
+    assert_eq!(
+        store.annotation(stranger, highlight.id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .edit_annotation_note(stranger, highlight.id, Some("taken".into()), 6_000)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .remove_annotation(stranger, highlight.id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.annotation(owner, highlight.id).await.unwrap(),
+        Some(highlight.clone())
+    );
+    let edited = store
+        .edit_annotation_note(owner, highlight.id, Some("second thought".into()), 7_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            edited.note.as_deref(),
+            edited.created_at_ms,
+            edited.updated_at_ms
+        ),
+        (Some("second thought"), 2_000, 7_000)
+    );
+    let cleared = store
+        .edit_annotation_note(owner, highlight.id, None, 8_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.note, None);
+    assert_eq!(
+        store
+            .remove_annotation(owner, mark.id)
+            .await
+            .unwrap()
+            .map(|a| a.id),
+        Some(mark.id)
+    );
+    assert_eq!(store.remove_annotation(owner, mark.id).await.unwrap(), None);
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
+
+    // A fold that carries the resume point copies the annotations once.
+    added(
+        store
+            .add_annotation(owner, folded, new(AnnotationKind::Note, "pdf1:4"), 9_000, 3)
+            .await
+            .unwrap(),
+    );
+    MediaStore::merge_user_data(&store, folded, book, FoldResume::Drop)
+        .await
+        .unwrap();
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
+    for _ in 0..2 {
+        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+            .await
+            .unwrap();
+    }
+    let kinds: Vec<_> = store
+        .annotations(owner, book)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.kind, a.locator))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (AnnotationKind::Highlight, "epub1:2:10".to_owned()),
+            (AnnotationKind::Bookmark, "epub1:3:0".to_owned()),
+            (AnnotationKind::Note, "pdf1:4".to_owned()),
+        ]
+    );
+
+    // Deleting a user or an item leaves none of their rows behind.
+    UserStore::delete(&store, stranger).await.unwrap();
+    assert!(store.annotations(stranger, book).await.unwrap().is_empty());
+    let root = std::path::Path::new("/media/annotations");
+    let scan = MediaStore::begin_scan(&store, root).await.unwrap();
+    let swept = MediaStore::sweep_unseen(&store, scan, "/media/annotations")
+        .await
+        .unwrap();
+    assert!(swept.contains(&book) && swept.contains(&track), "{swept:?}");
+    assert!(store.annotations(owner, book).await.unwrap().is_empty());
+    assert!(store.annotations(owner, track).await.unwrap().is_empty());
+    assert_eq!(store.annotation(owner, at_time.id).await.unwrap(), None);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_annotation_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_annotation_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_annotation_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_annotation_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "annotation").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_annotation_conformance(p).await;
+}
+
 /// A database of its own for one postgres conformance arm, dropped and
 /// recreated each run. The arms run side by side (nextest runs each test in its
 /// own process) and each asserts on whole-table state, such as "newest three

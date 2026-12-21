@@ -29,6 +29,15 @@ mod auth_sqlite;
 mod read_position_sqlite;
 
 #[cfg(feature = "sqlite")]
+mod annotation_sqlite;
+
+#[cfg(feature = "postgres")]
+mod annotation_postgres;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod annotation_row;
+
+#[cfg(feature = "sqlite")]
 mod user_data_sqlite;
 
 #[cfg(feature = "sqlite")]

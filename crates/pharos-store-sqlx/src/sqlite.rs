@@ -1435,6 +1435,24 @@ impl MediaStore for SqliteStore {
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Backend(e.to_string()))?;
+            // V1587 — bookmarks, highlights and notes go with the reading
+            // place. Copied, not moved, and skipped where the same one is
+            // already there, so a second fold of the same row adds nothing.
+            sqlx::query(
+                "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, \
+                 end_locator, quote, note, created_at, updated_at) \
+                 SELECT a.user_id, ?2, a.kind, a.locator, a.position_ms, a.end_locator, \
+                 a.quote, a.note, a.created_at, a.updated_at FROM annotations a \
+                 WHERE a.item_id = ?1 AND EXISTS (SELECT 1 FROM media_items WHERE id = ?2) \
+                 AND NOT EXISTS (SELECT 1 FROM annotations b WHERE b.user_id = a.user_id \
+                 AND b.item_id = ?2 AND b.kind = a.kind AND b.locator = a.locator \
+                 AND b.position_ms IS a.position_ms AND b.created_at = a.created_at)",
+            )
+            .bind(from)
+            .bind(into)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DomainError::Backend(e.to_string()))?;
         }
         Ok(())
     }
