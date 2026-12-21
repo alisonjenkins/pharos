@@ -55,7 +55,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [x] T051-402 Tile menu on right click and the Menu key; same actions on the title page (FR-402). TV check on Alison's go (not done yet).
 - [x] T051-403 [ALISON] A touch gesture for the tile menu (FR-403). No answer by the build (2026-12-21): the spec's default stands, the menu's actions on the title page.
 - [x] T051-404 Hand-made playlists (FR-404).
-- [ ] T051-405 Language selects from what the library holds (FR-405).
+- [x] T051-405 Language selects from what the library holds (FR-405).
 
 ## G5 — Books, audiobooks and the Kobo
 
