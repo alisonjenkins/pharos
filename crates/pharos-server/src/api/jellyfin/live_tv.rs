@@ -394,6 +394,9 @@ async fn stream(
     // A `<video>` element's fetch: the sign-in cookie authenticates it, so
     // the URL need not carry the token (B1150, V191).
     let user = AuthUser(user);
+    // Subscribed before the access check, so a policy write committed after
+    // it reaches the relay below (V1602).
+    let announced = state.revocations.subscribe();
     let Some(backend) = backend_for(&state, &user.0, "stream") else {
         tracing::info!(user = %user.0.name, "live tv stream asked for with no live tv to serve");
         return stream_refused(
@@ -478,21 +481,24 @@ async fn stream(
     metrics::counter!("pharos_live_tv_stream_total", "outcome" => StreamOutcome::Relayed.label())
         .increment(1);
     tracing::info!(channel = %id, user = %user.0.name, content_type, "live tv stream relayed");
-    let id: std::sync::Arc<str> = id.into();
-    let rest = futures_util::stream::unfold(Some(resp), move |resp| {
-        let id = std::sync::Arc::clone(&id);
-        async move {
-            let mut resp = resp?;
-            match resp.chunk().await {
-                Ok(Some(bytes)) => Some((Ok(bytes), Some(resp))),
-                Ok(None) => None,
-                Err(e) => {
-                    let e = e.without_url();
-                    tracing::warn!(channel = %id, error = %e, "live tv upstream stream broke");
-                    Some((Err(actix_web::error::ErrorBadGateway(e.to_string())), None))
-                }
-            }
-        }
+    let relay = Relay {
+        resp,
+        announced: Some(announced),
+        recheck: tokio::time::interval_at(
+            tokio::time::Instant::now() + RELAY_RECHECK,
+            RELAY_RECHECK,
+        ),
+        state: state.clone(),
+        user: user.0.id,
+        user_name: user.0.name.clone(),
+        channel: id.into(),
+    };
+    let rest = futures_util::stream::unfold(Some(relay), |relay| async move {
+        let mut relay = relay?;
+        relay.next_chunk().await.map(|item| match item {
+            Ok(bytes) => (Ok(bytes), Some(relay)),
+            Err(e) => (Err(e), None),
+        })
     });
     let body = futures_util::StreamExt::chain(futures_util::stream::iter(first.map(Ok)), rest);
     HttpResponse::Ok()
@@ -500,6 +506,171 @@ async fn stream(
         .insert_header((header::CONTENT_SECURITY_POLICY, RELAY_CSP))
         .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .streaming(body)
+}
+
+/// How often an open relay re-reads its user's policy with no announcement:
+/// a policy write on another replica announces only there.
+const RELAY_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// An open live TV relay. Live TV is authorized at request entry, but a
+/// relay runs until the viewer stops, so it also re-checks its user's
+/// access whenever a write to that user is announced (`Revocations`, sent
+/// by every policy POST / PATCH, user delete and lockout) and on a timer,
+/// and ends the stream once [`live_tv_withheld`] withholds live TV, the
+/// account is disabled or it is gone (V1602).
+struct Relay {
+    resp: reqwest::Response,
+    /// `None` once the announcement channel closed; the timer still runs.
+    announced: Option<tokio::sync::broadcast::Receiver<pharos_core::UserId>>,
+    recheck: tokio::time::Interval,
+    state: web::Data<AppState>,
+    user: pharos_core::UserId,
+    user_name: String,
+    channel: std::sync::Arc<str>,
+}
+
+/// Why an open relay was stopped, or kept, on a re-check: the `outcome`
+/// label of `pharos_live_tv_relay_recheck_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayRecheck {
+    /// The user may still watch live TV.
+    Kept,
+    /// Live TV is withheld now; the relay ended.
+    Stopped,
+    /// The store could not answer; the relay goes on until the next check.
+    StoreError,
+}
+
+impl RelayRecheck {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::Stopped => "stopped",
+            Self::StoreError => "store_error",
+        }
+    }
+}
+
+/// Why an open relay stops: the `reason` label it counts under in
+/// `pharos_live_tv_access_denied_total{route="relay"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayStop {
+    Withheld(LiveTvWithheld),
+    AccountDisabled,
+    AccountGone,
+}
+
+impl RelayStop {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Withheld(w) => w.label(),
+            Self::AccountDisabled => "account_disabled",
+            Self::AccountGone => "account_gone",
+        }
+    }
+
+    /// Whether `record` may no longer watch live TV, and why.
+    fn of(record: &pharos_core::UserRecord) -> Option<Self> {
+        if record.policy.is_disabled {
+            return Some(Self::AccountDisabled);
+        }
+        live_tv_withheld(&record.policy).map(Self::Withheld)
+    }
+}
+
+/// Waits for the next announcement, or forever once the channel closed.
+async fn next_announcement(
+    rx: &mut Option<tokio::sync::broadcast::Receiver<pharos_core::UserId>>,
+) -> Result<pharos_core::UserId, tokio::sync::broadcast::error::RecvError> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Relay {
+    /// The next upstream chunk; `None` when the upstream ended or the
+    /// user's access was withdrawn.
+    async fn next_chunk(&mut self) -> Option<Result<web::Bytes, actix_web::Error>> {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let trigger = tokio::select! {
+                chunk = self.resp.chunk() => return match chunk {
+                    Ok(Some(bytes)) => Some(Ok(bytes)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        let e = e.without_url();
+                        tracing::warn!(channel = %self.channel, error = %e, "live tv upstream stream broke");
+                        Some(Err(actix_web::error::ErrorBadGateway(e.to_string())))
+                    }
+                },
+                event = next_announcement(&mut self.announced) => match event {
+                    Ok(user) if user == self.user => "announced",
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => "lagged",
+                    Err(RecvError::Closed) => {
+                        self.announced = None;
+                        continue;
+                    }
+                },
+                _ = self.recheck.tick() => "timer",
+            };
+            if self.withdrawn(trigger).await {
+                return None;
+            }
+        }
+    }
+
+    /// Re-reads the user and says whether the relay must stop, counting and
+    /// logging the verdict.
+    async fn withdrawn(&self, trigger: &'static str) -> bool {
+        let reason = match pharos_core::UserStore::get(&self.state.stores, self.user).await {
+            Ok(record) => RelayStop::of(&record),
+            Err(pharos_core::AuthError::UserNotFound) => Some(RelayStop::AccountGone),
+            Err(e) => {
+                metrics::counter!(
+                    "pharos_live_tv_relay_recheck_total",
+                    "outcome" => RelayRecheck::StoreError.label(),
+                )
+                .increment(1);
+                tracing::warn!(
+                    user_id = %self.user.0, user = %self.user_name, channel = %self.channel,
+                    trigger, error = %e,
+                    "live tv relay could not re-check access; relaying until the next check"
+                );
+                return false;
+            }
+        };
+        let Some(reason) = reason else {
+            metrics::counter!(
+                "pharos_live_tv_relay_recheck_total",
+                "outcome" => RelayRecheck::Kept.label(),
+            )
+            .increment(1);
+            tracing::debug!(
+                user_id = %self.user.0, channel = %self.channel, trigger,
+                "live tv relay re-checked: access kept"
+            );
+            return false;
+        };
+        metrics::counter!(
+            "pharos_live_tv_relay_recheck_total",
+            "outcome" => RelayRecheck::Stopped.label(),
+        )
+        .increment(1);
+        metrics::counter!(
+            "pharos_live_tv_access_denied_total",
+            "route" => "relay",
+            "reason" => reason.label(),
+        )
+        .increment(1);
+        tracing::warn!(
+            user_id = %self.user.0, user = %self.user_name, channel = %self.channel,
+            trigger, reason = reason.label(),
+            "live tv relay stopped: the account may no longer watch live TV"
+        );
+        true
+    }
 }
 
 /// The provider chooses the relayed content type. Opened as a page on
@@ -662,6 +833,25 @@ mod stream_tests {
         let all = [LiveTvWithheld::SwitchOff, LiveTvWithheld::UnratedBlocked];
         let labels: std::collections::HashSet<_> = all.iter().map(|o| o.label()).collect();
         assert_eq!(labels.len(), all.len());
+    }
+
+    #[test]
+    fn relay_recheck_and_stop_labels_are_distinct() {
+        let all = [
+            RelayRecheck::Kept,
+            RelayRecheck::Stopped,
+            RelayRecheck::StoreError,
+        ];
+        let labels: std::collections::HashSet<_> = all.iter().map(|o| o.label()).collect();
+        assert_eq!(labels.len(), all.len());
+        let stops = [
+            RelayStop::Withheld(LiveTvWithheld::SwitchOff),
+            RelayStop::Withheld(LiveTvWithheld::UnratedBlocked),
+            RelayStop::AccountDisabled,
+            RelayStop::AccountGone,
+        ];
+        let labels: std::collections::HashSet<_> = stops.iter().map(|o| o.label()).collect();
+        assert_eq!(labels.len(), stops.len());
     }
 
     #[test]
