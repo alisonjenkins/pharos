@@ -9,7 +9,8 @@ use std::rc::Rc;
 use capnp::introspect::{Introspect, TypeVariant};
 use capnp::schema::StructSchema;
 use pharos_api::pharos_capnp::{
-    bootstrap, playback, playback_grant, session, telemetry, telemetry_event, EventKind, Level,
+    bootstrap, membership, playback, playback_grant, session, telemetry, telemetry_event,
+    EventKind, Level,
 };
 use pharos_api::redact::{is_secret, REDACTED};
 use pharos_api::server::{self, SECRET_METHODS};
@@ -28,9 +29,26 @@ const READER_PASSWORD: &str = "readerpw-abcdef-ghjk-secret";
 const PLAY_SESSION: &str = "playsession-24680-secret";
 const REPORT_NOTE: &str = "reportnote-secret-subtitles-vanished";
 const REPORT_BUNDLE: &str = "{\"breadcrumbs\":[\"reportbundle-secret\"]}";
+const GUEST_LINK: &str = "/ui/guest#0123456789abcdef0123456789abcdef.guestlink-secret";
 
 /// Echoes secrets back in its results so both directions are exercised.
 struct Boot;
+
+/// Answers `Membership.mintGuestPass` with a link, so its payload is logged.
+struct MembershipBoot;
+
+impl server::membership::Handler for MembershipBoot {
+    fn mint_guest_pass(
+        self: Rc<Self>,
+        _params: membership::MintGuestPassParams,
+        results: &mut membership::MintGuestPassResults,
+    ) -> impl Future<Output = Result<(), capnp::Error>> {
+        let mut minted = results.get().init_result().init_minted();
+        minted.reborrow().init_pass().set_name("Sam");
+        minted.set_link(GUEST_LINK);
+        std::future::ready(Ok(()))
+    }
+}
 
 /// Answers `Telemetry.submit` ok, so the call's payload is logged and the
 /// coverage check sees it called.
@@ -301,6 +319,13 @@ fn call_all() -> Observed {
             fill_ctx(r.get().init_ctx());
             r.get().set_label("tablet");
             r.send().promise.await.unwrap();
+
+            let member: membership::Client =
+                server::membership::client(MembershipBoot, &Connection::new());
+            let mut r = member.mint_guest_pass_request();
+            fill_ctx(r.get().init_ctx());
+            r.get().set_name("Sam");
+            r.send().promise.await.unwrap();
         });
     });
     o
@@ -308,7 +333,7 @@ fn call_all() -> Observed {
 
 /// Each method listed here is called by `call_all`. A `$secret` added to
 /// another method fails this until the test calls it too.
-const COVERED: [(&str, &str); 14] = [
+const COVERED: [(&str, &str); 15] = [
     ("bootstrap", "resume"),
     ("bootstrap", "login"),
     ("bootstrap", "quick_connect_initiate"),
@@ -323,6 +348,7 @@ const COVERED: [(&str, &str); 14] = [
     ("session", "media_token"),
     ("session", "manage_token"),
     ("session", "create_reader_password"),
+    ("membership", "mint_guest_pass"),
 ];
 
 #[test]
@@ -347,6 +373,7 @@ fn secrets_never_reach_logs_or_spans() {
         PLAY_SESSION,
         REPORT_NOTE,
         "reportbundle-secret",
+        "guestlink-secret",
     ] {
         assert!(
             !o.logs.contains(secret),
@@ -363,7 +390,7 @@ fn secrets_never_reach_logs_or_spans() {
         .collect();
     assert_eq!(
         payloads.len(),
-        28,
+        30,
         "a request and a response per call:\n{}",
         o.logs
     );
