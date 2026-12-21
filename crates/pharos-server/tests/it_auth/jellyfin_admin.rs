@@ -1662,3 +1662,148 @@ async fn a_non_admin_cannot_ask_for_or_list_deep_checks() {
         assert_eq!(resp.status().as_u16(), 403);
     }
 }
+
+/// `GET /Admin/LyricsFlags` lists every flag newest first with the song's
+/// and user's names, and `POST /Admin/LyricsFlags/{id}/Clear` dismisses one
+/// song's flags and answers 204, again on a second click. Disarm check:
+/// without the `ORDER BY` the order assertion fails; a clear that deletes
+/// every flag fails the "other song kept" assertion.
+#[actix_web::test]
+async fn an_admin_lists_and_clears_lyrics_flags() {
+    use pharos_core::{LyricsFlagReason, LyricsFlagStore, MediaItem, MediaKind, MediaStore};
+
+    let (state, token, admin) = seed(true).await;
+    for (id, title) in [(61, "Lantern Tide"), (62, "Paper Harbour")] {
+        MediaStore::put(
+            &state.stores,
+            MediaItem {
+                id,
+                path: format!("/media/Music/{title}.mp3").into(),
+                title: title.into(),
+                kind: MediaKind::Audio,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    LyricsFlagStore::flag_lyrics(
+        &state.stores,
+        61,
+        admin,
+        LyricsFlagReason::WrongSong,
+        1_700_000_000,
+    )
+    .await
+    .unwrap();
+    LyricsFlagStore::flag_lyrics(
+        &state.stores,
+        62,
+        admin,
+        LyricsFlagReason::OutOfTime,
+        1_700_000_500,
+    )
+    .await
+    .unwrap();
+    let app = test::init_service(build_app(state)).await;
+
+    let body = test::call_and_read_body(
+        &app,
+        test::TestRequest::get()
+            .uri("/Admin/LyricsFlags")
+            .insert_header(("X-Emby-Token", token.as_str()))
+            .to_request(),
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!([
+            {
+                "ItemId": "62",
+                "Name": "Paper Harbour",
+                "UserId": admin.0.simple().to_string(),
+                "UserName": "boss",
+                "Reason": "out_of_time",
+                "FlaggedAt": "2023-11-14T22:21:40.0000000Z"
+            },
+            {
+                "ItemId": "61",
+                "Name": "Lantern Tide",
+                "UserId": admin.0.simple().to_string(),
+                "UserName": "boss",
+                "Reason": "wrong_song",
+                "FlaggedAt": "2023-11-14T22:13:20.0000000Z"
+            }
+        ])
+    );
+
+    for _ in 0..2 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/Admin/LyricsFlags/61/Clear")
+                .insert_header(("X-Emby-Token", token.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 204);
+    }
+    let body = test::call_and_read_body(
+        &app,
+        test::TestRequest::get()
+            .uri("/Admin/LyricsFlags")
+            .insert_header(("X-Emby-Token", token.as_str()))
+            .to_request(),
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let left = v.as_array().unwrap();
+    assert_eq!(left.len(), 1, "{v}");
+    assert_eq!(left[0]["ItemId"], "62");
+
+    let bad = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/Admin/LyricsFlags/not-an-id/Clear")
+            .insert_header(("X-Emby-Token", token.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad.status(), 400);
+}
+
+/// A non-admin is refused both lyrics-flag routes, and an unauthenticated
+/// caller too.
+#[actix_web::test]
+async fn a_non_admin_cannot_read_or_clear_lyrics_flags() {
+    let (state, token, _uid) = seed(false).await;
+    let app = test::init_service(build_app(state)).await;
+
+    let list = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/Admin/LyricsFlags")
+            .insert_header(("X-Emby-Token", token.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list.status(), 403);
+    let clear = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/Admin/LyricsFlags/61/Clear")
+            .insert_header(("X-Emby-Token", token.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(clear.status(), 403);
+    let anon = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/Admin/LyricsFlags")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(anon.status(), 401);
+}
