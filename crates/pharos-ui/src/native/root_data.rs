@@ -116,6 +116,42 @@ pub fn RootFlag(name: &'static str) -> Element {
 mod tests {
     use super::*;
 
+    /// The `:has()` rules in `sheet` that no `has-allowed:` note in the
+    /// rule's own leading comment lets through, by line.
+    fn unallowed_has(sheet: &str) -> Vec<usize> {
+        sheet
+            .match_indices(":has(")
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                let before = &sheet[..at];
+                let in_comment = before.rfind("/*") > before.rfind("*/");
+                let rule_start = before.rfind('}').map_or(0, |i| i + 1);
+                !in_comment && !before[rule_start..].contains("has-allowed:")
+            })
+            .map(|at| sheet[..at].lines().count())
+            .collect()
+    }
+
+    /// FR-602 / V1591: the TV's WebView drops any rule with `:has()`, so a
+    /// new one ships only with a `has-allowed:` note saying why the TV
+    /// can go without it.
+    #[test]
+    fn no_rule_leans_on_has_unless_the_tv_can_go_without_it() {
+        let sheet = include_str!("../../assets/pharos.css");
+        assert_eq!(
+            unallowed_has(sheet),
+            Vec::<usize>::new(),
+            "lines of pharos.css"
+        );
+    }
+
+    #[test]
+    fn the_has_check_sees_a_rule_and_skips_comments_and_allowed_ones() {
+        let sheet = "a { x: 1; }\n/* no :has() here */\nb:has(c) { y: 2; }\n\
+                     /* has-allowed: why */\nd:has(e) { z: 3; }\n";
+        assert_eq!(unallowed_has(sheet), vec![3]);
+    }
+
     #[test]
     fn a_flag_stays_on_until_its_last_holder_goes() {
         let mut h = Holders::default();
