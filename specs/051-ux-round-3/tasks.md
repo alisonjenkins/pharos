@@ -88,10 +88,10 @@ Schema and migration numbers come from the merge queue when a task needs one.
 
 ## G8 — Account
 
-- [ ] T051-800 Signal first: `pharos_session_revoked_total{by}` and the audit line.
-- [ ] T051-801 Devices list with app and last used (FR-801).
-- [ ] T051-802 Sign out one device and all others, with ADR 0169 (FR-802).
-- [ ] T051-803 What the signed-out device does with its downloads (FR-803).
+- [x] T051-800 Signal first: `pharos_session_revoked_total{by}` and the audit line.
+- [x] T051-801 Devices list with app and last used (FR-801).
+- [x] T051-802 Sign out one device and all others, with ADR 0169 (FR-802).
+- [x] T051-803 What the signed-out device does with its downloads (FR-803).
 
 ## G9 — Approved product changes (Alison, 2026-12-13)
 
