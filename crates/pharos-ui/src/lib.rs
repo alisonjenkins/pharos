@@ -14,6 +14,9 @@ pub mod render;
 pub mod theme;
 pub mod views;
 
+#[cfg(test)]
+mod ui_text_tests;
+
 pub use api_types::{ItemKind, LibraryItem, LoggedInUser};
 pub use client::{
     parse_auth_response, parse_items_response, ActivityEntry, AdminUser, ApiKey, BrandingConfig,

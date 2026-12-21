@@ -550,7 +550,7 @@ fn DetailPane(
                     "← Back"
                 }
                 if let Some(s) = combined_status.as_ref() {
-                    p { class: "pharos-error", "{s}" }
+                    p { class: "pharos-error", role: "alert", "{s}" }
                 } else {
                     p { "loading…" }
                 }
@@ -1412,7 +1412,7 @@ fn LibraryPane(
     let value = items_resource.read_unchecked();
     match value.as_ref() {
         None => rsx! { p { class: "pharos-loading", "Loading library…" } },
-        Some(Err(e)) => rsx! { p { class: "pharos-error", "Library error: {e}" } },
+        Some(Err(e)) => rsx! { p { class: "pharos-error", role: "alert", "Library error: {e}" } },
         Some(Ok(items)) => {
             rsx! {
                 LibraryView {

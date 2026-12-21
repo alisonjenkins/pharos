@@ -53,7 +53,7 @@ pub fn RemoteControlView(
                 }
             }
             if let Some(s) = status.as_ref() {
-                p { class: "pharos-remote-status", "{s}" }
+                p { class: "pharos-remote-status", role: "status", "{s}" }
             }
             if sessions.is_empty() {
                 p { class: "pharos-empty pharos-remote-empty", "No active sessions" }

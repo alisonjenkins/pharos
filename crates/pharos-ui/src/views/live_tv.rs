@@ -54,7 +54,7 @@ pub fn LiveTvView(
                     p { class: "pharos-livetv-loading", "Loading channels…" }
                 },
                 LiveTvStatus::Error(e) => rsx! {
-                    p { class: "pharos-error", "Live TV error: {e}" }
+                    p { class: "pharos-error", role: "alert", "Live TV error: {e}" }
                 },
                 LiveTvStatus::Empty => rsx! {
                     p { class: "pharos-empty pharos-livetv-empty", "No channels configured" }

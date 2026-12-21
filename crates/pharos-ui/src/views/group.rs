@@ -53,7 +53,7 @@ pub fn GroupSessionPanel(
             }
             if any_buffering {
                 p {
-                    class: "pharos-group-status pharos-group-buffering",
+                    class: "pharos-group-status pharos-group-buffering", role: "status",
                     "Waiting for a member to buffer…"
                 }
             }

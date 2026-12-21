@@ -29,7 +29,7 @@ pub fn LoginForm(on_submit: EventHandler<LoginAttempt>, error: Option<String>) -
             },
             h2 { "Sign in to pharos" }
             if let Some(err) = error.as_ref() {
-                p { class: "pharos-error", "{err}" }
+                p { class: "pharos-error", role: "alert", "{err}" }
             }
             label {
                 "Username"
