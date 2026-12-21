@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 53;
+const schemaVersion :UInt32 = 57;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -294,6 +294,9 @@ interface Library {
   # styled track is made from reports under the styled track's index too.
   # Since schemaVersion 50.
   subtitleTiming @12 (ctx :CallContext, id :ItemId) -> (result :TimingResult);
+  # The audio and subtitle languages the caller's libraries hold, for the
+  # language settings (spec 051 FR-405). Since schemaVersion 57.
+  languages @13 (ctx :CallContext) -> (result :LanguagesResult);
 }
 struct ItemDetail {
   summary @0 :ItemSummary; overview @1 :Text; genres @2 :List(Text); chapters @3 :List(Chapter);
@@ -400,6 +403,13 @@ enum TimingState { unchecked @0; checking @1; checked @2; retimed @3; }
 struct TrackTiming { state @0 :TimingState; generation @1 :Text; }
 struct TrackTimingAt { index @0 :UInt32; timing @1 :TrackTiming; }
 struct TimingResult { union { tracks @0 :List(TrackTimingAt); error @1 :Error; } }
+# A language a library holds: `code` is the ISO 639-2/T form the language
+# settings store (`fra`, `nld`), `name` its English name. Tags outside the
+# server's language table (`und`, `mul`, a misspelt tag) are left out.
+struct Language { code @0 :Text; name @1 :Text; }
+# Each list is sorted by name, one entry per language however it was spelt.
+struct Languages { audio @0 :List(Language); subtitle @1 :List(Language); }
+struct LanguagesResult { union { languages @0 :Languages; error @1 :Error; } }
 # `external`: the player renders the WebVTT at Track.url itself. `burn`: an
 # image subtitle the server draws into the video, so choosing it renegotiates.
 # `image`: an image subtitle the player draws from the timed PNG manifest at

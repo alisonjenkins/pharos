@@ -83,6 +83,68 @@ pub fn language_variants(code: &str) -> Vec<String> {
     out
 }
 
+/// The English name of each language in [`LANGUAGES`], by its 639-2/B code,
+/// for a select that offers the languages a library holds (spec 051 FR-405).
+const NAMES: &[(&str, &str)] = &[
+    ("alb", "Albanian"),
+    ("arm", "Armenian"),
+    ("baq", "Basque"),
+    ("bur", "Burmese"),
+    ("chi", "Chinese"),
+    ("cze", "Czech"),
+    ("dut", "Dutch"),
+    ("fre", "French"),
+    ("geo", "Georgian"),
+    ("ger", "German"),
+    ("gre", "Greek"),
+    ("ice", "Icelandic"),
+    ("mac", "Macedonian"),
+    ("mao", "Maori"),
+    ("may", "Malay"),
+    ("per", "Persian"),
+    ("rum", "Romanian"),
+    ("slo", "Slovak"),
+    ("tib", "Tibetan"),
+    ("wel", "Welsh"),
+    ("ara", "Arabic"),
+    ("cat", "Catalan"),
+    ("dan", "Danish"),
+    ("eng", "English"),
+    ("fin", "Finnish"),
+    ("heb", "Hebrew"),
+    ("hin", "Hindi"),
+    ("hun", "Hungarian"),
+    ("ind", "Indonesian"),
+    ("ita", "Italian"),
+    ("jpn", "Japanese"),
+    ("kor", "Korean"),
+    ("nor", "Norwegian"),
+    ("pol", "Polish"),
+    ("por", "Portuguese"),
+    ("rus", "Russian"),
+    ("spa", "Spanish"),
+    ("swe", "Swedish"),
+    ("tha", "Thai"),
+    ("tur", "Turkish"),
+    ("ukr", "Ukrainian"),
+    ("vie", "Vietnamese"),
+];
+
+/// The English name of `code`, in any of its spellings; `None` for a code
+/// outside the table (`und`, `mul`, `zxx`, a private-use or misspelt tag).
+pub fn language_name(code: &str) -> Option<&'static str> {
+    let c = code.trim().to_ascii_lowercase();
+    let (b, _, _) = entry(&c)?;
+    NAMES.iter().find(|(k, _)| k == b).map(|(_, n)| *n)
+}
+
+/// The ISO 639-2/T form of `code` (`fre` → `fra`), the form the language
+/// settings store and TVDB names; `None` for a code outside the table.
+pub fn terminology_code(code: &str) -> Option<&'static str> {
+    let c = code.trim().to_ascii_lowercase();
+    entry(&c).map(|(_, t, _)| *t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +170,19 @@ mod tests {
     fn variants_cover_every_spelling_once() {
         assert_eq!(language_variants("fra"), ["fra", "fre", "fr"]);
         assert_eq!(language_variants("eng"), ["eng", "en"]);
+    }
+
+    #[test]
+    fn every_language_has_a_name_and_a_terminology_form() {
+        for (b, t, a) in LANGUAGES {
+            for code in [*b, *t, *a] {
+                assert!(language_name(code).is_some(), "{code}");
+                assert_eq!(terminology_code(code), Some(*t), "{code}");
+            }
+        }
+        assert_eq!(language_name("FRE"), Some("French"));
+        assert_eq!(terminology_code("dut"), Some("nld"));
+        assert_eq!(language_name("und"), None);
+        assert_eq!(terminology_code("zzz"), None);
     }
 }

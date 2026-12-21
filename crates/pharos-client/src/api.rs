@@ -893,6 +893,21 @@ pub struct NativeApi {
     user_data: user_data::Client,
 }
 
+/// A language a library holds (051 FR-405): the code the language settings
+/// store, and its English name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLanguage {
+    pub code: String,
+    pub name: String,
+}
+
+/// The audio and subtitle languages the user's libraries hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryLanguages {
+    pub audio: Vec<HeldLanguage>,
+    pub subtitle: Vec<HeldLanguage>,
+}
+
 /// A hand-made playlist as listed (051 FR-404).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistInfo {
@@ -1072,6 +1087,43 @@ impl NativeApi {
     }
 
     /// The signed-in user's own playlists, by name (051 FR-404).
+    /// The audio and subtitle languages the user's libraries hold, for the
+    /// language settings (051 FR-405).
+    pub async fn library_languages(
+        &self,
+        call: &CallInfo,
+    ) -> Result<LibraryLanguages, ClientError> {
+        use pharos_api::pharos_capnp::{language, languages_result};
+        let mut req = self.library.languages_request();
+        call.write(req.get().init_ctx());
+        let reply = req.send().promise.await?;
+        let read = |list: capnp::struct_list::Reader<'_, language::Owned>| {
+            list.iter()
+                .map(|l| {
+                    Ok(HeldLanguage {
+                        code: l.get_code()?.to_string()?,
+                        name: l.get_name()?.to_string()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, capnp::Error>>()
+        };
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            languages_result::Languages(l) => {
+                let l = l?;
+                Ok(LibraryLanguages {
+                    audio: read(l.get_audio()?)?,
+                    subtitle: read(l.get_subtitle()?)?,
+                })
+            }
+            languages_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
     pub async fn playlists(&self, call: &CallInfo) -> Result<Vec<PlaylistInfo>, ClientError> {
         let mut req = self.playlists_cap().list_request();
         call.write(req.get().init_ctx());

@@ -751,6 +751,45 @@ impl server::library::Handler for Library {
         Ok(())
     }
 
+    /// The languages the caller's libraries hold (spec 051 FR-405).
+    async fn languages(
+        self: Rc<Self>,
+        _params: wire::LanguagesParams,
+        results: &mut wire::LanguagesResults,
+    ) -> Result<(), capnp::Error> {
+        let user = match self.session.current_user().await {
+            Ok(user) => user,
+            Err(denial) => {
+                denial.write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let held = match crate::services::languages::languages(&self.session.state, &user).await {
+            Ok(held) => held,
+            Err(_) => {
+                Denial::Unavailable {
+                    dependency: "media store",
+                }
+                .write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let mut out = results.get().init_result().init_languages();
+        for (list, langs) in [(0, &held.audio), (1, &held.subtitle)] {
+            let mut w = if list == 0 {
+                out.reborrow().init_audio(len(langs))
+            } else {
+                out.reborrow().init_subtitle(len(langs))
+            };
+            for (i, l) in (0..).zip(langs.iter()) {
+                let mut e = w.reborrow().get(i);
+                e.set_code(&l.code);
+                e.set_name(&l.name);
+            }
+        }
+        Ok(())
+    }
+
     async fn person(
         self: Rc<Self>,
         params: wire::PersonParams,
