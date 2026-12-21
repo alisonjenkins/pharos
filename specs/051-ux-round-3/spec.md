@@ -158,8 +158,9 @@ client telemetry when the viewer opted in; the same values are logged as
 - **FR-302** The playback failure panel has "Report a problem", which opens
   the same sheet the palette opens (`report.rs`), with the failed play's
   trace id already in it. Reachable by remote and by touch.
-- **FR-303** The lyrics view has one control, in its existing menu and not
-  on the lyrics themselves, to flag the song's lyrics as "wrong song" or
+- **FR-303** The lyrics view has one control, after the last line of the
+  lyrics panel and not on the lyrics themselves (the view has no menu;
+  Alison chose this place on 2026-12-21), to flag the song's lyrics as "wrong song" or
   "out of time". A flag is stored per song with who and when, and an admin
   sees the list in Manage. Flagging twice does nothing more.
 - **FR-304** A flag does not change what plays. Re-aligning or replacing
