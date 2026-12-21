@@ -1014,6 +1014,49 @@ impl NativeApi {
         }
     }
 
+    /// Sends a place played from a download while the server could not be
+    /// told (spec 051 FR-102, ADR-0167): `at_ms` is when it was played, unix
+    /// milliseconds on this device's clock. The server keeps it only when it
+    /// is newer than the item's last play it holds and answers what it did.
+    /// A server older than schema 60 answers unimplemented.
+    pub async fn record_progress(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        position_ms: u64,
+        finished: bool,
+        at_ms: i64,
+    ) -> Result<crate::offline_progress::Verdict, ClientError> {
+        use crate::offline_progress::Verdict;
+        use pharos_api::pharos_capnp::{recorded_progress_result, ProgressVerdict as W};
+        let mut req = self.user_data.record_progress_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+            p.set_position_ms(position_ms);
+            p.set_finished(finished);
+            p.set_at(at_ms);
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            recorded_progress_result::Recorded(r) => {
+                Ok(match r?.get_verdict().map_err(capnp::Error::from)? {
+                    W::Kept => Verdict::Kept,
+                    W::Finished => Verdict::Finished,
+                    W::Older => Verdict::Older,
+                    W::BelowMinimum => Verdict::BelowMinimum,
+                })
+            }
+            recorded_progress_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
     /// Marks `id` one of the signed-in user's favourites (`true`) or not; a
     /// series or season marks every episode in it. Answers whether it is now
     /// a favourite.
