@@ -59,6 +59,7 @@ for name in \
   com.alisonjenkins.pharos.auto.PharosMediaService \
   com.alisonjenkins.pharos.auto.PharosArtProvider \
   com.alisonjenkins.pharos.auto.PharosSearchActivity \
+  com.alisonjenkins.pharos.auto.PharosLinkActivity \
   dev.dioxus.main.MainActivity; do
   if printf '%s\n' "$manifest" | grep -q "\"$name\""; then pass "manifest declares $name"; else fail "manifest lacks $name"; fi
 done
@@ -73,6 +74,15 @@ if printf '%s\n' "$manifest" | grep -q '"android.media.browse.MediaBrowserServic
   pass "service answers MediaBrowserService"
 else
   fail "service has no MediaBrowserService intent filter"
+fi
+# FR-603 / ADR 0172: the link filter names the build's server, never the
+# placeholder the source carries.
+if printf '%s\n' "$manifest" | grep -q 'pharos-link-host.invalid'; then
+  fail "link filter still names pharos-link-host.invalid"
+elif printf '%s\n' "$manifest" | grep -q '"/ui/together/"'; then
+  pass "link filter covers /ui/together/"
+else
+  fail "manifest has no /ui/together/ link filter"
 fi
 
 # The notification's small icon and the themed launcher layer (crates/pharos-ui/android/res).
@@ -89,7 +99,7 @@ if unzip -q -o "$apk" 'classes*.dex' lib/arm64-v8a/libmain.so -d "$tmp" 2>/dev/n
 else
   fail "APK lacks dex files or lib/arm64-v8a/libmain.so"
 fi
-for class in PharosMediaService PharosArtProvider PharosSearchActivity PharosPlayerListener; do
+for class in PharosMediaService PharosArtProvider PharosSearchActivity PharosLinkActivity PharosPlayerListener; do
   holder=$(grep -alF "Lcom/alisonjenkins/pharos/auto/$class;" "$tmp"/classes*.dex 2>/dev/null | head -n 1 || true)
   if [ -n "$holder" ]; then
     pass "$(basename "$holder") holds $class"

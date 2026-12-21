@@ -48,6 +48,32 @@
             </intent-filter>
         </activity>
 
+        <!-- Spec 051 FR-603 / ADR 0172: invite and title links to the
+             build's server open in the app. Android checks the server's
+             /.well-known/assetlinks.json names this package and signing key
+             (autoVerify) before it sends the links here instead of asking.
+             The host is the build's server, written in by
+             scripts/android-phone-apk.sh; the build fails if it is left as
+             pharos-link-host.invalid. No UI; Rust keeps the link and brings
+             the app forward. -->
+        <activity
+            android:name="com.alisonjenkins.pharos.auto.PharosLinkActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="pharos-link-host.invalid" />
+                <data android:pathPrefix="/ui/together/" />
+                <data android:pathPrefix="/ui/title/" />
+            </intent-filter>
+        </activity>
+
         <!-- Artwork: the car host opens content://<id>.art/<key> here.
              Exported with no permission so the host can read it; it serves
              only images the app registered or already cached. -->

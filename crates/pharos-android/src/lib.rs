@@ -20,6 +20,7 @@ mod compat;
 mod debug;
 mod fixture;
 mod gapless;
+mod link;
 
 mod focus;
 
@@ -47,6 +48,7 @@ pub use app::{
 };
 use browse::*;
 use command::*;
+pub use link::{open_in_browser, take_link};
 pub use pharos_content as content;
 use player::*;
 pub use resume::saved_ms as saved_resume_ms;
@@ -354,7 +356,7 @@ impl ::log::Log for ContentLog {
 /// the linker keeps these: an rlib's `#[no_mangle]` functions that nothing
 /// in the final library reaches are dropped, and the JVM only finds out on
 /// the first call. `jvm-check/run.sh` lists the .so's symbols to prove it.
-pub fn exports() -> [*const (); 33] {
+pub fn exports() -> [*const (); 34] {
     [
         art::Java_com_alisonjenkins_pharos_auto_PharosArtProvider_delete as *const (),
         art::Java_com_alisonjenkins_pharos_auto_PharosArtProvider_getType as *const (),
@@ -367,6 +369,7 @@ pub fn exports() -> [*const (); 33] {
         debug::Java_com_alisonjenkins_pharos_auto_PharosDebugReceiver_onReceive as *const (),
         focus::Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_onAudioFocusChange
             as *const (),
+        link::Java_com_alisonjenkins_pharos_auto_PharosLinkActivity_nativeOnCreate as *const (),
         network::Java_com_alisonjenkins_pharos_auto_PharosNetworkCallback_onAvailable as *const (),
         network::Java_com_alisonjenkins_pharos_auto_PharosNetworkCallback_onLost as *const (),
         noisy::Java_com_alisonjenkins_pharos_auto_PharosNoisyReceiver_onReceive as *const (),
