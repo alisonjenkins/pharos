@@ -53,3 +53,8 @@ pub fn ask_notifications_on_first_play() {
         }
     });
 }
+
+/// Opens `url` in a browser, never back in this app (spec 051 FR-603).
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    with_activity(|env, activity| pharos_android::open_in_browser(env, activity, url))
+}
