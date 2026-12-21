@@ -4614,11 +4614,13 @@ fn ApproveDeviceScreen() -> Element {
 /// device's sound formats on each toggle, one save per device at a time.
 #[component]
 fn MyDevicesScreen() -> Element {
-    use super::my_devices::{with_saved, MyDevicesState, MyDevicesView};
+    use super::my_devices::{with_saved, without, MyDevicesState, MyDevicesView};
     let ctx = use_context::<Ctx>();
     let mut state = use_signal(|| MyDevicesState::Loading);
     let mut saving = use_signal(std::collections::BTreeSet::<String>::new);
     let mut problem = use_signal(|| None::<String>);
+    let mut notice = use_signal(|| None::<String>);
+    let mut signing_out = use_signal(|| false);
     // Counts connections. A call on a closed socket can hang instead of
     // failing, so a new connection drops every save still in flight: its
     // device can be changed again, and a late answer from the old one is
@@ -4671,11 +4673,112 @@ fn MyDevicesScreen() -> Element {
             }
         });
     });
+    // Reloads the list after a sign-out, so it shows what the server holds.
+    let reload = move || {
+        let Some(api) = ctx.api.peek().clone() else {
+            return;
+        };
+        let loaded_on = *connection.peek();
+        spawn(async move {
+            let result = api.my_devices(&call("my_devices", "my_devices")).await;
+            if *connection.peek() != loaded_on {
+                return;
+            }
+            match result {
+                Ok(devices) => state.set(MyDevicesState::Loaded(devices)),
+                Err(e) => report(&e, "my devices"),
+            }
+        });
+    };
     rsx! {
         MyDevicesView {
             state: state(),
             saving: saving(),
             problem: problem(),
+            now_ms: platform::wall_clock_ms() as i64,
+            signing_out: signing_out(),
+            notice: notice(),
+            on_sign_out: move |device_id: String| {
+                let Some(api) = ctx.api.peek().clone() else {
+                    return;
+                };
+                if *signing_out.peek() {
+                    return;
+                }
+                signing_out.set(true);
+                problem.set(None);
+                notice.set(None);
+                let started_on = *connection.peek();
+                let name = match &*state.peek() {
+                    MyDevicesState::Loaded(d) => d
+                        .iter()
+                        .find(|d| d.id == device_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                spawn(async move {
+                    let result = api
+                        .sign_out_device(&call("my_devices", "sign_out_device"), &device_id)
+                        .await;
+                    signing_out.set(false);
+                    if *connection.peek() != started_on {
+                        platform::warn("my_devices: sign-out answered after the connection changed; reloading");
+                        return;
+                    }
+                    match result {
+                        // Already gone is what was asked for.
+                        Ok(()) | Err(ClientError::Api { kind: "notFound", .. }) => {
+                            platform::info(&format!("my_devices: signed out device={device_id}"));
+                            let current = state.peek().clone();
+                            if let MyDevicesState::Loaded(devices) = current {
+                                state.set(MyDevicesState::Loaded(without(devices, &device_id)));
+                            }
+                            notice.set(Some(format!("Signed out {name}.")));
+                        }
+                        Err(e) => {
+                            report(&e, "sign out device");
+                            problem.set(Some(format!("Couldn't sign out {name}: {e}")));
+                            reload();
+                        }
+                    }
+                });
+            },
+            on_sign_out_others: move |()| {
+                let Some(api) = ctx.api.peek().clone() else {
+                    return;
+                };
+                if *signing_out.peek() {
+                    return;
+                }
+                signing_out.set(true);
+                problem.set(None);
+                notice.set(None);
+                let started_on = *connection.peek();
+                spawn(async move {
+                    let result = api
+                        .sign_out_other_devices(&call("my_devices", "sign_out_other_devices"))
+                        .await;
+                    signing_out.set(false);
+                    if *connection.peek() != started_on {
+                        return;
+                    }
+                    match result {
+                        Ok(n) => {
+                            platform::info(&format!("my_devices: signed out other devices count={n}"));
+                            notice.set(Some(match n {
+                                1 => "Signed out 1 other device.".to_owned(),
+                                n => format!("Signed out {n} other devices."),
+                            }));
+                        }
+                        Err(e) => {
+                            report(&e, "sign out other devices");
+                            problem.set(Some(format!("Couldn't sign out the other devices: {e}")));
+                        }
+                    }
+                    reload();
+                });
+            },
             on_change: move |(device_id, codecs): (String, Vec<String>)| {
                 let Some(api) = ctx.api.peek().clone() else {
                     return;
