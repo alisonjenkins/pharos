@@ -1117,9 +1117,21 @@ impl Aligner {
 
     /// The aligner's answer for `lyrics` of `item` when it found them not
     /// what was sung, read from the cache alone: nothing is queued.
+    /// An older generation's verdict counts when this one has no answer: a
+    /// verdict is on the lyric, not on how its words were timed (ADR-0147).
     pub fn mismatched(&self, item: &MediaItem, lyrics: &Lyrics) -> Option<Heard> {
         let keyed = self.keyed(item, lyrics)?;
-        self.cache.get(item.id, &keyed.key)?.mismatch
+        match self.cache.get(item.id, &keyed.key) {
+            Some(aligned) => aligned.mismatch,
+            None => self.older_verdict(item.id, &keyed.older),
+        }
+    }
+
+    /// The newest older generation's mismatch verdict for `id`, when its
+    /// answer is one.
+    fn older_verdict(&self, id: u64, older: &[(u32, String)]) -> Option<Heard> {
+        self.older_answer(id, older)
+            .and_then(|(_, aligned)| aligned.mismatch)
     }
 
     /// What a job for `lyrics` of `item` asks and is cached under; `None`
@@ -1234,7 +1246,11 @@ impl Aligner {
             return found;
         }
         if !alignable(lyrics) {
-            return Lookup::Unavailable;
+            // Word-timed lyrics are never sent, but a verdict from before
+            // they were still holds.
+            return self
+                .older_verdict(item.id, &older)
+                .map_or(Lookup::Unavailable, Lookup::Mismatch);
         }
         // A verdict is on the lyric, not on how its words were timed, so an
         // older generation's holds without asking again.
@@ -3525,6 +3541,58 @@ pub(super) mod tests {
         cache_as(&aligner, &item, &lines, ALIGN_GENERATION - 1, verdict);
         assert_eq!(aligner.words_for(&item, &lyrics), Lookup::Mismatch(heard));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// An older generation's verdict holds for a lines-only ask and for
+    /// lyrics that became word-timed, and is never queued. Disarm check:
+    /// with only the current key read, both assertions of a verdict fail.
+    #[test]
+    fn an_older_generation_s_verdict_holds_on_every_serving_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = AlignCache::new(Some(dir.path().join("cache")));
+        let (aligner, mut rx, item, lyrics, lines) = two_line_song(dir.path(), cache);
+        let heard = Heard {
+            text_recall: Some(81),
+            heard_words: 120,
+            text: "the lanterns swing".into(),
+        };
+        let verdict = Aligned {
+            mismatch: Some(heard.clone()),
+            ..Aligned::default()
+        };
+        cache_as(&aligner, &item, &lines, ALIGN_GENERATION - 1, verdict);
+        assert_eq!(aligner.mismatched(&item, &lyrics), Some(heard.clone()));
+
+        let mut timed = lyrics.clone();
+        for line in &mut timed.lines {
+            line.words = vec![WordStamp {
+                at: 0,
+                start_ms: line.start_ms.unwrap_or(0),
+            }];
+        }
+        assert!(!alignable(&timed));
+        assert_eq!(aligner.words_for(&item, &timed), Lookup::Mismatch(heard));
+        assert!(rx.try_recv().is_err(), "word-timed lyrics are never queued");
+    }
+
+    /// A newer generation's own answer outweighs an older verdict.
+    #[test]
+    fn this_generation_s_words_outweigh_an_older_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let (aligner, _rx, item, lyrics, lines) = two_line_song(dir.path(), AlignCache::new(None));
+        let verdict = Aligned {
+            mismatch: Some(Heard::default()),
+            ..Aligned::default()
+        };
+        cache_as(&aligner, &item, &lines, ALIGN_GENERATION - 1, verdict);
+        cache_as(
+            &aligner,
+            &item,
+            &lines,
+            ALIGN_GENERATION,
+            words_at(&[1100, 3100], 0),
+        );
+        assert_eq!(aligner.mismatched(&item, &lyrics), None);
     }
 
     #[test]
