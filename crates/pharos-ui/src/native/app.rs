@@ -8090,7 +8090,15 @@ fn Player(
                             );
                             // The lines timed so far replace their guesses
                             // now; the rest stay guessed until a later answer.
-                            if next.lines.iter().any(|l| !l.words.is_empty()) {
+                            // Another lyric (a repick, B1479) replaces the
+                            // one shown at once, timed or not.
+                            let shown = aligned
+                                .peek()
+                                .clone()
+                                .filter(|(at, _)| *at == id)
+                                .map(|(_, l)| l)
+                                .or_else(|| lyrics.peek().clone().and_then(Result::ok).flatten());
+                            if super::lyrics::pending_replaces(shown.as_ref(), &next) {
                                 aligned.set(Some((id, next)));
                             }
                         }
