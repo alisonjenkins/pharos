@@ -20,9 +20,12 @@ pub struct ParentalRatingMap {
 }
 
 impl ParentalRatingMap {
-    /// The built-in US rating scores, mirroring Jellyfin's default
-    /// `ratings.csv` for the `us` region. Scores are ordinal — only their
-    /// ordering vs `MaxParentalRating` matters.
+    /// The built-in rating scores: the US labels, mirroring Jellyfin's
+    /// default `ratings.csv` for the `us` region, then the UK (BBFC) labels
+    /// the US table lacks, placed by age on the same scale. Scores are
+    /// ordinal — only their ordering vs `MaxParentalRating` matters. A rating
+    /// absent from the table is blocked under any limit, so a UK-rated library
+    /// needs its labels here for a limit to show anything (B1592).
     ///
     /// This is the GATING table (config-overridable, compared against a
     /// numeric ceiling). `SortBy=ParentalRating` uses the separate, fixed
@@ -45,6 +48,13 @@ impl ParentalRatingMap {
             ("R", 17),
             ("TV-MA", 17),
             ("NC-17", 18),
+            // UK (BBFC). PG is shared with the US table.
+            ("U", 0),
+            ("12A", 12),
+            ("12", 12),
+            ("15", 15),
+            ("18", 18),
+            ("R18", 19),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -109,6 +119,30 @@ mod tests {
         assert!(allowed.contains(&"pg-13".to_string()));
         assert!(allowed.contains(&"pg".to_string()));
         assert!(!allowed.contains(&"r".to_string()));
+    }
+
+    #[test]
+    fn uk_ratings_are_gated_by_age() {
+        let map = ParentalRatingMap::us_default();
+        let allowed = map.allowed_ratings_lc(12);
+        assert!(allowed.contains(&"u".to_string()));
+        assert!(allowed.contains(&"12a".to_string()));
+        assert!(!allowed.contains(&"15".to_string()));
+        assert!(!map.allowed_ratings_lc(18).contains(&"r18".to_string()));
+    }
+
+    #[test]
+    fn no_rating_appears_twice() {
+        let map = ParentalRatingMap::us_default();
+        let mut names: Vec<String> = map
+            .entries()
+            .iter()
+            .map(|(n, _)| n.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before);
     }
 
     #[test]

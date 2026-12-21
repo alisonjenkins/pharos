@@ -819,47 +819,34 @@ const COUNTRIES: &[CountryInfoDto] = &[CountryInfoDto {
 }];
 
 /// `GET /Localization/ParentalRatings` — the rating catalogue jellyfin-web's
-/// user-policy editor loads for its "maximum allowed rating" picker. Each
-/// `{ Name, Value }` pairs a rating label with Jellyfin's numeric score
-/// (higher = more restrictive); the score is what a future `MaxParentalRating`
-/// comparison uses. Curated to the common US (MPAA/TV) + UK (BBFC) labels —
-/// pharos doesn't ship the full localization DB, but this covers the ratings
-/// real libraries carry. Reference data only: serving it does not by itself
-/// enforce any rating limit (T68 enforcement is separate).
-async fn localization_parental_ratings(_user: AuthUser) -> impl Responder {
-    crate::api::jellyfin::wire::json(&PARENTAL_RATINGS)
+/// user-policy editor (and Manage's age limit picker) loads. Each
+/// `{ Name, Value }` pairs a rating label with its score in the GATING table
+/// (`state.parental_ratings`, config-overridable), the same score a user's
+/// `MaxParentalRating` is compared against, so picking "PG-13" sets a limit
+/// that lets PG-13 through (B1592: this list once served its own scores,
+/// which the gate read differently).
+async fn localization_parental_ratings(
+    state: web::Data<AppState>,
+    _user: AuthUser,
+) -> impl Responder {
+    let ratings: Vec<ParentalRating<'_>> = state
+        .parental_ratings
+        .entries()
+        .iter()
+        .map(|(name, value)| ParentalRating {
+            name,
+            value: *value,
+        })
+        .collect();
+    crate::api::jellyfin::wire::json(&ratings)
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct ParentalRating {
-    name: &'static str,
-    value: u32,
+struct ParentalRating<'a> {
+    name: &'a str,
+    value: i32,
 }
-
-impl ParentalRating {
-    const fn new(name: &'static str, value: u32) -> Self {
-        Self { name, value }
-    }
-}
-
-/// Ordered least→most restrictive. Values follow Jellyfin's scoring
-/// convention (approve/family low, adult high) so a `MaxParentalRating`
-/// comparison is a simple `<=`.
-const PARENTAL_RATINGS: &[ParentalRating] = &[
-    ParentalRating::new("Approved", 1),
-    ParentalRating::new("G", 1),
-    ParentalRating::new("TV-Y", 1),
-    ParentalRating::new("TV-G", 1),
-    ParentalRating::new("PG", 5),
-    ParentalRating::new("TV-PG", 5),
-    ParentalRating::new("PG-13", 7),
-    ParentalRating::new("TV-14", 7),
-    ParentalRating::new("R", 9),
-    ParentalRating::new("TV-MA", 9),
-    ParentalRating::new("NC-17", 10),
-    ParentalRating::new("X", 10),
-];
 
 async fn localization_options(_user: AuthUser) -> impl Responder {
     crate::api::jellyfin::wire::json(&LOCALIZATION_OPTIONS)
