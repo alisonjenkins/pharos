@@ -1067,9 +1067,11 @@ fn translate_outbound(msg: ServerMsg, ctx: &TranslateCtx) -> Option<Outbound> {
         // Group tracks are native-only (V396): Jellyfin's SyncPlay has no
         // track sync, so jellyfin-web members are never told. Nor has it an
         // "Up next" to hold (B1027).
-        ServerMsg::Tracks { .. } | ServerMsg::MemberTracks { .. } | ServerMsg::NextHeld { .. } => {
-            None
-        }
+        // Nor reactions (FR-907).
+        ServerMsg::Tracks { .. }
+        | ServerMsg::MemberTracks { .. }
+        | ServerMsg::NextHeld { .. }
+        | ServerMsg::Reacted { .. } => None,
         // B24 — the session sent a group command but the server has no
         // membership for it (unrecoverable: no persisted snapshot names it).
         // jellyfin-web handles NotInGroup by disabling SyncPlay locally — a

@@ -177,6 +177,57 @@ async fn joining_a_missing_group_is_not_found() {
     );
 }
 
+/// V1604 through the client: a reaction reaches the other member, naming who
+/// sent it, and not the sender.
+/// Disarm check: with `translate` dropping `ServerMsg::Reacted`, B never sees it.
+#[actix_web::test]
+async fn a_client_reaction_reaches_the_other_member() {
+    use pharos_client::group::Reaction;
+    let rig = rig().await;
+    let a = group(&rig, &rig.fx.admin_token).await;
+    let b = group(&rig, &rig.fx.user_token).await;
+    let (a_sink, mut a_seen) = collector();
+    let a_call = call("dev-a");
+    let a_member = a
+        .create(&a_call, ItemRef::Real(MOVIE), 5_000, a_sink)
+        .await
+        .expect("create");
+    let listed = b.list(&call("dev-b")).await.expect("list");
+    let (b_sink, mut b_seen) = collector();
+    let _b_member = b
+        .join(&call("dev-b"), &listed[0].id, b_sink)
+        .await
+        .expect("join");
+    let a_id = until(&mut b_seen, |u| match u {
+        GroupUpdate::Joined(g) => g
+            .members
+            .iter()
+            .find(|m| m.name == "ali")
+            .map(|m| m.id.clone()),
+        _ => None,
+    })
+    .await;
+    a_member
+        .react(&a_call, Reaction::Clap)
+        .await
+        .expect("react");
+    let got = until(&mut b_seen, |u| match u {
+        GroupUpdate::Reacted { reaction, by } => Some((*reaction, by.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, (Reaction::Clap, a_id));
+    // A's own reaction does not come back to it; a later pause does, so the
+    // pump has caught up by the time it arrives.
+    a_member.pause(&a_call).await.expect("pause");
+    let first = until(&mut a_seen, |u| match u {
+        GroupUpdate::Reacted { .. } | GroupUpdate::Pause { .. } => Some(u.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(first, GroupUpdate::Pause { .. }), "{first:?}");
+}
+
 /// V395, V396 through the client: a pause names who paused it, a track pick
 /// reaches the other member as `Tracks`, "Just me" marks the member and a
 /// member joining later starts on the pick.

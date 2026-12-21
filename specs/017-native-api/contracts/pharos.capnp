@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 58;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -675,7 +675,14 @@ interface Membership {
   # its catch-up. Ends when the group moves to another entry. Empty skips the
   # stale-entry check. Since schemaVersion 33.
   holdNext  @12 (ctx :CallContext, playlistItemId :Text) -> (result :Done);
+  # Send a reaction to the rest of the group (spec 051 FR-907): every other
+  # member gets a `reacted` update. At most one per member per 750 ms is passed
+  # on; the rest are dropped and the call still answers ok. Since
+  # schemaVersion 58.
+  react     @13 (ctx :CallContext, reaction :Reaction) -> (result :Done);
 }
+# A small fixed set, so a reaction carries nothing a member typed (FR-907).
+enum Reaction { laugh @0; love @1; wow @2; sad @3; clap @4; }
 # For a film or episode `played` and `positionPct` (0-100, the resume point)
 # apply. For a series or season `playedCount` of `totalCount` episodes (the ones
 # the caller may see) have been played; `played` is true when all are.
@@ -695,10 +702,12 @@ struct GroupUpdate {
     ended   @7 :EndReason;
     tracks  @8 :GroupTracks;           # the group's audio or subtitle changed
     nextHeld @9 :NextHeld;             # a member kept watching the end (holdNext)
+    reacted @10 :Reacted;              # another member reacted. Since schemaVersion 58.
   }
   # `by` is the member id that caused it; "" when the group did (all ready).
   struct At { atServerMs @0 :UInt64; positionMs @1 :UInt64; by @2 :Text; }
   struct ItemAt { item @0 :ItemId; playlistItemId @1 :Text; positionMs @2 :UInt64; playing @3 :Bool; }
   struct NextHeld { playlistItemId @0 :Text; by @1 :Text; }
+  struct Reacted { reaction @0 :Reaction; by @1 :Text; }
 }
 interface GroupSink { update @0 (ctx :CallContext, update :GroupUpdate) -> (result :Done); }
