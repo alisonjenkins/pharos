@@ -602,6 +602,8 @@ pub fn AdminPane(
     let policy_saving =
         use_signal::<std::collections::BTreeMap<String, Option<u64>>>(Default::default);
     let policy_save_seq = use_signal(|| 0u64);
+    // An age limit the server refused as picked from a stale rating list.
+    let policy_alert = use_signal::<Option<String>>(|| None);
     let users_resource = {
         let base = server_base.clone();
         let token = access_token;
@@ -883,6 +885,7 @@ pub fn AdminPane(
         let mut device_save_seq_signal = device_save_seq;
         let mut policy_saving_signal = policy_saving;
         let mut policy_save_seq_signal = policy_save_seq;
+        let mut policy_alert_signal = policy_alert;
         move |action: AdminAction| {
             let token = access_token.peek().clone();
             let base = server_base.clone();
@@ -899,6 +902,7 @@ pub fn AdminPane(
                     return;
                 }
                 policy_saving_signal.write().insert(user_id.clone(), None);
+                policy_alert_signal.set(None);
             }
             if let AdminAction::SetDeviceAudioDeny { device_id, .. } = &action {
                 if !device_saving_signal.write().insert(device_id.clone()) {
@@ -907,6 +911,7 @@ pub fn AdminPane(
             }
             if action == AdminAction::DismissStatus {
                 status_signal.set(None);
+                policy_alert_signal.set(None);
                 fetch_err_hidden_signal.set(true);
                 return;
             }
@@ -1100,7 +1105,15 @@ pub fn AdminPane(
                                     format!("{subject} sees titles with no rating again.")
                                 }
                             })),
-                            Err(e) => status_signal.set(Some(match &edit {
+                            // The reload below fetches the rating list again.
+                            Err((status, _))
+                                if crate::views::admin::is_stale_rating_refusal(&edit, status) =>
+                            {
+                                status_signal.set(None);
+                                policy_alert_signal
+                                    .set(Some(crate::views::admin::stale_rating_message(&subject)));
+                            }
+                            Err((_, e)) => status_signal.set(Some(match &edit {
                                 PolicyEdit::Admin(_) => {
                                     format!("Couldn't change {subject}'s admin rights: {e}")
                                 }
@@ -1454,6 +1467,7 @@ pub fn AdminPane(
             rating_choices: rating_choices,
             current_user_id: current_user_id,
             status: combined_status,
+            policy_alert: policy_alert.read().clone(),
             on_action: action_handler,
             active_tab: tab_now,
             loading: loading,
@@ -2861,10 +2875,17 @@ async fn set_user_policy(
     token: &str,
     user_id: &str,
     edit: &PolicyEdit,
-) -> Result<(), String> {
+) -> Result<(), (Option<u16>, String)> {
     crate::client::web::admin_set_user_policy(base, token, user_id, edit)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            let status = match &e {
+                crate::client::ClientError::Status(s)
+                | crate::client::ClientError::Rejected { status: s, .. } => Some(*s),
+                _ => None,
+            };
+            (status, e.to_string())
+        })
 }
 
 #[cfg(not(feature = "web"))]
@@ -2873,8 +2894,11 @@ async fn set_user_policy(
     _token: &str,
     _user_id: &str,
     _edit: &PolicyEdit,
-) -> Result<(), String> {
-    Err("admin_set_user_policy is only wired in the web build".into())
+) -> Result<(), (Option<u16>, String)> {
+    Err((
+        None,
+        "admin_set_user_policy is only wired in the web build".into(),
+    ))
 }
 
 #[cfg(feature = "web")]
