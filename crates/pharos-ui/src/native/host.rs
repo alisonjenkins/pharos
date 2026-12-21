@@ -674,6 +674,10 @@ pub fn note_token_user(_user: &str, _seen: Option<&str>) -> Result<(), String> {
 
 pub fn apply_subtitle_size(_size: SubtitleSize) {}
 
+pub fn apply_subtitle_look(look: super::subtitle_look::SubtitleLook) {
+    super::subtitle_look::set_current(look);
+}
+
 pub fn apply_device(_device: super::playback::DeviceClass) {}
 
 pub fn apply_library_transition(_fx: LibraryTransition) {}

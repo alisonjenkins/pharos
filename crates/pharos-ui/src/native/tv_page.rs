@@ -1023,6 +1023,39 @@ if (c) c.parentElement.style.setProperty("--pharos-ass-lift", "{lift}");"#
     )
 }
 
+/// The script the TV and phone page's `relift_cues` runs: raises the WebView's own
+/// cues of each showing track of `<video id=video_id>` by `extra_lines`
+/// (051 FR-301), or puts back the ones it raised when `extra_lines` is 0.
+pub fn relift_cues_js(video_id: &str, extra_lines: f64) -> String {
+    format!(
+        "(() => {{
+  const v = document.getElementById({vid});
+  if (!v) return;
+  const extra = {extra};
+  const lift = (t) => {{
+    for (const c of Array.from(t.activeCues || [])) {{
+      if (c.vertical || c.region) continue;
+      if (c.pharosRaised === undefined && c.line !== 'auto') continue;
+      if (extra > 0) {{
+        c.pharosRaised = true;
+        c.line = -(String(c.text).split('\\n').length + 1 + extra);
+      }} else if (c.pharosRaised) {{
+        delete c.pharosRaised;
+        c.line = 'auto';
+      }}
+    }}
+  }};
+  for (const t of Array.from(v.textTracks)) {{
+    if (t.mode !== 'showing') continue;
+    t.oncuechange = () => lift(t);
+    lift(t);
+  }}
+}})();",
+        vid = serde_json::to_string(video_id).unwrap_or_else(|_| "\"\"".to_owned()),
+        extra = extra_lines,
+    )
+}
+
 /// How long before a media token expires the app asks for the next one, so
 /// a song started just before expiry still loads.
 pub const MEDIA_TOKEN_MARGIN_MS: u64 = 15 * 60 * 1000;
@@ -1838,6 +1871,23 @@ pub fn unwatch_sentinel_js(watch: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 051 FR-301: the TV and phone raise the WebView's own cues by the
+    /// raised height's lines, quote the video id as a JS string, and put
+    /// the raised ones back at 0.
+    #[test]
+    fn the_cue_relift_script_raises_by_the_extra_lines() {
+        let raised = super::relift_cues_js("pharos-\"video", 2.0);
+        assert!(
+            raised.contains(r#"getElementById("pharos-\"video")"#),
+            "{raised}"
+        );
+        assert!(raised.contains("const extra = 2;"), "{raised}");
+        assert!(raised.contains("split('\\n')"), "{raised}");
+        let normal = super::relift_cues_js("v", 0.0);
+        assert!(normal.contains("const extra = 0;"), "{normal}");
+        assert!(normal.contains("c.line = 'auto'"), "{normal}");
+    }
+
     /// CR review 6018104500 (android_page.rs:3486): an unreadable Location
     /// on a redirect is an error, not "no redirect"; a missing one is still
     /// none, and a readable one joins as before.

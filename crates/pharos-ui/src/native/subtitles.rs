@@ -82,12 +82,13 @@ impl SubtitleRenderer for RustSubs {
     }
 }
 
-/// The Pharos look at a viewer's size choice (FR-009).
-pub fn style_for(size: SubtitleSize) -> SubtitleStyle {
-    SubtitleStyle {
+/// The Pharos look at a viewer's size choice (FR-009) and colour,
+/// background and height (spec 051 FR-301).
+pub fn style_for(size: SubtitleSize, look: super::subtitle_look::SubtitleLook) -> SubtitleStyle {
+    look.apply(SubtitleStyle {
         size_scale: size.scale(),
         ..SubtitleStyle::default()
-    }
+    })
 }
 
 /// Where the picture sits inside a `width` x `height` box that shows it with
@@ -578,9 +579,9 @@ mod tests {
 
     #[test]
     fn size_choices_change_only_the_scale_of_the_pharos_style() {
-        let base = style_for(SubtitleSize::Medium);
+        let base = style_for(SubtitleSize::Medium, Default::default());
         assert_eq!(base, SubtitleStyle::default());
-        let big = style_for(SubtitleSize::ExtraLarge);
+        let big = style_for(SubtitleSize::ExtraLarge, Default::default());
         assert_eq!(big.size_scale, 1.5);
         assert_eq!(
             SubtitleStyle {

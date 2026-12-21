@@ -8,6 +8,7 @@ use super::account_settings::DESCRIPTION_LANGUAGES;
 use super::appearance::Notice;
 use super::playback::{parse_crossfade, SubtitleSize, CROSSFADE_CHOICES, MAX_BITRATE_CHOICES};
 use super::settings::Choices;
+use super::subtitle_look::{Background, Colour, Height, SubtitleLook};
 use super::turn::EpisodeTurn;
 
 /// The `Prefs` keys the server maps onto the user's Jellyfin
@@ -77,6 +78,10 @@ pub fn PlaybackView(
     on_max_quality: EventHandler<u64>,
     subtitle_size: SubtitleSize,
     on_subtitle_size: EventHandler<SubtitleSize>,
+    /// The subtitle colour, background and height (051 FR-301).
+    #[props(default)]
+    subtitle_look: SubtitleLook,
+    #[props(default)] on_subtitle_look: EventHandler<SubtitleLook>,
     /// The crossfade between songs, in seconds; 0 is off.
     crossfade_s: u32,
     on_crossfade: EventHandler<u32>,
@@ -115,6 +120,18 @@ pub fn PlaybackView(
     let sizes = SubtitleSize::ALL
         .iter()
         .map(|size| (size.as_str().to_owned(), size.label().to_owned()))
+        .collect::<Vec<_>>();
+    let colours = Colour::ALL
+        .iter()
+        .map(|c| (c.as_str().to_owned(), c.label().to_owned()))
+        .collect::<Vec<_>>();
+    let backgrounds = Background::ALL
+        .iter()
+        .map(|b| (b.as_str().to_owned(), b.label().to_owned()))
+        .collect::<Vec<_>>();
+    let heights = Height::ALL
+        .iter()
+        .map(|h| (h.as_str().to_owned(), h.label().to_owned()))
         .collect::<Vec<_>>();
     let fades = CROSSFADE_CHOICES
         .iter()
@@ -191,6 +208,54 @@ pub fn PlaybackView(
                         options: sizes,
                         selected: subtitle_size.as_str().to_owned(),
                         on_pick: move |value: String| on_subtitle_size.call(SubtitleSize::parse(&value)),
+                    }
+                }
+                div { class: "pharos-setting pharos-subtitle-colour",
+                    div { class: "pharos-setting-text",
+                        p { class: "pharos-setting-name", id: "subtitle-colour-label", "Subtitle colour" }
+                        p { id: "subtitle-colour-help", class: "pharos-setting-help",
+                            "Colour of plain subtitle text. Styled subtitles keep their own. Saved on this device."
+                        }
+                    }
+                    Choices {
+                        id: "subtitle-colour",
+                        labelled_by: "subtitle-colour-label",
+                        described_by: "subtitle-colour-help".to_owned(),
+                        options: colours,
+                        selected: subtitle_look.colour.as_str().to_owned(),
+                        on_pick: move |value: String| on_subtitle_look.call(SubtitleLook { colour: Colour::parse(&value), ..subtitle_look }),
+                    }
+                }
+                div { class: "pharos-setting pharos-subtitle-background",
+                    div { class: "pharos-setting-text",
+                        p { class: "pharos-setting-name", id: "subtitle-background-label", "Subtitle background" }
+                        p { id: "subtitle-background-help", class: "pharos-setting-help",
+                            "What sits behind plain subtitle text. Saved on this device."
+                        }
+                    }
+                    Choices {
+                        id: "subtitle-background",
+                        labelled_by: "subtitle-background-label",
+                        described_by: "subtitle-background-help".to_owned(),
+                        options: backgrounds,
+                        selected: subtitle_look.background.as_str().to_owned(),
+                        on_pick: move |value: String| on_subtitle_look.call(SubtitleLook { background: Background::parse(&value), ..subtitle_look }),
+                    }
+                }
+                div { class: "pharos-setting pharos-subtitle-height",
+                    div { class: "pharos-setting-text",
+                        p { class: "pharos-setting-name", id: "subtitle-height-label", "Subtitle height" }
+                        p { id: "subtitle-height-help", class: "pharos-setting-help",
+                            "Raised keeps plain subtitles clear of text at the bottom of the picture. Saved on this device."
+                        }
+                    }
+                    Choices {
+                        id: "subtitle-height",
+                        labelled_by: "subtitle-height-label",
+                        described_by: "subtitle-height-help".to_owned(),
+                        options: heights,
+                        selected: subtitle_look.height.as_str().to_owned(),
+                        on_pick: move |value: String| on_subtitle_look.call(SubtitleLook { height: Height::parse(&value), ..subtitle_look }),
                     }
                 }
             }
@@ -413,6 +478,27 @@ mod tests {
         );
         assert!(html.contains("applies on every device"), "{html}");
         assert!(html.contains("still remembered and wins"), "{html}");
+    }
+
+    /// 051 FR-301: colour, background and height each press one choice,
+    /// the default look's when nothing is kept.
+    #[test]
+    fn the_subtitle_look_rows_press_the_kept_choice() {
+        let html = page(0, SubtitleSize::default(), 0);
+        for id in [
+            "subtitle-colour-white",
+            "subtitle-background-shade",
+            "subtitle-height-normal",
+        ] {
+            assert!(
+                button(&html, id).contains("aria-pressed=\"true\""),
+                "{id}: {html}"
+            );
+        }
+        for id in ["subtitle-colour", "subtitle-background", "subtitle-height"] {
+            assert_eq!(pressed(&html, id).len(), 1, "{id}: {html}");
+        }
+        assert!(html.contains("Styled subtitles keep their own"), "{html}");
     }
 
     #[test]

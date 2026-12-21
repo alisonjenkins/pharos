@@ -77,6 +77,7 @@ use super::stage::{
     View, STAGE_ID,
 };
 use super::stereo::{self, ViewMode};
+use super::subtitle_look::{self, SubtitleLook};
 use super::subtitles::{
     cues_in_video, rows_kept_for, track_mode, FallbackReason, RustState, TrackMode,
 };
@@ -418,6 +419,7 @@ fn boot_theme() -> Boot {
     ));
     platform::apply_device(device);
     platform::apply_subtitle_size(stored_subtitle_size());
+    platform::apply_subtitle_look(stored_subtitle_look());
     platform::apply_library_transition(stored_library_transition());
     platform::apply_overlay_effect(stored_overlay_effect());
     let mut catalogue = theme::shipped();
@@ -776,6 +778,61 @@ fn set_subtitle_size(size: SubtitleSize) -> Result<(), String> {
     platform::apply_subtitle_size(size);
     platform::relift_cues(VIDEO_ID);
     platform::info(&format!("pharos: subtitle_size set={}", size.as_str()));
+    kept
+}
+
+thread_local! {
+    /// The subtitle look chosen on this page load; like the size, it
+    /// outranks storage so a choice the browser refused still applies.
+    static SESSION_SUBTITLE_LOOK: Cell<Option<SubtitleLook>> = const { Cell::new(None) };
+}
+
+/// The viewer's subtitle colour, background and height (051 FR-301): this
+/// page load's choice, else the stored ones, else white on a shade at the
+/// normal height. Each part is kept under its own key, like the size.
+fn stored_subtitle_look() -> SubtitleLook {
+    if let Some(look) = SESSION_SUBTITLE_LOOK.with(Cell::get) {
+        return look;
+    }
+    let read = |key: &str| match platform::stored_theme(key) {
+        Ok(stored) => stored.unwrap_or_default(),
+        Err(e) => {
+            platform::warn(&format!(
+                "pharos: subtitle_look storage read failed key={key} error={e}"
+            ));
+            String::new()
+        }
+    };
+    SubtitleLook {
+        colour: subtitle_look::Colour::parse(&read(subtitle_look::COLOUR_KEY)),
+        background: subtitle_look::Background::parse(&read(subtitle_look::BACKGROUND_KEY)),
+        height: subtitle_look::Height::parse(&read(subtitle_look::HEIGHT_KEY)),
+    }
+}
+
+/// Keeps `look` for this device and draws subtitles with it now, relifting
+/// the cues on screen for a new height. It applies even when it could not
+/// be kept; the first write error comes back so the page can say so.
+fn set_subtitle_look(look: SubtitleLook) -> Result<(), String> {
+    SESSION_SUBTITLE_LOOK.with(|s| s.set(Some(look)));
+    let mut kept = Ok(());
+    for (key, value) in [
+        (subtitle_look::COLOUR_KEY, look.colour.as_str()),
+        (subtitle_look::BACKGROUND_KEY, look.background.as_str()),
+        (subtitle_look::HEIGHT_KEY, look.height.as_str()),
+    ] {
+        if let Err(e) = platform::store_theme(key, value) {
+            platform::warn(&format!(
+                "pharos: subtitle_look storage write failed key={key} error={e}"
+            ));
+            if kept.is_ok() {
+                kept = Err(e);
+            }
+        }
+    }
+    platform::apply_subtitle_look(look);
+    platform::relift_cues(VIDEO_ID);
+    platform::info(&look.line());
     kept
 }
 
@@ -4960,6 +5017,7 @@ fn PlaybackScreen() -> Element {
     );
     let mut max_quality = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let mut subtitle_size = use_signal(stored_subtitle_size);
+    let mut subtitle_look = use_signal(stored_subtitle_look);
     let mut crossfade = use_signal(crossfade_seconds);
     let mut episode_turn = use_signal(stored_episode_turn);
     rsx! {
@@ -4996,6 +5054,13 @@ fn PlaybackScreen() -> Element {
                     show(notice, not_saved("the subtitle size", &e, Lasts::UntilReload));
                 }
                 subtitle_size.set(size);
+            },
+            subtitle_look: subtitle_look(),
+            on_subtitle_look: move |look: SubtitleLook| {
+                if let Err(e) = set_subtitle_look(look) {
+                    show(notice, not_saved("the subtitle look", &e, Lasts::UntilReload));
+                }
+                subtitle_look.set(look);
             },
             crossfade_s: crossfade(),
             on_crossfade: move |seconds| {
@@ -7733,6 +7798,7 @@ fn Player(
     // Taken at mount: the video this one replaces was paused, or not.
     let start_paused = use_hook(|| was_paused.0.get());
     let mut sub_size = use_signal(stored_subtitle_size);
+    let mut sub_look = use_signal(stored_subtitle_look);
     let mut view_mode = use_signal(stored_view_mode);
     let vr = use_resource(platform::vr_supported);
     let mut failed = use_signal(|| None::<PlayFailure>);
@@ -9584,6 +9650,12 @@ fn Player(
                     }
                     sub_size.set(size);
                 }
+                Control::SubtitleLook(look) => {
+                    if let Err(e) = set_subtitle_look(look) {
+                        platform::warn(&format!("pharos: subtitle_look not kept error={e}"));
+                    }
+                    sub_look.set(look);
+                }
                 Control::ViewMode(mode) => {
                     store_view_mode(mode);
                     view_mode.set(mode);
@@ -10021,6 +10093,7 @@ fn Player(
         live_position: Some(position),
         live_buffered: Some(buffered),
         subtitle_size: sub_size(),
+        subtitle_look: sub_look(),
         packing: versions::playing_stereo(&p.detail.versions, &p.version),
         // A burned subtitle or the browser's own cues may sit in a letterbox
         // bar, so those stay (V977, B1215).
