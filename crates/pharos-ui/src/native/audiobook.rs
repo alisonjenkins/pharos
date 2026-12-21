@@ -6,12 +6,27 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use pharos_client::api::{Chapter, Item, ItemKind, ItemRef};
+use pharos_client::api::{
+    AnnotationKind, AnnotationPlace, Chapter, Item, ItemKind, ItemRef, NewAnnotation,
+};
 
+use super::annotate::{self, Notes};
 use super::app::{call, Ctx};
 use super::platform;
 use super::playback::{clock, MediaState};
 use super::watch_view::Control;
+
+/// Device-local: the bookmarks of the audiobook track last played, shown
+/// with no connection.
+const NOTES_KEY: &str = "pharos.annotations.audiobook";
+
+/// "Bookmark" for a bookmark with no note, else its note.
+pub fn bookmark_title(note: &str) -> &str {
+    match note.trim() {
+        "" => "Bookmark",
+        n => n,
+    }
+}
 
 /// The speeds offered, 1.0 being normal.
 pub const SPEEDS: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -476,6 +491,12 @@ pub fn AudiobookControls(
                     }
                 }
             }
+            AudiobookBookmarks {
+                key: "{book.playing}",
+                track: book.playing,
+                position_ms: media.position_ms,
+                on_control,
+            }
             if !rows.is_empty() {
                 details { class: "pharos-audiobook-chapters",
                     summary { "Chapters ({rows.len()})" }
@@ -490,6 +511,127 @@ pub fn AudiobookControls(
                                     span { class: "pharos-audiobook-chapter-name", "{name}" }
                                     span { class: "pharos-muted", "{at}" }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bookmarks on the track playing (spec 051 FR-505): add one at the time
+/// now, with an optional note; list them by time; jump; remove. Stored with
+/// the account on the track's own item, which takes bookmarks only.
+#[component]
+fn AudiobookBookmarks(
+    track: ItemRef,
+    position_ms: u64,
+    on_control: EventHandler<Control>,
+) -> Element {
+    let ctx = try_use_context::<Ctx>();
+    let notes =
+        use_hook(move || ctx.map(|c| Notes::new(track, &c, "audiobook", NOTES_KEY, || false)));
+    let mut note = use_signal(String::new);
+    use_effect(move || {
+        if let Some(n) = notes {
+            if n.online() {
+                n.load();
+            }
+        }
+    });
+    let Some(notes) = notes else {
+        return rsx! {};
+    };
+    let online = notes.online();
+    let busy = *notes.busy.read();
+    let typed = note.read().clone();
+    let too_long = annotate::note_too_long(typed.trim());
+    let list: Vec<(u64, u64, String)> = notes
+        .list
+        .read()
+        .iter()
+        .filter_map(|a| match a.place {
+            AnnotationPlace::TimeMs(ms) => Some((a.id, ms, a.note.clone())),
+            AnnotationPlace::Locator(_) => None,
+        })
+        .collect();
+    let problem = notes.problem.read().clone();
+    let stale = *notes.stale.read();
+    let add = move |_| {
+        let text = note.peek().trim().to_owned();
+        if annotate::note_too_long(&text) {
+            return;
+        }
+        notes.add(
+            NewAnnotation {
+                kind: AnnotationKind::Bookmark,
+                place: AnnotationPlace::TimeMs(position_ms),
+                end_locator: String::new(),
+                quote: String::new(),
+                note: text,
+            },
+            move || note.set(String::new()),
+        );
+    };
+    rsx! {
+        div { class: "pharos-audiobook-row", role: "group", aria_label: "Bookmark",
+            span { class: "pharos-audiobook-label", "Bookmark" }
+            input {
+                class: "pharos-audiobook-note",
+                r#type: "text",
+                aria_label: "Note for the bookmark (optional)",
+                placeholder: "Note (optional)",
+                value: "{typed}",
+                // Typing is the field's, never the player's keys.
+                onkeydown: move |evt: KeyboardEvent| evt.stop_propagation(),
+                oninput: move |evt| note.set(evt.value()),
+            }
+            button {
+                r#type: "button",
+                class: "pharos-chip is-small",
+                disabled: !online || busy || too_long,
+                onclick: add,
+                "Bookmark {clock(position_ms)}"
+            }
+        }
+        if !online {
+            p { class: "pharos-muted", "{annotate::NEEDS_CONNECTION}" }
+        }
+        if too_long {
+            p { role: "alert", "The note is {typed.trim().len()} bytes; at most {annotate::MAX_NOTE_BYTES} are kept." }
+        }
+        if let Some(message) = problem {
+            p { role: "alert", "{message}" }
+        }
+        if stale {
+            p { class: "pharos-muted", role: "status", "Showing the bookmarks kept on this device from the last time they loaded." }
+        }
+        if !list.is_empty() {
+            details { class: "pharos-audiobook-chapters",
+                summary { "Bookmarks ({list.len()})" }
+                ol {
+                    for (id, ms, text) in list {
+                        li { key: "{id}", class: "pharos-audiobook-bookmark",
+                            button {
+                                r#type: "button",
+                                class: "pharos-audiobook-chapter",
+                                onclick: move |_| {
+                                    platform::info(&format!(
+                                        "pharos: audiobook bookmark jump item={track} id={id} position_ms={ms}"
+                                    ));
+                                    on_control.call(Control::Seek(ms));
+                                },
+                                span { class: "pharos-audiobook-chapter-name", "{bookmark_title(&text)}" }
+                                span { class: "pharos-muted", "{clock(ms)}" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "pharos-button-quiet is-small",
+                                aria_label: "Remove the bookmark at {clock(ms)}",
+                                disabled: !online || busy,
+                                onclick: move |_| notes.remove(id),
+                                "Remove"
                             }
                         }
                     }
@@ -785,5 +927,12 @@ mod tests {
         let done = [track(1, 0, true), track(2, 0, true)];
         assert_eq!(resume_track(&done).unwrap().id, ItemRef::Real(1));
         assert!(resume_track(&[]).is_none());
+    }
+
+    #[test]
+    fn a_bookmark_is_titled_by_its_note() {
+        assert_eq!(bookmark_title(""), "Bookmark");
+        assert_eq!(bookmark_title("  "), "Bookmark");
+        assert_eq!(bookmark_title(" Synthetic scene "), "Synthetic scene");
     }
 }

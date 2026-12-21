@@ -3833,6 +3833,18 @@ body:has(.pharos-stage.is-full .pharos-stage-slot:not([inert]) .pharos-connectio
   font-size: 0.8rem;
   color: var(--px-color-fg-muted);
 }
+.pharos-audiobook-note {
+  flex: 1;
+  min-width: 8rem;
+}
+.pharos-audiobook-bookmark {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.pharos-audiobook-bookmark .pharos-audiobook-chapter {
+  flex: 1;
+}
 .pharos-audiobook-chapters summary {
   cursor: pointer;
   font-size: 0.85rem;
