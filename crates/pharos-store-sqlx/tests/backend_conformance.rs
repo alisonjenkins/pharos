@@ -5086,3 +5086,164 @@ async fn postgres_reader_password_conformance() {
         .expect("connect postgres");
     run_reader_password_conformance(p).await;
 }
+
+/// V1603 (B1590 review): `UserStore::update_policy` is one atomic
+/// read-modify-write. Sequentially: a patch changes only what it touches, a
+/// patch's `Err` rolls back, a missing user is `UserNotFound`. Concurrently:
+/// two patches of different fields and the lockout's `disable_user`, raced on
+/// separate tasks, all survive, so a patch can never re-enable a locked
+/// account. Disarm check: an `update_policy` that does `get` then
+/// `set_policy` outside a transaction loses one of the three within a few
+/// rounds.
+async fn run_policy_update_conformance<S>(store: S)
+where
+    S: UserStore + Send + Sync + 'static,
+{
+    use pharos_core::AuthError;
+    use std::sync::Arc;
+
+    let user = user_record("policy-patch-user");
+    let uid = user.id;
+    UserStore::create(&store, user).await.unwrap();
+    UserStore::set_policy(
+        &store,
+        uid,
+        UserPolicy {
+            max_parental_rating: Some(18),
+            block_unrated_items: vec!["Movie".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Two patches of different fields: both survive.
+    let after = UserStore::update_policy(&store, uid, |mut p| {
+        p.max_parental_rating = Some(10);
+        Ok::<_, AuthError>(p)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        after.max_parental_rating,
+        Some(10),
+        "returns what it stored"
+    );
+    UserStore::update_policy(&store, uid, |mut p| {
+        p.block_unrated_items.clear();
+        Ok::<_, AuthError>(p)
+    })
+    .await
+    .unwrap();
+    let p = UserStore::get(&store, uid).await.unwrap().policy;
+    assert_eq!(p.max_parental_rating, Some(10));
+    assert!(p.block_unrated_items.is_empty());
+
+    // A patch after a disable sees, and keeps, the disabled flag.
+    UserStore::disable_user(&store, uid).await.unwrap();
+    UserStore::update_policy(&store, uid, |mut p| {
+        p.max_parental_rating = Some(7);
+        Ok::<_, AuthError>(p)
+    })
+    .await
+    .unwrap();
+    let p = UserStore::get(&store, uid).await.unwrap().policy;
+    assert!(
+        p.is_disabled,
+        "a patch not touching the flag keeps the lockout"
+    );
+    assert_eq!(p.max_parental_rating, Some(7));
+
+    // An Err from the patch writes nothing and comes back unchanged.
+    let refused = UserStore::update_policy(&store, uid, |mut p| {
+        p.max_parental_rating = Some(1);
+        Err::<UserPolicy, _>(AuthError::Backend("refused".into()))
+    })
+    .await;
+    assert!(matches!(refused, Err(AuthError::Backend(r)) if r == "refused"));
+    assert_eq!(
+        UserStore::get(&store, uid)
+            .await
+            .unwrap()
+            .policy
+            .max_parental_rating,
+        Some(7),
+        "a refused patch is rolled back"
+    );
+    assert!(matches!(
+        UserStore::update_policy(&store, UserId::new(), Ok::<_, AuthError>).await,
+        Err(AuthError::UserNotFound)
+    ));
+
+    // Raced: patch A, patch B and the lockout on separate tasks.
+    let store = Arc::new(store);
+    for round in 0..25 {
+        let base = UserPolicy {
+            max_parental_rating: Some(18),
+            block_unrated_items: vec!["Movie".into()],
+            ..Default::default()
+        };
+        UserStore::set_policy(&*store, uid, base).await.unwrap();
+        let a = tokio::spawn({
+            let s = Arc::clone(&store);
+            async move {
+                UserStore::update_policy(&*s, uid, |mut p| {
+                    p.max_parental_rating = Some(10);
+                    Ok::<_, AuthError>(p)
+                })
+                .await
+            }
+        });
+        let b = tokio::spawn({
+            let s = Arc::clone(&store);
+            async move {
+                UserStore::update_policy(&*s, uid, |mut p| {
+                    p.block_unrated_items.clear();
+                    Ok::<_, AuthError>(p)
+                })
+                .await
+            }
+        });
+        let lock = tokio::spawn({
+            let s = Arc::clone(&store);
+            async move { UserStore::disable_user(&*s, uid).await }
+        });
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+        lock.await.unwrap().unwrap();
+        let p = UserStore::get(&*store, uid).await.unwrap().policy;
+        assert_eq!(
+            p.max_parental_rating,
+            Some(10),
+            "round {round}: patch A lost"
+        );
+        assert!(
+            p.block_unrated_items.is_empty(),
+            "round {round}: patch B lost"
+        );
+        assert!(p.is_disabled, "round {round}: a patch undid the lockout");
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_policy_update_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_policy_update_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_policy_update_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_policy_update_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "policy_update").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_policy_update_conformance(p).await;
+}

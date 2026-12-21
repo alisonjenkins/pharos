@@ -7,7 +7,7 @@ use crate::query_metrics::timed;
 use crate::sqlite::SqliteStore;
 use crate::{RuntimeConfig, ServerConfigStore, StoreError};
 use pharos_core::{
-    AuthResult, AuthToken, Collection, CollectionCount, CollectionStore, DomainResult,
+    AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore, DomainResult,
     EntityCounts, Fingerprint, GenreCount, GenreStore, IssuedToken, ItemPerson, Library,
     LibraryKind, LibraryStore, MediaFacets, MediaId, MediaItem, MediaQuery, MediaStore,
     PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonRef,
@@ -2033,6 +2033,17 @@ impl UserStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => s.set_policy(id, policy).await,
             AnyStore::Postgres(p) => p.set_policy(id, policy).await,
+        }
+    }
+
+    async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+    where
+        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        E: From<AuthError> + Send,
+    {
+        match self {
+            AnyStore::Sqlite(s) => s.update_policy(id, patch).await,
+            AnyStore::Postgres(p) => p.update_policy(id, patch).await,
         }
     }
 
