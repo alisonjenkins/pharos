@@ -102,4 +102,4 @@ Ids for G9 are asked of the coordinator when each slice starts.
 - [ ] T051-902 Guest passes for watching together (FR-902). M
 - [ ] T051-903 Limit by age rating per account, enforced on the server (FR-903); `just test-postgres`. M
 - [ ] T051-904 Extras and trailers on the title page (FR-906). M
-- [ ] T051-905 Reactions in a group (FR-907). S
+- [x] T051-905 Reactions in a group (FR-907): five fixed faces beside Leave in the member strip, shown on the activity toast, off switch in Settings → Playback; server passes them on with a 750 ms per-member gap. Schema 58, ids V1604–V1605. S
