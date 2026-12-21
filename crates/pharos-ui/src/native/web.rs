@@ -4377,6 +4377,25 @@ pub fn apply_overlay_effect(fx: OverlayEffect) {
     }
 }
 
+/// Set `data-<name>` on `<html>` to `value`, or remove it with `None`.
+pub fn set_root_data(name: &str, value: Option<&str>) {
+    let Some(root) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+    else {
+        return;
+    };
+    let done = match value {
+        Some(v) => root.set_attribute(name, v),
+        None => root.remove_attribute(name),
+    };
+    if let Err(e) = done {
+        warn(&format!(
+            "pharos: root data apply failed name={name} error={e:?}"
+        ));
+    }
+}
+
 /// Whether the media `query` matches now, false when the browser lacks it.
 pub fn prefers(query: &str) -> bool {
     web_sys::window()

@@ -2604,6 +2604,16 @@ fn run(script: String) {
     });
 }
 
+pub fn set_root_data(name: &str, value: Option<&str>) {
+    match value {
+        Some(v) => set_root_attribute(name, v),
+        None => run(format!(
+            "document.documentElement.removeAttribute({});",
+            js_str(name)
+        )),
+    }
+}
+
 fn set_root_attribute(name: &str, value: &str) {
     run(format!(
         "document.documentElement.setAttribute({}, {});",
