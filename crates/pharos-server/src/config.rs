@@ -838,6 +838,10 @@ pub struct ServerConfig {
     /// Online-guessing throttle for password logins. See [`LoginThrottleConfig`].
     #[serde(default)]
     pub login_throttle: LoginThrottleConfig,
+    /// `[server.app_links]` — apps allowed to open this server's links
+    /// (spec 051 FR-603, ADR 0172). Empty: no `/.well-known/assetlinks.json`.
+    #[serde(default)]
+    pub app_links: crate::app_links::AppLinksConfig,
     /// Reverse proxies whose `X-Forwarded-For` header is believed, as IPs or
     /// CIDRs (`"10.0.0.0/8"`, `"fd00::/8"`, `"192.168.1.5"`). The header is
     /// client-controlled, so it is ignored unless the direct TCP peer is listed
@@ -1714,6 +1718,8 @@ pub enum ConfigError {
     LoginThrottleZero(&'static str),
     #[error("server.native_api.{0} is out of range (media_token_ttl_secs: at most 86400)")]
     NativeApiRange(&'static str),
+    #[error("server.app_links.{0}")]
+    AppLinks(#[from] crate::app_links::AppLinksError),
 }
 
 impl Config {
@@ -1731,6 +1737,7 @@ impl Config {
             .native_api
             .validate()
             .map_err(ConfigError::NativeApiRange)?;
+        cfg.server.app_links.validate()?;
         Ok(cfg)
     }
 
@@ -2041,6 +2048,32 @@ mod tests {
             assert!(err.contains(field), "{field}: {err}");
         }
         assert!(LoginThrottleConfig::default().validate().is_ok());
+    }
+
+    /// V1619 / ADR 0172: no `[server.app_links]` serves no document, and a
+    /// listed app with a malformed fingerprint fails the load, naming it.
+    #[test]
+    fn app_links_are_off_by_default_and_a_bad_print_fails_the_load() {
+        let c = Config::from_toml_str(SAMPLE).unwrap();
+        assert!(c.server.app_links.android.is_empty());
+        assert!(c.server.app_links.render().is_none());
+
+        let print = ["AB"; 32].join(":");
+        let ok = format!(
+            "{SAMPLE}\n[[server.app_links.android]]\npackage = \"com.example.app\"\nsha256_cert_fingerprints = [\"{print}\"]\n"
+        );
+        let c = Config::from_toml_str(&ok).unwrap();
+        assert_eq!(c.server.app_links.android.len(), 1);
+        assert!(c.server.app_links.render().is_some());
+
+        let bad = ok.replace(&print, "AB:CD");
+        let err = Config::from_toml_str(&bad)
+            .expect_err("bad print")
+            .to_string();
+        assert!(
+            err.contains("server.app_links") && err.contains("AB:CD"),
+            "{err}"
+        );
     }
 
     /// 008 — the feature is off unless somebody says otherwise, and the rest of
