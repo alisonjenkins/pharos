@@ -81,8 +81,71 @@ impl Outcome {
     }
 }
 
-fn count(outcome: Outcome) {
-    metrics::counter!("pharos_ui_reports_total", "outcome" => outcome.label()).increment(1);
+/// Where in the app the viewer opened the sheet that sent a report: the
+/// `from` label of `pharos_ui_reports_total` (spec 051 FR-302). Read from the
+/// bundle's `from`; a bundle from an older app, or one naming anything else,
+/// is `unknown`, so the label stays bounded whatever a client sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportFrom {
+    Palette,
+    Shortcut,
+    Privacy,
+    FailurePanel,
+    Unknown,
+}
+
+impl ReportFrom {
+    pub(super) const ALL: [ReportFrom; 5] = [
+        ReportFrom::Palette,
+        ReportFrom::Shortcut,
+        ReportFrom::Privacy,
+        ReportFrom::FailurePanel,
+        ReportFrom::Unknown,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ReportFrom::Palette => "palette",
+            ReportFrom::Shortcut => "shortcut",
+            ReportFrom::Privacy => "privacy",
+            ReportFrom::FailurePanel => "failure_panel",
+            ReportFrom::Unknown => "unknown",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        ReportFrom::ALL
+            .into_iter()
+            .find(|f| *f != ReportFrom::Unknown && f.label() == text)
+            .unwrap_or(ReportFrom::Unknown)
+    }
+
+    /// The `from` of a parsed bundle.
+    pub(super) fn of(bundle: &Value) -> Self {
+        bundle
+            .get("from")
+            .and_then(Value::as_str)
+            .map_or(ReportFrom::Unknown, ReportFrom::parse)
+    }
+
+    /// The `from` of a bundle refused before it was read (no store, rate
+    /// limited), so those refusals still say where they came from. A bundle
+    /// over the cap is not parsed for it.
+    pub(super) fn of_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() > MAX_BUNDLE_BYTES {
+            return ReportFrom::Unknown;
+        }
+        serde_json::from_slice::<Value>(bytes).map_or(ReportFrom::Unknown, |v| ReportFrom::of(&v))
+    }
+}
+
+fn count(outcome: Outcome, from: ReportFrom) {
+    metrics::counter!(
+        "pharos_ui_reports_total",
+        "outcome" => outcome.label(),
+        "from" => from.label()
+    )
+    .increment(1);
 }
 
 /// A bundle made safe to keep: credentials replaced, strings cut, depth
@@ -249,9 +312,11 @@ pub(super) async fn report(
         }
     };
     let Some(store) = session.state.client_reports.clone() else {
-        count(Outcome::NoStore);
+        let from = ReportFrom::of_bytes(bundle_bytes);
+        count(Outcome::NoStore, from);
         tracing::warn!(
             user = %user.id.0,
+            from = from.label(),
             "client problem report refused: no report store ([obs].report_dir / log_dir unset)"
         );
         Denial::Unavailable {
@@ -261,8 +326,13 @@ pub(super) async fn report(
         return Ok(());
     };
     if !session.report_bucket.borrow_mut().admit(Instant::now()) {
-        count(Outcome::RateLimited);
-        tracing::warn!(user = %user.id.0, "client problem report refused: rate limited");
+        let from = ReportFrom::of_bytes(bundle_bytes);
+        count(Outcome::RateLimited, from);
+        tracing::warn!(
+            user = %user.id.0,
+            from = from.label(),
+            "client problem report refused: rate limited"
+        );
         Denial::Throttled {
             name: "telemetry_reports",
             retry_after_secs: RETRY_AFTER_SECS,
@@ -286,7 +356,8 @@ pub(super) async fn report(
                     (Outcome::InvalidBundle, Denial::Invalid { field: "bundle" })
                 }
             };
-            count(outcome);
+            // A bundle that is not an object has no `from` to read.
+            count(outcome, ReportFrom::Unknown);
             tracing::warn!(
                 user = %user.id.0,
                 outcome = outcome.label(),
@@ -297,6 +368,7 @@ pub(super) async fn report(
             return Ok(());
         }
     };
+    let from = ReportFrom::of(&prepared.bundle);
     let note = pharos_api::redact::bounded_text(note_text, MAX_NOTE_BYTES);
     let device = session.device_id().await.map(|d| d.to_string());
     let trace_ids = prepared.trace_ids.join(",");
@@ -315,9 +387,10 @@ pub(super) async fn report(
         .await;
     match saved {
         Ok(id) => {
-            count(Outcome::Stored);
+            count(Outcome::Stored, from);
             tracing::info!(
                 report_id = %id,
+                from = from.label(),
                 user = %user.id.0,
                 device = device.as_deref().unwrap_or(""),
                 route = %prepared.route,
@@ -330,10 +403,11 @@ pub(super) async fn report(
         }
         Err(e) => {
             let outcome = Outcome::of(&e);
-            count(outcome);
+            count(outcome, from);
             tracing::warn!(
                 user = %user.id.0,
                 outcome = outcome.label(),
+                from = from.label(),
                 trace_ids = %trace_ids,
                 error = %e,
                 "client problem report not stored"
@@ -552,6 +626,31 @@ mod tests {
     fn outcome_labels_are_distinct() {
         let labels: HashSet<_> = ALL_OUTCOMES.iter().map(|o| o.label()).collect();
         assert_eq!(labels.len(), ALL_OUTCOMES.len());
+    }
+
+    /// 051 FR-302: `from` is one of a fixed set however a client fills it,
+    /// and each known place reads back as itself.
+    #[test]
+    fn report_from_labels_are_distinct_and_bounded() {
+        let labels: HashSet<_> = ReportFrom::ALL.iter().map(|f| f.label()).collect();
+        assert_eq!(labels.len(), ReportFrom::ALL.len());
+        for from in ReportFrom::ALL {
+            let bundle = serde_json::json!({ "from": from.label() });
+            assert_eq!(ReportFrom::of(&bundle), from);
+        }
+        for odd in [
+            serde_json::json!({}),
+            serde_json::json!({ "from": "x".repeat(300) }),
+            serde_json::json!({ "from": 7 }),
+            serde_json::json!({ "from": "Palette" }),
+        ] {
+            assert_eq!(ReportFrom::of(&odd), ReportFrom::Unknown, "{odd}");
+        }
+        assert_eq!(
+            ReportFrom::of_bytes(br#"{"from":"failure_panel"}"#),
+            ReportFrom::FailurePanel
+        );
+        assert_eq!(ReportFrom::of_bytes(b"[1]"), ReportFrom::Unknown);
     }
 
     #[test]
