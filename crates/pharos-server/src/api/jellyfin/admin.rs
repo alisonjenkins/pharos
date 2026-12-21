@@ -673,6 +673,13 @@ fn merge_policy_patch(
         if !fields.contains_key(key) {
             return Err(PatchError::Invalid(format!("unknown policy field {key}")));
         }
+        // A projection-only key (fixed, or derived from IsAdministrator)
+        // would be dropped by `to_domain` and answer 204 for nothing.
+        if !UserPolicyDto::PERSISTED_FIELDS.contains(&key.as_str()) {
+            return Err(PatchError::Invalid(format!(
+                "policy field {key} is not stored by this server"
+            )));
+        }
         fields.insert(key.clone(), value.clone());
     }
     let dto: UserPolicyDto = serde_json::from_value(merged)
@@ -688,8 +695,9 @@ fn merge_policy_patch(
 /// ([`UserStore::update_policy`]), so a concurrent patch from another
 /// replica, or the lockout's `disable_user`, is never overwritten: a patch
 /// that does not name `IsDisabled` cannot re-enable a locked account. An
-/// unknown field is refused (400), as a typo would otherwise change nothing
-/// and answer 204. A patch that would leave no enabled administrator is
+/// unknown field, or one pharos only projects and does not store
+/// ([`UserPolicyDto::PERSISTED_FIELDS`]), is refused (400) naming it, as it
+/// would otherwise change nothing and answer 204. A patch that would leave no enabled administrator is
 /// refused (400), checked inside the same transaction (V1603). The
 /// failed-login count resets only when the patch itself enables the account.
 async fn patch_user_policy(
