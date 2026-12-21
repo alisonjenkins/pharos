@@ -103,11 +103,16 @@ pub fn parse_items_response(bytes: &[u8]) -> Result<Vec<LibraryItem>, ClientErro
 
 /// T50 — admin user-list parser. The Jellyfin `/Users` endpoint
 /// returns a bare array of `UserDto` (NOT wrapped in `ItemsResult`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdminUser {
     pub id: String,
     pub name: String,
     pub is_admin: bool,
+    /// The account's age rating limit (`MaxParentalRating`, a score in the
+    /// server's rating table); `None` is no limit (FR-903).
+    pub max_parental_rating: Option<i32>,
+    /// Titles with no rating are hidden too (`BlockUnratedItems` non-empty).
+    pub blocks_unrated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +127,99 @@ struct AdminUserDto {
 #[serde(rename_all = "PascalCase")]
 struct AdminUserPolicyDto {
     is_administrator: bool,
+    #[serde(default)]
+    max_parental_rating: Option<i32>,
+    #[serde(default)]
+    block_unrated_items: Vec<String>,
+}
+
+/// One change Manage makes to a user's policy. The server's
+/// `POST /Users/{id}/Policy` replaces the WHOLE policy, defaulting every field
+/// the body leaves out, so an edit is applied to the policy just read
+/// ([`apply_policy_edit`]) and the whole object is sent back (B1590).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyEdit {
+    Admin(bool),
+    /// Set or lift the age rating limit; `block_unrated` hides titles with
+    /// no rating and only applies under a limit.
+    AgeLimit {
+        max: Option<i32>,
+        block_unrated: bool,
+    },
+}
+
+/// Jellyfin's `UnratedItem` kinds. The server treats any entry as "every
+/// unrated title", but stock clients read the list per kind, so all are sent.
+pub const UNRATED_KINDS: &[&str] = &[
+    "Movie",
+    "Trailer",
+    "Series",
+    "Music",
+    "Book",
+    "LiveTvChannel",
+    "LiveTvProgram",
+    "ChannelContent",
+    "Other",
+];
+
+/// Apply `edit` to a `Policy` object read from `/Users/{id}`, changing only
+/// the fields the edit names (V1603).
+pub fn apply_policy_edit(policy: &mut serde_json::Value, edit: &PolicyEdit) {
+    let Some(obj) = policy.as_object_mut() else {
+        return;
+    };
+    match edit {
+        PolicyEdit::Admin(on) => {
+            obj.insert("IsAdministrator".into(), (*on).into());
+        }
+        PolicyEdit::AgeLimit { max, block_unrated } => {
+            obj.insert(
+                "MaxParentalRating".into(),
+                max.map_or(serde_json::Value::Null, Into::into),
+            );
+            let unrated: Vec<serde_json::Value> = if max.is_some() && *block_unrated {
+                UNRATED_KINDS.iter().map(|k| (*k).into()).collect()
+            } else {
+                Vec::new()
+            };
+            obj.insert("BlockUnratedItems".into(), unrated.into());
+        }
+    }
+}
+
+/// One step of Manage's age limit picker: a score and the ratings it
+/// admits at most, e.g. `13` → "PG-13".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatingChoice {
+    pub score: i32,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ParentalRatingDto {
+    name: String,
+    value: i32,
+}
+
+/// `/Localization/ParentalRatings` → picker steps, one per distinct score in
+/// ascending order, each carrying every label at that score.
+pub fn parse_parental_ratings(bytes: &[u8]) -> Result<Vec<RatingChoice>, ClientError> {
+    let parsed: Vec<ParentalRatingDto> =
+        serde_json::from_slice(bytes).map_err(|e| ClientError::Parse(e.to_string()))?;
+    let mut out: Vec<RatingChoice> = Vec::new();
+    let mut sorted = parsed;
+    sorted.sort_by_key(|r| r.value);
+    for r in sorted {
+        match out.last_mut() {
+            Some(last) if last.score == r.value => last.labels.push(r.name),
+            _ => out.push(RatingChoice {
+                score: r.value,
+                labels: vec![r.name],
+            }),
+        }
+    }
+    Ok(out)
 }
 
 /// T53 — `/Search/Hints` result shape. `MediaType` distinguishes
@@ -1515,6 +1613,8 @@ pub fn parse_admin_users_response(bytes: &[u8]) -> Result<Vec<AdminUser>, Client
             id: u.id,
             name: u.name,
             is_admin: u.policy.is_administrator,
+            max_parental_rating: u.policy.max_parental_rating,
+            blocks_unrated: !u.policy.block_unrated_items.is_empty(),
         })
         .collect())
 }
@@ -1627,13 +1727,32 @@ pub mod web {
         base: &str,
         token: &str,
         user_id: &str,
-        is_admin: bool,
+        edit: &PolicyEdit,
     ) -> Result<(), ClientError> {
-        let body = serde_json::json!({ "IsAdministrator": is_admin }).to_string();
+        // Read, change one field, write the whole policy back: the POST
+        // replaces every field it is not given (B1590).
+        let resp = Request::get(&format!("{base}/Users/{user_id}"))
+            .header("X-Emby-Token", token)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        if !resp.ok() {
+            return Err(ClientError::Status(resp.status()));
+        }
+        let user: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ClientError::Parse(e.to_string()))?;
+        let mut policy = user
+            .get("Policy")
+            .cloned()
+            .filter(serde_json::Value::is_object)
+            .ok_or_else(|| ClientError::Parse("user has no Policy".into()))?;
+        apply_policy_edit(&mut policy, edit);
         let resp = Request::post(&format!("{base}/Users/{user_id}/Policy"))
             .header("X-Emby-Token", token)
             .header("Content-Type", "application/json")
-            .body(body)
+            .body(policy.to_string())
             .map_err(|e| ClientError::Http(e.to_string()))?
             .send()
             .await
@@ -1642,6 +1761,26 @@ pub mod web {
             return Err(ClientError::Status(resp.status()));
         }
         Ok(())
+    }
+
+    /// FR-903 — the server's rating table for Manage's age limit picker.
+    pub async fn admin_parental_ratings(
+        base: &str,
+        token: &str,
+    ) -> Result<Vec<RatingChoice>, ClientError> {
+        let resp = Request::get(&format!("{base}/Localization/ParentalRatings"))
+            .header("X-Emby-Token", token)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        if !resp.ok() {
+            return Err(ClientError::Status(resp.status()));
+        }
+        let bytes = resp
+            .binary()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        parse_parental_ratings(&bytes)
     }
 
     /// T50 phase 2 — admin password reset for another user. Self-reset
@@ -2717,6 +2856,92 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// B1590 / V1603: a Manage edit changes only its own fields. The server's
+    /// policy POST defaults whatever the body leaves out, so the old body
+    /// `{"IsAdministrator": …}` lifted a rating limit, opened every library
+    /// and re-enabled a disabled account.
+    /// Disarm check: building the body from the edit alone drops
+    /// `IsDisabled`, `EnabledFolders` and `MaxParentalRating`.
+    #[test]
+    fn a_policy_edit_keeps_every_other_field() {
+        let read = serde_json::json!({
+            "IsAdministrator": false,
+            "IsDisabled": true,
+            "EnableAllFolders": false,
+            "EnabledFolders": ["lib-a"],
+            "MaxParentalRating": 13,
+            "BlockUnratedItems": ["Movie"],
+            "BlockedTags": ["x"],
+        });
+        let mut admin = read.clone();
+        apply_policy_edit(&mut admin, &PolicyEdit::Admin(true));
+        let mut expected = read.clone();
+        expected["IsAdministrator"] = true.into();
+        assert_eq!(admin, expected);
+
+        let mut lifted = read.clone();
+        apply_policy_edit(
+            &mut lifted,
+            &PolicyEdit::AgeLimit {
+                max: None,
+                block_unrated: true,
+            },
+        );
+        let mut expected = read.clone();
+        expected["MaxParentalRating"] = serde_json::Value::Null;
+        expected["BlockUnratedItems"] = serde_json::json!([]);
+        assert_eq!(lifted, expected, "no limit, so nothing unrated is hidden");
+
+        let mut capped = read;
+        apply_policy_edit(
+            &mut capped,
+            &PolicyEdit::AgeLimit {
+                max: Some(10),
+                block_unrated: true,
+            },
+        );
+        assert_eq!(capped["MaxParentalRating"], 10);
+        assert_eq!(
+            capped["BlockUnratedItems"].as_array().unwrap().len(),
+            UNRATED_KINDS.len()
+        );
+        assert_eq!(capped["EnabledFolders"], serde_json::json!(["lib-a"]));
+    }
+
+    #[test]
+    fn admin_users_carry_the_age_limit() {
+        let body = br#"[
+            {"Id":"a","Name":"a","Policy":{"IsAdministrator":true}},
+            {"Id":"b","Name":"b","Policy":{"IsAdministrator":false,
+              "MaxParentalRating":10,"BlockUnratedItems":["Movie"]}}
+        ]"#;
+        let users = parse_admin_users_response(body).unwrap();
+        assert_eq!(users[0].max_parental_rating, None);
+        assert!(!users[0].blocks_unrated);
+        assert_eq!(users[1].max_parental_rating, Some(10));
+        assert!(users[1].blocks_unrated);
+    }
+
+    #[test]
+    fn rating_table_groups_by_score_in_order() {
+        let body = br#"[{"Name":"PG","Value":10},{"Name":"G","Value":0},
+            {"Name":"TV-PG","Value":10},{"Name":"U","Value":0}]"#;
+        let choices = parse_parental_ratings(body).unwrap();
+        assert_eq!(
+            choices,
+            vec![
+                RatingChoice {
+                    score: 0,
+                    labels: vec!["G".into(), "U".into()]
+                },
+                RatingChoice {
+                    score: 10,
+                    labels: vec!["PG".into(), "TV-PG".into()]
+                },
+            ]
+        );
+    }
 
     const AUTH_BODY: &[u8] = br#"{
         "User": {

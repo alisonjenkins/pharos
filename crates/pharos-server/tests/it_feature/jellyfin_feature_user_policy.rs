@@ -147,10 +147,38 @@ async fn a_rating_picked_from_the_catalogue_lets_that_rating_through() {
             test::call_service(app, req).await.status().as_u16()
         }
     };
-    assert_eq!(status_at(score("PG-13")).await, 200, "PG-13 limit hid PG-13");
+    assert_eq!(
+        status_at(score("PG-13")).await,
+        200,
+        "PG-13 limit hid PG-13"
+    );
     assert_eq!(status_at(score("PG")).await, 404, "PG limit showed PG-13");
     assert_eq!(status_at(score("12A")).await, 404, "12A limit showed PG-13");
     assert_eq!(status_at(score("15")).await, 200, "15 limit hid PG-13");
+}
+
+/// V1603: Manage changes one field by reading the policy, changing it and
+/// posting the whole object back (B1590), so a policy read and written back
+/// must come back the same, every restriction intact.
+#[actix_web::test]
+async fn a_policy_read_and_written_back_is_unchanged() {
+    let f = seed_rich().await;
+    let g = guest(&f);
+    let restricted = json!({
+        "IsDisabled": true,
+        "EnableAllFolders": false,
+        "EnabledFolders": [f.lib_a_wire.clone()],
+        "MaxParentalRating": 13,
+        "BlockUnratedItems": ["Movie"],
+        "BlockedTags": ["x"],
+        "EnableLiveTvAccess": false,
+    });
+    assert_eq!(post_policy(&f, &g, restricted).await, 204);
+    let read = read_policy(&f, &g).await;
+    assert_eq!(post_policy(&f, &g, read.clone()).await, 204);
+    assert_eq!(read_policy(&f, &g).await, read);
+    assert_eq!(read["MaxParentalRating"], 13);
+    assert_eq!(read["IsDisabled"], true);
 }
 
 // ---- backlog T68: persist the full policy field set ----

@@ -13,6 +13,7 @@ use crate::client::{
     DeviceEntry, DuplicateFilm, FilmVersion, IntegrityReport, IntegrityStatus, ItemMetadata,
     LibraryFolder, LogEntry, PluginEntry, ScheduledTask, SearchHint, SeriesIdentity,
 };
+use crate::client::{PolicyEdit, RatingChoice};
 use dioxus::prelude::*;
 
 /// What the user typed into the create-user form when they hit submit.
@@ -28,11 +29,12 @@ pub struct CreateUserAttempt {
 pub enum AdminAction {
     DeleteUser(String),
     CreateUser(CreateUserAttempt),
-    /// T50 phase 2 — flip the admin bit. `is_admin = false` against
-    /// the only remaining admin is refused server-side.
+    /// T50 phase 2 / FR-903 — change one part of a user's policy: the admin
+    /// bit (`Admin(false)` against the only remaining admin is refused
+    /// server-side) or the age rating limit.
     SetUserPolicy {
         user_id: String,
-        is_admin: bool,
+        edit: PolicyEdit,
     },
     /// T50 phase 2 — admin-reset another user's password. Empty
     /// `new_password` is rejected on the parent.
@@ -301,6 +303,11 @@ impl AdminTab {
 #[derive(PartialEq, Clone, Props)]
 pub struct AdminViewProps {
     pub users: Vec<AdminUser>,
+    /// The server's rating table as picker steps (FR-903). Empty while it
+    /// loads or when it failed: the picker then offers only "No limit" and
+    /// the user's current limit.
+    #[props(default)]
+    pub rating_choices: Vec<RatingChoice>,
     pub current_user_id: String,
     pub status: Option<String>,
     pub on_action: EventHandler<AdminAction>,
@@ -520,6 +527,7 @@ pub fn AdminView(props: AdminViewProps) -> Element {
                         AdminTab::Users => rsx! {
                             UsersPane {
                                 users: props.users.clone(),
+                                rating_choices: props.rating_choices.clone(),
                                 current_user_id: props.current_user_id.clone(),
                                 on_action,
                             }
@@ -600,6 +608,7 @@ fn users_summary(users: &[AdminUser]) -> String {
 #[component]
 fn UsersPane(
     users: Vec<AdminUser>,
+    rating_choices: Vec<RatingChoice>,
     current_user_id: String,
     on_action: EventHandler<AdminAction>,
 ) -> Element {
@@ -616,6 +625,7 @@ fn UsersPane(
                     AdminUserRow {
                         key: "{user.id}",
                         is_self: user.id == current_user_id,
+                        rating_choices: rating_choices.clone(),
                         user,
                         on_action,
                     }
@@ -668,6 +678,85 @@ fn UsersPane(
 }
 
 /// What a user card has open below its actions.
+/// The picker's label for one step: the ratings it admits at most.
+fn rating_choice_label(choice: &RatingChoice) -> String {
+    format!("Up to {}", choice.labels.join(" / "))
+}
+
+/// The picker's steps for a user whose limit is `max`: "No limit" (`None`),
+/// then each step of the table, plus the current limit when it sits between
+/// steps (set elsewhere, or the table changed) so the picker shows the truth.
+fn age_limit_options(max: Option<i32>, choices: &[RatingChoice]) -> Vec<(Option<i32>, String)> {
+    let mut out: Vec<(Option<i32>, String)> = vec![(None, "No limit".to_string())];
+    out.extend(
+        choices
+            .iter()
+            .map(|c| (Some(c.score), rating_choice_label(c))),
+    );
+    if let Some(m) = max {
+        if !choices.iter().any(|c| c.score == m) {
+            out.push((Some(m), format!("Rating score {m}")));
+        }
+    }
+    out
+}
+
+/// FR-903 — an account's age rating limit, set by an admin. The server hides
+/// everything above it (and unrated titles, when asked) from that account in
+/// every list, search and stream.
+#[component]
+fn AgeLimitRow(
+    user_id: String,
+    max: Option<i32>,
+    blocks_unrated: bool,
+    choices: Vec<RatingChoice>,
+    on_action: EventHandler<AdminAction>,
+) -> Element {
+    let options = age_limit_options(max, &choices);
+    let select_id = format!("manage-age-limit-{user_id}");
+    let unrated_id = format!("manage-unrated-{user_id}");
+    let id_for_limit = user_id.clone();
+    let id_for_unrated = user_id.clone();
+    rsx! {
+        div { class: "pharos-manage-user-row pharos-admin-user-age",
+            label { r#for: "{select_id}", "Age limit" }
+            select {
+                id: "{select_id}",
+                onchange: move |ev| {
+                    let next = ev.value().parse::<i32>().ok();
+                    on_action.call(AdminAction::SetUserPolicy {
+                        user_id: id_for_limit.clone(),
+                        edit: PolicyEdit::AgeLimit { max: next, block_unrated: blocks_unrated },
+                    });
+                },
+                for (score, label) in options {
+                    option {
+                        value: score.map(|s| s.to_string()).unwrap_or_default(),
+                        selected: score == max,
+                        "{label}"
+                    }
+                }
+            }
+        }
+        if max.is_some() {
+            div { class: "pharos-manage-user-row pharos-admin-user-unrated",
+                span { id: "{unrated_id}", "Hide titles with no rating" }
+                button {
+                    r#type: "button",
+                    class: "pharos-switch",
+                    role: "switch",
+                    aria_checked: "{blocks_unrated}",
+                    aria_labelledby: "{unrated_id}",
+                    onclick: move |_| on_action.call(AdminAction::SetUserPolicy {
+                        user_id: id_for_unrated.clone(),
+                        edit: PolicyEdit::AgeLimit { max, block_unrated: !blocks_unrated },
+                    }),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserCardOpen {
     Nothing,
@@ -693,6 +782,7 @@ fn focus_target(user_id: &str, from: UserCardOpen, to: UserCardOpen) -> Option<S
 #[derive(PartialEq, Clone, Props)]
 struct AdminUserRowProps {
     user: AdminUser,
+    rating_choices: Vec<RatingChoice>,
     /// The signed-in admin's own card: no Delete, no admin switch (an admin
     /// cannot lock themselves out from here), and their own password is
     /// changed in Settings, which asks for the current one.
@@ -759,8 +849,17 @@ fn AdminUserRow(props: AdminUserRowProps) -> Element {
                     title: if is_self { "You can't remove your own admin rights" },
                     onclick: move |_| on_action.call(AdminAction::SetUserPolicy {
                         user_id: id_for_policy.clone(),
-                        is_admin: !is_admin,
+                        edit: PolicyEdit::Admin(!is_admin),
                     }),
+                }
+            }
+            if !is_self {
+                AgeLimitRow {
+                    user_id: id.clone(),
+                    max: user.max_parental_rating,
+                    blocks_unrated: user.blocks_unrated,
+                    choices: props.rating_choices.clone(),
+                    on_action,
                 }
             }
             if is_self {
@@ -3481,6 +3580,64 @@ mod tests {
     use crate::api_types::ItemKind;
 
     #[test]
+    fn the_age_picker_shows_a_limit_set_between_steps() {
+        let choices = vec![
+            RatingChoice {
+                score: 0,
+                labels: vec!["G".into(), "U".into()],
+            },
+            RatingChoice {
+                score: 13,
+                labels: vec!["PG-13".into()],
+            },
+        ];
+        let on_table = age_limit_options(Some(13), &choices);
+        assert_eq!(
+            on_table,
+            vec![
+                (None, "No limit".to_string()),
+                (Some(0), "Up to G / U".to_string()),
+                (Some(13), "Up to PG-13".to_string()),
+            ]
+        );
+        let off_table = age_limit_options(Some(7), &choices);
+        assert_eq!(
+            off_table.last(),
+            Some(&(Some(7), "Rating score 7".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_users_card_offers_the_age_limit_but_not_on_your_own() {
+        fn user(id: &str) -> AdminUser {
+            AdminUser {
+                id: id.into(),
+                name: id.into(),
+                max_parental_rating: Some(13),
+                blocks_unrated: true,
+                ..AdminUser::default()
+            }
+        }
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                AdminView {
+                    users: vec![user("me"), user("kid")],
+                    rating_choices: vec![RatingChoice { score: 13, labels: vec!["PG-13".into()] }],
+                    current_user_id: "me".to_string(),
+                    status: None,
+                    on_action: |_| {},
+                    active_tab: AdminTab::Users,
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("manage-age-limit-kid"), "{html}");
+        assert!(!html.contains("manage-age-limit-me"), "{html}");
+        assert!(html.contains("Hide titles with no rating"), "{html}");
+    }
+
+    #[test]
     fn admin_view_module_exports_present() {
         fn _f(p: AdminViewProps) -> Element {
             AdminView(p)
@@ -3607,6 +3764,7 @@ mod tests {
             id: "u".into(),
             name: "u".into(),
             is_admin: admin,
+            ..AdminUser::default()
         };
         assert_eq!(users_summary(&[user(true)]), "1 user · 1 admin");
         assert_eq!(

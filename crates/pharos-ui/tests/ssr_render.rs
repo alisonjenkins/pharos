@@ -332,11 +332,13 @@ fn admin_with_users() -> Element {
             id: "1".into(),
             name: "boss".into(),
             is_admin: true,
+            ..AdminUser::default()
         },
         AdminUser {
             id: "2".into(),
             name: "alice".into(),
             is_admin: false,
+            ..AdminUser::default()
         },
     ];
     rsx! {
