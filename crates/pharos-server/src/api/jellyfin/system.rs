@@ -976,6 +976,7 @@ struct DeviceIdQuery {
 /// Revokes every token issued to that device id (across all users), kicking
 /// the device: its next request 401s and it must re-authenticate.
 async fn delete_device(
+    req: actix_web::HttpRequest,
     state: web::Data<AppState>,
     user: AuthUser,
     q: CiQuery<DeviceIdQuery>,
@@ -1000,28 +1001,31 @@ async fn delete_device(
         .list()
         .await
         .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+    // The admin's own device, deleted from its own dashboard, is the
+    // admin signing themself out, not an admin revoke of someone.
+    let own_device = match crate::api::jellyfin::auth_extractor::extract_token(&req) {
+        Some(token) => state.stores.device_for_token(&token).await.ok().flatten(),
+        None => None,
+    };
     let mut revoked = 0u64;
     let mut affected = Vec::new();
     for device_id in &device_ids {
         for u in &users {
-            let dropped = state
+            let gone = state
                 .stores
                 .revoke_tokens_by_device(u.id, device_id)
                 .await
                 .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
-            // An API key is not a signed-in device (V1597).
-            if dropped > 0 && !device_id.starts_with(pharos_core::API_KEY_DEVICE_PREFIX) {
-                crate::services::auth::record_sessions_revoked(
-                    &u.name,
-                    u.id,
-                    crate::services::auth::RevokedBy::Admin,
-                    &[pharos_core::SessionRecord {
-                        device_id: (*device_id).to_owned(),
-                        client: None,
-                        signed_in_at_unix_secs: 0,
-                        last_used_unix_secs: None,
-                    }],
-                );
+            let dropped = gone.rows;
+            // Only the live sessions the delete removed, with the app they
+            // recorded; an API key is not a signed-in device (V1597).
+            let by = if u.id == user.0.id && own_device.as_deref() == Some(*device_id) {
+                crate::services::auth::RevokedBy::User
+            } else {
+                crate::services::auth::RevokedBy::Admin
+            };
+            if !gone.sessions.is_empty() {
+                crate::services::auth::record_sessions_revoked(&u.name, u.id, by, &gone.sessions);
             }
             if dropped > 0 && !affected.contains(&u.id) {
                 affected.push(u.id);
