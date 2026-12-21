@@ -11,12 +11,14 @@ use crate::about;
 use crate::api::{self, Account};
 use crate::books::{self, Book, Kind, Piece, Saved, Shelf, Support};
 use crate::filters::{self, Narrow, Order, ReadState};
+use crate::search;
 use crate::shelf;
 use crate::MAX_JSON;
 use kobo_bookview::comic::Outcome as ComicOutcome;
 use kobo_bookview::shelf_comic::{ComicStep, ShelfComic};
 use kobo_bookview::{BookView, ShelfFault, ShelfStep, Step};
 use kobo_read::{Memory, Outcome};
+use kobo_sdk::keyboard::{TextEntry, Typing};
 use kobo_sdk::{
     action_id, ActionId, BannerLevel, Context, Glyph, Header, LogLevel, Screen, ScreenBuilder,
     ShelfDownload, ShelfProgress, StoreResult, Task, TaskError, TaskId, TaskOutcome, TilePicture,
@@ -158,6 +160,11 @@ pub struct Reading {
     /// show it rather than a book of the list.
     home_book: Option<Book>,
     opening: Opening,
+    /// The field Search opens on the reader's keyboard (V1588).
+    search_entry: TextEntry,
+    /// Downloaded books as pharos last described them, so a search made
+    /// offline has their titles and authors.
+    here: Vec<Book>,
 }
 
 impl Reading {
@@ -192,6 +199,8 @@ impl Reading {
             from_home: false,
             home_book: None,
             opening: Opening::None,
+            search_entry: TextEntry::new().opened_by("books-search"),
+            here: Vec::new(),
         }
     }
 
@@ -566,6 +575,9 @@ impl Reading {
                 ));
             }
         }
+        if self.mode == Mode::List && self.search_entry.is_open() {
+            return own(self.search_screen());
+        }
         if self.mode == Mode::Filter {
             return own(self.filter_screen());
         }
@@ -579,20 +591,7 @@ impl Reading {
                 .primary_button("books-retry", "Try again"));
         }
         if self.list.entries.is_empty() {
-            let screen = self.banner(
-                ScreenBuilder::new("pharos-books")
-                    .top_bar("Books")
-                    .top_bar_action("books-filter", "Filter"),
-            );
-            return own(if self.list_task.is_some() {
-                screen.activity("Loading your books", None)
-            } else if self.narrow.narrows() {
-                screen
-                    .text("No books match these filters.")
-                    .button("books-filter-reset", "Clear filters")
-            } else {
-                screen.text("Pharos has no books for this account.")
-            });
+            return own(self.empty_screen());
         }
         let title = match self.narrow.summary() {
             Some(summary) => format!("{summary} · {}", self.list.total),
@@ -604,7 +603,11 @@ impl Reading {
         if self.narrow.order == Order::Name {
             screen = screen.top_bar_action("letters", "A–Z");
         }
-        let mut screen = self.banner(screen.top_bar_action("books-filter", "Filter"));
+        let mut screen = self.banner(
+            screen
+                .top_bar_action("books-search", "Search")
+                .top_bar_action("books-filter", "Filter"),
+        );
         if self.load == Load::Blocked {
             screen = screen
                 .banner(
@@ -617,6 +620,36 @@ impl Reading {
             .contextual_picture_tiles(TileShape::Portrait, self.tiles(context, cover))
             .page_turns("books-page-back", "books-page-next")
             .compose(|screen| self.list.letter_picker(context, screen)))
+    }
+
+    /// The search field, on the reader's keyboard.
+    fn search_screen(&self) -> ScreenBuilder {
+        ScreenBuilder::new("pharos-books-search")
+            .top_bar("Search Books")
+            .text_entry(&self.search_entry, "Title or author", "Search")
+    }
+
+    /// The list with no books in it: loading, or why there are none.
+    fn empty_screen(&self) -> ScreenBuilder {
+        let screen = self.banner(
+            ScreenBuilder::new("pharos-books")
+                .top_bar("Books")
+                .top_bar_action("books-search", "Search")
+                .top_bar_action("books-filter", "Filter"),
+        );
+        if self.list_task.is_some() {
+            screen.activity("Loading your books", None)
+        } else if self.narrow.search.is_some() {
+            screen
+                .text("No books match this search.")
+                .button("books-search", "Search again")
+        } else if self.narrow.narrows() {
+            screen
+                .text("No books match these filters.")
+                .button("books-filter-reset", "Clear filters")
+        } else {
+            screen.text("Pharos has no books for this account.")
+        }
     }
 
     /// The filter screen: the order, the read state, the subject and
@@ -711,6 +744,35 @@ impl Reading {
         if self.subjects_task.is_none() {
             self.subjects_failed = true;
         }
+    }
+
+    /// Answers the search field, and Back from a search's results, which is
+    /// the list it was made from. Whether the action was theirs.
+    fn search_action(&mut self, context: &mut Context, action: ActionId) -> bool {
+        if self.mode != Mode::List {
+            return false;
+        }
+        if let Some(typing) = self.search_entry.handle(action) {
+            if let Typing::Submitted(typed) = typing {
+                self.search_for(context, search::clean(&typed));
+            }
+            return true;
+        }
+        if action == ActionId::BACK && self.narrow.search.is_some() {
+            self.search_for(context, None);
+            return true;
+        }
+        false
+    }
+
+    /// Lists the books whose title or author holds every word of `term`,
+    /// with the filters as they are; `None` lists them all again (V1588).
+    fn search_for(&mut self, context: &mut Context, term: Option<String>) {
+        self.notice = None;
+        self.list.stop_picking();
+        self.draft = self.narrow.clone();
+        self.draft.search = term;
+        self.apply_narrow(context);
     }
 
     /// Lists the books as [`Self::draft`] says, from the first, if that
@@ -1213,7 +1275,7 @@ impl Reading {
                 } else {
                     self.list.entries.len()
                 };
-                let leave = self.listed(start, outcome);
+                let leave = self.listed(context, start, outcome);
                 // The whole list, so every letter is there to jump to; a
                 // block that added nothing ends it rather than asking again.
                 let loaded = self.list.entries.len();
@@ -1231,23 +1293,58 @@ impl Reading {
         (self.view.woke(context, id, outcome) != Step::Elsewhere).then_some(Leave::Stay)
     }
 
-    fn listed(&mut self, start: usize, outcome: &TaskOutcome) -> Leave {
+    fn listed(&mut self, context: &mut Context, start: usize, outcome: &TaskOutcome) -> Leave {
+        let searched = if start == 0 {
+            self.narrow.search.clone()
+        } else {
+            None
+        };
+        let log = |context: &mut Context, results, outcome, reason: &str| {
+            if let Some(term) = &searched {
+                context.log(
+                    LogLevel::Info,
+                    search::log_line("books", term, results, outcome, reason),
+                );
+            }
+        };
         match outcome {
-            TaskOutcome::Completed(bytes) => match books::parse_page(bytes) {
-                Some(page) => {
+            TaskOutcome::Completed(bytes) => {
+                if let Some(page) = books::parse_page(bytes) {
                     if start == 0 {
                         self.list.restart();
                     }
+                    let found = if page.total == 0 {
+                        search::Outcome::Empty
+                    } else {
+                        search::Outcome::Found
+                    };
+                    log(context, page.total, found, "pharos answered");
+                    self.keep_here(&page.books);
                     let sent = page.books.len();
                     self.list
                         .take_block(start, sent, page.total, page.books, usize::MAX);
-                }
-                None => {
+                } else {
+                    log(context, 0, search::Outcome::Failed, "unreadable reply");
                     self.list_failed = Some("Pharos sent a list this app could not read.".into());
                 }
-            },
+            }
             TaskOutcome::Failed(TaskError::Unauthorized) => return Leave::SignOut,
+            TaskOutcome::Failed(TaskError::Offline) if searched.is_some() => {
+                let count = self.search_here();
+                log(
+                    context,
+                    count,
+                    search::Outcome::Offline,
+                    &format!("task error Offline: searched {count} downloaded books"),
+                );
+            }
             TaskOutcome::Failed(error) => {
+                log(
+                    context,
+                    0,
+                    search::Outcome::Failed,
+                    &format!("task error {error:?}"),
+                );
                 // A later block failing in the background keeps what loaded.
                 if start == 0 {
                     self.list_failed = Some(task_words(*error).to_owned());
@@ -1256,6 +1353,42 @@ impl Reading {
             TaskOutcome::Cancelled => {}
         }
         Leave::Stay
+    }
+
+    /// Keeps pharos's description of each downloaded book in `books`, for
+    /// a search made offline.
+    fn keep_here(&mut self, books: &[Book]) {
+        let downloaded: Vec<&Book> = books.iter().filter(|book| self.downloaded(book)).collect();
+        for book in downloaded {
+            self.here.retain(|held| held.id != book.id);
+            self.here.push(book.clone());
+        }
+        let kept = &self.shelf;
+        self.here.retain(|held| kept.get(&held.id).is_some());
+        let over = self.here.len().saturating_sub(books::MAX_DOWNLOADED);
+        self.here.drain(..over);
+    }
+
+    /// Offline: the downloaded books whose title or author holds every word
+    /// of the search, listed in its place with the offline notice. How many.
+    fn search_here(&mut self) -> usize {
+        let Some(term) = self.narrow.search.clone() else {
+            return 0;
+        };
+        let mut found: Vec<Book> = Vec::new();
+        for book in self.here.iter().chain(&self.known) {
+            if self.shelf.get(&book.id).is_some()
+                && !found.iter().any(|held| held.id == book.id)
+                && search::matches(&term, &[&book.title, &book.author])
+            {
+                found.push(book.clone());
+            }
+        }
+        let count = found.len();
+        self.list.restart();
+        self.list.take_block(0, count, count, found, usize::MAX);
+        self.say(BannerLevel::Attention, search::OFFLINE);
+        count
     }
 
     fn piece(&mut self, context: &mut Context, outcome: &TaskOutcome) -> Leave {
@@ -1454,6 +1587,9 @@ impl Reading {
             return Leave::Stay;
         }
         if self.busy() {
+            return Leave::Stay;
+        }
+        if self.search_action(context, action) {
             return Leave::Stay;
         }
         if self.pick_letter(context, action) {

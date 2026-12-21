@@ -209,11 +209,22 @@ pub fn views_url(server: &str, account: &Account) -> String {
 /// The albums under one library, by name. Audiobooks are albums too, so a
 /// server that ignores the library sends them with the music; `Kind::keeps`
 /// sorts them out. `Overview` carries an audiobook's description.
+/// With `search`, only the albums whose name or artist holds every word of
+/// it (V1588).
 #[must_use]
-pub fn albums_url(server: &str, account: &Account, library: &str, start: usize) -> String {
+pub fn albums_url(
+    server: &str,
+    account: &Account,
+    library: &str,
+    start: usize,
+    search: Option<&str>,
+) -> String {
+    let search = search
+        .map(|term| format!("&searchTerm={}", query_escape(term)))
+        .unwrap_or_default();
     format!(
         "{server}/Users/{}/Items?IncludeItemTypes=MusicAlbum&Recursive=true\
-         &ParentId={}&SortBy=SortName&SortOrder=Ascending&Fields=Overview\
+         &ParentId={}&SortBy=SortName&SortOrder=Ascending&Fields=Overview{search}\
          &StartIndex={start}&Limit={PAGE}",
         query_escape(&account.user_id),
         query_escape(library)
@@ -929,7 +940,13 @@ mod tests {
 
     #[test]
     fn listings_page_and_sort() {
-        let albums = albums_url("https://p.test", &account(), "lib1", 50);
+        let searched = albums_url("https://p.test", &account(), "lib1", 0, Some("band & co"));
+        assert!(
+            searched.contains("&searchTerm=band%20%26%20co&StartIndex=0"),
+            "{searched}"
+        );
+        let albums = albums_url("https://p.test", &account(), "lib1", 50, None);
+        assert!(!albums.contains("searchTerm"));
         assert!(albums.starts_with("https://p.test/Users/u1/Items?IncludeItemTypes=MusicAlbum"));
         assert!(albums.contains("&ParentId=lib1&"));
         assert!(albums.contains("&Fields=Overview&"));

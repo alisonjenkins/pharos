@@ -108,13 +108,19 @@ pub struct Narrow {
     pub subject: Option<String>,
     /// Only the books downloaded to this reader.
     pub downloaded: bool,
+    /// Only the books whose title or author holds every word of this,
+    /// as typed on the reader's keyboard (V1588).
+    pub search: Option<String>,
 }
 
 impl Narrow {
     /// Whether anything but the order narrows the list.
     #[must_use]
     pub fn narrows(&self) -> bool {
-        self.read != ReadState::All || self.subject.is_some() || self.downloaded
+        self.read != ReadState::All
+            || self.subject.is_some()
+            || self.downloaded
+            || self.search.is_some()
     }
 
     /// The query string pharos is asked with, after the item type, the
@@ -130,6 +136,10 @@ impl Narrow {
             query.push_str("&Genres=");
             query.push_str(&query_escape(subject));
         }
+        if let Some(search) = &self.search {
+            query.push_str("&searchTerm=");
+            query.push_str(&query_escape(search));
+        }
         query
     }
 
@@ -138,6 +148,15 @@ impl Narrow {
     #[must_use]
     pub fn summary(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
+        if let Some(search) = &self.search {
+            let shown: String = search.chars().take(24).collect();
+            let more = if search.chars().count() > 24 {
+                "…"
+            } else {
+                ""
+            };
+            parts.push(format!("\u{201c}{shown}{more}\u{201d}"));
+        }
         if self.read != ReadState::All {
             parts.push(self.read.label().to_owned());
         }
@@ -232,12 +251,30 @@ mod tests {
             read: ReadState::Unread,
             order: Order::Added,
             downloaded: true,
+            search: None,
         };
         assert!(narrow.query().contains("&Genres=Cloud%20%26%20DevOps"));
         assert!(narrow.narrows());
         assert_eq!(
             narrow.summary().as_deref(),
             Some("Unread · Cloud & DevOps · Downloaded · by added")
+        );
+    }
+
+    /// V1588: a search goes to pharos as `searchTerm`, escaped, narrows
+    /// the list and leads its summary.
+    #[test]
+    fn a_search_is_asked_for_and_named_first() {
+        let narrow = Narrow {
+            search: Some("synthetic & co".to_owned()),
+            read: ReadState::Unread,
+            ..Narrow::default()
+        };
+        assert!(narrow.query().ends_with("&searchTerm=synthetic%20%26%20co"));
+        assert!(narrow.narrows());
+        assert_eq!(
+            narrow.summary().as_deref(),
+            Some("\u{201c}synthetic & co\u{201d} · Unread")
         );
     }
 
