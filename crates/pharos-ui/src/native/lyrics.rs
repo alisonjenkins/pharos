@@ -227,6 +227,25 @@ pub fn eta_deadline(eta_ms: Option<u32>, now_ms: f64) -> Option<f64> {
     eta_ms.map(|ms| now_ms + f64::from(ms))
 }
 
+/// Whether a still-pending answer replaces the lyrics on screen (`shown`):
+/// when it carries any word times, or when it is another lyric than the
+/// one shown, as after the server picked a new record for a lyric that was
+/// not what was sung (B1479). A changed lyric replaces the rejected one at
+/// once, even before any of its words are timed.
+pub fn pending_replaces(shown: Option<&Lyrics>, next: &Lyrics) -> bool {
+    if next.lines.iter().any(|l| !l.words.is_empty()) {
+        return true;
+    }
+    shown.is_none_or(|shown| {
+        shown.lines.len() != next.lines.len()
+            || shown
+                .lines
+                .iter()
+                .zip(&next.lines)
+                .any(|(a, b)| a.text != b.text || a.start_ms != b.start_ms)
+    })
+}
+
 /// The song to have the aligner time ahead of its turn (B1415): the queue's
 /// next song, with karaoke on, once this song's word times no longer need
 /// the aligner (so the two never queue against each other), and only once
@@ -425,6 +444,26 @@ mod tests {
             words_pending: false,
             words_eta_ms: None,
         }
+    }
+
+    /// B1479: a pending answer for another lyric replaces the rejected one
+    /// shown, though none of its words are timed yet; the same lyric with
+    /// no words does not. Disarm check: with only word times counted, the
+    /// first assertion fails.
+    #[test]
+    fn a_pending_answer_for_another_lyric_replaces_the_one_shown() {
+        let shown = synced_lines(&[(1000, "grey gulls wheel")]);
+        let mut other = synced_lines(&[(1200, "the lanterns swing")]);
+        other.words_pending = true;
+        assert!(pending_replaces(Some(&shown), &other));
+        let mut same = shown.clone();
+        same.words_pending = true;
+        assert!(!pending_replaces(Some(&shown), &same));
+        same.lines[0].words.push(LyricWord {
+            at: 0,
+            start_ms: 1000,
+        });
+        assert!(pending_replaces(Some(&shown), &same));
     }
 
     fn synced_lines(lines: &[(u64, &str)]) -> Lyrics {
