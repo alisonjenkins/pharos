@@ -14,8 +14,8 @@ use pharos_api::pharos_capnp::{
     report_document_result, report_list_result, report_result, session, start_tracks_result,
     stream_choice, telemetry, track, user_data, user_state_result, BookFormat as WireBookFormat,
     CreditKind as WireCreditKind, Kind, LibraryKind as WireLibraryKind,
-    SegmentKind as WireSegmentKind, Stereo3d as WireStereo, StereoFilter, SubtitleDelivery,
-    UnreadableFilter,
+    LyricsFlagReason as WireFlagReason, SegmentKind as WireSegmentKind, Stereo3d as WireStereo,
+    StereoFilter, SubtitleDelivery, UnreadableFilter,
 };
 pub use pharos_api::pharos_capnp::{EventKind as ClientEventKind, Level as ClientLevel};
 pub use pharos_api::PASSWORD_CHANGED_REVOKE_FAILED;
@@ -484,6 +484,14 @@ pub struct Lyrics {
     pub words_eta_ms: Option<u32>,
 }
 
+/// Why a listener flags a song's lyrics (spec 051 FR-303): they belong to
+/// another song, or are out of time with the music.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricsFlagReason {
+    WrongSong,
+    OutOfTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LyricLine {
     pub start_ms: u64,
@@ -726,6 +734,22 @@ pub trait PharosApi {
         id: ItemRef,
         want_words: bool,
     ) -> Result<Lyrics, ClientError>;
+    /// Flag a song's lyrics as `reason` (spec 051 FR-303). The server keeps
+    /// the flag for an admin and changes nothing about what plays; flagging
+    /// twice does nothing more. A source that cannot flag refuses.
+    async fn flag_lyrics(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        reason: LyricsFlagReason,
+    ) -> Result<(), ClientError> {
+        let _ = (call, id, reason);
+        Err(ClientError::Api {
+            kind: "unavailable",
+            reason: "this source cannot flag lyrics".to_owned(),
+            trace_id: String::new(),
+        })
+    }
     /// The next `count` songs for `spec`, given what was heard or queued
     /// (`recent`, oldest first). Short with `exhausted` when it runs out.
     async fn mix(
@@ -1975,6 +1999,34 @@ impl PharosApi for NativeApi {
         {
             lyrics_result::Lyrics(l) => Ok(read_lyrics(l?)?),
             lyrics_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    async fn flag_lyrics(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        reason: LyricsFlagReason,
+    ) -> Result<(), ClientError> {
+        let mut req = self.library.flag_lyrics_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+            p.set_reason(match reason {
+                LyricsFlagReason::WrongSong => WireFlagReason::WrongSong,
+                LyricsFlagReason::OutOfTime => WireFlagReason::OutOfTime,
+            });
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            done::Ok(()) => Ok(()),
+            done::Error(e) => Err(ClientError::from_api(e?)),
         }
     }
 

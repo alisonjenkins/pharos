@@ -1047,6 +1047,27 @@ pub fn parse_integrity_status_response(bytes: &[u8]) -> Result<IntegrityStatus, 
     serde_json::from_slice(bytes).map_err(|e| ClientError::Parse(e.to_string()))
 }
 
+/// `/Admin/LyricsFlags` row: one listener's flag on a song's lyrics
+/// (spec 051 FR-303).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct LyricsFlag {
+    /// The song's id, as a string.
+    pub item_id: String,
+    /// The song's title.
+    pub name: String,
+    pub user_id: String,
+    pub user_name: String,
+    /// `wrong_song` or `out_of_time`.
+    pub reason: String,
+    /// ISO 8601.
+    pub flagged_at: String,
+}
+
+pub fn parse_lyrics_flags_response(bytes: &[u8]) -> Result<Vec<LyricsFlag>, ClientError> {
+    serde_json::from_slice(bytes).map_err(|e| ClientError::Parse(e.to_string()))
+}
+
 /// `/Admin/Integrity/Deep` row: one on-demand full-decode run. Results live in
 /// server memory and are lost on restart.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -2250,6 +2271,43 @@ pub mod web {
         parse_integrity_status_response(&bytes)
     }
 
+    /// Every lyrics flag, newest first (admins only).
+    pub async fn lyrics_flags(base: &str, token: &str) -> Result<Vec<LyricsFlag>, ClientError> {
+        let resp = Request::get(&format!("{base}/Admin/LyricsFlags"))
+            .header("X-Emby-Token", token)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        if !resp.ok() {
+            return Err(ClientError::Status(resp.status()));
+        }
+        let bytes = resp
+            .binary()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        parse_lyrics_flags_response(&bytes)
+    }
+
+    /// Dismisses every flag on one song; the server answers 204.
+    pub async fn clear_lyrics_flags(
+        base: &str,
+        token: &str,
+        item_id: &str,
+    ) -> Result<(), ClientError> {
+        let resp = Request::post(&format!(
+            "{base}/Admin/LyricsFlags/{}/Clear",
+            urlencode(item_id)
+        ))
+        .header("X-Emby-Token", token)
+        .send()
+        .await
+        .map_err(|e| ClientError::Http(e.to_string()))?;
+        if !resp.ok() {
+            return Err(ClientError::Status(resp.status()));
+        }
+        Ok(())
+    }
+
     /// Queues the file to be read again; the server answers 202.
     pub async fn recheck_damaged_file(
         base: &str,
@@ -3253,6 +3311,31 @@ mod tests {
         );
         let partial = parse_integrity_status_response(br#"{"Eligible":5}"#).unwrap();
         assert_eq!((partial.eligible, partial.queued), (5, 0));
+    }
+
+    #[test]
+    fn parse_lyrics_flags_reads_each_row() {
+        let v = parse_lyrics_flags_response(
+            br#"[{"ItemId":"62","Name":"Paper Harbour","UserId":"0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+                  "UserName":"guest","Reason":"out_of_time","FlaggedAt":"2023-11-14T22:21:40.0000000Z"},
+                 {"ItemId":"61","Name":"Lantern Tide"}]"#,
+        )
+        .unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            v[0],
+            LyricsFlag {
+                item_id: "62".into(),
+                name: "Paper Harbour".into(),
+                user_id: "0a1b2c3d4e5f60718293a4b5c6d7e8f9".into(),
+                user_name: "guest".into(),
+                reason: "out_of_time".into(),
+                flagged_at: "2023-11-14T22:21:40.0000000Z".into(),
+            }
+        );
+        assert_eq!(v[1].reason, "", "a missing field reads as empty");
+        assert!(parse_lyrics_flags_response(b"[]").unwrap().is_empty());
+        assert!(parse_lyrics_flags_response(b"{").is_err());
     }
 
     #[test]
