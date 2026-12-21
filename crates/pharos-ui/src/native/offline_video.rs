@@ -1725,9 +1725,10 @@ pub(crate) mod tests {
         // No store yet: nothing can be removed, so alice stays on file.
         claim_downloads("bob");
         assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
-        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![
-            ("alice".to_owned(), "m1".to_owned()),
-        ])));
+        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![(
+            "alice".to_owned(),
+            "m1".to_owned(),
+        )])));
         STORE.with(|s| *s.borrow_mut() = Some(held.clone()));
         set_identity(Identity::User("bob".to_owned()));
         store_published();
@@ -1745,9 +1746,10 @@ pub(crate) mod tests {
     #[test]
     fn only_a_sign_in_made_here_claims_the_downloads() {
         OWNER.with(|o| *o.borrow_mut() = Some(Some("alice".to_owned())));
-        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![
-            ("alice".to_owned(), "m1".to_owned()),
-        ])));
+        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![(
+            "alice".to_owned(),
+            "m1".to_owned(),
+        )])));
         STORE.with(|s| *s.borrow_mut() = Some(held.clone()));
         let _ = pref();
         note_signed_in("bob", &seam_token(), 0);

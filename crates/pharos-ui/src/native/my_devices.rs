@@ -274,7 +274,10 @@ mod tests {
             device("b", true, &[]),
             device("c", false, &[]),
         ]);
-        assert_eq!(left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(
+            left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
     }
 
     fn device(id: &str, current: bool, converted: &[&str]) -> MyDevice {
