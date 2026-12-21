@@ -4801,6 +4801,56 @@ async fn postgres_started_items_conformance() {
     run_started_items_conformance(p).await;
 }
 
+/// B1594 / V1612 — the "match nothing" scope an account with no library
+/// gets answers nothing from both `query` and `facets`, on both backends.
+async fn run_match_nothing_scope_conformance<S: MediaStore>(store: S) {
+    for id in [1, 2] {
+        let mut item = media_item(id, "A Film");
+        item.metadata.production_year = Some(2001);
+        item.metadata.official_rating = Some("PG".into());
+        MediaStore::put(&store, item).await.unwrap();
+    }
+    let req = pharos_core::FacetRequest::default();
+    // Positive control: unscoped, both items and their facets are there.
+    let open = MediaQuery::default();
+    assert_eq!(MediaStore::query(&store, &open).await.unwrap().1, 2);
+    assert!(!MediaStore::facets(&store, &open, &req)
+        .await
+        .unwrap()
+        .years
+        .is_empty());
+
+    let mut nothing = MediaQuery::default();
+    nothing.filters.ids_present = true;
+    let (items, total) = MediaStore::query(&store, &nothing).await.unwrap();
+    assert!(items.is_empty() && total == 0, "{items:?}");
+    let facets = MediaStore::facets(&store, &nothing, &req).await.unwrap();
+    assert_eq!(facets, pharos_core::MediaFacets::default());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_match_nothing_scope_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_match_nothing_scope_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_match_nothing_scope_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_match_nothing_scope_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "match_nothing_scope").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_match_nothing_scope_conformance(p).await;
+}
+
 /// V1392 — a course lesson's row, and a course made only of them, are
 /// never asked to match online; a show beside them still is.
 async fn run_course_rows_are_never_asked_to_match<S>(store: S)
