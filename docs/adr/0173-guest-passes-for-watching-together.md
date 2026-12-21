@@ -82,6 +82,32 @@ We will add guest passes as follows.
 - **Switch**: `[together] guest_passes = true` by default; false hides the
   button and refuses minting and redeeming.
 
+## Implementation notes
+
+Recorded when the feature was built, before it landed. Each narrows the
+decision or names a detail it left open; none widens what a guest reaches.
+
+- Playback reporting (`/Sessions/Playing*`) is not on the guest allowlist:
+  those routes write the token user's progress, and a guest's user is the
+  minter.
+- Guests reach the group through the native API only (no Jellyfin SyncPlay
+  REST and no `/socket`).
+- The redeem path is `POST /pharos/guest/redeem`, beside `/pharos/session`,
+  and needs an `Origin` in `allowed_origins`.
+- Extra refusal outcomes `refused_disabled`, `refused_invalid` and
+  `refused_not_permitted`, so no refusal goes uncounted.
+- Turning the switch off also ends guests already redeemed.
+- Admin revoke and list are REST (`GET /pharos/guest/passes`,
+  `DELETE /pharos/guest/passes/{id}`), since the native `Admin` capability
+  is not served.
+- The hourly mint refusal answers `Retry-After: 3600`.
+- The guest's member device id is set by the server (`pharos-guest-<pass>`).
+- Group end is found by a sweeper that follows the group registry's listing
+  events and also runs every 60 s.
+- Item images stay public (V225), so the queue check on image routes adds
+  nothing beyond what an anonymous caller already gets.
+- The minter's session count includes redeemed guest tokens.
+
 ## Consequences
 
 - A guest never holds an account, so nothing about them persists past the
