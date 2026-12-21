@@ -658,10 +658,11 @@ async fn authorize_media(
     if let Some(token) = crate::api::jellyfin::auth_extractor::media_token(Some(state), req).await {
         let pattern = req.match_pattern();
         if let Some(user) = media_credential(
-            &state.stores,
+            state,
             &token,
             req.method().as_str(),
             pattern.as_deref(),
+            &pharos_jellyfin_api::dto::wire_item_id(media_id),
         )
         .await?
         {
@@ -681,23 +682,33 @@ async fn authorize_media(
 }
 
 /// The user behind `token` on a media route, `method` on the matched
-/// `pattern`: `None` when the token does not resolve to an enabled user (the
-/// caller falls through to the capability check); a 403 when the token is live
-/// but its scope (a cast TV's) does not permit the route.
+/// `pattern` for `item`: `None` when the token does not resolve to an enabled
+/// user (the caller falls through to the capability check); a 403 when the
+/// token is live but its scope (a cast TV's) does not permit the route, or
+/// (a guest's) the item is not in its group's queue.
 async fn media_credential(
-    stores: &crate::state::Stores,
+    state: &AppState,
     token: &str,
     method: &str,
     pattern: Option<&str>,
+    item: &str,
 ) -> Result<Option<pharos_core::User>, actix_web::Error> {
-    let Ok((user, scope)) = crate::services::auth::scoped_user_for_token(stores, token).await
+    let Ok((user, scope)) =
+        crate::services::auth::scoped_user_for_token(&state.stores, token).await
     else {
         return Ok(None);
     };
-    match crate::api::jellyfin::auth_extractor::scope_refusal(scope, user.id, method, pattern) {
-        Some(refused) => Err(refused),
-        None => Ok(Some(user)),
-    }
+    crate::api::jellyfin::auth_extractor::admit_scope(
+        state,
+        user,
+        scope,
+        method,
+        pattern,
+        Some(item),
+    )
+    .await
+    .map(Some)
+    .map_err(crate::api::jellyfin::auth_extractor::ScopeDenied::into_error)
 }
 
 fn parse_max_audio_channels(qs: &str) -> Option<u32> {
@@ -2279,6 +2290,8 @@ mod tests {
     #[actix_web::test]
     async fn media_credentials_honour_the_playback_allowlist() {
         let (stores, full, playback) = tokens().await;
+        let state = AppState::new(stores, "srv".into());
+        let stores = &state;
         for (method, pattern) in [
             ("GET", "/videos/{id}/stream"),
             ("HEAD", "/videos/{id}/stream.{ext}"),
@@ -2286,28 +2299,32 @@ mod tests {
             ("HEAD", "/audio/{id}/stream"),
         ] {
             assert!(
-                media_credential(&stores, &playback, method, Some(pattern))
+                media_credential(stores, &playback, method, Some(pattern), "1")
                     .await
                     .unwrap()
                     .is_some(),
                 "{method} {pattern} must accept a playback token"
             );
         }
-        let err = media_credential(&stores, &playback, "GET", Some("/brand/new/route"))
+        let err = media_credential(stores, &playback, "GET", Some("/brand/new/route"), "1")
             .await
             .expect_err("a route off the allowlist must refuse a playback token");
         assert_eq!(err.as_response_error().status_code(), 403);
         assert!(
-            media_credential(&stores, &full, "GET", Some("/brand/new/route"))
+            media_credential(stores, &full, "GET", Some("/brand/new/route"), "1")
                 .await
                 .unwrap()
                 .is_some()
         );
-        assert!(
-            media_credential(&stores, "no-such-token", "GET", Some("/videos/{id}/stream"))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(media_credential(
+            stores,
+            "no-such-token",
+            "GET",
+            Some("/videos/{id}/stream"),
+            "1"
+        )
+        .await
+        .unwrap()
+        .is_none());
     }
 }

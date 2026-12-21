@@ -8,6 +8,7 @@ pub mod devices;
 pub mod events;
 pub mod font_subset;
 pub mod group_seen;
+pub mod guest_pass;
 pub mod library;
 pub mod lyrics;
 pub mod metadata_edit;

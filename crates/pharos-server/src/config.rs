@@ -60,6 +60,25 @@ pub struct Config {
     /// Cast-to-TV seats (009). Absent / no `[[cast.tvs]]` → the feature is inert.
     #[serde(default)]
     pub cast: CastConfig,
+    /// Watching together: guest passes (ADR-0173). Absent → defaults (on).
+    #[serde(default)]
+    pub together: TogetherConfig,
+}
+
+/// `[together]` — watching together.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TogetherConfig {
+    /// Members may mint guest passes and guests may redeem them (ADR-0173).
+    /// `false` refuses minting, redeeming and every existing guest's
+    /// requests; the web UI hides the button.
+    #[serde(default = "default_true")]
+    pub guest_passes: bool,
+}
+
+impl Default for TogetherConfig {
+    fn default() -> Self {
+        Self { guest_passes: true }
+    }
 }
 
 /// `[remote]` — URL-backed media sources (008).

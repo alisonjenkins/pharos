@@ -226,17 +226,19 @@ pub async fn authenticate(
         Some(token) => {
             match crate::services::auth::scoped_user_for_token(&state.stores, token).await {
                 Ok((user, scope)) => {
-                    if crate::api::jellyfin::auth_extractor::scope_refusal(
-                        scope, user.id, method, pattern,
-                    )
-                    .is_some()
-                    {
-                        let hidden = ItemHidden::OutOfScope;
-                        metrics::counter!("pharos_item_access_denied_total", "reason" => hidden.label())
+                    use crate::api::jellyfin::auth_extractor::{admit_scope, ScopeDenied};
+                    let hidden =
+                        match admit_scope(state, user, scope, method, pattern, Some(item)).await {
+                            Ok(user) => return Ok(user),
+                            Err(ScopeDenied::Forbidden(_)) => ItemHidden::OutOfScope,
+                            Err(ScopeDenied::Token(
+                                crate::services::auth::TokenRefusal::Unavailable(detail),
+                            )) => ItemHidden::Unavailable(detail),
+                            Err(ScopeDenied::Token(_)) => ItemHidden::Unauthenticated,
+                        };
+                    metrics::counter!("pharos_item_access_denied_total", "reason" => hidden.label())
                         .increment(1);
-                        return Err(hidden);
-                    }
-                    return Ok(user);
+                    return Err(hidden);
                 }
                 Err(crate::services::auth::TokenRefusal::Unavailable(detail)) => {
                     let hidden = ItemHidden::Unavailable(detail);
