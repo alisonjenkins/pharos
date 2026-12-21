@@ -183,3 +183,45 @@ async fn an_unknown_token_cannot_flag() {
     assert!(refused.is_err());
     assert!(fx.state.stores.lyrics_flags().await.unwrap().is_empty());
 }
+
+/// The client's `PharosApi::flag_lyrics` reaches the same store row, and a
+/// film comes back as the usual not-found error.
+#[actix_web::test]
+async fn the_client_flags_a_song_through_the_api() {
+    use pharos_client::api::{ItemRef, LyricsFlagReason as Why, NativeApi, PharosApi as _};
+    use pharos_client::CallInfo;
+
+    let fx = seed_rich().await;
+    put_song(&fx, SONG, "Lantern Tide").await;
+    let (stored, refused) = tokio::task::LocalSet::new()
+        .run_until(async {
+            let client = connect(&fx);
+            let session = session_for(&client, &fx.user_token).await;
+            let api = NativeApi::new(&session);
+            let call = CallInfo::default();
+            let stored = api
+                .flag_lyrics(&call, ItemRef::Real(SONG), Why::OutOfTime)
+                .await;
+            let refused = api
+                .flag_lyrics(&call, ItemRef::Real(fx.rich_item_id), Why::OutOfTime)
+                .await;
+            (stored, refused)
+        })
+        .await;
+    stored.expect("a song is flagged");
+    let refused = refused.expect_err("a film is refused");
+    assert!(
+        matches!(
+            refused,
+            pharos_client::ClientError::Api {
+                kind: "notFound",
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    let rows = fx.state.stores.lyrics_flags().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason, LyricsFlagReason::OutOfTime);
+    assert_eq!(rows[0].user_id, fx.user_id);
+}
