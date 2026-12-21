@@ -143,6 +143,7 @@ pub mod style_picker;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod subs_web;
 pub mod subtitles;
+pub mod tile_menu;
 pub mod together;
 pub mod together_view;
 // The device token and its user in one file (android.rs keeps it; builds on
