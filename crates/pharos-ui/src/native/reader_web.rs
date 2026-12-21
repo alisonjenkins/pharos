@@ -13,12 +13,17 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use gloo_net::http::Request;
-use pharos_client::api::{BookFormat, ItemRef, NativeApi, PharosApi as _, ReadPosition};
+use pharos_client::api::{
+    Annotation, AnnotationKind, AnnotationPlace, BookFormat, ItemRef, NativeApi, NewAnnotation,
+    PharosApi as _, ReadPosition,
+};
+use pharos_client::ClientError;
 use quire::{Locator, Publication, Target};
-use quire_web::{Action, Font, Settings, Start, Theme, View};
+use quire_web::{Action, Font, Selected, Settings, Start, Theme, View};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast as _;
 
+use super::annotate;
 use super::app::{call, this_device, Ctx};
 use super::comic_web::ComicView;
 use super::kept::{resume_place, server_place_to_adopt, KeptFormat};
@@ -53,6 +58,7 @@ enum Phase {
 enum Panel {
     Contents,
     Text,
+    Notes,
 }
 
 /// The pharos theme's own colours, through the custom properties that
@@ -567,6 +573,35 @@ impl Core {
             }
             Err(e) => platform::warn(&format!(
                 "pharos: reader jump failed item={id} via=return from={from} to={at} error={e}"
+            )),
+        }
+    }
+
+    /// Goes to a stored place (a bookmark, a highlight, a search result).
+    /// An EPUB offers the way back to where the reader was.
+    async fn go_place(&self, locator: &str, via: &'static str) {
+        let id = self.saver.id;
+        let from = self.engine.locator();
+        let went = match &self.engine {
+            Engine::Epub(view) => match saved_locator(locator) {
+                Some(at) => view.go_to(at).await.map_err(|e| e.to_string()),
+                None => Err(format!("{locator} is not an EPUB place")),
+            },
+            Engine::Pages(pdf) => pdf.go_to(pdf_saved_index(locator, pdf.count())).map(|_| ()),
+        };
+        match went {
+            Ok(()) => {
+                platform::info(&format!(
+                    "pharos: reader jump item={id} via={via} from={from} to={locator} landed=place at={}",
+                    self.engine.locator()
+                ));
+                if let Engine::Epub(_) = &self.engine {
+                    self.set_back(from.parse().ok());
+                }
+                self.moved(false);
+            }
+            Err(e) => platform::warn(&format!(
+                "pharos: reader jump failed item={id} via={via} from={from} to={locator} error={e}"
             )),
         }
     }
@@ -1127,6 +1162,319 @@ fn flush(core: &RefCell<Option<Rc<Core>>>) {
     }
 }
 
+/// Device-local: the last list of annotations loaded, for the book last
+/// opened, so the Notes panel shows them with no connection.
+const NOTES_KEY: &str = "pharos.annotations.reader";
+
+fn note_log(
+    action: annotate::Action,
+    id: ItemRef,
+    kind: Option<AnnotationKind>,
+    outcome: annotate::Outcome,
+    reason: &str,
+) {
+    let line = annotate::log_line(action, id, kind, outcome, reason);
+    if outcome == annotate::Outcome::Ok {
+        platform::info(&line);
+    } else {
+        platform::warn(&line);
+    }
+}
+
+/// A note being written: on a new highlight (`selected`) or on a stored
+/// annotation (`editing`).
+#[derive(Debug, Clone, PartialEq)]
+struct Draft {
+    editing: Option<u64>,
+    selected: Option<Selected>,
+    text: String,
+}
+
+/// The reader's bookmarks, highlights and notes on the open book, and the
+/// calls that change them. Every field is a signal, so it is `Copy`.
+#[derive(Clone, Copy)]
+struct Notes {
+    id: ItemRef,
+    api: Signal<Option<NativeApi>>,
+    list: Signal<Vec<Annotation>>,
+    /// The list is the device's copy: the server could not be asked.
+    stale: Signal<bool>,
+    /// The last call's failure, shown as an alert.
+    problem: Signal<Option<String>>,
+    busy: Signal<bool>,
+    loaded: Signal<bool>,
+}
+
+impl Notes {
+    fn new(id: ItemRef, api: Signal<Option<NativeApi>>) -> Self {
+        let cached = platform::stored_theme(NOTES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|text| annotate::from_cache(&text, id));
+        let stale = cached.is_some();
+        Self {
+            id,
+            api,
+            list: Signal::new(cached.unwrap_or_default()),
+            stale: Signal::new(stale),
+            problem: Signal::new(None),
+            busy: Signal::new(false),
+            loaded: Signal::new(false),
+        }
+    }
+
+    fn online(&self) -> bool {
+        self.api.read().is_some() && !kept_web::is_offline()
+    }
+
+    fn api(&self) -> Option<NativeApi> {
+        self.api.peek().clone().filter(|_| !kept_web::is_offline())
+    }
+
+    /// Keeps `list` as the shown and the device's copy.
+    fn set(mut self, list: Vec<Annotation>) {
+        if let Err(e) = platform::store_theme(NOTES_KEY, &annotate::cache_text(self.id, &list)) {
+            platform::warn(&format!(
+                "pharos: annotation cache write failed item={} error={e}",
+                self.id
+            ));
+        }
+        self.list.set(list);
+    }
+
+    fn fail(mut self, action: annotate::Action, kind: Option<AnnotationKind>, e: &ClientError) {
+        note_log(
+            action,
+            self.id,
+            kind,
+            annotate::Outcome::of(e),
+            &e.to_string(),
+        );
+        self.problem.set(Some(annotate::problem(action, e)));
+    }
+
+    /// Asks the server for the list, once the connection is up.
+    fn load(mut self) {
+        if *self.loaded.peek() {
+            return;
+        }
+        let Some(api) = self.api() else {
+            note_log(
+                annotate::Action::Load,
+                self.id,
+                None,
+                annotate::Outcome::Offline,
+                "no connection; showing the device copy",
+            );
+            return;
+        };
+        self.loaded.set(true);
+        spawn(async move {
+            let ui = call("read", annotate::Action::Load.ui_action());
+            match api.annotations(&ui, self.id).await {
+                Ok(mut list) => {
+                    annotate::sort_reading_order(&mut list);
+                    note_log(
+                        annotate::Action::Load,
+                        self.id,
+                        None,
+                        annotate::Outcome::Ok,
+                        &format!("held={}", list.len()),
+                    );
+                    self.stale.set(false);
+                    self.problem.set(None);
+                    self.set(list);
+                }
+                Err(e) => {
+                    self.loaded.set(false);
+                    self.stale.set(true);
+                    self.fail(annotate::Action::Load, None, &e);
+                }
+            }
+        });
+    }
+
+    /// Adds `new`; `done` runs once it is stored.
+    fn add(mut self, new: NewAnnotation, done: impl FnOnce() + 'static) {
+        let kind = Some(new.kind);
+        let Some(api) = self.api() else {
+            note_log(
+                annotate::Action::Add,
+                self.id,
+                kind,
+                annotate::Outcome::Offline,
+                "no connection",
+            );
+            self.problem
+                .set(Some(annotate::NEEDS_CONNECTION.to_owned()));
+            return;
+        };
+        self.busy.set(true);
+        spawn(async move {
+            let ui = call("read", annotate::Action::Add.ui_action());
+            let answer = api.add_annotation(&ui, self.id, &new).await;
+            self.busy.set(false);
+            match answer {
+                Ok(stored) => {
+                    note_log(
+                        annotate::Action::Add,
+                        self.id,
+                        kind,
+                        annotate::Outcome::Ok,
+                        &format!(
+                            "id={} quote_bytes={} note_bytes={}",
+                            stored.id,
+                            new.quote.len(),
+                            new.note.len()
+                        ),
+                    );
+                    self.problem.set(None);
+                    let mut list = self.list.peek().clone();
+                    annotate::upsert(&mut list, stored);
+                    self.set(list);
+                    done();
+                }
+                Err(e) => self.fail(annotate::Action::Add, kind, &e),
+            }
+        });
+    }
+
+    fn edit(mut self, annotation: u64, note: String, done: impl FnOnce() + 'static) {
+        let kind = self
+            .list
+            .peek()
+            .iter()
+            .find(|a| a.id == annotation)
+            .map(|a| a.kind);
+        let Some(api) = self.api() else {
+            note_log(
+                annotate::Action::Edit,
+                self.id,
+                kind,
+                annotate::Outcome::Offline,
+                "no connection",
+            );
+            self.problem
+                .set(Some("Saving a note needs the connection.".to_owned()));
+            return;
+        };
+        self.busy.set(true);
+        spawn(async move {
+            let ui = call("read", annotate::Action::Edit.ui_action());
+            let answer = api.edit_annotation(&ui, annotation, &note).await;
+            self.busy.set(false);
+            match answer {
+                Ok(stored) => {
+                    note_log(
+                        annotate::Action::Edit,
+                        self.id,
+                        kind,
+                        annotate::Outcome::Ok,
+                        &format!("id={annotation} note_bytes={}", note.len()),
+                    );
+                    self.problem.set(None);
+                    let mut list = self.list.peek().clone();
+                    annotate::upsert(&mut list, stored);
+                    self.set(list);
+                    done();
+                }
+                Err(e) => self.fail(annotate::Action::Edit, kind, &e),
+            }
+        });
+    }
+
+    fn remove(mut self, annotation: u64) {
+        let kind = self
+            .list
+            .peek()
+            .iter()
+            .find(|a| a.id == annotation)
+            .map(|a| a.kind);
+        let Some(api) = self.api() else {
+            note_log(
+                annotate::Action::Remove,
+                self.id,
+                kind,
+                annotate::Outcome::Offline,
+                "no connection",
+            );
+            self.problem
+                .set(Some("Removing needs the connection.".to_owned()));
+            return;
+        };
+        self.busy.set(true);
+        spawn(async move {
+            let ui = call("read", annotate::Action::Remove.ui_action());
+            let answer = api.remove_annotation(&ui, annotation).await;
+            self.busy.set(false);
+            match answer {
+                Ok(()) => {
+                    note_log(
+                        annotate::Action::Remove,
+                        self.id,
+                        kind,
+                        annotate::Outcome::Ok,
+                        &format!("id={annotation}"),
+                    );
+                    self.problem.set(None);
+                    let mut list = self.list.peek().clone();
+                    annotate::remove(&mut list, annotation);
+                    self.set(list);
+                }
+                Err(e) => self.fail(annotate::Action::Remove, kind, &e),
+            }
+        });
+    }
+}
+
+/// The highlighted ranges of `list` that an EPUB can mark.
+fn mark_ranges(list: &[Annotation]) -> Vec<(Locator, Locator)> {
+    list.iter()
+        .filter(|a| a.kind != AnnotationKind::Bookmark)
+        .filter_map(|a| match annotate::spot(a) {
+            annotate::Spot::Text(from) => Some((from, saved_locator(&a.end_locator)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A document `selectionchange` listener; removed on drop.
+struct SelectionWatch(Closure<dyn FnMut(web_sys::Event)>);
+
+impl SelectionWatch {
+    fn new(mut on_change: impl FnMut() + 'static) -> Self {
+        let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| on_change());
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let _ = document.add_event_listener_with_callback(
+                "selectionchange",
+                listener.as_ref().unchecked_ref(),
+            );
+        }
+        Self(listener)
+    }
+}
+
+impl Drop for SelectionWatch {
+    fn drop(&mut self) {
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let _ = document.remove_event_listener_with_callback(
+                "selectionchange",
+                self.0.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+fn clear_selection() {
+    if let Some(selection) = web_sys::window().and_then(|w| w.get_selection().ok().flatten()) {
+        let _ = selection.remove_all_ranges();
+    }
+}
+
+/// Cancels a running search when a newer one starts or the screen goes.
+#[derive(Default)]
+struct SearchRun(Cell<u32>);
+
 /// `/read/{id}`: the book, full screen.
 #[component]
 pub fn ReaderScreen(id: ItemRef) -> Element {
@@ -1149,6 +1497,41 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let core = use_hook(|| Rc::new(RefCell::new(None::<Rc<Core>>)));
     let started = use_hook(|| Rc::new(Cell::new(false)));
     let outbox = use_context::<OutboxCtx>().0;
+    let notes = use_hook(|| Notes::new(id, ctx.api));
+    let selection = use_signal(|| None::<Selected>);
+    let mut draft = use_signal(|| None::<Draft>);
+    let mut query = use_signal(String::new);
+    let mut hits = use_signal(Vec::<(Locator, String)>::new);
+    let mut search_line = use_signal(|| None::<String>);
+    let search_run = use_hook(|| Rc::new(SearchRun::default()));
+
+    // The list comes from the server once the connection is up; until then
+    // (and with none) the device's copy shows.
+    use_effect(move || {
+        if ctx.api.read().is_some() {
+            notes.load();
+        }
+    });
+
+    // Highlights are drawn on the page once the book is open, and again
+    // whenever the list changes.
+    use_effect({
+        let core = core.clone();
+        move || {
+            let ranges = mark_ranges(&notes.list.read());
+            if *phase.read() != Phase::Reading {
+                return;
+            }
+            let held = core.borrow().clone();
+            if let Some(Engine::Epub(view)) = held.as_ref().map(|c| &c.engine) {
+                let count = ranges.len();
+                let drawn = view.set_marks(ranges);
+                platform::info(&format!(
+                    "pharos: reader marks item={id} count={count} drawn={drawn}"
+                ));
+            }
+        }
+    });
 
     // Opening the book is a chance to send what was queued.
     use_effect({
@@ -1565,10 +1948,22 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                 });
                 true
             });
+            let sel_core = core.clone();
+            let mut selection = selection;
+            let watch = SelectionWatch::new(move || {
+                let held = sel_core.borrow().clone();
+                let now = match held.as_ref().map(|c| &c.engine) {
+                    Some(Engine::Epub(view)) => view.selection(),
+                    _ => None,
+                };
+                if *selection.peek() != now {
+                    selection.set(now);
+                }
+            });
             let (hide_core, hidden_core) = (core.clone(), core);
             let hide = platform::on_page_hide(move || flush(&hide_core));
             let lifecycle = platform::on_page_lifecycle(move || flush(&hidden_core), || {});
-            Rc::new((keys, hide, lifecycle))
+            Rc::new((keys, hide, lifecycle, watch))
         }
     });
 
@@ -1662,6 +2057,178 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
             }
         }
     });
+    let online = notes.online();
+    let busy = *notes.busy.read();
+    let bookmark_here = EventHandler::new({
+        let core = core.clone();
+        move |_: ()| {
+            let held = core.borrow().clone();
+            let Some(c) = held else {
+                return;
+            };
+            let locator = c.engine.locator();
+            if locator.len() > annotate::MAX_LOCATOR_BYTES {
+                note_log(
+                    annotate::Action::Add,
+                    id,
+                    Some(AnnotationKind::Bookmark),
+                    annotate::Outcome::Invalid,
+                    &format!("locator_bytes is {}", locator.len()),
+                );
+                return;
+            }
+            notes.add(
+                NewAnnotation {
+                    kind: AnnotationKind::Bookmark,
+                    place: AnnotationPlace::Locator(locator),
+                    end_locator: String::new(),
+                    quote: String::new(),
+                    note: String::new(),
+                },
+                || {},
+            );
+        }
+    });
+    let add_highlight = move |sel: Selected, note: String| {
+        let note = note.trim().to_owned();
+        if annotate::note_too_long(&note) {
+            return;
+        }
+        notes.add(
+            NewAnnotation {
+                kind: annotate::highlight_kind(&note),
+                place: AnnotationPlace::Locator(sel.start.to_string()),
+                end_locator: sel.end.to_string(),
+                quote: annotate::quote_of(&sel.text),
+                note,
+            },
+            move || {
+                clear_selection();
+                draft.set(None);
+            },
+        );
+    };
+    let go_place = EventHandler::new({
+        let core = core.clone();
+        move |(locator, via): (String, &'static str)| {
+            panel.set(None);
+            platform::focus_by_id(ROOT_ID);
+            let held = core.borrow().clone();
+            if let Some(c) = held {
+                platform::spawn_detached(async move { c.go_place(&locator, via).await });
+            }
+        }
+    });
+    let run_search = EventHandler::new({
+        let (core, run) = (core.clone(), search_run.clone());
+        move |_: ()| {
+            let wanted = super::reader::search_query(&query.peek());
+            hits.set(Vec::new());
+            if wanted.is_empty() {
+                search_line.set(Some("Type a word or phrase to look for.".to_owned()));
+                return;
+            }
+            let held = core.borrow().clone();
+            let Some(c) = held else {
+                return;
+            };
+            let generation = run.0.get().wrapping_add(1);
+            run.0.set(generation);
+            search_line.set(Some("Searching…".to_owned()));
+            let run = run.clone();
+            spawn(async move {
+                let Engine::Epub(view) = &c.engine else {
+                    return;
+                };
+                let began = platform::now_ms();
+                let book = view.book();
+                let sections = book.spine().len();
+                let mut found: Vec<(Locator, String)> = Vec::new();
+                let mut unreadable = 0usize;
+                for spine in 0..sections {
+                    if run.0.get() != generation {
+                        return;
+                    }
+                    let left = (annotate::SEARCH_CAP + 1).saturating_sub(found.len());
+                    match book.section(spine) {
+                        Ok(section) => {
+                            let at = u32::try_from(spine).unwrap_or(u32::MAX);
+                            found.extend(
+                                super::reader::find_in_text(&section.text(), &wanted, left)
+                                    .into_iter()
+                                    .map(|h| {
+                                        (
+                                            Locator {
+                                                spine: at,
+                                                offset: h.offset,
+                                            },
+                                            h.snippet,
+                                        )
+                                    }),
+                            );
+                        }
+                        Err(_) => unreadable += 1,
+                    }
+                    if found.len() > annotate::SEARCH_CAP {
+                        break;
+                    }
+                    // One section at a time, so the page stays responsive.
+                    platform::sleep_ms(0).await;
+                }
+                let capped = found.len() > annotate::SEARCH_CAP;
+                found.truncate(annotate::SEARCH_CAP);
+                platform::info(&format!(
+                    "pharos: reader search item={id} query_chars={} sections={sections} unreadable={unreadable} hits={} capped={capped} ms={:.0}",
+                    wanted.len(),
+                    found.len(),
+                    platform::now_ms() - began
+                ));
+                if run.0.get() == generation {
+                    search_line.set(Some(super::reader::search_summary(found.len(), capped)));
+                    hits.set(found);
+                }
+            });
+        }
+    });
+    let shown_notes = {
+        let list = notes.list.read();
+        let toc = toc.read();
+        let fits = |a: &Annotation| match annotate::spot(a) {
+            annotate::Spot::Text(_) => !pdf,
+            annotate::Spot::Page(_) => pdf,
+            _ => false,
+        };
+        let row = |a: &Annotation| {
+            let locator = match &a.place {
+                AnnotationPlace::Locator(l) => l.clone(),
+                AnnotationPlace::TimeMs(_) => String::new(),
+            };
+            let place = super::reader::place_label(annotate::spot(a), &toc);
+            (
+                a.clone(),
+                locator,
+                place,
+                annotate::when_label(a.created_at_ms),
+            )
+        };
+        let bookmarks: Vec<_> = list
+            .iter()
+            .filter(|a| a.kind == AnnotationKind::Bookmark && fits(a))
+            .map(row)
+            .collect();
+        let marked: Vec<_> = list
+            .iter()
+            .filter(|a| a.kind != AnnotationKind::Bookmark && fits(a))
+            .map(row)
+            .collect();
+        let elsewhere = list.iter().filter(|a| !fits(a)).count();
+        (bookmarks, marked, elsewhere)
+    };
+    let (bookmarks, marked, elsewhere) = shown_notes;
+    let selected = selection.read().clone();
+    let problem = notes.problem.read().clone();
+    let stale = *notes.stale.read();
+    let writing = draft.read().clone();
     let toggle = EventHandler::new(move |which: Panel| {
         let next = if *panel.peek() == Some(which) {
             None
@@ -1693,6 +2260,14 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         onclick: move |_| apply.call(ReaderSettings { pdf_fit: current.pdf_fit.toggled(), ..current }),
                         "{PdfFit::Width.label()}"
                     }
+                    button {
+                        class: "pharos-control",
+                        r#type: "button",
+                        aria_label: "Notes",
+                        aria_pressed: "{open == Some(Panel::Notes)}",
+                        onclick: move |_| toggle.call(Panel::Notes),
+                        "Notes"
+                    }
                 } else {
                     if back.read().is_some() {
                         button {
@@ -1718,6 +2293,41 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         aria_pressed: "{open == Some(Panel::Contents)}",
                         onclick: move |_| toggle.call(Panel::Contents),
                         "Contents"
+                    }
+                    button {
+                        class: "pharos-control",
+                        r#type: "button",
+                        aria_label: "Notes",
+                        aria_pressed: "{open == Some(Panel::Notes)}",
+                        onclick: move |_| toggle.call(Panel::Notes),
+                        "Notes"
+                    }
+                    if let Some(sel) = selected.clone() {
+                        // Pressing these must not move the selection they act on.
+                        button {
+                            class: "pharos-control",
+                            r#type: "button",
+                            disabled: !online || busy,
+                            title: if online { "Highlight the selected text" } else { annotate::NEEDS_CONNECTION },
+                            onmousedown: move |e| e.prevent_default(),
+                            onclick: {
+                                let sel = sel.clone();
+                                move |_| add_highlight(sel.clone(), String::new())
+                            },
+                            "Highlight"
+                        }
+                        button {
+                            class: "pharos-control",
+                            r#type: "button",
+                            disabled: !online || busy,
+                            title: if online { "Add a note to the selected text" } else { annotate::NEEDS_CONNECTION },
+                            onmousedown: move |e| e.prevent_default(),
+                            onclick: move |_| {
+                                draft.set(Some(Draft { editing: None, selected: Some(sel.clone()), text: String::new() }));
+                                panel.set(Some(Panel::Notes));
+                            },
+                            "Add note"
+                        }
                     }
                     button {
                         class: "pharos-control",
@@ -1819,6 +2429,181 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if open == Some(Panel::Notes) {
+                div { class: "pharos-reader-panel pharos-reader-notes", role: "region", aria_label: "Notes",
+                    if let Some(message) = problem.clone() {
+                        p { class: "pharos-reader-notes-problem", role: "alert", "{message}" }
+                    }
+                    if stale {
+                        p { class: "pharos-muted", role: "status", "Showing the ones kept on this device from the last time they loaded." }
+                    }
+                    h3 { class: "pharos-reader-notes-heading", "Bookmarks" }
+                    button {
+                        class: "pharos-button-secondary is-small",
+                        r#type: "button",
+                        disabled: !online || busy,
+                        onclick: move |_| bookmark_here.call(()),
+                        "Bookmark this page"
+                    }
+                    if !online {
+                        p { class: "pharos-muted", "{annotate::NEEDS_CONNECTION}" }
+                    }
+                    if bookmarks.is_empty() {
+                        p { class: "pharos-muted", "No bookmarks yet." }
+                    }
+                    ul {
+                        for (a, locator, place, when) in bookmarks {
+                            li { key: "{a.id}", class: "pharos-reader-note-row",
+                                button {
+                                    class: "pharos-reader-toc-row",
+                                    r#type: "button",
+                                    onclick: move |_| go_place.call((locator.clone(), "bookmark")),
+                                    "{place} · {when}"
+                                }
+                                button {
+                                    class: "pharos-button-quiet is-small",
+                                    r#type: "button",
+                                    aria_label: "Remove the bookmark at {place}",
+                                    disabled: !online || busy,
+                                    onclick: move |_| notes.remove(a.id),
+                                    "Remove"
+                                }
+                            }
+                        }
+                    }
+                    h3 { class: "pharos-reader-notes-heading", "Search" }
+                    if pdf {
+                        p { class: "pharos-muted", "{super::reader::PDF_SEARCH_NOTE}" }
+                    } else {
+                        form {
+                            class: "pharos-reader-search",
+                            role: "search",
+                            onsubmit: move |e| {
+                                e.prevent_default();
+                                run_search.call(());
+                            },
+                            input {
+                                r#type: "search",
+                                aria_label: "Search in this book",
+                                placeholder: "Search in this book",
+                                value: "{query}",
+                                oninput: move |e| query.set(e.value()),
+                            }
+                            button { class: "pharos-button-secondary is-small", r#type: "submit", "Search" }
+                        }
+                        if let Some(line) = search_line.read().clone() {
+                            p { class: "pharos-muted", role: "status", "{line}" }
+                        }
+                        ul {
+                            for (i, (at, snippet)) in hits.read().iter().cloned().enumerate() {
+                                li { key: "{i}",
+                                    button {
+                                        class: "pharos-reader-toc-row",
+                                        r#type: "button",
+                                        onclick: move |_| go_place.call((at.to_string(), "search")),
+                                        span { class: "pharos-muted", "{super::reader::place_label(annotate::Spot::Text(at), &toc.read())} · " }
+                                        "{snippet}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    h3 { class: "pharos-reader-notes-heading", "Highlights and notes" }
+                    if pdf {
+                        p { class: "pharos-muted", "{super::reader::PDF_HIGHLIGHT_NOTE}" }
+                    } else {
+                        if marked.is_empty() && writing.is_none() {
+                            p { class: "pharos-muted", "Select text on the page, then choose Highlight or Add note at the top." }
+                        }
+                        if let Some(d) = writing.clone() {
+                            div { class: "pharos-reader-note-draft", role: "group", aria_label: "Note",
+                                if let Some(sel) = &d.selected {
+                                    blockquote { "{annotate::quote_of(&sel.text)}" }
+                                }
+                                textarea {
+                                    aria_label: "Your note",
+                                    rows: "4",
+                                    value: "{d.text}",
+                                    oninput: move |e| {
+                                        let text = e.value();
+                                        draft.with_mut(|d| {
+                                            if let Some(d) = d {
+                                                d.text = text;
+                                            }
+                                        });
+                                    },
+                                }
+                                if annotate::note_too_long(&d.text) {
+                                    p { role: "alert", "The note is {d.text.len()} bytes; at most {annotate::MAX_NOTE_BYTES} are kept." }
+                                }
+                                button {
+                                    class: "pharos-button-secondary is-small",
+                                    r#type: "button",
+                                    disabled: !online || busy || annotate::note_too_long(&d.text),
+                                    onclick: {
+                                        let d = d.clone();
+                                        move |_| match (d.editing, d.selected.clone()) {
+                                            (Some(aid), _) => notes.edit(aid, d.text.trim().to_owned(), move || draft.set(None)),
+                                            (None, Some(sel)) => add_highlight(sel, d.text.clone()),
+                                            (None, None) => draft.set(None),
+                                        }
+                                    },
+                                    "Save"
+                                }
+                                button {
+                                    class: "pharos-button-quiet is-small",
+                                    r#type: "button",
+                                    onclick: move |_| draft.set(None),
+                                    "Cancel"
+                                }
+                                if !online {
+                                    p { class: "pharos-muted", "{annotate::NEEDS_CONNECTION}" }
+                                }
+                            }
+                        }
+                        ul {
+                            for (a, locator, place, when) in marked {
+                                li { key: "{a.id}", class: "pharos-reader-note-row",
+                                    button {
+                                        class: "pharos-reader-toc-row",
+                                        r#type: "button",
+                                        onclick: move |_| go_place.call((locator.clone(), "highlight")),
+                                        span { class: "pharos-muted", "{annotate::kind_title(a.kind)} · {place} · {when}" }
+                                        if !a.quote.is_empty() {
+                                            q { class: "pharos-reader-note-quote", "{a.quote}" }
+                                        }
+                                        if !a.note.is_empty() {
+                                            span { class: "pharos-reader-note-text", "{a.note}" }
+                                        }
+                                    }
+                                    button {
+                                        class: "pharos-button-quiet is-small",
+                                        r#type: "button",
+                                        aria_label: "Edit the note at {place}",
+                                        disabled: !online || busy,
+                                        onclick: {
+                                            let (aid, text) = (a.id, a.note.clone());
+                                            move |_| draft.set(Some(Draft { editing: Some(aid), selected: None, text: text.clone() }))
+                                        },
+                                        if a.note.is_empty() { "Add note" } else { "Edit note" }
+                                    }
+                                    button {
+                                        class: "pharos-button-quiet is-small",
+                                        r#type: "button",
+                                        aria_label: "Remove the highlight at {place}",
+                                        disabled: !online || busy,
+                                        onclick: move |_| notes.remove(a.id),
+                                        "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if elsewhere > 0 {
+                        p { class: "pharos-muted", "{elsewhere} more are in another format of this book." }
                     }
                 }
             }

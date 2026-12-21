@@ -8265,6 +8265,54 @@ body:has(.pharos-reader) {
 .pharos-reader-toc-row:focus-visible {
   background: var(--px-color-surface-raised);
 }
+/* The Notes panel (spec 051): bookmarks, search, highlights and notes. */
+.pharos-reader-notes-heading {
+  margin: 1rem 0 0.5rem;
+  font-size: 1rem;
+}
+.pharos-reader-notes-heading:first-of-type {
+  margin-top: 0;
+}
+.pharos-reader-note-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.25rem;
+}
+.pharos-reader-note-row .pharos-reader-toc-row {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.pharos-reader-note-quote {
+  font-style: italic;
+}
+.pharos-reader-notes-problem {
+  color: var(--px-color-danger);
+}
+.pharos-reader-search {
+  display: flex;
+  gap: 0.25rem;
+  margin-bottom: 0.5rem;
+}
+.pharos-reader-search input {
+  flex: 1;
+  min-width: 0;
+}
+.pharos-reader-note-draft {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 0.5rem 0;
+}
+.pharos-reader-note-draft blockquote {
+  margin: 0;
+  font-style: italic;
+}
+.pharos-reader-note-draft textarea {
+  width: 100%;
+  font: inherit;
+}
 .pharos-reader-setting {
   display: flex;
   flex-wrap: wrap;
