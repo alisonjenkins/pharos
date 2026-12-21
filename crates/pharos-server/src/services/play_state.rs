@@ -602,7 +602,7 @@ const AUDIOBOOK_FINISH_SLACK_TICKS: u64 = 60 * pharos_core::time::TICKS_PER_SECO
 /// Whether a stop at `position` of `runtime` (ticks; 0 when unknown) ends
 /// the item: past the played threshold (`threshold_pct` of the runtime), or
 /// for an audiobook's track also no more than a minute from its end.
-fn finished(runtime: u64, position: u64, threshold_pct: u32, audiobook: bool) -> bool {
+pub(crate) fn finished(runtime: u64, position: u64, threshold_pct: u32, audiobook: bool) -> bool {
     let complement = 100u64.saturating_sub(u64::from(threshold_pct));
     let mut slack = runtime / 100 * complement;
     if audiobook {
@@ -611,7 +611,7 @@ fn finished(runtime: u64, position: u64, threshold_pct: u32, audiobook: bool) ->
     runtime > 0 && position >= runtime.saturating_sub(slack)
 }
 
-fn announce(
+pub(crate) fn announce(
     state: &AppState,
     user: &User,
     item_id: u64,

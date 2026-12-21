@@ -13,6 +13,7 @@ pub mod lyrics;
 pub mod metadata_edit;
 pub mod metadata_text;
 pub mod mix;
+pub mod offline_progress;
 pub mod person;
 pub mod play_holds;
 pub mod play_state;
