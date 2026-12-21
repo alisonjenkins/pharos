@@ -911,6 +911,12 @@ pub fn page_origin() -> String {
     String::new()
 }
 
+/// Where a link sent to someone else points: the server itself, since the
+/// app's page has no origin a person could open (B1579).
+pub fn link_origin() -> String {
+    server()
+}
+
 pub async fn copy_text(_text: &str) -> bool {
     false
 }

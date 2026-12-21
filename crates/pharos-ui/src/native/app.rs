@@ -7671,7 +7671,7 @@ fn Player(
         .id
         .as_ref()
         .filter(|_| group.active)
-        .map(|id| invite_url(&platform::page_origin(), id));
+        .map(|id| invite_url(&platform::link_origin(), id));
     // Bumped when the toast's time is up, so the page draws without it.
     let toast_expired = use_signal(|| 0u32);
     let _ = toast_expired();
@@ -11607,6 +11607,15 @@ mod tests {
             Route::parse("/ui/together/0a1b-2c"),
             Route::TogetherGroup("0a1b-2c".into())
         );
+    }
+
+    /// The Android apps' page has no origin of its own, so their invite
+    /// points at the server: a link someone else can open (B1579).
+    #[test]
+    fn an_invite_from_the_android_apps_is_a_whole_address() {
+        let url = invite_url(&crate::native::tv_page::server_base(None), "g1");
+        assert!(url.starts_with("https://"), "{url}");
+        assert!(url.ends_with("/ui/together/g1"), "{url}");
     }
 
     #[test]

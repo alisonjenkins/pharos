@@ -1535,6 +1535,11 @@ pub fn page_origin() -> String {
         .unwrap_or_default()
 }
 
+/// Where a link sent to someone else points: this page's own origin.
+pub fn link_origin() -> String {
+    page_origin()
+}
+
 /// Puts `text` on the clipboard; `false` when the browser refused or has no
 /// clipboard (`navigator.clipboard` needs a secure context, so plain-http
 /// LAN pages have none).
