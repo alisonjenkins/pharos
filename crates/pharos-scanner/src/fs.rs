@@ -2175,6 +2175,7 @@ impl<P: Prober> FsScanner<P> {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
     }
 
@@ -2277,10 +2278,39 @@ impl<P: Prober> FsScanner<P> {
                 } else {
                     info.kind
                 };
+                // FR-906 (V1607): an extra of a film or show is a video of
+                // its own, listed only on its owner's page, never an episode
+                // (a show's extras were season-0 specials before, B1591).
+                let extra =
+                    if lesson.is_none() && matches!(kind, MediaKind::Movie | MediaKind::Episode) {
+                        crate::extras::classify_extra(&path)
+                    } else {
+                        None
+                    };
+                let (kind, title) = match &extra {
+                    Some(of) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            extra = of.kind.as_str(),
+                            owner = %of.owner_folder,
+                            "scanner: video is an extra"
+                        );
+                        metrics::counter!(
+                            "pharos_scan_extra_total",
+                            "kind" => of.kind.as_str()
+                        )
+                        .increment(1);
+                        let title = crate::extras::extra_title(&path, of).unwrap_or(title);
+                        (MediaKind::Movie, title)
+                    }
+                    None => (kind, title),
+                };
                 // Every probe path (full scan, edition grouping, watcher)
                 // goes through here, so 3D resolution happens once.
                 resolve_item_3d_format(&path, kind, &mut probe);
-                let series = if let Some(lesson) = lesson {
+                let series = if extra.is_some() {
+                    None
+                } else if let Some(lesson) = lesson {
                     Some(lesson.series)
                 } else if matches!(kind, MediaKind::Episode) {
                     episode_series_info(&path)
@@ -2318,6 +2348,7 @@ impl<P: Prober> FsScanner<P> {
                     match_confidence: None,
                     metadata_refreshed_at: None,
                     edition: None,
+                    extra,
                 })
             }
             Err(err) => {
@@ -5399,6 +5430,11 @@ fn parse_season_dir(name: &str) -> Option<u32> {
         return lower[1..].parse().ok();
     }
     None
+}
+
+/// [`looks_like_season_dir`] for the extras rules (ADR-0170).
+pub(crate) fn looks_like_season_name(name: &str) -> bool {
+    looks_like_season_dir(name)
 }
 
 fn looks_like_season_dir(name: &str) -> bool {
@@ -12541,7 +12577,15 @@ mod tests {
             episode("Show BG II [Season 2] [480p]", None, None),
             "a half-numbered recap is not episode 14"
         );
-        assert_eq!(shape("Bloopers"), episode("Show AZ", Some(0), None));
+        // B1591 / V1607: an extras folder's video is now the show's extra,
+        // not a season-0 special.
+        assert_eq!(shape("Bloopers"), (MediaKind::Movie, None, None, None));
+        let extra = find("Bloopers").extra.clone().unwrap();
+        assert_eq!(extra.kind, pharos_core::ExtraKind::Other);
+        assert_eq!(
+            extra.owner_folder,
+            root.join("TV/Show AZ").to_string_lossy().into_owned()
+        );
         assert_eq!(
             find("loose - 07").kind,
             MediaKind::Movie,
