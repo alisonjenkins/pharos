@@ -436,7 +436,8 @@ async fn recommended_programs_is_registered_because_home_dies_on_its_404() {
 /// B267: a user whose `EnableLiveTvAccess` is off meets live TV as if none
 /// were configured: `IsEnabled` false, empty channel and programme lists,
 /// 404 for a channel and its stream. Each route counts once under
-/// `pharos_live_tv_access_denied_total{route}`; a permitted user is served.
+/// `pharos_live_tv_access_denied_total{route,reason="switch_off"}`; a
+/// permitted user is served.
 /// Disarm check: with `backend_for` ignoring the policy, the denied user is
 /// shown the channels.
 #[actix_web::test]
@@ -495,20 +496,23 @@ async fn live_tv_access_off_reads_as_not_configured() {
         if key.key().name() != "pharos_live_tv_access_denied_total" {
             continue;
         }
-        let route = key
-            .key()
-            .labels()
-            .find(|l| l.key() == "route")
-            .map(|l| l.value().to_string())
-            .unwrap_or_default();
+        let label = |name: &str| {
+            key.key()
+                .labels()
+                .find(|l| l.key() == name)
+                .map(|l| l.value().to_string())
+                .unwrap_or_default()
+        };
         if let metrics_util::debugging::DebugValue::Counter(n) = value {
-            *denied.entry(route).or_insert(0) += n;
+            *denied
+                .entry(format!("{} {}", label("route"), label("reason")))
+                .or_insert(0) += n;
         }
     }
     let expected: std::collections::BTreeMap<String, u64> =
         ["channel", "channels", "info", "programs", "stream"]
             .into_iter()
-            .map(|r| (r.to_string(), 1))
+            .map(|r| (format!("{r} switch_off"), 1))
             .collect();
     assert_eq!(denied, expected);
 }
