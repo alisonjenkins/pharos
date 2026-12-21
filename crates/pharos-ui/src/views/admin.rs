@@ -378,6 +378,10 @@ pub struct AdminViewProps {
     /// The devices whose sound formats are being saved; their toggles wait.
     #[props(default)]
     pub device_saving: std::collections::BTreeSet<String>,
+    /// The users whose policy save, or the reload after it, has not landed;
+    /// their policy controls wait (B1590 review).
+    #[props(default)]
+    pub policy_saving: std::collections::BTreeSet<String>,
     /// The Metadata tab's search box and its hits.
     #[props(default)]
     pub metadata_search: DeepSearchState,
@@ -529,6 +533,7 @@ pub fn AdminView(props: AdminViewProps) -> Element {
                                 users: props.users.clone(),
                                 rating_choices: props.rating_choices.clone(),
                                 current_user_id: props.current_user_id.clone(),
+                                policy_saving: props.policy_saving.clone(),
                                 on_action,
                             }
                         },
@@ -610,6 +615,7 @@ fn UsersPane(
     users: Vec<AdminUser>,
     rating_choices: Vec<RatingChoice>,
     current_user_id: String,
+    policy_saving: std::collections::BTreeSet<String>,
     on_action: EventHandler<AdminAction>,
 ) -> Element {
     let mut new_name = use_signal(String::new);
@@ -625,6 +631,7 @@ fn UsersPane(
                     AdminUserRow {
                         key: "{user.id}",
                         is_self: user.id == current_user_id,
+                        saving: policy_saving.contains(&user.id),
                         rating_choices: rating_choices.clone(),
                         user,
                         on_action,
@@ -701,6 +708,24 @@ fn age_limit_options(max: Option<i32>, choices: &[RatingChoice]) -> Vec<(Option<
     out
 }
 
+/// The users whose policy controls wait: a save in flight (`None`), or one
+/// that finished at sequence number `n` while the users list on screen was
+/// loaded before it (`loaded_at < n`, or no list yet). A list loaded at or
+/// after `n` holds that save, so the user is free again (B1590 review).
+pub fn policy_saves_pending(
+    saving: &std::collections::BTreeMap<String, Option<u64>>,
+    loaded_at: Option<u64>,
+) -> std::collections::BTreeSet<String> {
+    saving
+        .iter()
+        .filter(|(_, saved_at)| match (saved_at, loaded_at) {
+            (None, _) | (Some(_), None) => true,
+            (Some(n), Some(loaded)) => loaded < *n,
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// FR-903 — an account's age rating limit, set by an admin. The server hides
 /// everything above it (and unrated titles, when asked) from that account in
 /// every list, search and stream.
@@ -710,6 +735,8 @@ fn AgeLimitRow(
     max: Option<i32>,
     blocks_unrated: bool,
     choices: Vec<RatingChoice>,
+    /// A policy save for this user has not landed yet: the controls wait.
+    saving: bool,
     on_action: EventHandler<AdminAction>,
 ) -> Element {
     let options = age_limit_options(max, &choices);
@@ -722,6 +749,8 @@ fn AgeLimitRow(
             label { r#for: "{select_id}", "Age limit" }
             select {
                 id: "{select_id}",
+                disabled: saving,
+                aria_busy: "{saving}",
                 onchange: move |ev| {
                     let next = ev.value().parse::<i32>().ok();
                     on_action.call(AdminAction::SetUserPolicy {
@@ -747,6 +776,7 @@ fn AgeLimitRow(
                     role: "switch",
                     aria_checked: "{blocks_unrated}",
                     aria_labelledby: "{unrated_id}",
+                    disabled: saving,
                     onclick: move |_| on_action.call(AdminAction::SetUserPolicy {
                         user_id: id_for_unrated.clone(),
                         edit: PolicyEdit::HideUnrated(!blocks_unrated),
@@ -787,6 +817,10 @@ struct AdminUserRowProps {
     /// cannot lock themselves out from here), and their own password is
     /// changed in Settings, which asks for the current one.
     is_self: bool,
+    /// A policy save for this user has not landed yet: its policy controls
+    /// wait, so two quick picks cannot land out of order (B1590 review).
+    #[props(default)]
+    saving: bool,
     on_action: EventHandler<AdminAction>,
 }
 
@@ -845,7 +879,7 @@ fn AdminUserRow(props: AdminUserRowProps) -> Element {
                     role: "switch",
                     aria_checked: "{is_admin}",
                     aria_labelledby: "{switch_id}",
-                    disabled: is_self,
+                    disabled: is_self || props.saving,
                     title: if is_self { "You can't remove your own admin rights" },
                     onclick: move |_| on_action.call(AdminAction::SetUserPolicy {
                         user_id: id_for_policy.clone(),
@@ -859,6 +893,7 @@ fn AdminUserRow(props: AdminUserRowProps) -> Element {
                     max: user.max_parental_rating,
                     blocks_unrated: user.blocks_unrated,
                     choices: props.rating_choices.clone(),
+                    saving: props.saving,
                     on_action,
                 }
             }
@@ -3635,6 +3670,69 @@ mod tests {
         assert!(html.contains("manage-age-limit-kid"), "{html}");
         assert!(!html.contains("manage-age-limit-me"), "{html}");
         assert!(html.contains("Hide titles with no rating"), "{html}");
+    }
+
+    /// B1590 review: while one user's policy save (or the reload after it)
+    /// is pending, that user's admin switch, age limit picker and unrated
+    /// switch are disabled; another user's stay live.
+    #[test]
+    fn a_user_whose_policy_is_saving_has_its_policy_controls_disabled() {
+        fn user(id: &str) -> AdminUser {
+            AdminUser {
+                id: id.into(),
+                name: id.into(),
+                max_parental_rating: Some(13),
+                blocks_unrated: true,
+                ..AdminUser::default()
+            }
+        }
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                AdminView {
+                    users: vec![user("kid"), user("teen")],
+                    rating_choices: vec![RatingChoice { score: 13, labels: vec!["PG-13".into()] }],
+                    current_user_id: "me".to_string(),
+                    status: None,
+                    on_action: |_| {},
+                    active_tab: AdminTab::Users,
+                    policy_saving: std::collections::BTreeSet::from(["kid".to_string()]),
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        let card = |id: &str| {
+            html.split("<li")
+                .find(|c| c.contains(&format!("data-user-id=\"{id}\"")))
+                .and_then(|c| c.split("</li>").next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let disabled = |c: &str| c.matches("disabled=true").count();
+        assert_eq!(disabled(&card("kid")), 3, "{html}");
+        assert_eq!(disabled(&card("teen")), 0, "{html}");
+    }
+
+    #[test]
+    fn a_policy_save_holds_its_user_until_a_reload_after_it_lands() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let mut saving = BTreeMap::new();
+        saving.insert("kid".to_string(), None);
+        saving.insert("teen".to_string(), Some(2));
+        saving.insert("gran".to_string(), Some(1));
+        // In flight, and saved after the list on screen began loading.
+        assert_eq!(
+            policy_saves_pending(&saving, Some(1)),
+            set(&["kid", "teen"])
+        );
+        // No list yet: nothing finished has been seen.
+        assert_eq!(
+            policy_saves_pending(&saving, None),
+            set(&["gran", "kid", "teen"])
+        );
+        // A list that began at or after a save holds it.
+        assert_eq!(policy_saves_pending(&saving, Some(2)), set(&["kid"]));
     }
 
     #[test]

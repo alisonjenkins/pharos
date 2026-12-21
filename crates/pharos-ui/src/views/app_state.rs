@@ -592,6 +592,16 @@ pub fn AdminPane(
             on_tab.call(tab);
         }
     });
+    // One policy save per user at a time (B1590 review): two quick picks
+    // for one user would otherwise run as independent tasks and could land
+    // out of order, the earlier pick winning. A user's entry is `None` while
+    // their save is in flight, then the policy-save sequence number it
+    // finished at; their controls stay disabled until a users load that
+    // began at or after that number has landed, so the next pick starts from
+    // what the server now holds. Different users stay independent.
+    let policy_saving =
+        use_signal::<std::collections::BTreeMap<String, Option<u64>>>(Default::default);
+    let policy_save_seq = use_signal(|| 0u64);
     let users_resource = {
         let base = server_base.clone();
         let token = access_token;
@@ -600,7 +610,8 @@ pub fn AdminPane(
             let _bust = reload_signal.read();
             let base = base.clone();
             let token = token.peek().clone();
-            async move { fetch_admin_users(&base, &token).await }
+            let started_at = *policy_save_seq.peek();
+            async move { (started_at, fetch_admin_users(&base, &token).await) }
         })
     };
     let libraries_resource = {
@@ -870,9 +881,25 @@ pub fn AdminPane(
         let mut device_deny_saved_signal = device_deny_saved;
         let mut device_saving_signal = device_saving;
         let mut device_save_seq_signal = device_save_seq;
+        let mut policy_saving_signal = policy_saving;
+        let mut policy_save_seq_signal = policy_save_seq;
         move |action: AdminAction| {
             let token = access_token.peek().clone();
             let base = server_base.clone();
+            if let AdminAction::SetUserPolicy { user_id, .. } = &action {
+                let loaded_at = users_resource
+                    .peek()
+                    .as_ref()
+                    .map(|(started_at, _)| *started_at);
+                let busy = crate::views::admin::policy_saves_pending(
+                    &policy_saving_signal.peek(),
+                    loaded_at,
+                );
+                if busy.contains(user_id) {
+                    return;
+                }
+                policy_saving_signal.write().insert(user_id.clone(), None);
+            }
             if let AdminAction::SetDeviceAudioDeny { device_id, .. } = &action {
                 if !device_saving_signal.write().insert(device_id.clone()) {
                     return;
@@ -898,7 +925,7 @@ pub fn AdminPane(
                 users_resource
                     .peek()
                     .as_ref()
-                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|(_, r)| r.as_ref().ok())
                     .and_then(|users| users.iter().find(|u| u.id == id))
                     .map_or_else(|| id.to_string(), |u| u.name.clone())
             };
@@ -1046,7 +1073,15 @@ pub fn AdminPane(
                         }
                     },
                     AdminAction::SetUserPolicy { user_id, edit } => {
-                        match set_user_policy(&base, &token, &user_id, &edit).await {
+                        let saved = set_user_policy(&base, &token, &user_id, &edit).await;
+                        // Held until the reload below has landed; the reload
+                        // starts at this number.
+                        let seq = *policy_save_seq_signal.peek() + 1;
+                        policy_save_seq_signal.set(seq);
+                        policy_saving_signal
+                            .write()
+                            .insert(user_id.clone(), Some(seq));
+                        match saved {
                             Ok(()) => status_signal.set(Some(match &edit {
                                 PolicyEdit::Admin(true) => format!("{subject} is now an admin."),
                                 PolicyEdit::Admin(false) => {
@@ -1283,7 +1318,7 @@ pub fn AdminPane(
         AdminTab::Users => users_resource
             .read_unchecked()
             .as_ref()
-            .and_then(|r| r.as_ref().err().cloned()),
+            .and_then(|(_, r)| r.as_ref().err().cloned()),
         AdminTab::Libraries => libraries_resource
             .read_unchecked()
             .as_ref()
@@ -1328,9 +1363,16 @@ pub fn AdminPane(
         )
     });
     let users: Vec<AdminUser> = match users_resource.read_unchecked().as_ref() {
-        Some(Ok(v)) => v.clone(),
+        Some((_, Ok(v))) => v.clone(),
         _ => Vec::new(),
     };
+    let policy_saving_now = crate::views::admin::policy_saves_pending(
+        &policy_saving.read(),
+        users_resource
+            .read_unchecked()
+            .as_ref()
+            .map(|(started_at, _)| *started_at),
+    );
     let rating_choices: Vec<RatingChoice> = match ratings_resource.read_unchecked().as_ref() {
         Some(Ok(v)) => v.clone(),
         _ => Vec::new(),
@@ -1436,6 +1478,7 @@ pub fn AdminPane(
             deep_errors: deep_errors,
             deep_search: deep_search,
             device_saving: device_saving.read().clone(),
+            policy_saving: policy_saving_now,
             metadata_search: metadata_search,
             metadata: metadata,
             scan: scan,
