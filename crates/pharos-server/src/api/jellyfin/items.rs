@@ -4845,13 +4845,17 @@ pub(crate) fn apply_policy_scope(
     ratings: &crate::parental::ParentalRatingMap,
 ) {
     if !policy.enable_all_folders {
-        mq.allowed_library_wire_ids = if policy.enabled_folders.is_empty() {
-            // Restricted to *no* library: a sentinel wire id that matches no
-            // row (an empty allow-list means "unrestricted" to the store).
-            vec!["\u{0}__none__".to_string()]
+        if policy.enabled_folders.is_empty() {
+            // Restricted to *no* library: the query's explicit "match
+            // nothing" (an empty allow-list means "unrestricted" to the
+            // store). B1594: this was a NUL-carrying sentinel wire id, which
+            // Postgres refuses as a text parameter, so every listing for
+            // such an account answered 500 there.
+            mq.filters.ids_present = true;
+            mq.filters.ids.clear();
         } else {
-            policy.enabled_folders.clone()
-        };
+            mq.allowed_library_wire_ids = policy.enabled_folders.clone();
+        }
     }
     if let Some(max) = policy.max_parental_rating {
         mq.parental = Some(pharos_core::ParentalScope {
