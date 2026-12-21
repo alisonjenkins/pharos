@@ -69,7 +69,28 @@ impl ParentalRatingMap {
         if map.is_empty() {
             return Self::us_default();
         }
-        let mut entries: Vec<(String, i32)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        // The gate folds case, so labels that differ only by case are one
+        // rating: keep one entry, at the HIGHER (stricter) score, so the
+        // catalogue and the gate read the rating the same way.
+        let mut by_lc: HashMap<String, (String, i32)> = HashMap::new();
+        for (name, score) in map {
+            let lc = name.to_ascii_lowercase();
+            match by_lc.get(&lc) {
+                Some((kept, kept_score))
+                    if *kept_score > *score || (*kept_score == *score && kept <= name) => {}
+                _ => {
+                    by_lc.insert(lc, (name.clone(), *score));
+                }
+            }
+        }
+        if by_lc.len() != map.len() {
+            tracing::warn!(
+                configured = map.len(),
+                kept = by_lc.len(),
+                "[parental] names a rating twice in different case; the stricter score is used"
+            );
+        }
+        let mut entries: Vec<(String, i32)> = by_lc.into_values().collect();
         // Deterministic order (config maps are unordered): by score then name.
         entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         Self { entries }
@@ -149,6 +170,20 @@ mod tests {
     fn empty_config_falls_back_to_us_default() {
         let map = ParentalRatingMap::from_config(&HashMap::new());
         assert_eq!(map, ParentalRatingMap::us_default());
+    }
+
+    /// One rating, one score: labels that differ only by case keep the
+    /// stricter score, in the catalogue and the gate alike.
+    #[test]
+    fn a_rating_named_twice_in_different_case_keeps_the_stricter_score() {
+        let mut cfg = HashMap::new();
+        cfg.insert("PG".to_string(), 5);
+        cfg.insert("pg".to_string(), 15);
+        let map = ParentalRatingMap::from_config(&cfg);
+        assert_eq!(map.entries().len(), 1, "{:?}", map.entries());
+        assert_eq!(map.entries()[0].1, 15);
+        assert!(map.allowed_ratings_lc(10).is_empty());
+        assert_eq!(map.allowed_ratings_lc(15), vec!["pg".to_string()]);
     }
 
     #[test]
