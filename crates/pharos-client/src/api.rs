@@ -819,7 +819,7 @@ pub struct MyDevice {
     /// (051 FR-801).
     pub app: String,
     /// Unix ms of its latest use, else of its sign-in; 0 from a server
-    /// before schemaVersion 57.
+    /// before schemaVersion 56.
     pub last_used_at_ms: i64,
 }
 
