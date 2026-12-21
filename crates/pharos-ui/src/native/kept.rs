@@ -279,6 +279,30 @@ pub fn server_place_to_adopt<'a>(
     }
 }
 
+/// How much further another device must have read for its place to be
+/// offered: closer than this is the same page give or take a layout.
+pub const OFFER_AHEAD: f32 = 0.02;
+
+/// The server's place to OFFER on a kept book that is open (spec 051
+/// FR-106): one [`server_place_to_adopt`] would move to, that is also
+/// further through the book than this device's own place by
+/// [`OFFER_AHEAD`], and newer than the reading the reader already answered
+/// (`answered_at_ms`, Go or Stay), so the same reading is offered once. The
+/// reader is never moved without asking.
+pub fn server_place_to_offer<'a>(
+    book: &KeptBook,
+    queued: Option<&PendingSave>,
+    server: Option<&'a ReadPosition>,
+    turned: bool,
+    answered_at_ms: Option<i64>,
+) -> Option<&'a ReadPosition> {
+    let place = server_place_to_adopt(book, queued, server, turned)?;
+    let own = local_place(book, queued).map_or(0.0, |(_, fraction, _)| fraction);
+    let further = place.fraction > own + OFFER_AHEAD;
+    let unanswered = answered_at_ms.is_none_or(|at| place.read_at_ms > at);
+    (further && unanswered).then_some(place)
+}
+
 /// The line shown when a book is over the cap, or `None` when it may be
 /// kept. The same cap as opening (spec 036 FR-004).
 pub fn keep_refusal(bytes: u64, cap: Option<u64>) -> Option<String> {
@@ -668,6 +692,42 @@ mod tests {
             read_at_ms,
             ..book("1", 10)
         }
+    }
+
+    /// Spec 051 FR-106 (V1573): a further, newer place is offered once;
+    /// a nearer one, or one already answered, is not.
+    #[test]
+    fn a_further_place_is_offered_once() {
+        let kept = noted("mine", 100_000);
+        let theirs = server("theirs", 160_000);
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&theirs), false, None),
+            Some(&theirs)
+        );
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&theirs), false, Some(160_000)),
+            None,
+            "answered already"
+        );
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&theirs), false, Some(120_000)),
+            Some(&theirs),
+            "a newer reading than the one answered"
+        );
+        let nearer = ReadPosition {
+            fraction: 0.21,
+            ..server("theirs", 160_000)
+        };
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&nearer), false, None),
+            None,
+            "within a page of mine"
+        );
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&theirs), true, None),
+            None,
+            "the reader turned a page"
+        );
     }
 
     #[test]

@@ -392,6 +392,7 @@ fn a_downloaded_book_reopens_from_the_shelf_and_its_menu_removes_it() {
             size: PROSE.len(),
             memory: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();
@@ -457,6 +458,7 @@ fn a_damaged_saved_copy_is_downloaded_again_on_the_next_open() {
             size: 99,
             memory: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();
@@ -637,6 +639,7 @@ fn a_downloaded_book_s_detail_page_reads_and_removes() {
             size: PROSE.len(),
             memory: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();
@@ -1136,6 +1139,7 @@ fn a_download_that_cannot_be_asked_for_removes_what_it_wrote() {
             size: PROSE.len(),
             memory: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();

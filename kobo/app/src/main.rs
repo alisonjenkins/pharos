@@ -16,6 +16,7 @@ mod filters;
 mod letters;
 mod reading;
 mod shelf;
+mod sync;
 
 use api::{Account, Cover, CoverCache, Entry, Kind, Page, Report, Resumed, Section};
 use kobo_sdk::audio::{AudioMetadata, AudioPlayer};
@@ -1945,6 +1946,8 @@ impl KoboApp for Pharos {
     fn on_load(&mut self, context: &mut Context, key: &str, result: StoreResult) {
         if key == books::KEY {
             self.reading.loaded(&result);
+            // Places kept while offline are told again at start-up.
+            self.reading.flush(context);
             self.reading.fetch_known(context);
             self.refresh_covers(context);
             if matches!(self.view, View::Home) {
@@ -2113,6 +2116,11 @@ impl KoboApp for Pharos {
     }
 
     fn on_task(&mut self, context: &mut Context, task: TaskId, outcome: TaskOutcome) {
+        // Pharos answered, so the reader is online: tell it the places kept
+        // while it was not.
+        if matches!(outcome, TaskOutcome::Completed(_)) {
+            self.reading.flush(context);
+        }
         if let Some(playing) = self.playing.as_mut() {
             if playing.player.on_task(context, task, &outcome) {
                 if matches!(self.view, View::Player) {

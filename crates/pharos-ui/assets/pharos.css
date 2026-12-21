@@ -8141,6 +8141,19 @@ body:has(.pharos-reader) {
   padding: 0.5rem 0.75rem;
   border-bottom: var(--px-border) solid var(--px-color-border);
 }
+/* Another device's further place, offered once (spec 051 FR-106). */
+.pharos-reader-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.75rem;
+  border-bottom: var(--px-border) solid var(--px-color-border);
+}
+.pharos-reader-offer > span {
+  flex: 1;
+  min-width: 12rem;
+}
 .pharos-reader-title {
   flex: 1;
   min-width: 0;
