@@ -25,6 +25,11 @@ pub enum Phase {
     },
     /// Signed in; screens may call the API.
     Ready,
+    /// FR-901: the app knows no server (its build names none and none is
+    /// stored), or the viewer chose to change it; the address screen shows.
+    ServerAddress {
+        error: Option<String>,
+    },
 }
 
 /// `GET /pharos/session` after the socket would not open. Browsers hide a
@@ -105,6 +110,15 @@ pub enum Event {
     SignOutSubmitted,
     SignOutAnswered(SignOutReply),
     Retry,
+    /// FR-901: the attempt found no server to open.
+    NoServer {
+        epoch: u32,
+    },
+    /// The viewer asked to change server: the address screen shows.
+    ChangeServer,
+    /// The address screen's answer: `Ok` once the address is stored, and a
+    /// new attempt connects to it; `Err` with the sentence to show.
+    ServerChosen(Result<(), String>),
 }
 
 /// The sign-in screen's warning when a refused token could not be dropped.
@@ -418,6 +432,22 @@ impl Machine {
                 self.attempt = 0;
                 self.connect();
             }
+            Event::NoServer { epoch } if open(epoch) => {
+                self.phase = Phase::ServerAddress { error: None };
+            }
+            Event::ChangeServer => {
+                self.had_session = false;
+                self.phase = Phase::ServerAddress { error: None };
+            }
+            Event::ServerChosen(Ok(())) if matches!(self.phase, Phase::ServerAddress { .. }) => {
+                self.attempt = 0;
+                self.connect();
+            }
+            Event::ServerChosen(Err(error))
+                if matches!(self.phase, Phase::ServerAddress { .. }) =>
+            {
+                self.phase = Phase::ServerAddress { error: Some(error) };
+            }
             // A stale attempt's event, or one the current phase ignores.
             _ => {}
         }
@@ -553,6 +583,38 @@ mod tests {
             Phase::SignIn { error, .. } => error.as_deref(),
             other => panic!("not signing in: {other:?}"),
         }
+    }
+
+    /// FR-901 (V1610): no server shows the address screen; a refused
+    /// address stays there with its reason; a stored one connects anew; a
+    /// change from a session leaves it.
+    #[test]
+    fn the_address_screen_shows_until_a_server_is_chosen() {
+        let mut m = Machine::new();
+        m.apply(Event::NoServer { epoch: 0 });
+        assert_eq!(m.phase(), &Phase::ServerAddress { error: None });
+        m.apply(Event::ServerChosen(Err(
+            "The address must start with https://".into(),
+        )));
+        assert_eq!(
+            m.phase(),
+            &Phase::ServerAddress {
+                error: Some("The address must start with https://".into())
+            }
+        );
+        m.apply(Event::ServerChosen(Ok(())));
+        assert_eq!(m.phase(), &Phase::Connecting);
+        let epoch = m.epoch();
+        assert_ne!(epoch, 0, "a new attempt");
+        m.apply(Event::Resumed { epoch });
+        assert_eq!(m.phase(), &Phase::Ready);
+
+        m.apply(Event::ChangeServer);
+        assert_eq!(m.phase(), &Phase::ServerAddress { error: None });
+        // A stale attempt's answer does not leave the screen.
+        m.apply(Event::NoServer { epoch: 0 });
+        m.apply(Event::Resumed { epoch });
+        assert_eq!(m.phase(), &Phase::ServerAddress { error: None });
     }
 
     #[test]

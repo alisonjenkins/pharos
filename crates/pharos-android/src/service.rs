@@ -5,7 +5,10 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 /// Used when the app has stored no `https://` server (`credentials::SERVER_FILE`).
-pub(crate) const DEFAULT_SERVER: &str = "https://prototype.aliflix.alison-jenkins.com";
+/// The server the build names (`PHAROS_TV_SERVER`, as the app's), if any;
+/// with none and nothing stored the car waits for the app to choose one
+/// (spec 051 FR-901).
+pub(crate) const DEFAULT_SERVER: Option<&str> = option_env!("PHAROS_TV_SERVER");
 
 /// Sends the `log` crate's records (the content layer's) to logcat.
 pub(crate) struct ContentLog;
@@ -480,7 +483,20 @@ pub(crate) fn connect_library(env: &mut Env, ctx: &JObject) -> R<()> {
     let files = files_dir(env, ctx)?;
     let stored = content::credentials::load_server(Path::new(&files));
     let server_from = if stored.is_some() { "file" } else { "default" };
-    let server = stored.unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let Some(server) = stored.or_else(|| DEFAULT_SERVER.map(str::to_owned)) else {
+        // Nothing published: the next call tries again, once the app has
+        // stored the address its first screen asked for.
+        return Err("library server_from=none: no server chosen yet".to_owned());
+    };
+    // A server change marked the old server's music for removal.
+    let wipe = Path::new(&files).join(content::credentials::WIPE_AUDIO_FILE);
+    if std::fs::remove_file(&wipe).is_ok() {
+        let removed = std::fs::remove_dir_all(Path::new(&files).join("audio-cache"));
+        log(&format!(
+            "cache removed after a server change ok={}",
+            removed.is_ok()
+        ));
+    }
     let lib = content::Library::connect(
         &server,
         &content::credentials::token_path(Path::new(&files)),
