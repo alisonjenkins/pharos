@@ -1304,6 +1304,52 @@ async fn the_parental_cap_and_tags_hide_an_item_everywhere() {
     );
 }
 
+/// B1593 / V1612: the filter facets (`/Items/Filters`, `/Items/Filters2`)
+/// aggregate only what the user may open. A rating, genre, studio or tag that
+/// only a hidden item carries, and its count, would name that item.
+/// Disarm check: without `apply_policy_scope` in `build_facet_base`, the
+/// capped user is shown PG-13, Action and Pharos Studios.
+#[actix_web::test]
+async fn filter_facets_leave_out_what_the_policy_hides() {
+    let f = seed_rich().await;
+    let app = test::init_service(build_app(f.state.clone())).await;
+    let capped = UserPolicy {
+        // The rich item is rated PG-13; the other item is unrated.
+        max_parental_rating: Some(0),
+        ..UserPolicy::default()
+    };
+    let walled = UserPolicy {
+        enable_all_folders: false,
+        enabled_folders: Vec::new(),
+        ..UserPolicy::default()
+    };
+    let hidden = ["PG-13", "Action", "Drama", "Pharos Studios", "award-winner"];
+
+    // Positive control: unrestricted, the rich item's facets are there.
+    let open = test::call_service(&app, get(&f.user_token, "/Items/Filters2").to_request()).await;
+    let open = String::from_utf8(test::read_body(open).await.to_vec()).unwrap();
+    assert!(
+        hidden.iter().all(|v| open.contains(v)),
+        "control: unrestricted facets lack the rich item: {open}"
+    );
+
+    let mut failures = Vec::new();
+    for (label, policy) in [("parental_rating", capped), ("library", walled)] {
+        f.state.stores.set_policy(f.user_id, policy).await.unwrap();
+        for uri in ["/Items/Filters", "/Items/Filters2"] {
+            let resp = test::call_service(&app, get(&f.user_token, uri).to_request()).await;
+            assert_eq!(resp.status(), 200, "{label} {uri}");
+            let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+            for v in hidden {
+                if body.contains(v) {
+                    failures.push(format!("{label} {uri} names {v}: {body}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `pharos_syncplay_access_denied_total{need}` so far.
 fn syncplay_access_denied_total(
     snapshotter: &pharos_test_metrics::CumulativeSnapshotter,

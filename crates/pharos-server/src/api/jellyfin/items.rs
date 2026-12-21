@@ -380,12 +380,15 @@ struct QueryFiltersDto<'a> {
 }
 
 /// Build the base [`pharos_core::MediaQuery`] (parent + kind + user-data
-/// scope, NO sort/paging) the facet counts aggregate over.
+/// scope, NO sort/paging) the facet counts aggregate over, narrowed to what
+/// the user's policy lets them see (B1593): a facet value or count of an item
+/// the user may not open names that item.
 async fn build_facet_base(
     state: &AppState,
-    user_id: UserId,
+    user: &pharos_core::User,
     q: &FiltersQuery,
 ) -> Result<Option<pharos_core::MediaQuery>, actix_web::Error> {
+    let user_id = user.id;
     use pharos_core::{MediaQuery, UserDataQuery};
     let parent = resolve_parent_filter(state, q.parent_id.as_deref())
         .await
@@ -419,6 +422,7 @@ async fn build_facet_base(
             is_resumable: false,
         };
     }
+    apply_policy_scope(&mut mq, &user.policy, &state.parental_ratings);
     Ok(Some(mq))
 }
 
@@ -432,7 +436,7 @@ async fn items_filters_legacy(
     q: CiQuery<FiltersQuery>,
 ) -> Result<impl Responder, actix_web::Error> {
     use pharos_core::FacetRequest;
-    let Some(base) = build_facet_base(&state, user.0.id, &q).await? else {
+    let Some(base) = build_facet_base(&state, &user.0, &q).await? else {
         return Ok(crate::api::jellyfin::wire::json(
             &QueryFiltersLegacyDto::default(),
         ));
@@ -475,7 +479,7 @@ async fn items_filters2(
     q: CiQuery<FiltersQuery>,
 ) -> Result<impl Responder, actix_web::Error> {
     use pharos_core::FacetRequest;
-    let Some(base) = build_facet_base(&state, user.0.id, &q).await? else {
+    let Some(base) = build_facet_base(&state, &user.0, &q).await? else {
         return Ok(crate::api::jellyfin::wire::json(&QueryFiltersDto::default()));
     };
     let req = FacetRequest {
