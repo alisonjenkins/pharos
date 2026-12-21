@@ -210,7 +210,7 @@ impl UserDataStore for SqliteStore {
             "SELECT u.item_id, u.played, u.play_count, u.last_played_position_ticks,
                     u.is_favorite, u.last_played_at, u.audio_stream_index, u.subtitle_stream_index
              FROM user_data u JOIN media_items m ON m.id = u.item_id
-             WHERE u.user_id = ? AND m.kind = ?
+             WHERE u.user_id = ? AND m.kind = ? AND m.extra_type IS NULL
                AND (u.played <> 0 OR u.last_played_position_ticks > 0)
              ORDER BY u.last_played_at DESC, u.item_id DESC",
         )

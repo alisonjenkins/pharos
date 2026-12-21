@@ -75,6 +75,7 @@ async fn seed(dir: &std::path::Path) -> (web::Data<AppState>, String, std::path:
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();
@@ -281,6 +282,7 @@ async fn download_is_not_restricted_to_books() {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

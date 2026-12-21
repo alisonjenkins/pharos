@@ -123,6 +123,7 @@ async fn seed(book: Vec<u8>, name: &str, format: BookFormat, with_cache: bool) -
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

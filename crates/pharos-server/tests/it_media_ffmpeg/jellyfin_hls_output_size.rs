@@ -132,6 +132,7 @@ async fn seed(src: PathBuf, cache_dir: &Path) -> (web::Data<AppState>, String) {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

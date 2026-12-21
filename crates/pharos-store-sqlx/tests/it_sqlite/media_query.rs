@@ -81,6 +81,7 @@ fn synth_item(id: u64) -> MediaItem {
         match_confidence: None,
         metadata_refreshed_at: None,
         edition: None,
+        extra: None,
     }
 }
 
