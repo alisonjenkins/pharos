@@ -24,10 +24,10 @@ pub fn KeepControl(
     on_remove: EventHandler<()>,
 ) -> Element {
     let (label, working) = match (kept, busy) {
-        (true, false) => ("Remove from device", ""),
+        (true, false) => ("Remove download", ""),
         (true, true) => ("Removing…", "true"),
-        (false, false) => ("Keep offline", ""),
-        (false, true) => ("Keeping…", "true"),
+        (false, false) => ("Download", ""),
+        (false, true) => ("Downloading…", "true"),
     };
     rsx! {
         button {
@@ -75,9 +75,9 @@ pub fn AutoKeepSettings(settings: AutoKeep, on_change: EventHandler<AutoKeep>) -
         div { class: "pharos-settings-group pharos-kept-settings",
             label { class: "pharos-setting",
                 div { class: "pharos-setting-text",
-                    span { class: "pharos-setting-name", "Keep the book I'm reading" }
+                    span { class: "pharos-setting-name", "Download the book I'm reading" }
                     span { class: "pharos-setting-help",
-                        "Keeps the open book on this device while you read it and for 7 days after you last open it."
+                        "Downloads the open book to this device while you read it, and keeps it for 7 days after you last open it."
                     }
                 }
                 input {
@@ -91,9 +91,9 @@ pub fn AutoKeepSettings(settings: AutoKeep, on_change: EventHandler<AutoKeep>) -
             }
             label { class: "pharos-setting",
                 div { class: "pharos-setting-text",
-                    span { class: "pharos-setting-name", "Keep my last books" }
+                    span { class: "pharos-setting-name", "Download my last books" }
                     span { class: "pharos-setting-help",
-                        "Keeps the books you opened most recently, up to the number chosen here."
+                        "Downloads the books you opened most recently, up to the number chosen here."
                     }
                 }
                 input {
@@ -126,7 +126,7 @@ pub fn AutoKeepSettings(settings: AutoKeep, on_change: EventHandler<AutoKeep>) -
                 div { class: "pharos-setting-text",
                     span { class: "pharos-setting-name", "Space for automatic books" }
                     span { class: "pharos-setting-help",
-                        "The oldest opened of these books are removed when they take more. Books you keep by hand are never removed and do not count."
+                        "The oldest opened of these books are removed when they take more. Books you download yourself are never removed and do not count."
                     }
                 }
                 select {
@@ -163,7 +163,7 @@ pub fn KeptList(
 ) -> Element {
     if store.books.is_empty() {
         return rsx! {
-            p { class: "pharos-muted", id: "pharos-kept-empty", "No books are kept on this device." }
+            p { class: "pharos-muted", id: "pharos-kept-empty", "No books are downloaded on this device." }
         };
     }
     let total = total_label(&store);
@@ -221,7 +221,7 @@ fn KeptRow(
                     button {
                         class: "pharos-button pharos-button-secondary",
                         r#type: "button",
-                        aria_label: "Remove {name} now",
+                        aria_label: "Remove download: {name}, now",
                         // The pressed Remove is gone: keep keyboard focus here.
                         onmounted: move |e: MountedEvent| async move {
                             let _ = e.set_focus(true).await;
@@ -233,22 +233,22 @@ fn KeptRow(
                                 on_remove.call(id.clone());
                             }
                         },
-                        "Remove"
+                        "Remove download"
                     }
                     button {
                         class: "pharos-button pharos-button-secondary",
                         r#type: "button",
                         onclick: move |_| confirming.set(false),
-                        "Keep"
+                        "Don't remove"
                     }
                 }
             } else {
                 button {
                     class: "pharos-button pharos-button-secondary",
                     r#type: "button",
-                    aria_label: "Remove {name} from this device",
+                    aria_label: "Remove download: {name}",
                     onclick: move |_| if offline { confirming.set(true) } else { on_remove.call(id.clone()) },
-                    "Remove"
+                    "Remove download"
                 }
             }
             if let Some(why) = failed {
@@ -359,8 +359,14 @@ mod tests {
             }
         });
         assert!(html.contains("offline: once removed"), "{html}");
-        assert!(html.contains("Remove Invented Tale now"), "{html}");
-        assert!(html.contains(">Keep<"), "{html}");
+        assert!(
+            html.contains("Remove download: Invented Tale, now"),
+            "{html}"
+        );
+        assert!(
+            html.contains(">Don&#39;t remove<") || html.contains(">Don't remove<"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -372,13 +378,10 @@ mod tests {
             html.contains("Invented Tale") && html.contains("Another Made-up Book"),
             "{html}"
         );
-        assert!(html.contains("EPUB · 1.5 MB · kept by hand"), "{html}");
+        assert!(html.contains("EPUB · 1.5 MB · downloaded by you"), "{html}");
         assert!(html.contains("href=\"/ui/read/1\""), "{html}");
-        assert_eq!(html.matches(">Remove<").count(), 2, "{html}");
-        assert!(
-            html.contains("Remove Invented Tale from this device"),
-            "{html}"
-        );
+        assert_eq!(html.matches(">Remove download<").count(), 2, "{html}");
+        assert!(html.contains("Remove download: Invented Tale"), "{html}");
     }
 
     #[test]
@@ -386,7 +389,10 @@ mod tests {
         let html = render(
             || rsx! { WithNav { KeptList { store: KeptStore::new("u"), on_remove: |_| {} } } },
         );
-        assert!(html.contains("No books are kept on this device."), "{html}");
+        assert!(
+            html.contains("No books are downloaded on this device."),
+            "{html}"
+        );
         assert!(!html.contains("pharos-kept-list"), "{html}");
     }
 
@@ -414,12 +420,12 @@ mod tests {
     fn the_settings_show_the_defaults() {
         let html = settings_html(AutoKeep::default());
         assert!(
-            html.contains("Keep the book I&#39;m reading")
-                || html.contains("Keep the book I'm reading"),
+            html.contains("Download the book I&#39;m reading")
+                || html.contains("Download the book I'm reading"),
             "{html}"
         );
         assert!(html.contains("Space for automatic books"), "{html}");
-        assert!(html.contains("Keep my last books"), "{html}");
+        assert!(html.contains("Download my last books"), "{html}");
         for size in ["128 MiB", "256 MiB", "512 MiB", "1 GiB", "2 GiB"] {
             assert!(html.contains(size), "{size} in {html}");
         }
@@ -529,11 +535,11 @@ mod tests {
 
     #[test]
     fn the_button_offers_the_other_thing_than_the_book_is() {
-        assert!(control(false, false, None).contains(">Keep offline<"));
-        assert!(control(true, false, None).contains(">Remove from device<"));
+        assert!(control(false, false, None).contains(">Download<"));
+        assert!(control(true, false, None).contains(">Remove download<"));
         let busy = control(false, true, None);
         assert!(
-            busy.contains("disabled") && busy.contains("Keeping…"),
+            busy.contains("disabled") && busy.contains("Downloading…"),
             "{busy}"
         );
     }

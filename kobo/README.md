@@ -39,7 +39,7 @@ cannot be fetched leaves the tile's icon in its place.
 It also reads books. Choose **Books** on the home screen for your Pharos
 books as a grid of covers; a book that is on the reader carries a mark.
 Tap one for its detail page: the cover, author and the start of its
-description, with **Download and read** (or **Read** once it is on the
+description, with **Download** (or **Read** once it is on the
 reader), **Remove download**, and **About this book** for the whole
 description. Downloading shows its progress, and the reader remembers
 where you stopped. Books come from Pharos's `/Items/{id}/Download`, with the same

@@ -86,9 +86,9 @@ pub fn must_ask(count: Option<usize>) -> bool {
 /// record could not be read, which may still leave books in the cache.
 pub fn sign_out_warning(count: Option<usize>) -> String {
     match count {
-        Some(1) => "Signing out removes the book kept on this device. You will need a connection to read it again.".to_owned(),
-        Some(n) => format!("Signing out removes the {n} books kept on this device. You will need a connection to read them again."),
-        None => "Signing out removes any books kept on this device. You will need a connection to read them again.".to_owned(),
+        Some(1) => "Signing out removes the book downloaded to this device. You will need a connection to read it again.".to_owned(),
+        Some(n) => format!("Signing out removes the {n} books downloaded to this device. You will need a connection to read them again."),
+        None => "Signing out removes any books downloaded to this device. You will need a connection to read them again.".to_owned(),
     }
 }
 
@@ -292,20 +292,20 @@ mod tests {
     fn sign_out_asks_first_naming_the_kept_books() {
         let html = render_kept(me("ali", false), true, Some(3), true);
         assert!(
-            html.contains("Signing out removes the 3 books kept on this device."),
+            html.contains("Signing out removes the 3 books downloaded to this device."),
             "{html}"
         );
         assert!(html.contains(">Sign out and remove<"), "{html}");
         assert!(html.contains(">Cancel<"), "{html}");
         let one = render_kept(me("ali", false), true, Some(1), true);
         assert!(
-            one.contains("removes the book kept on this device"),
+            one.contains("removes the book downloaded to this device"),
             "{one}"
         );
         // An unreadable record may still leave books cached: ask anyway.
         let unknown = render_kept(me("ali", false), true, None, true);
         assert!(
-            unknown.contains("removes any books kept on this device"),
+            unknown.contains("removes any books downloaded to this device"),
             "{unknown}"
         );
     }
