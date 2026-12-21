@@ -928,6 +928,7 @@ impl OfflineLibrary {
             damage: None,
             book,
             read_position,
+            extras: Vec::new(),
             item,
         })
     }

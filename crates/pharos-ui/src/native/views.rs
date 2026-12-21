@@ -2415,6 +2415,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: Vec::new(),
@@ -3571,6 +3572,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: movie,
             overview: String::new(),
             genres: vec![],
@@ -3639,6 +3641,7 @@ mod tests {
         Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item,
             overview: "An overview.".into(),
             genres: vec!["Drama".into()],
@@ -3860,6 +3863,7 @@ mod tests {
         let detail = |path: &str| Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Episode),
             overview: String::new(),
             genres: vec![],
@@ -3909,6 +3913,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: vec![],
@@ -3966,6 +3971,7 @@ mod tests {
                 damage: None,
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
             }
         };
         let off = detail(false);
@@ -4003,6 +4009,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: movie.clone(),
             overview: "A heist.".into(),
             genres: vec!["Crime".into()],
@@ -4045,6 +4052,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: movie,
             overview: String::new(),
             genres: vec![],
@@ -4071,6 +4079,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: watched,
             overview: String::new(),
             genres: vec![],
@@ -4154,6 +4163,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: film,
             overview: String::new(),
             genres: vec![],
@@ -4186,6 +4196,7 @@ mod tests {
             let detail = Detail {
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
                 item: item(kind),
                 overview: String::new(),
                 genres: vec![],
@@ -4215,6 +4226,7 @@ mod tests {
             Detail {
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
                 item: i,
                 overview: String::new(),
                 genres: vec![],
@@ -4257,6 +4269,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Series),
             overview: String::new(),
             genres: vec![],
@@ -4292,6 +4305,7 @@ mod tests {
                 fraction,
                 read_at_ms: 0,
             }),
+            extras: Vec::new(),
             item: item(ItemKind::Book),
             overview: String::new(),
             genres: vec![],
@@ -4350,6 +4364,7 @@ mod tests {
                 page_count: 0,
             }),
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Book),
             overview: String::new(),
             genres: vec![],
@@ -4429,6 +4444,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Episode),
             overview: String::new(),
             genres: vec![],
@@ -4482,6 +4498,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: vec![],
@@ -4515,6 +4532,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: item(ItemKind::Movie),
             overview: String::new(),
             genres: vec![],
@@ -4893,6 +4911,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: song,
             overview: String::new(),
             genres: vec![],
@@ -4937,6 +4956,7 @@ mod tests {
         let detail = Detail {
             book: None,
             read_position: None,
+            extras: Vec::new(),
             item: song,
             overview: String::new(),
             genres: vec![],
