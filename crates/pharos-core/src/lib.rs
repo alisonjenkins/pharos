@@ -4782,6 +4782,74 @@ pub trait ReadPositionStore: Send + Sync {
     ) -> impl std::future::Future<Output = DomainResult<Vec<MediaId>>> + Send;
 }
 
+/// Why a listener flagged a song's lyrics (spec 051 FR-303). The stored form
+/// is [`LyricsFlagReason::label`], also the metric label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LyricsFlagReason {
+    /// The lyrics belong to another song.
+    WrongSong,
+    /// The lyrics are the right ones but out of time with the music.
+    OutOfTime,
+}
+
+impl LyricsFlagReason {
+    pub const ALL: [LyricsFlagReason; 2] =
+        [LyricsFlagReason::WrongSong, LyricsFlagReason::OutOfTime];
+
+    /// Stable string: the stored `reason` column and the metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            LyricsFlagReason::WrongSong => "wrong_song",
+            LyricsFlagReason::OutOfTime => "out_of_time",
+        }
+    }
+
+    /// The reason a stored label names, or `None` for an unknown one.
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.label() == label)
+    }
+}
+
+/// One stored lyrics flag, for the admin list (spec 051 FR-304).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsFlagRow {
+    pub item_id: MediaId,
+    /// The song's title, joined from the item.
+    pub item_name: String,
+    pub user_id: UserId,
+    pub user_name: String,
+    pub reason: LyricsFlagReason,
+    /// Unix seconds.
+    pub flagged_at: i64,
+}
+
+/// Lyrics flags (spec 051 FR-303, migration 0084). Split from [`MediaStore`]
+/// like [`ReadPositionStore`] so in-memory test stores need not implement it.
+pub trait LyricsFlagStore: Send + Sync {
+    /// Store one user's flag on one song. A flag already there (same song,
+    /// user and reason) is kept as it is: answers `true` when a new row was
+    /// stored, `false` when it was already there.
+    fn flag_lyrics(
+        &self,
+        item: MediaId,
+        user: UserId,
+        reason: LyricsFlagReason,
+        at: i64,
+    ) -> impl std::future::Future<Output = DomainResult<bool>> + Send;
+
+    /// Every flag, newest first.
+    fn lyrics_flags(
+        &self,
+    ) -> impl std::future::Future<Output = DomainResult<Vec<LyricsFlagRow>>> + Send;
+
+    /// Delete every flag on one song (an admin dismissing them); answers how
+    /// many rows went.
+    fn clear_lyrics_flags(
+        &self,
+        item: MediaId,
+    ) -> impl std::future::Future<Output = DomainResult<u64>> + Send;
+}
+
 /// Per-user free-form preferences (UserConfiguration + display
 /// preferences). Stored as JSON strings — the schema lives in
 /// jellyfin-web's UserConfigurationDto and varies by version, so

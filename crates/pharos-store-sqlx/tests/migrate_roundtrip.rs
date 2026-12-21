@@ -688,6 +688,8 @@ async fn seed_raw(store: &SqliteStore) {
         "INSERT INTO reader_passwords (id, user_id, label, hash, created_at, last_used_at, \
          revoked_at) SELECT 'abcdef', id, 'E-reader', '$argon2id$x', 1700000012, 1700000013, \
          NULL FROM users LIMIT 1",
+        "INSERT INTO lyrics_flags (item_id, user_id, reason, flagged_at) \
+         SELECT 1, id, 'out_of_time', 1700000014 FROM users LIMIT 1",
         "INSERT INTO episode_fingerprints (item_id, kind, points, schema_version) VALUES \
          (2, 'intro', X'01020304', 3)",
         "INSERT INTO media_segments (item_id, kind, start_ms, end_ms, detector, confidence, \

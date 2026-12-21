@@ -808,6 +808,39 @@ impl ReaderPasswordStore for AnyStore {
 }
 
 // ---------------------------------------------------------------------
+// LyricsFlagStore
+// ---------------------------------------------------------------------
+
+impl pharos_core::LyricsFlagStore for AnyStore {
+    async fn flag_lyrics(
+        &self,
+        item: MediaId,
+        user: pharos_core::UserId,
+        reason: pharos_core::LyricsFlagReason,
+        at: i64,
+    ) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.flag_lyrics(item, user, reason, at).await,
+            AnyStore::Postgres(p) => p.flag_lyrics(item, user, reason, at).await,
+        }
+    }
+
+    async fn lyrics_flags(&self) -> DomainResult<Vec<pharos_core::LyricsFlagRow>> {
+        match self {
+            AnyStore::Sqlite(s) => s.lyrics_flags().await,
+            AnyStore::Postgres(p) => p.lyrics_flags().await,
+        }
+    }
+
+    async fn clear_lyrics_flags(&self, item: MediaId) -> DomainResult<u64> {
+        match self {
+            AnyStore::Sqlite(s) => s.clear_lyrics_flags(item).await,
+            AnyStore::Postgres(p) => p.clear_lyrics_flags(item).await,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // SubtitleStylingStore
 // ---------------------------------------------------------------------
 impl pharos_core::SubtitleStylingStore for AnyStore {

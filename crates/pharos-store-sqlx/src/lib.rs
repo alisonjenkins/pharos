@@ -103,6 +103,8 @@ mod ratings;
 mod metadata_edit;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod lyrics_flag;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod subtitle_check;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod subtitle_styling;

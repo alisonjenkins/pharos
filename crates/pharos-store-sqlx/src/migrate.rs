@@ -72,6 +72,7 @@ pub const COPIED_TABLES: &[&str] = &[
     "subtitle_styling",
     "subtitle_signals",
     "subtitle_check",
+    "lyrics_flags",
     "transcode_sessions",
     "transcode_session_ends",
 ];
