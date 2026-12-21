@@ -2665,6 +2665,9 @@ fn NativeApp(route: Route) -> Element {
         RemoveResume(remove_resume_handler(remove_send, machine, flash, marks))
     });
     let undo_resume = use_hook(|| undo_resume_handler(resume_send, machine, flash, marks));
+    // 051 FR-404: the Add to playlist dialog, drawn here so an add outlives
+    // the menu or row that asked for it.
+    let playlist_pick = use_context_provider(|| super::playlists::PlaylistPick(Signal::new(None)));
     let search = Search {
         text: use_signal(String::new),
         find: use_signal(Find::default),
@@ -3036,6 +3039,9 @@ fn NativeApp(route: Route) -> Element {
                 if (report_open.0)() {
                     ReportScreen {}
                 }
+                if let Some(request) = (playlist_pick.0)() {
+                    super::playlists::PlaylistPicker { key: "{request.items.len()}-{request.name}", request }
+                }
             }
         };
     }
@@ -3357,6 +3363,7 @@ fn Screen(route: Route) -> Element {
         Route::Find => rsx! { FindScreen {} },
         Route::Together => rsx! { TogetherScreen {} },
         Route::TogetherGroup(id) => rsx! { InviteScreen { id } },
+        Route::Playlist(id) => rsx! { super::playlists::PlaylistScreen { id } },
         Route::NotFound(path) => rsx! { NotFoundView { path } },
     }
 }

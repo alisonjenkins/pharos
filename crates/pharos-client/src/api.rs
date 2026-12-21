@@ -10,9 +10,10 @@ use pharos_api::pharos_capnp::{
     avatar_result, capabilities, created_reader_password_result, decision_result, detail_result,
     done, home_result, index_result, item_id, item_query, item_summary, items_result, library,
     lyrics, lyrics_result, me_result, media_token_result, my_devices_result, negotiate_result,
-    opt_u16, opt_u32, playback, playback_grant, pref_result, prefs, reader_passwords_result,
-    report_document_result, report_list_result, report_result, session, start_tracks_result,
-    stream_choice, telemetry, track, user_data, user_state_result, BookFormat as WireBookFormat,
+    opt_u16, opt_u32, playback, playback_grant, playlist_entries_result, playlist_result,
+    playlists_result, pref_result, prefs, reader_passwords_result, report_document_result,
+    report_list_result, report_result, session, start_tracks_result, stream_choice, telemetry,
+    track, user_data, user_state_result, BookFormat as WireBookFormat,
     CreditKind as WireCreditKind, Kind, LibraryKind as WireLibraryKind,
     SegmentKind as WireSegmentKind, Stereo3d as WireStereo, StereoFilter, SubtitleDelivery,
     UnreadableFilter,
@@ -892,6 +893,25 @@ pub struct NativeApi {
     user_data: user_data::Client,
 }
 
+/// A hand-made playlist as listed (051 FR-404).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistInfo {
+    /// Opaque; what every other playlist call names it by.
+    pub id: String,
+    pub name: String,
+    /// How many of its entries the user may open.
+    pub count: u32,
+    /// Its first entry, for its tile's art.
+    pub art: Option<Item>,
+}
+
+/// One place in a playlist; the same item may hold two.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistEntry {
+    pub entry_id: String,
+    pub item: Item,
+}
+
 /// The signed-in user, as `Session.me` reports them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Me {
@@ -1040,6 +1060,160 @@ impl NativeApi {
         {
             user_state_result::State(s) => Ok(s?.get_position_ms()),
             user_state_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    fn playlists_cap(&self) -> pharos_api::pharos_capnp::playlists::Client {
+        self.session
+            .playlists_request()
+            .send()
+            .pipeline
+            .get_playlists()
+    }
+
+    /// The signed-in user's own playlists, by name (051 FR-404).
+    pub async fn playlists(&self, call: &CallInfo) -> Result<Vec<PlaylistInfo>, ClientError> {
+        let mut req = self.playlists_cap().list_request();
+        call.write(req.get().init_ctx());
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            playlists_result::Playlists(list) => Ok(list?
+                .iter()
+                .map(read_playlist_info)
+                .collect::<Result<_, capnp::Error>>()?),
+            playlists_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// A new playlist `name` holding `items` in order; an album adds its
+    /// songs.
+    pub async fn create_playlist(
+        &self,
+        call: &CallInfo,
+        name: &str,
+        items: &[ItemRef],
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().create_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_name(name);
+            let mut list = p.init_items(u32::try_from(items.len()).unwrap_or(u32::MAX));
+            for (i, id) in (0..list.len()).zip(items) {
+                set_item_ref(list.reborrow().get(i), *id);
+            }
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Playlist `id`'s entries the user may open, in order.
+    pub async fn playlist_entries(
+        &self,
+        call: &CallInfo,
+        id: &str,
+    ) -> Result<Vec<PlaylistEntry>, ClientError> {
+        let mut req = self.playlists_cap().entries_request();
+        call.write(req.get().init_ctx());
+        req.get().set_id(id);
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            playlist_entries_result::Entries(list) => Ok(list?
+                .iter()
+                .map(|e| {
+                    Ok(PlaylistEntry {
+                        entry_id: text(e.get_entry_id())?,
+                        item: read_item(e.get_item()?)?,
+                    })
+                })
+                .collect::<Result<_, capnp::Error>>()?),
+            playlist_entries_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// Adds `items` to the end of playlist `id`.
+    pub async fn add_to_playlist(
+        &self,
+        call: &CallInfo,
+        id: &str,
+        items: &[ItemRef],
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().add_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_id(id);
+            let mut list = p.init_items(u32::try_from(items.len()).unwrap_or(u32::MAX));
+            for (i, item) in (0..list.len()).zip(items) {
+                set_item_ref(list.reborrow().get(i), *item);
+            }
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Takes entry `entry_id` out of playlist `id`.
+    pub async fn remove_from_playlist(
+        &self,
+        call: &CallInfo,
+        id: &str,
+        entry_id: &str,
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().remove_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_id(id);
+            p.init_entry_ids(1).set(0, entry_id);
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Moves entry `entry_id` of playlist `id` to `index`.
+    pub async fn move_playlist_entry(
+        &self,
+        call: &CallInfo,
+        id: &str,
+        entry_id: &str,
+        index: u32,
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().move_entry_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_id(id);
+            p.set_entry_id(entry_id);
+            p.set_index(index);
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Deletes playlist `id`.
+    pub async fn delete_playlist(&self, call: &CallInfo, id: &str) -> Result<(), ClientError> {
+        let mut req = self.playlists_cap().delete_request();
+        call.write(req.get().init_ctx());
+        req.get().set_id(id);
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            done::Ok(()) => Ok(()),
+            done::Error(e) => Err(ClientError::from_api(e?)),
         }
     }
 
@@ -2419,6 +2593,31 @@ fn read_page(result: items_result::Reader<'_>) -> Result<Page, ClientError> {
             })
         }
         items_result::Error(e) => Err(ClientError::from_api(e?)),
+    }
+}
+
+fn read_playlist_info(
+    p: pharos_api::pharos_capnp::playlist_info::Reader<'_>,
+) -> Result<PlaylistInfo, capnp::Error> {
+    let art = if p.has_art() {
+        Some(read_item(p.get_art()?)?)
+    } else {
+        None
+    };
+    Ok(PlaylistInfo {
+        id: text(p.get_id())?,
+        name: text(p.get_name())?,
+        count: p.get_count(),
+        art,
+    })
+}
+
+fn read_playlist_result(
+    r: pharos_api::pharos_capnp::playlist_result::Reader<'_>,
+) -> Result<PlaylistInfo, ClientError> {
+    match r.which().map_err(capnp::Error::from)? {
+        playlist_result::Playlist(p) => Ok(read_playlist_info(p?)?),
+        playlist_result::Error(e) => Err(ClientError::from_api(e?)),
     }
 }
 
