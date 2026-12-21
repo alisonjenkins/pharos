@@ -48,15 +48,31 @@ pub fn register(cfg: &mut web::ServiceConfig) {
 /// `tvg-logo` URL.
 /// Public on purpose — `<img src=…>` cannot inject auth headers and
 /// jellyfin-web does not append `api_key` to channel logo URLs. Matches
-/// the also-public `/items/{id}/images/{type}` route (Jellyfin parity).
+/// the also-public `/items/{id}/images/{type}` route (Jellyfin parity,
+/// ADR 0040). A request that does carry a credential (a header, or the
+/// web UIs' cookie) answers for that account: one whose live TV is withheld
+/// gets the 404 of an unknown channel, as on every other live TV route
+/// (V1602). An anonymous request names nobody to withhold from.
 async fn channel_image_primary(
     state: web::Data<AppState>,
+    req: actix_web::HttpRequest,
     path: web::Path<String>,
-) -> impl Responder {
-    let Some(backend) = state.live_tv.as_ref() else {
+) -> Result<HttpResponse, actix_web::Error> {
+    let id = path.into_inner();
+    let user = crate::api::jellyfin::optional_bearer(&state, &req, &id, "channel_logo").await?;
+    let backend = match &user {
+        Some(user) => backend_for(&state, user, "channel_logo"),
+        None => state.live_tv.as_ref(),
+    };
+    Ok(channel_logo(backend, &id).await)
+}
+
+/// The logo redirect for channel `id` of `backend` (`None`: no live TV for
+/// this requester); 404 for an unknown channel or one with no logo.
+async fn channel_logo(backend: Option<&M3uXmltvBackend>, id: &str) -> HttpResponse {
+    let Some(backend) = backend else {
         return HttpResponse::NotFound().body("");
     };
-    let id = path.into_inner();
     let chs = match backend.channels().await {
         Ok(v) => v,
         Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
@@ -122,24 +138,24 @@ pub(crate) fn live_tv_withheld(policy: &pharos_core::UserPolicy) -> Option<LiveT
 /// for `info`) naming the reason.
 fn backend_for<'a>(
     state: &'a AppState,
-    user: &AuthUser,
+    user: &pharos_core::User,
     route: &'static str,
 ) -> Option<&'a M3uXmltvBackend> {
     let backend = state.live_tv.as_ref()?;
-    if let Some(withheld) = live_tv_withheld(&user.0.policy) {
+    if let Some(withheld) = live_tv_withheld(&user.policy) {
         metrics::counter!(
             "pharos_live_tv_access_denied_total",
             "route" => route,
             "reason" => withheld.label(),
         )
         .increment(1);
-        let max_parental_rating = user.0.policy.max_parental_rating;
+        let max_parental_rating = user.policy.max_parental_rating;
         // jellyfin-web asks for info on every page load; the data routes
         // are what a denied user reaching for live TV hits.
         if route == "info" {
-            tracing::debug!(user = %user.0.name, route, reason = withheld.label(), ?max_parental_rating, "live tv withheld: {}", withheld.why());
+            tracing::debug!(user = %user.name, route, reason = withheld.label(), ?max_parental_rating, "live tv withheld: {}", withheld.why());
         } else {
-            tracing::warn!(user = %user.0.name, route, reason = withheld.label(), ?max_parental_rating, "live tv withheld: {}", withheld.why());
+            tracing::warn!(user = %user.name, route, reason = withheld.label(), ?max_parental_rating, "live tv withheld: {}", withheld.why());
         }
         return None;
     }
@@ -147,7 +163,7 @@ fn backend_for<'a>(
 }
 
 async fn info(state: web::Data<AppState>, user: AuthUser) -> impl Responder {
-    let enabled = backend_for(&state, &user, "info").is_some();
+    let enabled = backend_for(&state, &user.0, "info").is_some();
     // B78/V38 — `Services` is `List<LiveTvServiceInfo>` in the SDK, NOT a list
     // of strings: a native client fails `LiveTvInfo` decode on the old
     // `["M3U/XMLTV"]` shape. Emit one properly-typed service entry when live-tv
@@ -235,7 +251,7 @@ struct LiveTvProgramDto {
 }
 
 async fn channels(state: web::Data<AppState>, user: AuthUser) -> impl Responder {
-    let Some(backend) = backend_for(&state, &user, "channels") else {
+    let Some(backend) = backend_for(&state, &user.0, "channels") else {
         return crate::api::jellyfin::wire::json(&empty_items_result_value());
     };
     let chs = match backend.channels().await {
@@ -272,7 +288,7 @@ async fn channel(
     user: AuthUser,
     path: web::Path<String>,
 ) -> impl Responder {
-    let Some(backend) = backend_for(&state, &user, "channel") else {
+    let Some(backend) = backend_for(&state, &user.0, "channel") else {
         return HttpResponse::NotFound().body("");
     };
     let id = path.into_inner();
@@ -378,7 +394,7 @@ async fn stream(
     // A `<video>` element's fetch: the sign-in cookie authenticates it, so
     // the URL need not carry the token (B1150, V191).
     let user = AuthUser(user);
-    let Some(backend) = backend_for(&state, &user, "stream") else {
+    let Some(backend) = backend_for(&state, &user.0, "stream") else {
         tracing::info!(user = %user.0.name, "live tv stream asked for with no live tv to serve");
         return stream_refused(
             StreamOutcome::NotConfigured,
@@ -512,7 +528,7 @@ async fn programs(
     user: AuthUser,
     q: CiQuery<ProgramsQuery>,
 ) -> impl Responder {
-    let Some(backend) = backend_for(&state, &user, "programs") else {
+    let Some(backend) = backend_for(&state, &user.0, "programs") else {
         return crate::api::jellyfin::wire::json(&empty_items_result_value());
     };
     let now_ms = unix_ms_now();
