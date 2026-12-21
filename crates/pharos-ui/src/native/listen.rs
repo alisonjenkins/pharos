@@ -780,6 +780,12 @@ pub(super) fn QueuePanel(
             if !videos {
                 MixBar { playing, audiobook }
             }
+            // 051 FR-404: the queue, the song playing first, as a playlist.
+            if !videos && total > 0 {
+                super::playlists::SaveQueue {
+                    items: playing.into_iter().chain(queue.iter().map(|e| e.id)).collect::<Vec<_>>(),
+                }
+            }
             if asking {
                 div {
                     class: "pharos-queue-confirm",
