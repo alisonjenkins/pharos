@@ -16,7 +16,10 @@ use crate::{
     state::AppState,
 };
 use actix_web::{error, web, HttpResponse, Responder};
-use pharos_core::{AuthError, SecretString, TokenStore, UserId, UserPolicy, UserRecord, UserStore};
+use pharos_core::{
+    AuthError, LyricsFlagStore as _, SecretString, TokenStore, UserId, UserPolicy, UserRecord,
+    UserStore,
+};
 use pharos_store_sqlx::ServerConfigStore;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -51,6 +54,13 @@ pub fn register(cfg: &mut web::ServiceConfig) {
             web::post().to(integrity_recheck),
         )
         .route("/admin/integrity/deep", web::get().to(deep_checks))
+        // Lyrics flags (051 FR-303): what listeners said is wrong, and the
+        // admin's dismissal of a song's flags.
+        .route("/admin/lyricsflags", web::get().to(lyrics_flags))
+        .route(
+            "/admin/lyricsflags/{id}/clear",
+            web::post().to(clear_lyrics_flags),
+        )
         .route(
             "/admin/integrity/{id}/deep",
             web::post().to(deep_check_request),
@@ -1099,6 +1109,67 @@ async fn damaged_files(
         });
     }
     Ok(web::Json(out))
+}
+
+/// One listener's flag on a song's lyrics. `ItemId` is the song's id as a
+/// string (as `MediaId` is in the integrity list), `UserId` the flagging
+/// user's 32-hex id, `Reason` `wrong_song` or `out_of_time`, `FlaggedAt`
+/// ISO 8601.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct LyricsFlagDto {
+    item_id: String,
+    name: String,
+    user_id: String,
+    user_name: String,
+    reason: &'static str,
+    flagged_at: String,
+}
+
+/// `GET /admin/lyricsflags` — every lyrics flag, newest first.
+async fn lyrics_flags(
+    state: web::Data<AppState>,
+    user: AuthUser,
+) -> Result<impl Responder, actix_web::Error> {
+    require_admin(&user)?;
+    let rows = state
+        .stores
+        .lyrics_flags()
+        .await
+        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+    Ok(web::Json(
+        rows.into_iter()
+            .map(|r| LyricsFlagDto {
+                item_id: r.item_id.to_string(),
+                name: r.item_name,
+                user_id: r.user_id.0.simple().to_string(),
+                user_name: r.user_name,
+                reason: r.reason.label(),
+                flagged_at: iso8601_from_unix(r.flagged_at),
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// `POST /admin/lyricsflags/{id}/clear` — dismiss every flag on one song.
+/// 204 whether or not the song had any (a second click is not an error);
+/// 400 for an id that is not a stored item's.
+async fn clear_lyrics_flags(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> Result<HttpResponse, actix_web::Error> {
+    require_admin(&user)?;
+    let raw = path.into_inner();
+    let item: u64 = raw
+        .parse()
+        .map_err(|_| error::ErrorBadRequest("invalid item id"))?;
+    let removed = state.stores.clear_lyrics_flags(item).await.map_err(|e| {
+        tracing::warn!(item, admin = %user.0.name, error = %e, "lyrics flags clear failed");
+        error::ErrorInternalServerError(e.to_string())
+    })?;
+    tracing::info!(item, admin = %user.0.name, removed, "lyrics flags cleared");
+    Ok(HttpResponse::NoContent().finish())
 }
 
 /// `GET /admin/integrity/status` — how far the sweep has got: files in
