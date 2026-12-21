@@ -244,6 +244,64 @@ async fn a_policy_patch_changes_only_the_fields_it_names() {
     );
 }
 
+/// V1603 (B1590 review): a `PATCH` that does not name `IsDisabled` never
+/// re-enables an account the lockout disabled, even when the lockout lands
+/// while patches are in flight, and concurrent patches of different fields
+/// all survive: the merge runs under the store's row lock, so
+/// `disable_user` and each other patch fall wholly before or after it.
+/// The lockout's start is swept across the patches' lifetimes. Disarm check:
+/// a store `update_policy` that reads and writes outside a transaction fails
+/// this within a few rounds.
+#[actix_web::test]
+async fn a_policy_patch_never_re_enables_a_locked_account() {
+    let f = seed_rich().await;
+    let g = guest(&f);
+    let app = test::init_service(build_app(f.state.clone())).await;
+    let patches = [
+        json!({ "MaxParentalRating": 10 }),
+        json!({ "BlockUnratedItems": [] }),
+        json!({ "IsHidden": true }),
+        json!({ "MaxActiveSessions": 2 }),
+    ];
+    for round in 0..24u64 {
+        let base = json!({ "MaxParentalRating": 18, "BlockUnratedItems": ["Movie"] });
+        assert_eq!(post_policy(&f, &g, base).await, 204);
+        let requests = patches.iter().map(|patch| {
+            let req = test::TestRequest::patch()
+                .uri(&format!("/Users/{g}/Policy"))
+                .insert_header(("X-Emby-Token", f.admin_token.as_str()))
+                .set_json(patch)
+                .to_request();
+            test::call_service(&app, req)
+        });
+        let lockout = async {
+            tokio::time::sleep(std::time::Duration::from_millis(round % 8)).await;
+            pharos_core::UserStore::disable_user(&f.state.stores, f.user_id).await
+        };
+        let (responses, locked) = tokio::join!(futures_util::future::join_all(requests), lockout);
+        locked.unwrap();
+        for resp in responses {
+            assert_eq!(resp.status().as_u16(), 204);
+        }
+        let p = read_policy(&f, &g).await;
+        assert_eq!(
+            p["IsDisabled"], true,
+            "round {round}: a patch undid the lockout"
+        );
+        assert_eq!(
+            p["MaxParentalRating"], 10,
+            "round {round}: a patch was lost"
+        );
+        assert_eq!(
+            p["BlockUnratedItems"],
+            json!([]),
+            "round {round}: a patch was lost"
+        );
+        assert_eq!(p["IsHidden"], true, "round {round}: a patch was lost");
+        assert_eq!(p["MaxActiveSessions"], 2, "round {round}: a patch was lost");
+    }
+}
+
 // ---- backlog T68: persist the full policy field set ----
 
 #[actix_web::test]

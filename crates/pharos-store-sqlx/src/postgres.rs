@@ -3544,6 +3544,39 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
+    #[tracing::instrument(skip(self, patch), fields(user.id = %id))]
+    async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+    where
+        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        E: From<AuthError> + Send,
+    {
+        let id_bytes = id.0.as_bytes().to_vec();
+        // FOR UPDATE holds the row until commit: another replica's patch
+        // blocks on the SELECT, and `disable_user`'s UPDATE blocks then
+        // applies to the row this commits, so neither is lost (V1603).
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let row: Option<(i32, Option<String>)> =
+            sqlx::query_as("SELECT admin, policy_json FROM users WHERE id = $1 FOR UPDATE")
+                .bind(id_bytes.clone())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
+        let policy = patch(crate::auth_sqlite::policy_from_parts(
+            i64::from(admin),
+            json.as_deref(),
+        ))?;
+        sqlx::query("UPDATE users SET admin = $1, policy_json = $2 WHERE id = $3")
+            .bind(i32::from(policy.admin))
+            .bind(crate::auth_sqlite::policy_to_json(&policy))
+            .bind(id_bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(policy)
+    }
+
     async fn set_password(
         &self,
         id: UserId,

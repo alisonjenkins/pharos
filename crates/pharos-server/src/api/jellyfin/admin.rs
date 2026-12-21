@@ -550,10 +550,6 @@ async fn delete_user(
     }
 }
 
-/// Serialises policy writes in this process, so a `PATCH` reads and writes
-/// the policy with no other write between (V1603).
-static POLICY_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// `POST /Users/{id}/Policy` — Jellyfin's whole-policy replace: every field
 /// the body leaves out takes its default. jellyfin-web sends the whole policy.
 async fn set_user_policy(
@@ -569,17 +565,62 @@ async fn set_user_policy(
     // otherwise the next typo would lock a re-enabled user out again. The
     // reset is idempotent, so it does not depend on reading the old state.
     let reset_logins = !policy.is_disabled;
-    let _write = POLICY_WRITE.lock().await;
-    write_policy(&state, &user, target, policy, reset_logins).await
+    guard_self_demotion(&state, &user, target, policy.admin).await?;
+    match state.stores.set_policy(target, policy).await {
+        Ok(()) => Ok(policy_written(&state, target, reset_logins).await),
+        Err(AuthError::UserNotFound) => Err(error::ErrorNotFound("user not found")),
+        Err(e) => Err(error::ErrorInternalServerError(e.to_string())),
+    }
+}
+
+/// Why a policy `PATCH` failed inside the store's read-modify-write.
+enum PatchError {
+    Store(AuthError),
+    /// The patch itself is wrong: 400.
+    Invalid(String),
+    /// The stored policy could not be turned into its wire shape: 500.
+    Internal(String),
+}
+
+impl From<AuthError> for PatchError {
+    fn from(e: AuthError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// Apply the named `patch` fields (PascalCase wire names) to `current`;
+/// every other field keeps its value.
+fn merge_policy_patch(
+    current: &UserPolicy,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<UserPolicy, PatchError> {
+    let mut merged = serde_json::to_value(UserPolicyDto::from_domain(current))
+        .map_err(|e| PatchError::Internal(e.to_string()))?;
+    let Some(fields) = merged.as_object_mut() else {
+        return Err(PatchError::Internal("policy is not an object".into()));
+    };
+    for (key, value) in patch {
+        if !fields.contains_key(key) {
+            return Err(PatchError::Invalid(format!("unknown policy field {key}")));
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+    let dto: UserPolicyDto = serde_json::from_value(merged)
+        .map_err(|e| PatchError::Invalid(format!("policy patch: {e}")))?;
+    Ok(dto.to_domain())
 }
 
 /// `PATCH /Users/{id}/Policy` — a pharos extension (spec 051 FR-903, V1603):
 /// the body names only the policy fields to change, in the same PascalCase
 /// shape as the POST; every other field keeps its stored value. Manage sends
 /// one field per control, so a save never replays a companion field it read
-/// earlier (B1590). An unknown field is refused (400), as a typo would
-/// otherwise change nothing and answer 204. The failed-login count resets
-/// only when the patch itself enables the account.
+/// earlier (B1590). The merge runs inside the store's row lock
+/// ([`UserStore::update_policy`]), so a concurrent patch from another
+/// replica, or the lockout's `disable_user`, is never overwritten: a patch
+/// that does not name `IsDisabled` cannot re-enable a locked account. An
+/// unknown field is refused (400), as a typo would otherwise change nothing
+/// and answer 204. The failed-login count resets only when the patch itself
+/// enables the account.
 async fn patch_user_policy(
     state: web::Data<AppState>,
     user: AuthUser,
@@ -591,80 +632,87 @@ async fn patch_user_policy(
     let Some(patch) = body.as_object() else {
         return Err(error::ErrorBadRequest("a policy patch is a JSON object"));
     };
-    let _write = POLICY_WRITE.lock().await;
-    let current = match state.stores.get(target).await {
-        Ok(record) => record.policy,
-        Err(AuthError::UserNotFound) => return Err(error::ErrorNotFound("user not found")),
-        Err(e) => return Err(error::ErrorInternalServerError(e.to_string())),
-    };
-    let mut merged = serde_json::to_value(UserPolicyDto::from_domain(&current))
-        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
-    let Some(fields) = merged.as_object_mut() else {
-        return Err(error::ErrorInternalServerError("policy is not an object"));
-    };
-    for (key, value) in patch {
-        if !fields.contains_key(key) {
-            return Err(error::ErrorBadRequest(format!(
-                "unknown policy field {key}"
-            )));
-        }
-        fields.insert(key.clone(), value.clone());
-    }
-    let dto: UserPolicyDto = serde_json::from_value(merged)
-        .map_err(|e| error::ErrorBadRequest(format!("policy patch: {e}")))?;
-    let policy = dto.to_domain();
+    // The caller is an admin, so only a patch naming `IsAdministrator: false`
+    // can demote them.
+    let demotes = patch.get("IsAdministrator") == Some(&serde_json::Value::Bool(false));
+    guard_self_demotion(&state, &user, target, !demotes).await?;
     let reset_logins = patch.get("IsDisabled") == Some(&serde_json::Value::Bool(false));
-    tracing::info!(
-        admin = %user.0.name, user.id = %target,
-        fields = ?patch.keys().collect::<Vec<_>>(),
-        "policy patched"
-    );
-    write_policy(&state, &user, target, policy, reset_logins).await
+    let fields = patch.keys().collect::<Vec<_>>();
+    match state
+        .stores
+        .update_policy(target, |current| merge_policy_patch(&current, patch))
+        .await
+    {
+        Ok(_) => {
+            tracing::info!(
+                admin = %user.0.name, user.id = %target, ?fields,
+                "policy patched"
+            );
+            Ok(policy_written(&state, target, reset_logins).await)
+        }
+        Err(e) => {
+            let (err, reason) = match e {
+                PatchError::Store(AuthError::UserNotFound) => (
+                    error::ErrorNotFound("user not found"),
+                    "user not found".to_string(),
+                ),
+                PatchError::Invalid(r) => (error::ErrorBadRequest(r.clone()), r),
+                PatchError::Store(e) => {
+                    let r = e.to_string();
+                    (error::ErrorInternalServerError(r.clone()), r)
+                }
+                PatchError::Internal(r) => (error::ErrorInternalServerError(r.clone()), r),
+            };
+            tracing::warn!(
+                admin = %user.0.name, user.id = %target, ?fields, %reason,
+                "policy patch refused"
+            );
+            Err(err)
+        }
+    }
 }
 
-/// Store `policy` for `target` after the last-admin guard, then tell its
-/// open native connections to re-check.
-async fn write_policy(
+/// Symmetric to the self-delete guard: refuse a self-demotion if it would
+/// leave zero admins. Otherwise the dashboard is bricked.
+async fn guard_self_demotion(
     state: &AppState,
     user: &AuthUser,
     target: UserId,
-    policy: UserPolicy,
-    reset_logins: bool,
-) -> Result<HttpResponse, actix_web::Error> {
-    // Symmetric to the self-delete guard: refuse a self-demotion if
-    // it would leave zero admins. Otherwise the dashboard is bricked.
-    if target == user.0.id && !policy.admin {
-        let users = state
-            .stores
-            .list()
-            .await
-            .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
-        let other_admins = users
-            .iter()
-            .filter(|u| u.id != user.0.id && u.policy.admin)
-            .count();
-        if other_admins == 0 {
-            return Err(error::ErrorBadRequest(
-                "cannot demote self — no other admins remain",
-            ));
+    stays_admin: bool,
+) -> Result<(), actix_web::Error> {
+    if target != user.0.id || stays_admin {
+        return Ok(());
+    }
+    let users = state
+        .stores
+        .list()
+        .await
+        .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+    let other_admins = users
+        .iter()
+        .filter(|u| u.id != user.0.id && u.policy.admin)
+        .count();
+    if other_admins == 0 {
+        return Err(error::ErrorBadRequest(
+            "cannot demote self — no other admins remain",
+        ));
+    }
+    Ok(())
+}
+
+/// After a stored policy write: reset the failed-login count when the write
+/// enabled the account, then tell `target`'s open native connections to
+/// re-check (it may now be disabled).
+async fn policy_written(state: &AppState, target: UserId, reset_logins: bool) -> HttpResponse {
+    if reset_logins {
+        if let Err(e) = state.stores.reset_failed_logins(target).await {
+            tracing::error!(user.id = %target, error = %e, "could not reset failed-login counter on re-enable");
         }
     }
-    match state.stores.set_policy(target, policy).await {
-        Ok(()) => {
-            if reset_logins {
-                if let Err(e) = state.stores.reset_failed_logins(target).await {
-                    tracing::error!(user.id = %target, error = %e, "could not reset failed-login counter on re-enable");
-                }
-            }
-            // It may now be disabled: its open native connections re-check.
-            state
-                .revocations
-                .announce(target, RevokeCause::PolicyChanged);
-            Ok(HttpResponse::NoContent().finish())
-        }
-        Err(AuthError::UserNotFound) => Err(error::ErrorNotFound("user not found")),
-        Err(e) => Err(error::ErrorInternalServerError(e.to_string())),
-    }
+    state
+        .revocations
+        .announce(target, RevokeCause::PolicyChanged);
+    HttpResponse::NoContent().finish()
 }
 
 #[derive(Deserialize)]
