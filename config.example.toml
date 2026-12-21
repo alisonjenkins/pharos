@@ -34,6 +34,14 @@ name = "pharos"
 #   "off"      records nothing
 # transcode_stage_timing = "basic"
 
+# Android App Links (ADR 0172): lets the phone app open this server's Together
+# invite and title links itself. Serves a public /.well-known/assetlinks.json
+# naming only these packages and certificate digests; absent, the path 404s.
+# Take the digest from a released APK: apksigner verify --print-certs.
+# [[server.app_links.android]]
+# package = "com.alisonjenkins.pharos.phone"
+# sha256_cert_fingerprints = ["AB:CD:...:EF"]  # 32 colon-separated hex pairs
+
 [obs]
 log_level = "info"
 # otlp_endpoint = "http://localhost:4317"

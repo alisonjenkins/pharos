@@ -2622,6 +2622,9 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
         }
         None => None,
     };
+    // ADR 0172: the asset links document, rendered once; none → the path 404s.
+    let app_links = cfg.server.app_links.render();
+    pharos_server::app_links::log_boot(&cfg.server.app_links, app_links.is_some());
     // Spec 017: off unless [server.native_api].enabled. The connection caps
     // are shared by every worker, so they are built once here.
     pharos_server::api::pharos::rpc::record_state(&cfg.server.native_api);
@@ -2670,6 +2673,7 @@ async fn serve(cfg: Config) -> Result<(), AppError> {
             .wrap(RedMetrics)
             .wrap(LowercasePath)
             .wrap(cors)
+            .configure(pharos_server::app_links::configure(app_links.clone()))
             .configure(router::configure_app(
                 ui_bundle.clone(),
                 native_api.clone(),
