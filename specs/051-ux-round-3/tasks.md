@@ -51,10 +51,10 @@ Schema and migration numbers come from the merge queue when a task needs one.
 ## G4 — Home and browse
 
 - [ ] T051-400 Signal first: `ui_action` for menu actions, `pharos_resume_removed_total`, `pharos_playlist_total{action}`.
-- [ ] T051-401 Remove from Continue watching and Continue listening, with Undo (FR-401).
-- [ ] T051-402 Tile menu on right click and the Menu key; same actions on the title page (FR-402). TV check on Alison's go.
-- [ ] T051-403 [ALISON] A touch gesture for the tile menu (FR-403).
-- [ ] T051-404 Hand-made playlists (FR-404).
+- [x] T051-401 Remove from Continue watching and Continue listening, with Undo (FR-401).
+- [x] T051-402 Tile menu on right click and the Menu key; same actions on the title page (FR-402). TV check on Alison's go (not done yet).
+- [x] T051-403 [ALISON] A touch gesture for the tile menu (FR-403). No answer by the build (2026-12-21): the spec's default stands, the menu's actions on the title page.
+- [x] T051-404 Hand-made playlists (FR-404).
 - [ ] T051-405 Language selects from what the library holds (FR-405).
 
 ## G5 — Books, audiobooks and the Kobo

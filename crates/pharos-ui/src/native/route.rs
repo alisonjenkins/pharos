@@ -45,6 +45,9 @@ pub enum Route {
     /// An invite link to one group, `/together/{id}`. The id is as the
     /// server minted it, lowercase (paths are lowercased on parse).
     TogetherGroup(String),
+    /// A hand-made playlist, `/playlist/{id}` (051 FR-404). The id is the
+    /// server's, lowercase hex.
+    Playlist(String),
     /// No route matched; carries the path for the message.
     NotFound(String),
 }
@@ -84,6 +87,7 @@ impl Route {
             ["favourites"] => Route::Favourites,
             ["together"] => Route::Together,
             ["together", g] if is_group_id(g) => Route::TogetherGroup((*g).to_owned()),
+            ["playlist", p] if is_group_id(p) => Route::Playlist((*p).to_owned()),
             ["settings", "account"] => Route::Account,
             ["settings", "approve-device"] => Route::ApproveDevice,
             ["settings", "playback"] => Route::Playback,
@@ -117,6 +121,7 @@ impl Route {
             Route::Favourites => format!("{MOUNT}/favourites"),
             Route::Together => format!("{MOUNT}/together"),
             Route::TogetherGroup(id) => format!("{MOUNT}/together/{id}"),
+            Route::Playlist(id) => format!("{MOUNT}/playlist/{id}"),
             Route::NotFound(path) => path.clone(),
         }
     }
@@ -155,6 +160,7 @@ impl Route {
             Route::Downloads => Some("Downloads"),
             Route::Favourites => Some("Favourites"),
             Route::Together | Route::TogetherGroup(_) => Some("Watch together"),
+            Route::Playlist(_) => name.or(Some("Playlist")),
             Route::NotFound(_) => Some("Not found"),
         };
         match page {
@@ -186,6 +192,7 @@ impl Route {
             Route::Favourites => "favourites",
             Route::Together => "together",
             Route::TogetherGroup(_) => "together_group",
+            Route::Playlist(_) => "playlist",
             Route::NotFound(_) => "not_found",
         }
     }
@@ -238,6 +245,7 @@ mod tests {
             Route::Favourites,
             Route::Together,
             Route::TogetherGroup("0a1b-2c_3d".into()),
+            Route::Playlist("0f1e2d3c".into()),
         ] {
             assert_eq!(Route::parse(&route.path()), route, "{route:?}");
         }

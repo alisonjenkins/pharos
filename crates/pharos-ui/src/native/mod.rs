@@ -91,6 +91,7 @@ pub use platform::use_server_proxy;
 mod platform;
 pub mod playback;
 pub mod playback_settings;
+pub mod playlists;
 pub mod ports;
 /// For the non-native player's `<video>` (V455).
 pub use platform::lift_cues_as_shown;
@@ -143,6 +144,7 @@ pub mod style_picker;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod subs_web;
 pub mod subtitles;
+pub mod tile_menu;
 pub mod together;
 pub mod together_view;
 // The device token and its user in one file (android.rs keeps it; builds on

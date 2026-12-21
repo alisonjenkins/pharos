@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 53;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -179,11 +179,40 @@ interface Session {
   # Revokes one of the user's e-reader passwords at once; an id they hold no
   # live password by answers notFound. Since schemaVersion 47.
   revokeReaderPassword @20 (ctx :CallContext, id :Text) -> (result :Done);
+  # The user's hand-made playlists (051 FR-404). Never refused, like
+  # `library`; each call checks the session itself. Since schemaVersion 53.
+  playlists @21 (ctx :CallContext) -> (playlists :Playlists);
   # Capability getters return a capability, never fail; a revoked session makes
   # every call on the returned capability fail with Error.kind.revoked.
   # Sessions, Queue, RemoteSources arrive with specs 013/014 (append-only).
 }
 struct AdminResult { union { admin @0 :Admin; error @1 :Error; } }
+# A hand-made playlist (051 FR-404), named by its opaque `id`. `count` is how
+# many of its entries the user may open; `art` is the first such entry's item,
+# for its tile. Since schemaVersion 53.
+struct PlaylistInfo { id @0 :Text; name @1 :Text; count @2 :UInt32; art @3 :ItemSummary; }
+# One place in a playlist: the same item may sit in two, each with its own
+# `entryId`, which remove and move name.
+struct PlaylistEntry { entryId @0 :Text; item @1 :ItemSummary; }
+struct PlaylistsResult { union { playlists @0 :List(PlaylistInfo); error @1 :Error; } }
+struct PlaylistResult { union { playlist @0 :PlaylistInfo; error @1 :Error; } }
+struct PlaylistEntriesResult { union { entries @0 :List(PlaylistEntry); error @1 :Error; } }
+# The user's own playlists, by name (051 FR-404). A playlist the user does not
+# own answers notFound, as one that does not exist. `items` may name songs,
+# films and episodes, and albums, which add their songs in disc order; an item
+# the user may not open, a book, or more than 1000 entries answers invalid on
+# `items`. A blank name, or one over 128 characters, answers invalid on `name`.
+# Since schemaVersion 53.
+interface Playlists {
+  list    @0 (ctx :CallContext) -> (result :PlaylistsResult);
+  create  @1 (ctx :CallContext, name :Text, items :List(ItemId)) -> (result :PlaylistResult);
+  entries @2 (ctx :CallContext, id :Text) -> (result :PlaylistEntriesResult);
+  add     @3 (ctx :CallContext, id :Text, items :List(ItemId)) -> (result :PlaylistResult);
+  remove  @4 (ctx :CallContext, id :Text, entryIds :List(Text)) -> (result :PlaylistResult);
+  # Moves the entry to `index` among the playlist's entries, clamped to the end.
+  moveEntry @5 (ctx :CallContext, id :Text, entryId :Text, index :UInt32) -> (result :PlaylistResult);
+  delete  @6 (ctx :CallContext, id :Text) -> (result :Done);
+}
 # One device the user is signed in on. `current` marks the one this session
 # runs on. Since schemaVersion 38.
 struct MyDevice { id @0 :Text; name @1 :Text; current @2 :Bool; convertedAudio @3 :List(Text); }
@@ -461,6 +490,8 @@ interface UserData {
   # Refused with Error for a non-book, an unreadable book, a locator over 256 bytes or a fraction outside 0..1. Since schemaVersion 32.
   # `readAt` is when the page was read, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now. The server keeps the newest reading: an older one is not stored and the state answers with the stored position. Since schemaVersion 36.
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
+  # Sets where a film, episode or song resumes. 0 takes it off Continue watching or Continue listening and touches nothing else: played, favourite, play count and last played stay, so an Undo that sends the old position back puts it where it was (051 FR-401). Refused with Error for a series, season or album, and for a position past the item's length. Since schemaVersion 52.
+  setResumePosition @3 (ctx :CallContext, id :ItemId, positionMs :UInt64) -> (result :UserStateResult);
 }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
 

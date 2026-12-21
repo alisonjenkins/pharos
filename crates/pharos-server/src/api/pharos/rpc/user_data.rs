@@ -10,7 +10,7 @@ use pharos_jellyfin_api::dto::WireId;
 
 use super::library::{item_denial, read_item_id, wire_denial, write_read_state, write_user_state};
 use super::session::Session;
-use crate::services::user_data::{self, Mark, ReadError};
+use crate::services::user_data::{self, Mark, ReadError, ResumeError};
 
 pub(super) struct UserData {
     session: Rc<Session>,
@@ -121,6 +121,43 @@ impl server::user_data::Handler for UserData {
             Ok((data, position)) => write_state(out.init_state(), data, position.as_ref()),
             Err(denial) => denial.write(out.init_error()),
         }
+        Ok(())
+    }
+
+    async fn set_resume_position(
+        self: Rc<Self>,
+        params: wire::SetResumePositionParams,
+        results: &mut wire::SetResumePositionResults,
+    ) -> Result<(), capnp::Error> {
+        let params = params.get()?;
+        let id = read_item_id(params.get_id()?)?;
+        let position_ms = params.get_position_ms();
+        let written = match (self.session.current_user().await, id) {
+            (Err(denial), _) => Err(denial),
+            (Ok(user), WireId::Real(id)) => {
+                user_data::set_resume_position(&self.session.state, &user, id, position_ms)
+                    .await
+                    .map(|(_, data)| data)
+                    .map_err(|e| match e {
+                        ResumeError::Refused(refusal) => {
+                            let field = match refusal {
+                                user_data::ResumeRefusal::Book => "id",
+                                user_data::ResumeRefusal::PastEnd => "positionMs",
+                            };
+                            Denial::Invalid { field }
+                        }
+                        ResumeError::Item(e) => item_denial(id, &e, "set_resume_position"),
+                    })
+            }
+            // A series, season or album has no position of its own.
+            (Ok(_), synth @ WireId::Synth(_)) => {
+                tracing::info!(item.id = %synth, position_ms, reason = "folder", "resume position refused, nothing stored");
+                metrics::counter!("pharos_resume_removed_total", "outcome" => "refused_folder")
+                    .increment(1);
+                Err(Denial::Invalid { field: "id" })
+            }
+        };
+        write_result(results.get().init_result(), written);
         Ok(())
     }
 }
