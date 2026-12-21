@@ -117,6 +117,12 @@ pub fn Root() -> Element {
     };
     use_context_provider(|| themes);
     use_hook(move || Rc::new(watch_system_preferences(themes)));
+    // A link the phone app was started with is the first page (FR-603).
+    use_hook(|| {
+        if let Some(path) = super::link_in::take("start") {
+            platform::replace(&path);
+        }
+    });
     let mut route = use_signal(|| Route::parse(&platform::current_path()));
     // What Home and title pages last showed, and where each page was left,
     // for Back to draw them at once (FR-206).
@@ -125,6 +131,14 @@ pub fn Root() -> Element {
         let mut back = revisit.back;
         Rc::new(platform::on_pop_state(move |path| {
             back.set(true);
+            route.set(Route::parse(&path))
+        }))
+    });
+    // One while it runs arrives as a new page, not a return.
+    use_hook(|| {
+        let mut back = revisit.back;
+        Rc::new(platform::on_opened_link(move |path| {
+            back.set(false);
             route.set(Route::parse(&path))
         }))
     });
