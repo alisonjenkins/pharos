@@ -32,6 +32,7 @@ use super::seen::SeenRow;
 use super::stage::{ICON_FULL, ICON_NEXT, ICON_PAUSE, ICON_PLAY, ICON_PREVIOUS, STAGE_EXPAND_ID};
 use super::together::Member;
 use super::together_view::{GroupNotes, InvitePanel, MemberStrip, NotesView};
+use super::unattended::{SleepChoice, SleepSet, SleepStatus, Unattended, UpNextMode};
 use super::views::{ends_at, episode_label, use_ends_at_refresh};
 
 /// The settings sheet of a narrow screen, and the button that opens it
@@ -179,6 +180,10 @@ pub struct Controls {
     pub speed: f64,
     /// How much later than the file the subtitles show, in ms.
     pub subtitle_delay_ms: i64,
+    /// The armed sleep timer, shown beside its menu (051 FR-205).
+    pub sleep: Option<SleepSet>,
+    /// What "End of this …" names: "episode", "video".
+    pub sleep_word: &'static str,
 }
 
 /// Where playback is. Reading it with `now` in a component's body
@@ -257,6 +262,9 @@ pub struct UpNextCard {
     /// The small pill, not the card: the ending is a guess and more than
     /// the last 15 s are left (038 FR-405).
     pub pill: bool,
+    /// Counting down, waiting for a press, or asking "Still watching?"
+    /// (051 FR-201, FR-202).
+    pub mode: UpNextMode,
 }
 
 impl UpNextCard {
@@ -274,6 +282,7 @@ impl UpNextCard {
             due_ms: 0,
             paused: false,
             pill: false,
+            mode: UpNextMode::Counting,
         }
     }
 }
@@ -484,6 +493,12 @@ pub enum Control {
     PlayNext,
     /// Hide "Up next" and stay on this episode to its end.
     CancelNext,
+    /// "Still watching?" answered yes: play the next episode (051 FR-202).
+    KeepWatching,
+    /// "Still watching?" answered no: stop as the Stop key does.
+    StopWatching,
+    /// Arm or clear the sleep timer (051 FR-204).
+    Sleep(SleepChoice),
     /// Start a group on this item at the current position, so others can
     /// join (014).
     StartTogether,
@@ -744,7 +759,12 @@ pub fn WatchView(
             platform::focus_out_of(PLAYER_ID, STAGE_EXPAND_ID);
         }
     }));
+    let unattended = try_use_context::<Unattended>();
     let on_key = move |evt: KeyboardEvent| {
+        // Any key in the player is someone there (051 FR-202).
+        if let Some(u) = unattended {
+            u.input("key");
+        }
         if !picture_keys {
             return;
         }
@@ -910,6 +930,9 @@ pub fn WatchView(
                 onkeydown: on_key,
                 onpointermove: move |_| wake(),
                 onpointerdown: move |evt: PointerEvent| {
+                    if let Some(u) = unattended {
+                        u.input("pointer");
+                    }
                     let touch = evt.pointer_type() == "touch";
                     touched.set(touch);
                     woke_by_tap.set(touch && idle() && !media.paused);
@@ -1318,6 +1341,11 @@ pub fn WatchView(
                                 on_pick: move |control| on_control.call(control),
                             }
                         }
+                        SleepPicker {
+                            sleep: c.sleep,
+                            word: c.sleep_word,
+                            on_pick: move |control| on_control.call(control),
+                        }
                         }
                         QualityPicker {
                             quality: c.quality.clone(),
@@ -1436,22 +1464,42 @@ pub fn text_track_id(index: u32) -> String {
 fn UpNextPill(card: UpNextCard, on_control: EventHandler<Control>) -> Element {
     use_card_focus();
     rsx! {
-        aside { class: "pharos-up-next-pill", aria_label: "Up next",
-            span { class: "pharos-up-next-pill-name", "Up next: {card.name}" }
-            button {
-                id: UP_NEXT_PLAY_ID,
-                class: "pharos-up-next-pill-play pharos-button",
-                r#type: "button",
-                onclick: move |_| on_control.call(Control::PlayNext),
-                "Play now"
+        if card.mode == UpNextMode::Asking {
+            aside { class: "pharos-up-next-pill is-asking", aria_label: "Still watching?",
+                span { class: "pharos-up-next-pill-name", "Still watching?" }
+                button {
+                    id: UP_NEXT_PLAY_ID,
+                    class: "pharos-up-next-pill-play pharos-button",
+                    r#type: "button",
+                    onclick: move |_| on_control.call(Control::KeepWatching),
+                    "Keep watching"
+                }
+                button {
+                    id: UP_NEXT_CANCEL_ID,
+                    class: "pharos-up-next-pill-cancel pharos-button is-on-video",
+                    r#type: "button",
+                    onclick: move |_| on_control.call(Control::StopWatching),
+                    "Stop"
+                }
             }
-            button {
-                id: UP_NEXT_CANCEL_ID,
-                class: "pharos-up-next-pill-cancel pharos-button is-on-video",
-                r#type: "button",
-                aria_label: "Cancel up next",
-                onclick: move |_| on_control.call(Control::CancelNext),
-                "Cancel"
+        } else {
+            aside { class: "pharos-up-next-pill", aria_label: "Up next",
+                span { class: "pharos-up-next-pill-name", "Up next: {card.name}" }
+                button {
+                    id: UP_NEXT_PLAY_ID,
+                    class: "pharos-up-next-pill-play pharos-button",
+                    r#type: "button",
+                    onclick: move |_| on_control.call(Control::PlayNext),
+                    "Play now"
+                }
+                button {
+                    id: UP_NEXT_CANCEL_ID,
+                    class: "pharos-up-next-pill-cancel pharos-button is-on-video",
+                    r#type: "button",
+                    aria_label: "Cancel up next",
+                    onclick: move |_| on_control.call(Control::CancelNext),
+                    "Cancel"
+                }
             }
         }
     }
@@ -1506,26 +1554,60 @@ fn UpNextBar(of_ms: u64, run_ms: u64, paused: bool) -> Element {
 fn UpNext(card: UpNextCard, on_control: EventHandler<Control>) -> Element {
     use_card_focus();
     let s = card.seconds;
+    let asking = card.mode == UpNextMode::Asking;
     rsx! {
-        aside { class: "pharos-up-next", aria_label: "Up next",
+        aside {
+            class: if asking { "pharos-up-next is-asking" } else { "pharos-up-next" },
+            aria_label: if asking { "Still watching?" } else { "Up next" },
             if let Some(src) = card.image.clone() {
                 Art { src, sizes: "9rem", class: "pharos-up-next-art", lazy: false }
             }
             div { class: "pharos-up-next-text",
-                p { class: "pharos-up-next-eyebrow", "Up next" }
+                p { class: "pharos-up-next-eyebrow",
+                    if asking { "Still watching?" } else { "Up next" }
+                }
                 p { class: "pharos-up-next-name", "{card.name}" }
                 if let Some(number) = card.number.clone() {
                     p { class: "pharos-up-next-number", "{number}" }
                 }
-                p { class: "pharos-up-next-count", role: "timer",
-                    if s == 1 { "Playing in 1 second" } else { "Playing in {s} seconds" }
+                // With the switch off the card says what is next and waits,
+                // with no countdown (051 FR-201).
+                if card.mode == UpNextMode::Counting {
+                    p { class: "pharos-up-next-count", role: "timer",
+                        if s == 1 { "Playing in 1 second" } else { "Playing in {s} seconds" }
+                    }
                 }
-                UpNextBar {
-                    key: "{card.due_ms}-{card.of_ms}",
-                    of_ms: card.of_ms,
-                    run_ms: card.run_ms,
-                    paused: card.paused,
+                if card.mode == UpNextMode::Counting {
+                    UpNextBar {
+                        key: "{card.due_ms}-{card.of_ms}",
+                        of_ms: card.of_ms,
+                        run_ms: card.run_ms,
+                        paused: card.paused,
+                    }
                 }
+                if asking {
+                    p { class: "pharos-up-next-count", role: "status",
+                        "Playback stops if nobody answers"
+                    }
+                }
+                if asking {
+                    div { class: "pharos-up-next-actions",
+                        button {
+                            id: UP_NEXT_PLAY_ID,
+                            class: "pharos-up-next-play pharos-button",
+                            r#type: "button",
+                            onclick: move |_| on_control.call(Control::KeepWatching),
+                            "Keep watching"
+                        }
+                        button {
+                            id: UP_NEXT_CANCEL_ID,
+                            class: "pharos-up-next-cancel pharos-button is-on-video",
+                            r#type: "button",
+                            onclick: move |_| on_control.call(Control::StopWatching),
+                            "Stop"
+                        }
+                    }
+                } else {
                 div { class: "pharos-up-next-actions",
                     button {
                         id: UP_NEXT_PLAY_ID,
@@ -1541,6 +1623,7 @@ fn UpNext(card: UpNextCard, on_control: EventHandler<Control>) -> Element {
                         onclick: move |_| on_control.call(Control::CancelNext),
                         "Cancel"
                     }
+                }
                 }
             }
         }
@@ -2334,6 +2417,47 @@ fn SpeedPicker(speed: f64, in_group: bool, on_pick: EventHandler<Control>) -> El
                         {speed_label(each)}
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The sleep timer menu (051 FR-204): minutes, the end of this episode or
+/// video, or Off. While it runs its time left shows beside it, in the
+/// sheet, never over the picture (FR-205).
+#[component]
+fn SleepPicker(
+    sleep: Option<SleepSet>,
+    word: &'static str,
+    on_pick: EventHandler<Control>,
+) -> Element {
+    let wake = try_use_context::<Wake>();
+    let current = sleep.map_or(SleepChoice::Off, |s| s.choice);
+    let word = if word.is_empty() { "video" } else { word };
+    rsx! {
+        SheetRow { caption: "Sleep",
+            select {
+                class: "pharos-track-picker pharos-sleep-picker",
+                aria_label: "Sleep timer",
+                title: "Sleep timer",
+                onkeydown: move |evt| menu_key(evt, wake),
+                onchange: move |evt: FormEvent| {
+                    if let Some(choice) = SleepChoice::parse(&evt.value()) {
+                        on_pick.call(Control::Sleep(choice));
+                    }
+                    after_pick();
+                },
+                for each in SleepChoice::all() {
+                    option {
+                        key: "{each.value()}",
+                        value: "{each.value()}",
+                        selected: each == current,
+                        {each.label(word)}
+                    }
+                }
+            }
+            if let Some(set) = sleep {
+                SleepStatus { key: "{set.token()}-{set.item}", set }
             }
         }
     }
@@ -4627,5 +4751,85 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("Act one") && html.contains("5:10"), "{html}");
+    }
+
+    // ---- 051 G2: playback with nobody watching ----
+
+    fn card(mode: UpNextMode, pill: bool) -> UpNextCard {
+        let mut card = UpNextCard::of(None, 7_200, 15_000);
+        card.mode = mode;
+        card.pill = pill;
+        card
+    }
+
+    /// FR-201: with the switch off the card names the next episode and
+    /// waits; there is no countdown to read or watch.
+    #[test]
+    fn a_waiting_up_next_has_no_countdown() {
+        let mut c = controls();
+        c.up_next = Some(card(UpNextMode::Waiting, false));
+        let html = render(c);
+        assert!(
+            html.contains("Up next") && html.contains("Next episode"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Play now") && html.contains("Cancel"),
+            "{html}"
+        );
+        assert!(!html.contains("Playing in"), "{html}");
+        assert!(!html.contains("pharos-up-next-bar"), "{html}");
+    }
+
+    /// FR-202: "Still watching?" takes the card's place, with an answer
+    /// either way and no countdown to the next episode.
+    #[test]
+    fn still_watching_asks_in_the_cards_place() {
+        let mut c = controls();
+        c.up_next = Some(card(UpNextMode::Asking, false));
+        let html = render(c);
+        assert!(html.contains(r#"aria-label="Still watching?""#), "{html}");
+        assert!(html.contains("pharos-up-next is-asking"), "{html}");
+        assert!(
+            html.contains("Keep watching") && html.contains(">Stop<"),
+            "{html}"
+        );
+        assert!(html.contains("Playback stops if nobody answers"), "{html}");
+        assert!(!html.contains("Playing in"), "{html}");
+        assert!(!html.contains("Play now"), "{html}");
+        // The remote's focus lands on the answer as it lands on Play now.
+        assert!(html.contains(r#"id="pharos-up-next-play""#), "{html}");
+        // Over a guessed ending it asks in the pill, leaving the scene.
+        let mut c = controls();
+        c.up_next = Some(card(UpNextMode::Asking, true));
+        let html = render(c);
+        assert!(html.contains("pharos-up-next-pill is-asking"), "{html}");
+        assert!(
+            html.contains("Still watching?") && html.contains("Keep watching"),
+            "{html}"
+        );
+        assert!(!html.contains("Up next:"), "{html}");
+    }
+
+    /// FR-204/205: the sleep timer is in the settings sheet, with its time
+    /// left beside it while it runs, and "End of this episode".
+    #[test]
+    fn the_sheet_offers_the_sleep_timer_and_shows_its_time_left() {
+        let mut c = controls();
+        c.sleep_word = "episode";
+        let html = render(c.clone());
+        assert!(html.contains(r#"aria-label="Sleep timer""#), "{html}");
+        assert!(html.contains("End of this episode"), "{html}");
+        assert!(
+            html.contains("30 minutes") && html.contains("1 hour"),
+            "{html}"
+        );
+        assert!(html.contains(r#"value="off" selected"#), "{html}");
+        assert!(!html.contains("pharos-sleep-status"), "{html}");
+        c.sleep =
+            crate::native::unattended::SleepSet::new(SleepChoice::EndOfItem, ItemRef::Real(7), 0.0);
+        let html = render(c);
+        assert!(html.contains(r#"value="end" selected"#), "{html}");
+        assert!(html.contains("Pauses at the end"), "{html}");
     }
 }

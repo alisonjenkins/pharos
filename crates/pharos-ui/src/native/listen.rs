@@ -780,6 +780,10 @@ pub(super) fn QueuePanel(
             if !videos {
                 MixBar { playing, audiobook }
             }
+            // An audiobook has its own timer, under its controls.
+            if !videos && !audiobook {
+                super::unattended::QueueSleep { playing }
+            }
             if asking {
                 div {
                     class: "pharos-queue-confirm",
