@@ -81,10 +81,10 @@ Schema and migration numbers come from the merge queue when a task needs one.
 ## G7 — One wording, errors that are heard
 
 - [x] T051-700 Wording chosen: Download (FR-904, Alison 2026-12-13).
-- [ ] T051-701 Apply it in the web UI, phone, TV and Kobo strings, with the test for retired words (FR-701).
-- [ ] T051-702 One Downloads section in Settings; old URLs redirect (FR-702).
-- [ ] T051-703 Roles on every error and status line, with the counting test (FR-703).
-- [ ] T051-704 Skip link, focus and announcement on page change (FR-704).
+- [x] T051-701 Apply it in the web UI, phone, TV and Kobo strings, with the test for retired words (FR-701).
+- [x] T051-702 One Downloads section in Settings; old URLs redirect (FR-702).
+- [x] T051-703 Roles on every error and status line, with the counting test (FR-703).
+- [x] T051-704 Skip link, focus and announcement on page change (FR-704).
 
 ## G8 — Account
 
