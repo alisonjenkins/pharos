@@ -381,6 +381,7 @@ impl<F: TransportFactory> Actor<F> {
             .stores
             .revoke_tokens_by_device(owner, &tv_device_id(tv))
             .await
+            .map(|r| r.rows)
         {
             Ok(0) => {}
             Ok(revoked) => {
