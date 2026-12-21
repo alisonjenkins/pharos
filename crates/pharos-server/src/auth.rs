@@ -1163,6 +1163,19 @@ mod tests {
             }
             Err(AuthError::UserNotFound)
         }
+        async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+        where
+            F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+            E: From<AuthError> + Send,
+        {
+            let mut g = self.by_name.lock().await;
+            let rec = g
+                .values_mut()
+                .find(|r| r.id == id)
+                .ok_or(AuthError::UserNotFound)?;
+            rec.policy = patch(rec.policy.clone())?;
+            Ok(rec.policy.clone())
+        }
         async fn set_password(&self, id: UserId, password_hash: SecretString) -> AuthResult<()> {
             let mut g = self.by_name.lock().await;
             for rec in g.values_mut() {

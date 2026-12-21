@@ -269,6 +269,23 @@ pub trait UserStore: Send + Sync {
         policy: UserPolicy,
     ) -> impl std::future::Future<Output = AuthResult<()>> + Send;
 
+    /// Read-modify-write the user's policy as one atomic step: the store
+    /// locks the user's row (postgres `SELECT … FOR UPDATE`, sqlite
+    /// `BEGIN IMMEDIATE`), hands the current policy to `patch`, writes what
+    /// it returns and commits, so no other write to the row — another
+    /// replica's patch, or the lockout's [`Self::disable_user`] — can land
+    /// between the read and the write and be overwritten (V1603). `patch`
+    /// changes only the fields it means to; an `Err` from it rolls back and
+    /// is returned as is. Returns the stored policy.
+    fn update_policy<F, E>(
+        &self,
+        id: UserId,
+        patch: F,
+    ) -> impl std::future::Future<Output = Result<UserPolicy, E>> + Send
+    where
+        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        E: From<AuthError> + Send;
+
     /// Atomically replace a user's password hash (single UPDATE). The
     /// password-change endpoint MUST use this rather than delete+create —
     /// a failed re-create after a delete would irreversibly destroy the
@@ -296,6 +313,8 @@ pub trait UserStore: Send + Sync {
     /// Set only `is_disabled` on the user's policy, leaving every other
     /// field as stored. The lockout uses this instead of `set_policy`, whose
     /// read-modify-write could overwrite a concurrent admin edit (V577).
+    /// One UPDATE, so it takes the same row lock as [`Self::update_policy`]:
+    /// it lands wholly before or after a patch, never inside one (V1603).
     /// Idempotent.
     fn disable_user(&self, id: UserId) -> impl std::future::Future<Output = AuthResult<()>> + Send;
 }

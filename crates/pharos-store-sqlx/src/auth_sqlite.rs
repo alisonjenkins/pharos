@@ -158,6 +158,41 @@ impl UserStore for SqliteStore {
         Ok(())
     }
 
+    #[tracing::instrument(skip(self, patch), fields(user.id = %id))]
+    async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+    where
+        F: FnOnce(UserPolicy) -> Result<UserPolicy, E> + Send,
+        E: From<AuthError> + Send,
+    {
+        let id_bytes = id.0.as_bytes().to_vec();
+        // IMMEDIATE takes the database write lock before the read, so no
+        // other writer (another patch, `disable_user`) commits between the
+        // read and the write; they wait on busy_timeout instead (V1603). A
+        // deferred transaction would read first and could not upgrade.
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx)?;
+        let row: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT admin, policy_json FROM users WHERE id = ?")
+                .bind(id_bytes.clone())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
+        let policy = patch(policy_from_parts(admin, json.as_deref()))?;
+        sqlx::query("UPDATE users SET admin = ?, policy_json = ? WHERE id = ?")
+            .bind(i64::from(policy.admin))
+            .bind(policy_to_json(&policy))
+            .bind(id_bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(policy)
+    }
+
     async fn set_password(
         &self,
         id: UserId,
