@@ -21,7 +21,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt as _;
-use pharos_client::api::{ItemRef, NativeApi};
+use pharos_client::api::ItemRef;
 use pharos_client::guest::GuestLink;
 use pharos_client::CallInfo;
 use serde::Deserialize;
@@ -33,7 +33,7 @@ use super::playback::{
     resolve_engine, Engine, FragmentEvent, MediaEvent, OnFatal, OnFragment, PlaybackEngine,
 };
 use super::route::Route;
-use super::together::group_api;
+use super::together::Groups;
 use super::track_follow::{TrackMap, TrackPicks};
 use super::watch_view::{Control, Controls, WatchView, VIDEO_ID};
 
@@ -198,8 +198,11 @@ pub fn link_of(fragment: Option<&str>) -> Result<GuestLink, GuestFailure> {
 
 /// A session opened with the guest token, and the socket's close: it
 /// resolves with the close reason, and holds the connection until then.
+/// Only the session's group: a guest session refuses (and counts) every
+/// other capability, so the page asks for none
+/// ([`guest_group`](pharos_client::guest::guest_group)).
 pub struct GuestOpen {
-    pub api: NativeApi,
+    pub groups: Groups,
     pub closed: LocalBoxFuture<'static, String>,
 }
 
@@ -443,7 +446,7 @@ pub fn GuestRoot() -> Element {
                     return;
                 }
             };
-            let GuestOpen { api, closed } = open;
+            let GuestOpen { groups, closed } = open;
             // Holds the connection for the page's life; its close ends the party.
             spawn(async move {
                 let reason = closed.await;
@@ -460,7 +463,7 @@ pub fn GuestRoot() -> Element {
                 ));
                 stage.set(next);
             });
-            let session = Session::new(group_api(&api), AppEnv::new(ui));
+            let session = Session::new(groups, AppEnv::new(ui));
             match session.join(&pass.group_id).await {
                 Ok(group) => {
                     platform::info(&format!(

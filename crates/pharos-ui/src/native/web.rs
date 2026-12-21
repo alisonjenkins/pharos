@@ -1634,8 +1634,9 @@ pub async fn redeem_guest(body: String) -> super::guest_page::RedeemReply {
     }
 }
 
-/// Opens `/pharos/rpc` and resumes the guest's `token`. The returned
-/// future holds the connection and resolves with its close reason.
+/// Opens `/pharos/rpc` and resumes the guest's `token`, asking the session
+/// for its group alone. The returned future holds the connection and
+/// resolves with its close reason.
 pub async fn open_guest(
     call: &CallInfo,
     token: &str,
@@ -1654,7 +1655,7 @@ pub async fn open_guest(
             }
         })?;
     Ok(GuestOpen {
-        api: NativeApi::new(&session),
+        groups: Groups::of_group(pharos_client::guest::guest_group(&session), group_device()),
         closed: Box::pin(async move { conn.closed().await.reason }),
     })
 }
