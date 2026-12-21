@@ -306,7 +306,10 @@ pub fn GroupNotes(
     rsx! {
         div { class: "pharos-watch-notes",
             if let Some(line) = connection {
-                p { class: "pharos-watch-note pharos-connection-lost", role: "status", "{line}" }
+                p { class: "pharos-watch-note pharos-connection-lost", role: "status",
+                    super::root_data::RootFlag { name: super::root_data::PLAYER_LOST }
+                    "{line}"
+                }
             }
             if let Some(pill) = wait {
                 p {

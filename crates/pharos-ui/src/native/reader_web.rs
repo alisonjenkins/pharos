@@ -1054,6 +1054,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let ctx = use_context::<Ctx>();
     let nav = use_context::<Nav>();
     super::keys::use_key_mode(Mode::Reader);
+    super::root_data::use_root_flag(super::root_data::READER);
     let mut phase = use_signal(|| Phase::Loading);
     let mut title = use_signal(String::new);
     let mut toc = use_signal(Vec::<TocRow>::new);

@@ -2186,6 +2186,10 @@ fn PagedGrid(
             nav {
                 class: if years { "pharos-letters pharos-years" } else { "pharos-letters" },
                 aria_label: if years { "Jump to year" } else { "Jump to letter" },
+                super::root_data::RootFlag { name: super::root_data::LETTERS }
+                if years {
+                    super::root_data::RootFlag { name: super::root_data::YEARS }
+                }
                 for (label, start) in buttons {
                     button {
                         key: "{label}",
@@ -4243,6 +4247,7 @@ pub fn QueueButtons(
     let hint = if kind.video() { "" } else { SHIFT_HINT };
     rsx! {
         div { class: "pharos-queue-buttons", "data-target": kind.label(),
+            "data-noted": note().is_some_and(|t| !t.is_empty()).then_some("true"),
             button {
                 class: "{button_class}",
                 r#type: "button",

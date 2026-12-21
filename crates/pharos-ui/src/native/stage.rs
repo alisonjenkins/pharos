@@ -778,6 +778,7 @@ pub fn StageBar(
                         p { class: "pharos-stage-error", role: "alert", "{message}" }
                     } else if let Some(seconds) = up_next_in {
                         p { class: "pharos-stage-next",
+                            super::root_data::RootFlag { name: super::root_data::STAGE_NEXT }
                             span { role: "timer", "Next in {seconds} s" }
                             " · "
                             button {
@@ -1782,12 +1783,12 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let root = rule("html:has(.pharos-stage.is-mini)");
+        let root = rule(":root[data-stage=\"mini\"]");
         assert!(
             root.contains("scroll-padding-bottom: calc(var(--px-gutter, 1.5rem) + 4rem);"),
             "{root}"
         );
-        let rail = rule("body:has(.pharos-stage.is-mini) .pharos-letters");
+        let rail = rule(":root[data-stage=\"mini\"] .pharos-letters");
         assert!(
             rail.contains("top: calc((100% - var(--pharos-mini-h)) / 2);"),
             "{rail}"
@@ -1798,16 +1799,16 @@ mod tests {
         );
         // The bar's height, taller while it counts down to the next video.
         assert!(
-            rule("body:has(.pharos-stage.is-mini)").contains("--pharos-mini-h: 4rem;"),
+            rule(":root[data-stage=\"mini\"] body").contains("--pharos-mini-h: 4rem;"),
             "{sheet}"
         );
         assert!(
-            rule("body:has(.pharos-stage.is-mini .pharos-stage-next)")
+            rule(":root[data-stage=\"mini\"][data-stage-next] body")
                 .contains("--pharos-mini-h: 4.75rem;"),
             "the countdown's taller bar"
         );
         // A phone anchors the rail to the foot, so the centred `top` must go.
-        let phone = rule("  body:has(.pharos-stage.is-mini) .pharos-letters");
+        let phone = rule("  :root[data-stage=\"mini\"] .pharos-letters");
         assert!(phone.contains("top: auto;"), "{phone}");
         assert!(
             phone.contains("bottom: calc(var(--pharos-mini-h) + 0.75rem);"),
