@@ -403,7 +403,21 @@ impl AlignCache {
             return;
         }
         let path = verdicts_path(dir, id);
-        let mut all = read_verdicts(&path);
+        // An unreadable file may still hold verdicts: writing over it would
+        // lose them, so the new ones stay in memory until it reads again.
+        let mut all = match try_read_verdicts(&path) {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(
+                    media.id = id,
+                    path = %path.display(),
+                    held = keys.len(),
+                    error = %e,
+                    "lyrics: mismatch verdicts unreadable; not written over, held in memory until they read"
+                );
+                return;
+            }
+        };
         for key in &keys {
             if let Some(heard) = unsaved.get(&(id, key.clone())) {
                 all.insert(key.clone(), heard.clone());
@@ -436,18 +450,21 @@ fn verdicts_path(dir: &Path, id: u64) -> PathBuf {
 
 /// The verdicts kept for one item by key; none when the file is missing or unreadable.
 fn read_verdicts(path: &Path) -> HashMap<String, Heard> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "lyrics: mismatch verdicts read failed");
-            return HashMap::new();
-        }
-    };
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    try_read_verdicts(path).unwrap_or_else(|e| {
         tracing::warn!(path = %path.display(), error = %e, "lyrics: mismatch verdicts unreadable");
         HashMap::new()
     })
+}
+
+/// The verdicts kept for one item by key: none when the file is missing,
+/// an error when it is there but cannot be read or parsed.
+fn try_read_verdicts(path: &Path) -> std::io::Result<HashMap<String, Heard>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_slice(&bytes).map_err(std::io::Error::other)
 }
 
 /// Written via a temporary file and atomically renamed over the destination.
@@ -2828,6 +2845,43 @@ pub(super) mod tests {
         assert_eq!(
             reopened.get(4, "wrong").and_then(|a| a.mismatch),
             Some(heard)
+        );
+    }
+
+    /// A verdicts file that is there but cannot be read is not written over:
+    /// a new verdict is held in memory and both are saved once it reads.
+    /// Disarm check: with the unreadable file read as empty, the garbage is
+    /// replaced and the first assertion fails.
+    #[test]
+    fn an_unreadable_verdicts_file_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("4.mismatches.json");
+        let cache = AlignCache::new(Some(dir.path().to_path_buf()));
+        let old = parse_answer(&answer_with_check("lyrics_mismatch"), 1).unwrap();
+        let old_heard = old.mismatch.clone().unwrap();
+        cache.put(4, "old".into(), old);
+        let saved = std::fs::read(&path).unwrap();
+
+        std::fs::write(&path, b"{ not json").unwrap();
+        let new = parse_answer(&answer_with_check("lyrics_mismatch"), 1).unwrap();
+        let new_heard = new.mismatch.clone().unwrap();
+        cache.put(4, "new".into(), new);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        assert_eq!(
+            cache.get(4, "new").and_then(|a| a.mismatch),
+            Some(new_heard.clone())
+        );
+
+        std::fs::write(&path, saved).unwrap();
+        cache.write_unsaved_verdicts(4);
+        let reopened = AlignCache::new(Some(dir.path().to_path_buf()));
+        assert_eq!(
+            reopened.get(4, "old").and_then(|a| a.mismatch),
+            Some(old_heard)
+        );
+        assert_eq!(
+            reopened.get(4, "new").and_then(|a| a.mismatch),
+            Some(new_heard)
         );
     }
 
