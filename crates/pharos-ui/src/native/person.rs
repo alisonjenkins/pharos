@@ -157,7 +157,7 @@ pub fn PersonView(page: PersonPage) -> Element {
         .map(paragraphs)
         .unwrap_or_default();
     rsx! {
-        article { class: "pharos-person",
+        article { class: if bio.is_empty() { "pharos-person" } else { "pharos-person has-bio" },
             div { class: "pharos-person-photo",
                 match &page.image_url {
                     Some(src) => rsx! { img { src: super::platform::art_src(src), alt: "", decoding: "async" } },
