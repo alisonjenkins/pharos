@@ -1540,6 +1540,18 @@ pub fn page_origin() -> String {
         .unwrap_or_default()
 }
 
+/// Whether a page link can be copied here: the page has an address and the
+/// browser a clipboard (a secure context), so Copy link is offered (FR-107).
+pub fn can_copy_links() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    !page_origin().is_empty()
+        && js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard"))
+            .ok()
+            .is_some_and(|c| !c.is_undefined() && !c.is_null())
+}
+
 /// Puts `text` on the clipboard; `false` when the browser refused or has no
 /// clipboard (`navigator.clipboard` needs a secure context, so plain-http
 /// LAN pages have none).

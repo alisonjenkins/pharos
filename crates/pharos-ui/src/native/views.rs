@@ -1680,6 +1680,50 @@ pub fn ArtPlaceholder(kind: ItemKind, name: String) -> Element {
 /// The id of a page's main action, focused when the page opens.
 pub const MAIN_ACTION: &str = "pharos-main-action";
 
+/// "Copy link" on a title page: this page's address, for another device or
+/// person, and, where the viewer is part-way through, a link that opens the
+/// player at that point (FR-107). The player offers the link at its time.
+#[component]
+fn CopyTitleLink(id: ItemRef, at_ms: Option<u64>) -> Element {
+    // The TV and phone apps have no page address or clipboard to share.
+    if !platform::can_copy_links() {
+        return rsx! {};
+    }
+    let mut note = use_signal(|| None::<&'static str>);
+    let copy = move |url: String, scope: &'static str| {
+        spawn(async move {
+            let copied = platform::copy_text(&url).await;
+            platform::info(&format!(
+                "pharos: link copy scope={scope} item={id} copied={copied}"
+            ));
+            note.set(Some(if copied {
+                "Link copied"
+            } else {
+                "Could not copy the link"
+            }));
+        });
+    };
+    rsx! {
+        button {
+            class: "pharos-button pharos-button-secondary pharos-copy-link",
+            r#type: "button",
+            onclick: move |_| copy(super::watch_link::title_link(&platform::page_origin(), id), "title"),
+            "Copy link"
+        }
+        if let Some(ms) = at_ms {
+            button {
+                class: "pharos-button pharos-button-secondary pharos-copy-link",
+                r#type: "button",
+                onclick: move |_| copy(super::watch_link::link(&platform::page_origin(), id, ms), "title_at"),
+                "Copy link at {super::playback::clock(ms)}"
+            }
+        }
+        if let Some(note) = note() {
+            span { class: "pharos-muted", role: "status", "{note}" }
+        }
+    }
+}
+
 #[component]
 pub fn TitleView(
     detail: Detail,
@@ -1907,6 +1951,9 @@ pub fn TitleView(
                             Icon { path: ICON_DOWNLOAD }
                             span { class: "pharos-button-label", "Download file" }
                         }
+                    }
+                    if item.kind.playable() && !offline {
+                        CopyTitleLink { id: item.id, at_ms: resume.then_some(item.position_ms).filter(|ms| *ms >= 1000) }
                     }
                     if item.kind.playable() && !offline {
                         WatchedToggle {
