@@ -28,6 +28,11 @@ let place = view.locator(); // first character on the page shown
   height, margins and colours (`Theme::paper`, `sepia`, `night`, or any CSS
   colours, including `var(--x)` from the host page) and keeps the reader's
   place.
+- `selection` gives the reader's selected text in the section shown as two
+  `Locator`s and the text; `set_marks` marks ranges (highlights) with the CSS
+  Custom Highlight API, so the page's nodes, and offsets, never change. It
+  answers `false` where a browser has no `CSS.highlights`; recolour the marks
+  with `--quire-mark`.
 - Clicks on the outer thirds, horizontal swipes, link clicks and resizes come
   back as `Action`s; the view binds no keys and needs no UI framework.
 
