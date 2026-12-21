@@ -739,12 +739,31 @@ pub fn is_stale_rating_refusal(edit: &PolicyEdit, status: Option<u16>) -> bool {
 }
 
 /// What Manage says, as an alert, when the server refused an age limit
-/// picked from a stale rating list.
-pub fn stale_rating_message(subject: &str) -> String {
-    format!(
+/// picked from a stale rating list. `refused_at` is the policy-save sequence
+/// number the refusal finished at; `catalogue` is the rating list's load as
+/// it stands: the sequence number it started at and its answer, or `None`
+/// before any load has answered. Only a load that started at or after the
+/// refusal counts (an older answer is the stale list), so "loaded again" is
+/// said once that load has succeeded, and a failed one says to use Reload
+/// (B1590 review).
+pub fn stale_rating_message(
+    subject: &str,
+    refused_at: u64,
+    catalogue: Option<(u64, Result<(), &str>)>,
+) -> String {
+    let refused = format!(
         "The server's rating list changed after this page loaded, so {subject}'s age limit \
-         was not changed. The list has been loaded again: pick the limit again."
-    )
+         was not changed."
+    );
+    match catalogue {
+        Some((started_at, Ok(()))) if started_at >= refused_at => {
+            format!("{refused} The list has been loaded again: pick the limit again.")
+        }
+        Some((started_at, Err(e))) if started_at >= refused_at => format!(
+            "{refused} Couldn't load the new list ({e}): use Reload, then pick the limit again."
+        ),
+        _ => format!("{refused} Loading the new list\u{2026}"),
+    }
 }
 
 /// The users whose policy controls wait: a save in flight (`None`), or one
@@ -3748,7 +3767,7 @@ mod tests {
                     users: vec![AdminUser { id: "kid".into(), name: "kid".into(), ..AdminUser::default() }],
                     current_user_id: "me".to_string(),
                     status: None,
-                    policy_alert: Some(stale_rating_message("kid")),
+                    policy_alert: Some(stale_rating_message("kid", 1, Some((1, Ok(()))))),
                     on_action: |_| {},
                     active_tab: AdminTab::Users,
                 }
@@ -3761,6 +3780,31 @@ mod tests {
             html.contains("kid&#39;s age limit was not changed")
                 || html.contains("kid's age limit was not changed"),
             "{html}"
+        );
+    }
+
+    /// V1603 (B1590 review): after a stale-rating refusal Manage says the
+    /// list has loaded again only once a load that began after the refusal
+    /// has succeeded. While it runs (or only the stale answer is held) it
+    /// says it is loading; if it fails it says so and points at Reload.
+    #[test]
+    fn a_stale_rating_alert_says_loaded_only_once_the_new_list_has_loaded() {
+        let loaded = "The list has been loaded again";
+        // Before any answer, and with only the answer from before the refusal.
+        for catalogue in [None, Some((2, Ok(()))), Some((2, Err("boom")))] {
+            let msg = stale_rating_message("kid", 3, catalogue);
+            assert!(!msg.contains(loaded), "{msg}");
+            assert!(msg.contains("Loading the new list"), "{msg}");
+        }
+        let ok = stale_rating_message("kid", 3, Some((3, Ok(()))));
+        assert!(ok.contains(loaded), "{ok}");
+        let failed = stale_rating_message("kid", 3, Some((4, Err("HTTP 500"))));
+        assert!(!failed.contains(loaded), "{failed}");
+        assert!(failed.contains("HTTP 500"), "{failed}");
+        assert!(failed.contains("use Reload"), "{failed}");
+        assert!(
+            failed.contains("kid's age limit was not changed"),
+            "{failed}"
         );
     }
 
