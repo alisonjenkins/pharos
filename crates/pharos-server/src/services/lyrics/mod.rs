@@ -874,6 +874,7 @@ impl LyricsFinder {
                         words_pending = Some(WordsPending { eta_ms });
                     }
                     align::Lookup::Mismatch(_) => unsync_mismatch(&mut lyrics, item.id),
+                    align::Lookup::VerdictUnknown => unsync_unknown(&mut lyrics, item.id),
                     align::Lookup::Unavailable => {}
                 }
             } else {
@@ -883,13 +884,36 @@ impl LyricsFinder {
             }
         } else if let Some(aligner) = &self.aligner {
             // Lines alone still follow another song, so they go too.
-            if mismatched(aligner, item, &lyrics).await {
-                unsync_mismatch(&mut lyrics, item.id);
+            match mismatched(aligner, item, &lyrics).await {
+                Verdict::Rejected => unsync_mismatch(&mut lyrics, item.id),
+                Verdict::Unknown => unsync_unknown(&mut lyrics, item.id),
+                Verdict::Clear => {}
             }
         }
         (lyrics, words_pending)
     }
 }
+
+/// A lyric whose verdict cannot be read now is shown as plain text: it may
+/// be one that was not sung, and is timed again once the verdicts read.
+fn unsync_unknown(lyrics: &mut Lyrics, id: u64) {
+    lyrics.unsync();
+    metrics::counter!(
+        "pharos_lyrics_unsynced_total",
+        "reason" => VERDICT_UNREADABLE,
+        "origin" => lyrics.origin.label()
+    )
+    .increment(1);
+    tracing::warn!(
+        media.id = id,
+        origin = lyrics.origin.label(),
+        "lyrics: mismatch verdicts unreadable, shown unsynced until they read"
+    );
+}
+
+/// The `reason` of `pharos_lyrics_unsynced_total` for a lyric shown
+/// unsynced because its item's verdicts cannot be read.
+pub const VERDICT_UNREADABLE: &str = "verdict_unreadable";
 
 /// A lyric that was not what was sung, with no other record that was, is
 /// shown as plain text (B1479, V1468): its times follow another song.
@@ -922,14 +946,32 @@ async fn words_for(
         .unwrap_or(align::Lookup::Unavailable)
 }
 
+/// What the aligner's cache says of `lyrics` of `item`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Found not what was sung.
+    Rejected,
+    /// The item's verdicts cannot be read, so it may have been.
+    Unknown,
+    Clear,
+}
+
 /// Whether the aligner found `lyrics` of `item` not what was sung, read
 /// from its cache alone, which stats the file, so off the async threads.
-async fn mismatched(aligner: &Arc<align::Aligner>, item: &MediaItem, lyrics: &Lyrics) -> bool {
+async fn mismatched(aligner: &Arc<align::Aligner>, item: &MediaItem, lyrics: &Lyrics) -> Verdict {
     let aligner = Arc::clone(aligner);
     let (item, lyrics) = (item.clone(), lyrics.clone());
-    tokio::task::spawn_blocking(move || aligner.mismatched(&item, &lyrics).is_some())
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || {
+        if aligner.mismatched(&item, &lyrics).is_some() {
+            Verdict::Rejected
+        } else if aligner.verdict_unknown(&item, &lyrics) {
+            Verdict::Unknown
+        } else {
+            Verdict::Clear
+        }
+    })
+    .await
+    .unwrap_or(Verdict::Clear)
 }
 
 /// The aligner's words onto `lyrics`. The aligner moved the song's lines onto

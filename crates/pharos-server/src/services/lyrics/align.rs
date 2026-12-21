@@ -202,6 +202,9 @@ pub enum Lookup {
     /// The song was aligned and found sung to other words (B1479, V1468):
     /// there are no word times to show for these lyrics.
     Mismatch(Heard),
+    /// The item's saved verdicts cannot be read, so whether these lyrics
+    /// were rejected is unknown: no times are shown until they read again.
+    VerdictUnknown,
 }
 
 impl Lookup {
@@ -216,6 +219,7 @@ impl Lookup {
             Self::Stale(_) => "stale",
             Self::Unavailable => "unavailable",
             Self::Mismatch(_) => "mismatch",
+            Self::VerdictUnknown => "verdict_unknown",
         }
     }
 }
@@ -418,6 +422,15 @@ impl AlignCache {
                         .map(|heard| (at, heard))
                 })
             }
+        }
+    }
+
+    /// Whether `id` has a verdicts file that is there but cannot be read
+    /// now: what it says of any lyric of the item is unknown.
+    pub fn verdicts_unreadable(&self, id: u64) -> bool {
+        match &*self.backend {
+            CacheBackend::Disk(dir, _) => try_read_verdicts(&verdicts_path(dir, id)).is_err(),
+            CacheBackend::Memory(..) => false,
         }
     }
 
@@ -1127,6 +1140,24 @@ impl Aligner {
         }
     }
 
+    /// Whether `lyrics` of `item` may have been rejected in a verdict that
+    /// cannot be read now: the item's verdicts file is unreadable and this
+    /// generation holds no words of its own for them.
+    pub fn verdict_unknown(&self, item: &MediaItem, lyrics: &Lyrics) -> bool {
+        let Some(keyed) = self.keyed(item, lyrics) else {
+            return false;
+        };
+        self.unknown_under(item.id, &keyed.key)
+    }
+
+    fn unknown_under(&self, id: u64, key: &str) -> bool {
+        let timed = self
+            .cache
+            .get(id, key)
+            .is_some_and(|a| a.mismatch.is_none() && !a.lines.is_empty());
+        !timed && self.cache.verdicts_unreadable(id)
+    }
+
     /// The newest older generation's mismatch verdict for `id`, when its
     /// answer is one.
     fn older_verdict(&self, id: u64, older: &[(u32, String)]) -> Option<Heard> {
@@ -1244,6 +1275,9 @@ impl Aligner {
 
         if let Some(found) = self.cached(item.id, &key, lyrics, job_lines.len()) {
             return found;
+        }
+        if self.unknown_under(item.id, &key) {
+            return Lookup::VerdictUnknown;
         }
         if !alignable(lyrics) {
             // Word-timed lyrics are never sent, but a verdict from before
@@ -3009,6 +3043,7 @@ pub(super) mod tests {
             Lookup::Stale(aligned).label(),
             Lookup::Unavailable.label(),
             Lookup::Mismatch(Heard::default()).label(),
+            Lookup::VerdictUnknown.label(),
         ];
         assert_eq!(
             labels,
@@ -3019,7 +3054,8 @@ pub(super) mod tests {
                 "refreshing",
                 "stale",
                 "unavailable",
-                "mismatch"
+                "mismatch",
+                "verdict_unknown"
             ]
         );
     }
@@ -3578,6 +3614,43 @@ pub(super) mod tests {
         assert!(!alignable(&timed));
         assert_eq!(aligner.words_for(&item, &timed), Lookup::Mismatch(heard));
         assert!(rx.try_recv().is_err(), "word-timed lyrics are never queued");
+    }
+
+    /// While the item's verdicts file cannot be read, a lyric with no words
+    /// of its own under this generation is served with no times and not
+    /// queued; once the file reads, it is timed as usual. Disarm check:
+    /// without the unreadable check, words_for queues the song (Pending).
+    #[test]
+    fn an_unreadable_verdicts_file_withholds_times_until_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let cache = AlignCache::new(Some(cache_dir.clone()));
+        let (aligner, mut rx, item, lyrics, lines) = two_line_song(dir.path(), cache);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let verdicts = cache_dir.join(format!("{}.mismatches.json", item.id));
+        std::fs::write(&verdicts, b"{ not json").unwrap();
+
+        assert_eq!(aligner.words_for(&item, &lyrics), Lookup::VerdictUnknown);
+        assert!(aligner.verdict_unknown(&item, &lyrics));
+        assert!(rx.try_recv().is_err(), "nothing is queued");
+
+        std::fs::write(&verdicts, b"{}").unwrap();
+        assert!(!aligner.verdict_unknown(&item, &lyrics));
+        std::fs::write(&verdicts, b"{ not json").unwrap();
+
+        // This generation's own words for the lyric are served as before.
+        cache_as(
+            &aligner,
+            &item,
+            &lines,
+            ALIGN_GENERATION,
+            words_at(&[1100, 3100], 0),
+        );
+        assert!(!aligner.verdict_unknown(&item, &lyrics));
+        assert!(matches!(
+            aligner.words_for(&item, &lyrics),
+            Lookup::Ready(_)
+        ));
     }
 
     /// A newer generation's own answer outweighs an older verdict.
