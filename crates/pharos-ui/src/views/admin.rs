@@ -738,6 +738,13 @@ pub fn is_stale_rating_refusal(edit: &PolicyEdit, status: Option<u16>) -> bool {
     matches!(edit, PolicyEdit::AgeLimit(Some(_))) && status == Some(409)
 }
 
+/// What the Users tab says when the age-rating list failed to load: the
+/// age-limit pickers then offer only "No limit", so the admin is told why and
+/// what to do.
+pub fn rating_list_error(error: &str) -> String {
+    format!("Couldn't load the age ratings: {error}. Age limits can't be changed until it loads; use Reload.")
+}
+
 /// What Manage says, as an alert, when the server refused an age limit
 /// picked from a stale rating list. `refused_at` is the policy-save sequence
 /// number the refusal finished at; `catalogue` is the rating list's load as
@@ -3787,6 +3794,13 @@ mod tests {
     /// list has loaded again only once a load that began after the refusal
     /// has succeeded. While it runs (or only the stale answer is held) it
     /// says it is loading; if it fails it says so and points at Reload.
+    #[test]
+    fn a_failed_rating_list_is_said_with_a_way_out() {
+        let said = rating_list_error("server said 500");
+        assert!(said.contains("server said 500"), "{said}");
+        assert!(said.contains("use Reload"), "{said}");
+    }
+
     #[test]
     fn a_stale_rating_alert_says_loaded_only_once_the_new_list_has_loaded() {
         let loaded = "The list has been loaded again";
