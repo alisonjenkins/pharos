@@ -393,6 +393,15 @@ async fn authenticate_by_name(
         .await
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
     drop(slot);
+    crate::services::auth::record_client(
+        &state,
+        token.0.expose(),
+        &crate::services::auth::client_from_jellyfin(
+            auth.client.as_deref(),
+            auth.device.as_deref(),
+        ),
+    )
+    .await;
 
     let user_id_str = user.id.0.simple().to_string();
     // T73 — record the login for the dashboard Activity panel.
@@ -524,6 +533,15 @@ async fn authenticate_with_quick_connect(
     drop(slot);
 
     let auth = auth_header_from_request(&req);
+    crate::services::auth::record_client(
+        &state,
+        token.0.expose(),
+        &crate::services::auth::client_from_jellyfin(
+            auth.client.as_deref(),
+            auth.device.as_deref(),
+        ),
+    )
+    .await;
     let user_id_str = user.id.0.simple().to_string();
     state.record_activity(
         &format!("{} logged in via Quick Connect", user.name),
