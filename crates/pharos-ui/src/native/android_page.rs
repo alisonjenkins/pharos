@@ -921,6 +921,11 @@ pub async fn copy_text(_text: &str) -> bool {
     false
 }
 
+/// No clipboard and no page address to share here: Copy link is not offered.
+pub fn can_copy_links() -> bool {
+    false
+}
+
 pub fn exit_page_fullscreen() {}
 
 pub fn leave_fullscreen_on_escape() -> bool {

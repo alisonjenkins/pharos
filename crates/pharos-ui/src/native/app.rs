@@ -6246,6 +6246,7 @@ fn offline_playing(
         grant: RefCell::new(None),
         grant_gen: Cell::new(grant_gen),
         session_suspect: Cell::new(false),
+        link_hold: None,
         track_map,
         audio: copy.audio,
         subtitle: None,
@@ -6293,6 +6294,10 @@ struct Playing {
     /// until its grace runs out. Cleared by a renewal that adopts the
     /// session, or spent by the failure it renegotiates.
     session_suspect: Cell<bool>,
+    /// Opened by a link with a start time (FR-107): no progress goes to the
+    /// server until playback has run past the minimum resume point, so the
+    /// link does not overwrite the saved position.
+    link_hold: Option<Rc<super::watch_link::LinkHold>>,
     detail: Detail,
     /// The version playing, so a renewed grant stays on that file (empty: the primary).
     version: String,
@@ -6318,6 +6323,27 @@ struct OfflineSave {
 }
 
 impl Playing {
+    /// Whether progress at `at_ms` is held back because the player opened on
+    /// a watch link's start time and has not yet run past the minimum resume
+    /// point (FR-107). Logs the release once; a finish is never held.
+    fn link_held(&self, at_ms: u64) -> bool {
+        use super::watch_link::HoldState;
+        let Some(hold) = self.link_hold.as_ref() else {
+            return false;
+        };
+        match hold.check(at_ms) {
+            HoldState::Holding => true,
+            HoldState::Released => {
+                platform::info(&format!(
+                    "pharos: playback link released item={} at_ms={at_ms} t_ms={} hold_until_ms={}",
+                    self.detail.item.id, hold.start_ms, hold.until_ms
+                ));
+                false
+            }
+            HoldState::Open => false,
+        }
+    }
+
     /// Keep `at_ms` on the device when this is a downloaded copy; false when
     /// the server's grant reports it instead.
     fn save_offline(&self, at_ms: u64) -> bool {
@@ -6511,6 +6537,9 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
     // player's quality control.
     let mut manual_cap = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let resume_from = Rc::clone(&last_ms);
+    // The hold a watch link's start put on progress; it outlives a
+    // renegotiation, which would otherwise report from the link's position.
+    let link_state = use_hook(|| Rc::new(RefCell::new(None::<Rc<super::watch_link::LinkHold>>)));
     // The episodes either side follow the item, not the playback, so a track
     // change that renegotiates does not look them up again.
     let near = use_resource(move || {
@@ -6666,6 +6695,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
             negotiated_at.set(grant_gen);
         }
         let resume_from = Rc::clone(&resume_from);
+        let link_state = Rc::clone(&link_state);
         let notify = Rc::clone(&gap_notify);
         let picks_in_primary = Rc::clone(&carry_flag);
         let gap_told = Rc::clone(&gap_told);
@@ -6862,6 +6892,28 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                             notify(versions::runtime_gap_notice(gap_ms));
                         }
                     }
+                    // A watch link's `?t=` applies to the page it was opened
+                    // on, once: never to a renegotiation (the position is
+                    // known then) nor to an item other than the URL's.
+                    let linked = (resume_from.get() == 0 && group_start.is_none() && !from_start
+                        && platform::current_path().to_ascii_lowercase()
+                            == Route::Watch(id).path())
+                    .then(|| {
+                        super::watch_link::start_from_query(
+                            &platform::current_search(),
+                            detail.item.runtime_ms,
+                        )
+                    })
+                    .flatten();
+                    if let Some(at) = linked {
+                        let hold = super::watch_link::LinkHold::new(at, detail.item.runtime_ms);
+                        platform::info(&format!(
+                            "pharos: playback link start item={id} t_ms={at} hold_until_ms={} saved_ms={}",
+                            hold.until_ms, detail.item.position_ms
+                        ));
+                        link_state.replace(Some(Rc::new(hold)));
+                    }
+                    let link_hold = link_state.borrow().clone();
                     let start_ms = match (resume_from.get(), group_start) {
                         (0, Some(at)) => {
                             platform::info(&format!(
@@ -6877,6 +6929,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                             ));
                             0
                         }
+                        (0, None) if linked.is_some() => linked.unwrap_or_default(),
                         (0, None) => start_ms(detail.item.position_ms, detail.item.played),
                         (here, _) => here,
                     };
@@ -6894,6 +6947,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                         offline: None,
                         grant_gen: Cell::new(grant_gen),
                         session_suspect: Cell::new(false),
+                        link_hold,
                         detail,
                         version,
                         track_map,
@@ -8184,6 +8238,9 @@ fn Player(
             if p.save_offline(at) {
                 return;
             }
+            if p.link_held(at) {
+                return;
+            }
             let Some(grant) = p.grant.borrow().clone() else {
                 return;
             };
@@ -8233,6 +8290,9 @@ fn Player(
                     };
                     let at = last_ms.get();
                     if p.save_offline(at) {
+                        return;
+                    }
+                    if p.link_held(at) {
                         return;
                     }
                     let Some(grant) = p.grant.borrow().clone() else {
@@ -9339,6 +9399,9 @@ fn Player(
             if p.save_offline(at) {
                 return;
             }
+            if p.link_held(at) {
+                return;
+            }
             let Some(grant) = p.grant.borrow().clone() else {
                 return;
             };
@@ -9483,6 +9546,7 @@ fn Player(
         let (retiring, fade_in_cancel) = (Rc::clone(&retiring), Rc::clone(&fade_in_cancel));
         let (together, starting) = (together.clone(), Rc::clone(&starting));
         let invite_link = invite.clone();
+        let link_at = Rc::clone(&last_ms.0);
         let group_id = group.id.clone().filter(|_| group.active);
         let (advance, up_next_to) = (advance.clone(), Rc::clone(&up_next_to));
         let resume = Rc::clone(&resume);
@@ -9723,6 +9787,25 @@ fn Player(
                     let (mut invite_for, mut note) = (invite_for, invite_note);
                     note.set(None);
                     invite_for.set(if open { group_id.clone() } else { None });
+                }
+                Control::CopyLinkAt => {
+                    let at = link_at.get();
+                    let url =
+                        super::watch_link::link(&platform::page_origin(), p.detail.item.id, at);
+                    spawn(async move {
+                        let copied = platform::copy_text(&url).await;
+                        platform::info(&format!(
+                            "pharos: link copy scope=player at_ms={at} copied={copied}"
+                        ));
+                        on_notice.call(
+                            if copied {
+                                "Link copied"
+                            } else {
+                                "Could not copy the link"
+                            }
+                            .to_owned(),
+                        );
+                    });
                 }
                 Control::CopyInvite => {
                     let Some(url) = invite_link.clone() else {
@@ -10412,6 +10495,10 @@ fn Player(
                 on_leave,
                 autoplay: autoplay_after(grouped, start_paused) && !slot.is_next(),
                 can_start_together: can_watch_together(p.kind) && !compact,
+                can_copy_link: p.offline.is_none()
+                    && p.kind != ItemKind::Audio
+                    && !compact
+                    && platform::can_copy_links(),
                 invite,
                 invite_open,
                 invite_note: invite_note(),
@@ -10809,6 +10896,7 @@ mod tests {
             owner_gone: Cell::new(false),
             renegotiation: 0,
             session_suspect: Cell::new(false),
+            link_hold: None,
             detail,
         }))
     }

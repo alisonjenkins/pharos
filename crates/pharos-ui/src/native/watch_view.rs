@@ -491,6 +491,8 @@ pub enum Control {
     ShowInvite(bool),
     /// Put the group's invite link on the clipboard.
     CopyInvite,
+    /// Put a link to this item at the current time on the clipboard (FR-107).
+    CopyLinkAt,
     /// Open (`true`) or close the video queue (V853).
     ShowQueue(bool),
     /// Something the viewer did in the video queue.
@@ -581,6 +583,9 @@ pub fn WatchView(
     /// while not in one.
     #[props(default)]
     can_start_together: bool,
+    /// Whether "Copy link at" shows: a streamed video has a link to share.
+    #[props(default)]
+    can_copy_link: bool,
     /// The group's invite link, once in a group that has one.
     #[props(default)]
     invite: Option<String>,
@@ -1099,6 +1104,9 @@ pub fn WatchView(
                             span { class: "pharos-control-label", "Watch together" }
                         }
                     }
+                    if can_copy_link {
+                        CopyLinkAt { pos, on_control }
+                    }
                     if let Some(q) = queue.as_ref() {
                         {
                             let (count, open) = (q.entries.len(), q.open);
@@ -1369,6 +1377,22 @@ pub fn WatchView(
 
 /// The skip intro/credits button, while the position is in a skippable
 /// span. It reads the position itself so a tick re-renders it alone.
+/// "Copy link at 12:34": a link to this item that opens at the current time
+/// (FR-107). Its own component, so the ticking position re-renders only it.
+#[component]
+fn CopyLinkAt(pos: Position, on_control: EventHandler<Control>) -> Element {
+    let label = format!("Copy link at {}", super::playback::clock(pos.now()));
+    rsx! {
+        button {
+            class: "pharos-button pharos-button-quiet pharos-copy-link",
+            r#type: "button",
+            title: "Copy a link that opens this at the current time",
+            onclick: move |_| on_control.call(Control::CopyLinkAt),
+            "{label}"
+        }
+    }
+}
+
 #[component]
 fn SkipButton(segments: Vec<Segment>, pos: Position, on_control: EventHandler<Control>) -> Element {
     let seg = segment_at(&segments, pos.now());
