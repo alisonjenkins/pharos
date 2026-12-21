@@ -322,13 +322,21 @@ impl AlignCache {
         match &*self.backend {
             CacheBackend::Disk(dir, _) => {
                 let path = dir.join(format!("{id}.words.json"));
+                // A rejected lyric's timings are never served, so none are
+                // written: a server from before verdicts reads this key and
+                // would serve any it found as the song's words.
+                let (lines, scores): (&[Vec<WordStamp>], Vec<Option<u16>>) =
+                    if aligned.mismatch.is_some() {
+                        (&[], Vec::new())
+                    } else {
+                        (&aligned.lines, aligned.scores.clone())
+                    };
                 let record = WordsRecord {
                     key,
                     offset_ms: aligned.offset_ms,
-                    scores: aligned.scores.clone(),
+                    scores,
                     mismatch: aligned.mismatch.clone(),
-                    lines: aligned
-                        .lines
+                    lines: lines
                         .iter()
                         .map(|line| {
                             line.iter()
@@ -972,8 +980,11 @@ impl Aligner {
         let key = cache_key(&["subtitle"], rel, &item.path, lines);
         if let Some(hit) = self.cache.get(item.id, &key) {
             // No score at all is an aligner from before scores: ask again, so
-            // a scoring aligner deployed since is heard.
-            if hit.lines.len() == lines.len() && hit.scores.iter().any(Option::is_some) {
+            // a scoring aligner deployed since is heard. A verdict keeps no
+            // words and needs none.
+            if hit.mismatch.is_some()
+                || (hit.lines.len() == lines.len() && hit.scores.iter().any(Option::is_some))
+            {
                 return Ok(hit);
             }
         }
@@ -2802,7 +2813,13 @@ pub(super) mod tests {
         let cache = AlignCache::new(Some(dir.path().to_path_buf()));
         let aligned = parse_answer(&answer_with_check("lyrics_mismatch"), 1).unwrap();
         cache.put(4, "k".into(), aligned.clone());
-        assert_eq!(cache.get(4, "k"), Some(aligned));
+        // Kept without its timings, which are never served.
+        let kept = Aligned {
+            lines: Vec::new(),
+            scores: Vec::new(),
+            ..aligned
+        };
+        assert_eq!(cache.get(4, "k"), Some(kept));
         std::fs::write(
             dir.path().join("5.words.json"),
             r#"{"key":"k","lines":[[]]}"#,
@@ -2846,6 +2863,29 @@ pub(super) mod tests {
             reopened.get(4, "wrong").and_then(|a| a.mismatch),
             Some(heard)
         );
+    }
+
+    /// A rejected lyric's timings are not written to its words record, so a
+    /// server from before verdicts, which reads the same key and ignores
+    /// the verdict, finds no words to serve. Disarm check: with the lines
+    /// written, the raw record holds them and this fails.
+    #[test]
+    fn a_mismatch_record_on_disk_keeps_no_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = AlignCache::new(Some(dir.path().to_path_buf()));
+        let wrong = parse_answer(&answer_with_check("lyrics_mismatch"), 1).unwrap();
+        assert!(!wrong.lines.is_empty());
+        let heard = wrong.mismatch.clone().unwrap();
+        cache.put(4, "wrong".into(), wrong);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("4.words.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["key"], "wrong");
+        assert_eq!(raw["lines"], serde_json::json!([]));
+        assert_eq!(raw["scores"], serde_json::json!([]));
+        let got = cache.get(4, "wrong").unwrap();
+        assert_eq!(got.mismatch, Some(heard));
+        assert!(got.lines.is_empty());
     }
 
     /// A verdicts file that is there but cannot be read is not written over:
