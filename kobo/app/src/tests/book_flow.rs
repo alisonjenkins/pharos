@@ -624,7 +624,7 @@ fn a_tap_opens_the_book_s_detail_page_before_anything_downloads() {
 fn a_book_this_reader_cannot_open_says_why_on_its_detail_page() {
     let (mut runner, _) = books();
     let text = screen_text(&last_screen(&runner.action(action_id("book-1"))).expect("a screen"));
-    assert!(text.contains("can't open comic books yet"), "{text}");
+    assert!(text.contains("is a CBR, which Pharos can't open"), "{text}");
     assert!(!text.contains("book-read"), "nothing to read: {text}");
 }
 

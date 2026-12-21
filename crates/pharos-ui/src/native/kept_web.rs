@@ -24,7 +24,7 @@ use super::kept::{
 };
 use super::kept_view::{AutoKeepSettings, KeepControl, KeptList, OfflineView};
 use super::platform;
-use super::reader::size_cap;
+use super::reader::{comic_href, size_cap};
 
 /// The PDF module's files beside the loader (`flake.nix` installs them under
 /// `assets/pdf`). The service worker stores a GET of any of them (ADR-0110).
@@ -330,7 +330,13 @@ pub async fn keep(
     };
     let cap = size_cap(this_device(), &platform::user_agent());
     let key = book_key(id);
-    let response = fetch(&key).await?;
+    // A comic is kept as the pictures the reader opens, under the book's key.
+    let source = if format == KeptFormat::Comic {
+        comic_href(id, "")
+    } else {
+        key.clone()
+    };
+    let response = fetch(&source).await?;
     let stated = response
         .headers()
         .get("content-length")

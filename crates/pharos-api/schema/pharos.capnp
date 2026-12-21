@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 58;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -461,8 +461,59 @@ interface UserData {
   # Refused with Error for a non-book, an unreadable book, a locator over 256 bytes or a fraction outside 0..1. Since schemaVersion 32.
   # `readAt` is when the page was read, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now. The server keeps the newest reading: an older one is not stored and the state answers with the stored position. Since schemaVersion 36.
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
+  # The caller's own bookmarks, highlights and notes on one book or audiobook
+  # track, oldest first; no other user's ever. Since schemaVersion 58.
+  annotations @3 (ctx :CallContext, id :ItemId) -> (result :AnnotationsResult);
+  # Adds one on a readable book (a `locator` place) or an audiobook's track (a
+  # `positionMs` place, bookmarks only: else invalid on `kind`). Any other item
+  # answers invalid on `id`, the other place invalid on `place`, an empty
+  # locator invalid on `locator`. A highlight needs `endLocator`, a note kind a
+  # non-empty `note` (invalid on that field). A locator, end locator or quote
+  # over 1024 bytes or a note over 4096 answers a limit named `locator_bytes`,
+  # `end_locator_bytes`, `quote_bytes` or `note_bytes` whose value is the size
+  # sent; 2000 already held on the item a limit named `annotations_per_item`.
+  # Since schemaVersion 58.
+  addAnnotation @4 (ctx :CallContext, id :ItemId, annotation :NewAnnotation) -> (result :AnnotationResult);
+  # Replaces the note on one of the caller's annotations; empty clears it (a
+  # `note` kind cannot be emptied: invalid on `note`; over 4096 bytes a limit
+  # named `note_bytes`). An id the caller holds no annotation by answers
+  # notFound. Since schemaVersion 58.
+  editAnnotation @5 (ctx :CallContext, annotationId :UInt64, note :Text $secret) -> (result :AnnotationResult);
+  # Removes one of the caller's annotations; an id they hold none by answers
+  # notFound. Since schemaVersion 58.
+  removeAnnotation @6 (ctx :CallContext, annotationId :UInt64) -> (result :Done);
 }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
+# Spec 051 (FR-504, FR-505, FR-905). Since schemaVersion 58.
+enum AnnotationKind { bookmark @0; highlight @1; note @2; }
+# A book's place is the reader's opaque locator (the readLocator format); an
+# audiobook track's is a time in the track. Empty text means none.
+struct Annotation {
+  id @0 :UInt64;
+  item @1 :ItemId;
+  kind @2 :AnnotationKind;
+  place :union {
+    locator @3 :Text;
+    positionMs @4 :UInt64;
+  }
+  endLocator @5 :Text;          # where a highlight ends
+  quote @6 :Text $secret;       # the highlighted text
+  note @7 :Text $secret;
+  createdAtMs @8 :Int64;
+  updatedAtMs @9 :Int64;
+}
+struct NewAnnotation {
+  kind @0 :AnnotationKind;
+  place :union {
+    locator @1 :Text;
+    positionMs @2 :UInt64;
+  }
+  endLocator @3 :Text;
+  quote @4 :Text $secret;
+  note @5 :Text $secret;
+}
+struct AnnotationsResult { union { annotations @0 :List(Annotation); error @1 :Error; } }
+struct AnnotationResult { union { annotation @0 :Annotation; error @1 :Error; } }
 
 # ---- playback -------------------------------------------------------------
 # `copySurface`: the player takes the H.264 copy surface (spec 041), so a transcode's stream URL may ask for it with `copy=1`. Since schemaVersion 45.

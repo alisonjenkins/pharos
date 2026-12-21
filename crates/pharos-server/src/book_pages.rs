@@ -1,4 +1,12 @@
-//! A PDF handed to an e-reader as pictures of its pages (V1460, ADR-0144).
+//! A PDF or a comic handed to a reader as pictures of its pages (V1460,
+//! ADR-0144; comics since spec 051 FR-501, V1586).
+//!
+//! A comic's pages are pictures already, but in whatever format and size the
+//! packer chose, in one of four containers. Served as pages, a comic (CBZ,
+//! CBT or CB7) comes back as the same kind of CBZ as a PDF: each page fitted
+//! to the box, PNG or JPEG only, named in reading order. A page that already
+//! fits and is a PNG or JPEG goes in unchanged unless grey was asked for. A
+//! CBR is refused (no pure-Rust RAR reader, R7).
 //!
 //! A Kobo has no PDF engine, and running one there would cost the memory and
 //! the page-turn time it does not have. So a request for
@@ -41,6 +49,17 @@ pub const DEFAULT_BOX: SlimBox = SlimBox {
 
 /// Largest PDF that is drawn. The engine holds the whole file in memory.
 const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Largest comic that is drawn. A comic is read a page at a time, so this
+/// bounds the time a drawing takes rather than its memory.
+const MAX_COMIC_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Largest comic page kept as it is: a Kobo decodes at most 4 MiB a picture.
+const MAX_KEPT_PAGE_BYTES: usize = 3 * 1024 * 1024;
+
+/// Most memory one comic page may take to decode, and its largest side.
+const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DECODE_EDGE: u32 = 20_000;
 
 /// Most pages a copy holds; a reader's archive directory is bounded too.
 pub const MAX_PAGES: usize = 4000;
@@ -104,7 +123,7 @@ impl PagesRequest {
     }
 }
 
-/// What a request for pictures of a PDF's pages ended in.
+/// What a request for pictures of a book's pages ended in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagesOutcome {
     /// The pages were drawn and the copy cached, and is what is served.
@@ -115,17 +134,21 @@ pub enum PagesOutcome {
     NoCache,
     /// The slot stayed busy past the wait; the client may ask again.
     Busy,
-    /// The PDF could not be drawn.
+    /// The book could not be drawn.
     Failed,
+    /// The book is of a kind the server cannot draw (a CBR, or a comic with
+    /// no pages).
+    Unsupported,
 }
 
 impl PagesOutcome {
-    pub const ALL: [PagesOutcome; 5] = [
+    pub const ALL: [PagesOutcome; 6] = [
         PagesOutcome::Drawn,
         PagesOutcome::CacheHit,
         PagesOutcome::NoCache,
         PagesOutcome::Busy,
         PagesOutcome::Failed,
+        PagesOutcome::Unsupported,
     ];
 
     /// The `outcome` label value. A dashboard contract: do not rename.
@@ -136,6 +159,7 @@ impl PagesOutcome {
             PagesOutcome::NoCache => "no_cache",
             PagesOutcome::Busy => "busy",
             PagesOutcome::Failed => "failed",
+            PagesOutcome::Unsupported => "unsupported",
         }
     }
 }
@@ -153,11 +177,15 @@ pub enum PagesError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("the PDF is {bytes} bytes; at most {MAX_SOURCE_BYTES} are drawn")]
-    TooLarge { bytes: u64 },
+    #[error("the book is {bytes} bytes; at most {limit} are drawn")]
+    TooLarge { bytes: u64, limit: u64 },
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("open the comic: {0}")]
+    Comic(String),
     #[error("open the PDF: {0}")]
     Open(#[from] quire_pdf::OpenError),
-    #[error("the PDF has {pages} pages; at most {MAX_PAGES} are drawn")]
+    #[error("the book has {pages} pages; at most {MAX_PAGES} are drawn")]
     TooManyPages { pages: usize },
     #[error("every one of the {pages} pages failed to draw; the first: {first}")]
     NothingDrawn { pages: usize, first: String },
@@ -181,6 +209,7 @@ impl PagesError {
         match self {
             PagesError::Busy => PagesOutcome::Busy,
             PagesError::NoCache => PagesOutcome::NoCache,
+            PagesError::Unsupported(_) => PagesOutcome::Unsupported,
             _ => PagesOutcome::Failed,
         }
     }
@@ -307,8 +336,208 @@ fn blank_page(request: PagesRequest) -> Result<Vec<u8>, String> {
     grey_png(width, height, &white)
 }
 
-/// Draws every page of the PDF at `src` into a CBZ at `tmp`.
+/// Whether a `pages=pictures` request for `src` is answered with pictures:
+/// a PDF or a comic, by extension.
+pub fn draws_pages(src: &Path) -> bool {
+    is_comic(src)
+        || src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// What kind of book `src` is drawn from, by its extension: a comic, or
+/// else a PDF.
+fn is_comic(src: &Path) -> bool {
+    pharos_scanner::book::comic::ComicContainer::for_path(src).is_some()
+}
+
+/// Draws every page of the PDF or comic at `src` into a CBZ at `tmp`.
 pub fn draw(src: &Path, tmp: &Path, request: PagesRequest) -> Result<DrawStats, PagesError> {
+    if is_comic(src) {
+        draw_comic(src, tmp, request)
+    } else {
+        draw_pdf(src, tmp, request)
+    }
+}
+
+/// Whether `bytes` are a PNG or a JPEG, the two picture formats every reader
+/// this serves decodes.
+fn kept_kind(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else {
+        None
+    }
+}
+
+/// One comic page fitted to the request's box: the picture, its extension,
+/// and whether it is in colour (`None` when it went in unchanged).
+fn draw_comic_page(
+    bytes: &[u8],
+    request: PagesRequest,
+) -> Result<(Vec<u8>, &'static str, Option<bool>), String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    reader.limits(limits);
+    let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    let (fit_w, fit_h) = fitted(width as f32, height as f32, request.bx);
+    if let Some(kind) = kept_kind(bytes) {
+        let fits = fit_w >= width && fit_h >= height;
+        if fits && !request.grey && bytes.len() <= MAX_KEPT_PAGE_BYTES {
+            return Ok((bytes.to_vec(), kind, None));
+        }
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    reader.limits(limits);
+    let picture = reader.decode().map_err(|e| e.to_string())?;
+    // Never drawn larger than the source: a small page stays small.
+    let (w, h) = (fit_w.min(width).max(1), fit_h.min(height).max(1));
+    let picture = if (w, h) == (width, height) {
+        picture
+    } else {
+        picture.resize_exact(w, h, image::imageops::FilterType::Triangle)
+    };
+    let rgba = picture.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let rgba = rgba.into_raw();
+    let colour = !request.grey && has_colour(&rgba);
+    if colour {
+        Ok((colour_jpeg(w, h, rgba)?, "jpg", Some(true)))
+    } else {
+        Ok((grey_png(w, h, &rgba)?, "png", Some(false)))
+    }
+}
+
+/// Draws every page of the comic at `src` into a CBZ at `tmp`.
+fn draw_comic(src: &Path, tmp: &Path, request: PagesRequest) -> Result<DrawStats, PagesError> {
+    use pharos_scanner::book::comic::{visit_comic_pages, ComicError};
+    let read_err = |source| PagesError::Read {
+        path: src.to_path_buf(),
+        source,
+    };
+    let write_err = |source| PagesError::Write {
+        path: tmp.to_path_buf(),
+        source,
+    };
+    let zip_err = |e: zip::result::ZipError| write_err(std::io::Error::other(e));
+
+    let bytes = std::fs::metadata(src).map_err(read_err)?.len();
+    if bytes > MAX_COMIC_BYTES {
+        return Err(PagesError::TooLarge {
+            bytes,
+            limit: MAX_COMIC_BYTES,
+        });
+    }
+    let out = File::create(tmp).map_err(write_err)?;
+    let mut zout = ZipWriter::new(BufWriter::new(out));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut stats = DrawStats::default();
+    let mut first_failure = None;
+    let mut written = std::collections::BTreeSet::new();
+    let mut failed_write = None;
+    let mut too_many = None;
+    let walked = visit_comic_pages(src, |total, page| {
+        if total > MAX_PAGES {
+            too_many = Some(total);
+            return false;
+        }
+        let digits = total.to_string().len().max(4);
+        stats.pages = stats.pages.saturating_add(1);
+        let drawn = page
+            .bytes
+            .and_then(|b| draw_comic_page(&b, request))
+            .or_else(|reason| {
+                stats.failed = stats.failed.saturating_add(1);
+                tracing::warn!(page = page.index.saturating_add(1), reason = %reason, "book pages: page drawn blank");
+                first_failure.get_or_insert(reason);
+                blank_page(request).map(|b| (b, "png", Some(false)))
+            });
+        let (picture, extension, colour) = match drawn {
+            Ok(d) => d,
+            Err(e) => {
+                failed_write = Some(write_err(std::io::Error::other(e)));
+                return false;
+            }
+        };
+        match colour {
+            Some(true) => stats.colour = stats.colour.saturating_add(1),
+            Some(false) => stats.grey = stats.grey.saturating_add(1),
+            None => {}
+        }
+        let name = format!("page-{:0digits$}.{extension}", page.index.saturating_add(1));
+        let wrote = zout
+            .start_file(name, stored)
+            .map_err(zip_err)
+            .and_then(|()| zout.write_all(&picture).map_err(write_err));
+        if let Err(e) = wrote {
+            failed_write = Some(e);
+            return false;
+        }
+        written.insert(page.index);
+        true
+    });
+    let pages = match walked {
+        Ok(pages) => pages,
+        Err(ComicError::RarUnsupported(_)) => {
+            return Err(PagesError::Unsupported(
+                "a CBR (RAR) comic cannot be read by the server".to_owned(),
+            ))
+        }
+        Err(e) => return Err(PagesError::Comic(e.to_string())),
+    };
+    if let Some(e) = failed_write {
+        return Err(e);
+    }
+    if let Some(pages) = too_many {
+        return Err(PagesError::TooManyPages { pages });
+    }
+    // A page listed but never met in the walk still gets its place, so page
+    // numbers match the book's.
+    let digits = pages.to_string().len().max(4);
+    for index in (0..pages).filter(|i| !written.contains(i)) {
+        stats.pages = stats.pages.saturating_add(1);
+        stats.failed = stats.failed.saturating_add(1);
+        first_failure.get_or_insert_with(|| "the page was listed but not found".to_owned());
+        let blank = blank_page(request).map_err(|e| write_err(std::io::Error::other(e)))?;
+        zout.start_file(
+            format!("page-{:0digits$}.png", index.saturating_add(1)),
+            stored,
+        )
+        .map_err(zip_err)?;
+        zout.write_all(&blank).map_err(write_err)?;
+    }
+    if pages == 0 {
+        return Err(PagesError::Unsupported(
+            "the comic holds no pages".to_owned(),
+        ));
+    }
+    if stats.failed == stats.pages {
+        return Err(PagesError::NothingDrawn {
+            pages,
+            first: first_failure.unwrap_or_default(),
+        });
+    }
+    let mut out = zout.finish().map_err(zip_err)?;
+    out.flush().map_err(write_err)?;
+    Ok(stats)
+}
+
+/// Draws every page of the PDF at `src` into a CBZ at `tmp`.
+fn draw_pdf(src: &Path, tmp: &Path, request: PagesRequest) -> Result<DrawStats, PagesError> {
     let read_err = |source| PagesError::Read {
         path: src.to_path_buf(),
         source,
@@ -321,7 +550,10 @@ pub fn draw(src: &Path, tmp: &Path, request: PagesRequest) -> Result<DrawStats, 
 
     let bytes = std::fs::metadata(src).map_err(read_err)?.len();
     if bytes > MAX_SOURCE_BYTES {
-        return Err(PagesError::TooLarge { bytes });
+        return Err(PagesError::TooLarge {
+            bytes,
+            limit: MAX_SOURCE_BYTES,
+        });
     }
     let book = quire_pdf::PdfBook::open(std::fs::read(src).map_err(read_err)?)?;
     let pages = book.page_count();

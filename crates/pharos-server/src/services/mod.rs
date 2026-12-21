@@ -3,6 +3,7 @@
 //! wire layer only parses, calls one of these, and encodes.
 
 pub mod access;
+pub mod annotations;
 pub mod auth;
 pub mod devices;
 pub mod events;

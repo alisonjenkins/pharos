@@ -29,6 +29,25 @@ pub enum Action {
     Relayout,
 }
 
+/// A stretch of the section shown that the reader selected, from
+/// [`View::selection`]. `start` and `end` are in the same section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+    pub start: Locator,
+    pub end: Locator,
+    /// The selected text, as [`quire::Section::text`] spells it.
+    pub text: String,
+}
+
+/// The name of the view's marks in the document's highlight registry, and
+/// of the `::highlight()` rule that colours them.
+const MARK_NAME: &str = "quire-mark";
+
+/// How a mark is drawn. A host page can recolour it through the
+/// `--quire-mark` custom property, which crosses the shadow boundary.
+const MARK_CSS: &str =
+    "::highlight(quire-mark) { background-color: var(--quire-mark, rgba(255, 200, 0, 0.35)); }";
+
 /// Where [`View::go`] put the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Landed {
@@ -124,6 +143,9 @@ struct Inner {
     /// waiting for images was superseded and stops.
     generation: Cell<u64>,
     opening: Cell<bool>,
+    /// The ranges [`View::set_marks`] was given, drawn wherever their
+    /// section is shown.
+    marks: RefCell<Vec<(Locator, Locator)>>,
 }
 
 #[derive(Default)]
@@ -185,6 +207,7 @@ impl View {
             observer: RefCell::new(None),
             generation: Cell::new(0),
             opening: Cell::new(false),
+            marks: RefCell::new(Vec::new()),
         });
         inner.listen()?;
         inner.observe()?;
@@ -243,6 +266,7 @@ impl View {
             Start::Fragment(id) => (self.0.page_of_fragment(&id), None),
         };
         self.0.show(page, anchor);
+        self.0.draw_marks();
         Ok(())
     }
 
@@ -426,6 +450,22 @@ impl View {
     pub fn spine(&self) -> usize {
         self.0.state.borrow().spine
     }
+
+    /// The text the reader has selected in the section shown, if any. `None`
+    /// for an empty selection or one reaching outside the book's text.
+    pub fn selection(&self) -> Option<Selected> {
+        self.0.selection()
+    }
+
+    /// Marks these ranges (each from its start to its end, possibly across
+    /// sections) in whatever section is shown, now and after every open,
+    /// without changing the page's nodes, so offsets stay as they were.
+    /// Drawn through the CSS Custom Highlight API; answers `false` where the
+    /// browser has none, and the ranges are then kept but not drawn.
+    pub fn set_marks(&self, marks: Vec<(Locator, Locator)>) -> bool {
+        *self.0.marks.borrow_mut() = marks;
+        self.0.draw_marks()
+    }
 }
 
 impl Inner {
@@ -590,6 +630,9 @@ impl Inner {
             style.set_text_content(Some(&css.render(&mut |p| self.resource_url(p))));
             self.sheets.append_child(&style)?;
         }
+        let marks = self.document.create_element("style")?;
+        marks.set_text_content(Some(MARK_CSS));
+        self.sheets.append_child(&marks)?;
         let ours = self.document.create_element("style")?;
         ours.set_attribute("data-quire-settings", "")?;
         self.sheets.append_child(&ours)?;
@@ -900,9 +943,184 @@ impl Inner {
     }
 }
 
+/// The document's highlight registry (`CSS.highlights`), where the browser
+/// has one.
+fn highlight_registry() -> Option<JsValue> {
+    let css = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("CSS")).ok()?;
+    let registry = js_sys::Reflect::get(&css, &JsValue::from_str("highlights")).ok()?;
+    (!registry.is_undefined() && !registry.is_null()).then_some(registry)
+}
+
+/// Calls `target.name(args...)`.
+fn call_method(target: &JsValue, name: &str, args: &js_sys::Array) -> Option<JsValue> {
+    let f = js_sys::Reflect::get(target, &JsValue::from_str(name))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    js_sys::Reflect::apply(&f, target, args).ok()
+}
+
+/// A range's ends, from a `StaticRange` or `Range`.
+fn range_ends(range: &JsValue) -> Option<(web_sys::Node, u32, web_sys::Node, u32)> {
+    let get = |name: &str| js_sys::Reflect::get(range, &JsValue::from_str(name)).ok();
+    let node = |name: &str| get(name)?.dyn_into::<web_sys::Node>().ok();
+    let offset = |name: &str| {
+        let v = get(name)?.as_f64()?;
+        (v.is_finite() && v >= 0.0 && v <= f64::from(u32::MAX)).then_some(v as u32)
+    };
+    Some((
+        node("startContainer")?,
+        offset("startOffset")?,
+        node("endContainer")?,
+        offset("endOffset")?,
+    ))
+}
+
 impl Inner {
+    /// The selection's ends inside this view's shadow root. Browsers differ:
+    /// `Selection.getComposedRanges` (with a dictionary, or with the roots
+    /// as arguments in older Safari), Chromium's `ShadowRoot.getSelection`,
+    /// else the window's own range, which Firefox keeps inside the tree.
+    fn selected_ends(&self) -> Option<(web_sys::Node, u32, web_sys::Node, u32)> {
+        let window = web_sys::window()?;
+        let selection = window.get_selection().ok().flatten();
+        let roots = js_sys::Array::of1(&self.shadow);
+        if let Some(selection) = &selection {
+            let options = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&options, &JsValue::from_str("shadowRoots"), &roots);
+            let composed = call_method(
+                selection,
+                "getComposedRanges",
+                &js_sys::Array::of1(&options),
+            )
+            .or_else(|| call_method(selection, "getComposedRanges", &roots));
+            if let Some(first) = composed
+                .and_then(|r| r.dyn_into::<js_sys::Array>().ok())
+                .map(|list| list.get(0))
+                .filter(|r| !r.is_undefined())
+            {
+                return range_ends(&first);
+            }
+        }
+        let own = call_method(&self.shadow, "getSelection", &js_sys::Array::new())
+            .and_then(|s| s.dyn_into::<web_sys::Selection>().ok())
+            .or(selection)?;
+        if own.range_count() == 0 {
+            return None;
+        }
+        range_ends(&own.get_range_at(0).ok()?.into())
+    }
+
+    /// The section offset of a DOM point inside the strip: the length of the
+    /// text before it, which counts the same text nodes the offsets do.
+    fn offset_of(&self, node: &web_sys::Node, at: u32) -> Option<u32> {
+        let strip: &web_sys::Node = self.strip.as_ref();
+        if !strip.contains(Some(node)) {
+            return None;
+        }
+        let range = self.document.create_range().ok()?;
+        range.set_start(strip, 0).ok()?;
+        range.set_end(node, at).ok()?;
+        Some(range.to_string().length())
+    }
+
+    fn selection(&self) -> Option<Selected> {
+        let (start_node, start_at, end_node, end_at) = self.selected_ends()?;
+        let start = self.offset_of(&start_node, start_at)?;
+        let end = self.offset_of(&end_node, end_at)?;
+        if end <= start {
+            return None;
+        }
+        let range = self.document.create_range().ok()?;
+        range.set_start(&start_node, start_at).ok()?;
+        range.set_end(&end_node, end_at).ok()?;
+        let text = String::from(range.to_string());
+        let spine = u32::try_from(self.state.borrow().spine).unwrap_or(u32::MAX);
+        Some(Selected {
+            start: Locator {
+                spine,
+                offset: start,
+            },
+            end: Locator { spine, offset: end },
+            text,
+        })
+    }
+
+    /// A DOM range over section offsets `from..to` of the section shown.
+    fn range_over(&self, from: usize, to: usize) -> Option<Range> {
+        let s = self.state.borrow();
+        let (i, at) = layout::node_at(&s.starts, &s.lens, from)?;
+        let (j, end) = layout::node_at(&s.starts, &s.lens, to)?;
+        let range = self.document.create_range().ok()?;
+        range
+            .set_start(s.nodes.get(i)?, u32::try_from(at).ok()?)
+            .ok()?;
+        range
+            .set_end(s.nodes.get(j)?, u32::try_from(end).ok()?)
+            .ok()?;
+        Some(range)
+    }
+
+    /// Puts the marks that reach the section shown in the registry; `false`
+    /// when the browser has no registry.
+    fn draw_marks(&self) -> bool {
+        let Some(registry) = highlight_registry() else {
+            return false;
+        };
+        let (spine, len) = {
+            let s = self.state.borrow();
+            (u32::try_from(s.spine).unwrap_or(u32::MAX), s.len)
+        };
+        let ranges = js_sys::Array::new();
+        for (from, to) in self.marks.borrow().iter() {
+            if from.spine > spine || to.spine < spine {
+                continue;
+            }
+            let start = if from.spine == spine {
+                from.offset as usize
+            } else {
+                0
+            };
+            let end = if to.spine == spine {
+                to.offset as usize
+            } else {
+                len
+            };
+            if end <= start {
+                continue;
+            }
+            if let Some(r) = self.range_over(start, end.min(len)) {
+                ranges.push(&r);
+            }
+        }
+        let name = js_sys::Array::of1(&JsValue::from_str(MARK_NAME));
+        if ranges.length() == 0 {
+            let _ = call_method(&registry, "delete", &name);
+            return true;
+        }
+        let Some(highlight) =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Highlight"))
+                .ok()
+                .and_then(|c| c.dyn_into::<js_sys::Function>().ok())
+                .and_then(|c| js_sys::Reflect::construct(&c, &ranges).ok())
+        else {
+            return false;
+        };
+        name.push(&highlight);
+        call_method(&registry, "set", &name).is_some()
+    }
+
     fn teardown(&self) {
         *self.actions.borrow_mut() = None;
+        if !self.marks.borrow().is_empty() {
+            if let Some(registry) = highlight_registry() {
+                let _ = call_method(
+                    &registry,
+                    "delete",
+                    &js_sys::Array::of1(&JsValue::from_str(MARK_NAME)),
+                );
+            }
+        }
         let target: &EventTarget = self.shadow.as_ref();
         for (name, closure) in self.listeners.borrow_mut().drain(..) {
             let _ =

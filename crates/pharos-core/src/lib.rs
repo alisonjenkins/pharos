@@ -4476,7 +4476,8 @@ pub trait MediaStore: Send + Sync {
     /// episode folded into one of its episodes). Stored audio and subtitle
     /// choices are not copied: their stream indexes name the other file's
     /// streams. A book's reading place follows its resume point: with
-    /// [`FoldResume::Carry`] the newer save of the two is kept (V1391). Used
+    /// [`FoldResume::Carry`] the newer save of the two is kept (V1391), and
+    /// the user's annotations are copied over, once (V1587). Used
     /// when a file's row is folded into another item as one of its versions.
     /// Idempotent; a no-op when `into` has no row. Stores
     /// without user data keep the default.
@@ -4779,6 +4780,130 @@ pub trait ReadPositionStore: Send + Sync {
         user: UserId,
         limit: u32,
     ) -> impl std::future::Future<Output = DomainResult<Vec<MediaId>>> + Send;
+}
+
+/// What an [`Annotation`] marks (spec 051 FR-504, FR-505, FR-905).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnnotationKind {
+    /// A place: a book's locator, or a time in an audiobook's track.
+    Bookmark,
+    /// A range of a book's text, `locator` to `end_locator`, with its quote.
+    Highlight,
+    /// A place in a book with the reader's own words on it.
+    Note,
+}
+
+impl AnnotationKind {
+    pub const ALL: [Self; 3] = [Self::Bookmark, Self::Highlight, Self::Note];
+
+    /// The stored `kind` column value, also the metric label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bookmark => "bookmark",
+            Self::Highlight => "highlight",
+            Self::Note => "note",
+        }
+    }
+
+    /// The kind a stored `kind` column names; `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// A bookmark, highlight or note a user keeps on one item (spec 051). Only
+/// its owner ever reads or changes it. A book's place is the reader's opaque
+/// `locator` (the same format as [`ReadPosition::locator`]) and
+/// `position_ms` is `None`; an audiobook track's place is `position_ms`, a
+/// time in that track, and `locator` is empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotation {
+    /// The store's row id; what edit and remove name.
+    pub id: u64,
+    pub item: MediaId,
+    pub kind: AnnotationKind,
+    pub locator: String,
+    pub position_ms: Option<u64>,
+    /// Where a highlighted range ends; `None` for a single place.
+    pub end_locator: Option<String>,
+    /// The highlighted text.
+    pub quote: Option<String>,
+    pub note: Option<String>,
+    /// Unix milliseconds, the server's clock.
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// What [`AnnotationStore::add_annotation`] stores: an [`Annotation`]
+/// without the fields the store fills in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAnnotation {
+    pub kind: AnnotationKind,
+    pub locator: String,
+    pub position_ms: Option<u64>,
+    pub end_locator: Option<String>,
+    pub quote: Option<String>,
+    pub note: Option<String>,
+}
+
+/// The answer of [`AnnotationStore::add_annotation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddedAnnotation {
+    Added(Annotation),
+    /// The user already holds `held` annotations on the item, at least the
+    /// cap the call named; nothing was stored.
+    Full {
+        held: u64,
+    },
+}
+
+/// A user's bookmarks, highlights and notes (spec 051, migration 0086). Every
+/// call is scoped by the user: an id another user owns reads as absent.
+/// Deleting the user or the item deletes their rows.
+pub trait AnnotationStore: Send + Sync {
+    /// `user`'s annotations on `item`, oldest first (ties by id).
+    fn annotations(
+        &self,
+        user: UserId,
+        item: MediaId,
+    ) -> impl std::future::Future<Output = DomainResult<Vec<Annotation>>> + Send;
+
+    /// Stores `new` on `item` for `user` at `now_ms`, unless the user already
+    /// holds `max_per_item` or more there. The count and the insert are one
+    /// statement.
+    fn add_annotation(
+        &self,
+        user: UserId,
+        item: MediaId,
+        new: NewAnnotation,
+        now_ms: i64,
+        max_per_item: u32,
+    ) -> impl std::future::Future<Output = DomainResult<AddedAnnotation>> + Send;
+
+    /// Replaces the note on `user`'s annotation `id` (`None` clears it) and
+    /// answers it as stored; `None` when `user` holds no annotation `id`.
+    fn edit_annotation_note(
+        &self,
+        user: UserId,
+        id: u64,
+        note: Option<String>,
+        now_ms: i64,
+    ) -> impl std::future::Future<Output = DomainResult<Option<Annotation>>> + Send;
+
+    /// `user`'s annotation `id`, or `None` when they hold none by that id.
+    fn annotation(
+        &self,
+        user: UserId,
+        id: u64,
+    ) -> impl std::future::Future<Output = DomainResult<Option<Annotation>>> + Send;
+
+    /// Removes `user`'s annotation `id`; answers the removed row, `None`
+    /// when they held none by that id.
+    fn remove_annotation(
+        &self,
+        user: UserId,
+        id: u64,
+    ) -> impl std::future::Future<Output = DomainResult<Option<Annotation>>> + Send;
 }
 
 /// Per-user free-form preferences (UserConfiguration + display

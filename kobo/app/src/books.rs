@@ -87,6 +87,9 @@ impl Kind {
     }
 }
 
+/// Why a CBR comic does not open: the server has no RAR reader (R7).
+pub const CBR_CANNOT: &str = "This comic is a CBR, which Pharos can't open. A CBZ copy of it would open.";
+
 /// Which readable kind the item's `Path` names. Pharos hands a Kindle book
 /// over as the EPUB it converted, and `Path` says so, so those read as EPUB.
 /// Pharos never converts KFX, so a KFX book would arrive as itself.
@@ -102,8 +105,10 @@ pub fn support(path: &str) -> Support {
         "txt" => Support::Reads(Kind::Text),
         "md" | "markdown" => Support::Reads(Kind::Markdown),
         "htm" | "html" | "xhtml" => Support::Reads(Kind::Html),
-        "pdf" => Support::Reads(Kind::Pages),
-        "cbz" | "cbr" | "cbt" | "cb7" => Support::Cannot("This reader can't open comic books yet."),
+        // A PDF or a comic is asked for as pictures of its pages, drawn by
+        // the server for this panel (ADR-0144; comics since spec 051 FR-501).
+        "pdf" | "cbz" | "cbt" | "cb7" => Support::Reads(Kind::Pages),
+        "cbr" => Support::Cannot(CBR_CANNOT),
         _ => Support::Cannot("This reader can't open this kind of book yet."),
     }
 }
@@ -556,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn epubs_kindle_conversions_and_pdfs_read_and_comics_say_why_not() {
+    fn epubs_kindle_conversions_pdfs_and_comics_read_and_a_cbr_says_why_not() {
         assert_eq!(support("/b/Book One.EPUB"), Support::Reads(Kind::Epub));
         assert_eq!(support("/b/Book One.azw3"), Support::Reads(Kind::Epub));
         assert_eq!(
@@ -568,10 +573,10 @@ mod tests {
         assert_eq!(support("/b/page.xhtml"), Support::Reads(Kind::Html));
         assert_eq!(support("/b/Book One.PDF"), Support::Reads(Kind::Pages));
         assert_eq!(Kind::Pages.extension(), "cbz");
-        assert_eq!(
-            support("/b/Comic One.cbz"),
-            Support::Cannot("This reader can't open comic books yet.")
-        );
+        assert_eq!(support("/b/Comic One.cbz"), Support::Reads(Kind::Pages));
+        assert_eq!(support("/b/Comic One.CBT"), Support::Reads(Kind::Pages));
+        assert_eq!(support("/b/Comic One.cb7"), Support::Reads(Kind::Pages));
+        assert_eq!(support("/b/Comic One.cbr"), Support::Cannot(CBR_CANNOT));
         assert!(matches!(support(""), Support::Cannot(_)));
         assert!(matches!(support("/b/no-extension"), Support::Cannot(_)));
     }

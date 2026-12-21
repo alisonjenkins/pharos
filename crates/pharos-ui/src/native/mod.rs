@@ -7,6 +7,7 @@ pub mod activity;
 // 025: socket, token file and QuickConnect loop for the Android TV app.
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod annotate;
 pub mod app;
 pub mod appearance;
 pub mod approve_device;
@@ -104,6 +105,8 @@ pub fn focus_after_render(id: String) {
         platform::focus_by_id(&id);
     });
 }
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+mod comic_web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod pdf_web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]

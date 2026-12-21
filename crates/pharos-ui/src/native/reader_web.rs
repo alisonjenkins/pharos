@@ -13,13 +13,18 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use gloo_net::http::Request;
-use pharos_client::api::{BookFormat, ItemRef, NativeApi, PharosApi as _, ReadPosition};
+use pharos_client::api::{
+    Annotation, AnnotationKind, AnnotationPlace, BookFormat, ItemRef, NativeApi, NewAnnotation,
+    PharosApi as _, ReadPosition,
+};
 use quire::{Locator, Publication, Target};
-use quire_web::{Action, Font, Settings, Start, Theme, View};
+use quire_web::{Action, Font, Selected, Settings, Start, Theme, View};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast as _;
 
+use super::annotate::{self, note_log, Notes};
 use super::app::{call, this_device, Ctx};
+use super::comic_web::ComicView;
 use super::kept::{resume_place, server_place_to_adopt, KeptFormat};
 use super::kept_web;
 use super::keymap::Mode;
@@ -29,11 +34,11 @@ use super::reader::{
     check_size, flatten_toc, key_action, link_key, margin_label, pdf_key, pdf_locator,
     pdf_progress, pdf_saved_index, progress_label, retry_delay_ms, retryable, save_is_news,
     save_key, saved_fraction, saved_locator, size_cap, swipe_action, tap_action, too_big_message,
-    JumpVia, KeyAction, KeyPress, KeyTarget, PageTheme, PdfFit, PdfKey, PendingSave, PendingSaves,
-    ReaderSettings, SaveGate, SizeVerdict, TocRow, Typeface, LINE_HEIGHTS, MARGINS, OFFLINE_NOTE,
-    PENDING_KEY, SETTINGS_KEY,
+    HostScroll, JumpVia, KeyAction, KeyPress, KeyTarget, PageTheme, PdfFit, PdfKey, PendingSave,
+    PendingSaves, ReaderSettings, SaveGate, SizeVerdict, TocRow, Typeface, LINE_HEIGHTS, MARGINS,
+    OFFLINE_NOTE, PENDING_KEY, SETTINGS_KEY,
 };
-use super::reader::{kept_copy_serves, version_book, version_for_format, version_href};
+use super::reader::{comic_href, kept_copy_serves, version_book, version_for_format, version_href};
 use super::route::Route;
 use super::versions;
 use super::views::{display_name, Nav};
@@ -52,6 +57,7 @@ enum Phase {
 enum Panel {
     Contents,
     Text,
+    Notes,
 }
 
 /// The pharos theme's own colours, through the custom properties that
@@ -362,24 +368,75 @@ impl Saver {
     }
 }
 
-/// What draws the open book: quire-web's text view or a PDF canvas.
+/// A book drawn one page at a time: a PDF on a canvas or a comic's pictures.
+/// Every rule that reads or turns pages (keys, places, fit, progress) is the
+/// same for both, so the reader holds one of these in place of either.
+trait Paged {
+    fn index(&self) -> usize;
+    fn count(&self) -> usize;
+    fn fit(&self) -> PdfFit;
+    fn host_scroll(&self) -> HostScroll;
+    fn scroll_by(&self, dy: f64);
+    fn set_fit(&self, fit: PdfFit);
+    fn turn(&self, forward: bool) -> Result<bool, String>;
+    fn go_to(&self, to: usize) -> Result<bool, String>;
+    fn unmount(&self);
+}
+
+macro_rules! paged_view {
+    ($view:ty) => {
+        impl Paged for Rc<$view> {
+            fn index(&self) -> usize {
+                <$view>::index(self)
+            }
+            fn count(&self) -> usize {
+                <$view>::count(self)
+            }
+            fn fit(&self) -> PdfFit {
+                <$view>::fit(self)
+            }
+            fn host_scroll(&self) -> HostScroll {
+                <$view>::host_scroll(self)
+            }
+            fn scroll_by(&self, dy: f64) {
+                <$view>::scroll_by(self, dy)
+            }
+            fn set_fit(&self, fit: PdfFit) {
+                <$view>::set_fit(self, fit)
+            }
+            fn turn(&self, forward: bool) -> Result<bool, String> {
+                <$view>::turn(self, forward)
+            }
+            fn go_to(&self, to: usize) -> Result<bool, String> {
+                <$view>::go_to(self, to)
+            }
+            fn unmount(&self) {
+                <$view>::unmount(self)
+            }
+        }
+    };
+}
+paged_view!(PdfView);
+paged_view!(ComicView);
+
+/// What draws the open book: quire-web's text view or a paged view.
 enum Engine {
     Epub(View),
-    Pdf(Rc<PdfView>),
+    Pages(Box<dyn Paged>),
 }
 
 impl Engine {
     fn locator(&self) -> String {
         match self {
             Engine::Epub(view) => view.locator().to_string(),
-            Engine::Pdf(pdf) => pdf_locator(pdf.index()),
+            Engine::Pages(pdf) => pdf_locator(pdf.index()),
         }
     }
 
     fn progress(&self) -> f64 {
         match self {
             Engine::Epub(view) => view.progress(),
-            Engine::Pdf(pdf) => pdf_progress(pdf.index(), pdf.count()),
+            Engine::Pages(pdf) => pdf_progress(pdf.index(), pdf.count()),
         }
     }
 
@@ -387,14 +444,14 @@ impl Engine {
     fn page(&self) -> Option<(usize, usize)> {
         match self {
             Engine::Epub(_) => None,
-            Engine::Pdf(pdf) => Some((pdf.index(), pdf.count())),
+            Engine::Pages(pdf) => Some((pdf.index(), pdf.count())),
         }
     }
 
     fn unmount(&self) {
         match self {
             Engine::Epub(view) => view.unmount(),
-            Engine::Pdf(pdf) => pdf.unmount(),
+            Engine::Pages(pdf) => pdf.unmount(),
         }
     }
 }
@@ -456,7 +513,7 @@ impl Core {
                 };
                 more.map_err(|e| e.to_string())
             }
-            Engine::Pdf(pdf) => pdf.turn(forward),
+            Engine::Pages(pdf) => pdf.turn(forward),
         };
         match more {
             Ok(more) => self.moved(forward && !more),
@@ -519,6 +576,35 @@ impl Core {
         }
     }
 
+    /// Goes to a stored place (a bookmark, a highlight, a search result).
+    /// An EPUB offers the way back to where the reader was.
+    async fn go_place(&self, locator: &str, via: &'static str) {
+        let id = self.saver.id;
+        let from = self.engine.locator();
+        let went = match &self.engine {
+            Engine::Epub(view) => match saved_locator(locator) {
+                Some(at) => view.go_to(at).await.map_err(|e| e.to_string()),
+                None => Err(format!("{locator} is not an EPUB place")),
+            },
+            Engine::Pages(pdf) => pdf.go_to(pdf_saved_index(locator, pdf.count())).map(|_| ()),
+        };
+        match went {
+            Ok(()) => {
+                platform::info(&format!(
+                    "pharos: reader jump item={id} via={via} from={from} to={locator} landed=place at={}",
+                    self.engine.locator()
+                ));
+                if let Engine::Epub(_) = &self.engine {
+                    self.set_back(from.parse().ok());
+                }
+                self.moved(false);
+            }
+            Err(e) => platform::warn(&format!(
+                "pharos: reader jump failed item={id} via={via} from={from} to={locator} error={e}"
+            )),
+        }
+    }
+
     fn set_back(&self, at: Option<Locator>) {
         if self.alive.get() {
             let mut back = self.back;
@@ -536,7 +622,7 @@ impl Core {
                     .ok_or_else(|| format!("{} is not an EPUB place", place.locator))?;
                 view.go_to(at).await.map_err(|e| e.to_string())?;
             }
-            Engine::Pdf(pdf) => {
+            Engine::Pages(pdf) => {
                 pdf.go_to(pdf_saved_index(&place.locator, usize::MAX))?;
             }
         }
@@ -558,7 +644,7 @@ impl Core {
     fn apply_settings(&self, settings: ReaderSettings) {
         match &self.engine {
             Engine::Epub(view) => view.set_settings(view_settings(settings)),
-            Engine::Pdf(pdf) => pdf.set_fit(settings.pdf_fit),
+            Engine::Pages(pdf) => pdf.set_fit(settings.pdf_fit),
         }
     }
 }
@@ -583,6 +669,7 @@ async fn book_bytes(
     id: ItemRef,
     version: &str,
     kept: Option<(&str, BookFormat)>,
+    comic: bool,
     api: Option<&NativeApi>,
     online: bool,
 ) -> Result<(js_sys::Uint8Array, &'static str, String), (String, String)> {
@@ -644,7 +731,7 @@ async fn book_bytes(
             version,
         ));
     }
-    match fetch_book(id, &version).await {
+    match fetch_book(id, &version, comic).await {
         Ok(bytes) => Ok((bytes, "network", version)),
         Err(message) => Err((message, version)),
     }
@@ -831,15 +918,36 @@ impl Drop for AbortOnDrop {
 /// The book's bytes as the browser holds them, refused before the body is
 /// read when a weak device would hold too many of them. A PDF goes to its
 /// module from here without a copy through this module's memory.
-async fn fetch_book(id: ItemRef, version: &str) -> Result<js_sys::Uint8Array, String> {
+async fn fetch_book(id: ItemRef, version: &str, comic: bool) -> Result<js_sys::Uint8Array, String> {
     let cap = size_cap(this_device(), &platform::user_agent());
     let controller = AbortOnDrop(web_sys::AbortController::new().map_err(|e| format!("{e:?}"))?);
-    let response = Request::get(&version_href(id, version))
+    let href = if comic {
+        comic_href(id, version)
+    } else {
+        version_href(id, version)
+    };
+    let response = Request::get(&href)
         .abort_signal(Some(&controller.0.signal()))
         .send()
         .await
         .map_err(|e| format!("The download failed: {e}"))?;
     if !response.ok() {
+        // A comic the server cannot read (a CBR) answers 422 with the reason
+        // in plain text; that is the line to show.
+        if response.status() == 422 {
+            if let Some(reason) = response
+                .text()
+                .await
+                .ok()
+                .map(|t| t.trim().chars().take(200).collect::<String>())
+                .filter(|t| !t.is_empty())
+            {
+                platform::warn(&format!(
+                    "pharos: reader refused by the server item={id} status=422 reason={reason}"
+                ));
+                return Err(reason);
+            }
+        }
         return Err(format!(
             "The server answered {} {}.",
             response.status(),
@@ -933,7 +1041,7 @@ async fn open_book(
     Ok(Opened { core, toc })
 }
 
-/// Opens a PDF on the page `saved` names, if any.
+/// Opens a PDF, or a comic's pictures, on the page `saved` names, if any.
 #[allow(clippy::too_many_arguments)]
 async fn open_pdf(
     outbox: Rc<Outbox>,
@@ -946,6 +1054,7 @@ async fn open_pdf(
     back: Signal<Option<Locator>>,
     alive: Rc<Cell<bool>>,
     bytes: &js_sys::Uint8Array,
+    comic: bool,
     on_broken: Box<dyn Fn(String)>,
 ) -> Result<Opened, String> {
     let host = web_sys::window()
@@ -956,9 +1065,13 @@ async fn open_pdf(
     // The count is only known once the file is open, so a saved page is held
     // inside the book by the view.
     let wanted = saved.map_or(0, |text| pdf_saved_index(text, usize::MAX));
-    let view = PdfView::open(host, bytes, wanted, settings.pdf_fit, id, on_broken).await?;
+    let view: Box<dyn Paged> = if comic {
+        Box::new(ComicView::open(host, bytes, wanted, settings.pdf_fit, id)?)
+    } else {
+        Box::new(PdfView::open(host, bytes, wanted, settings.pdf_fit, id, on_broken).await?)
+    };
     let core = Rc::new(Core {
-        engine: Engine::Pdf(view),
+        engine: Engine::Pages(view),
         saver: Saver {
             outbox,
             id,
@@ -1048,6 +1161,67 @@ fn flush(core: &RefCell<Option<Rc<Core>>>) {
     }
 }
 
+/// Device-local: the last list of annotations loaded, for the book last
+/// opened, so the Notes panel shows them with no connection.
+const NOTES_KEY: &str = "pharos.annotations.reader";
+
+/// A note being written: on a new highlight (`selected`) or on a stored
+/// annotation (`editing`).
+#[derive(Debug, Clone, PartialEq)]
+struct Draft {
+    editing: Option<u64>,
+    selected: Option<Selected>,
+    text: String,
+}
+
+/// The highlighted ranges of `list` that an EPUB can mark.
+fn mark_ranges(list: &[Annotation]) -> Vec<(Locator, Locator)> {
+    list.iter()
+        .filter(|a| a.kind != AnnotationKind::Bookmark)
+        .filter_map(|a| match annotate::spot(a) {
+            annotate::Spot::Text(from) => Some((from, saved_locator(&a.end_locator)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A document `selectionchange` listener; removed on drop.
+struct SelectionWatch(Closure<dyn FnMut(web_sys::Event)>);
+
+impl SelectionWatch {
+    fn new(mut on_change: impl FnMut() + 'static) -> Self {
+        let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| on_change());
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let _ = document.add_event_listener_with_callback(
+                "selectionchange",
+                listener.as_ref().unchecked_ref(),
+            );
+        }
+        Self(listener)
+    }
+}
+
+impl Drop for SelectionWatch {
+    fn drop(&mut self) {
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let _ = document.remove_event_listener_with_callback(
+                "selectionchange",
+                self.0.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+fn clear_selection() {
+    if let Some(selection) = web_sys::window().and_then(|w| w.get_selection().ok().flatten()) {
+        let _ = selection.remove_all_ranges();
+    }
+}
+
+/// Cancels a running search when a newer one starts or the screen goes.
+#[derive(Default)]
+struct SearchRun(Cell<u32>);
+
 /// `/read/{id}`: the book, full screen.
 #[component]
 pub fn ReaderScreen(id: ItemRef) -> Element {
@@ -1070,6 +1244,41 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let core = use_hook(|| Rc::new(RefCell::new(None::<Rc<Core>>)));
     let started = use_hook(|| Rc::new(Cell::new(false)));
     let outbox = use_context::<OutboxCtx>().0;
+    let notes = use_hook(|| Notes::new(id, &ctx, "read", NOTES_KEY, kept_web::is_offline));
+    let selection = use_signal(|| None::<Selected>);
+    let mut draft = use_signal(|| None::<Draft>);
+    let mut query = use_signal(String::new);
+    let mut hits = use_signal(Vec::<(Locator, String)>::new);
+    let mut search_line = use_signal(|| None::<String>);
+    let search_run = use_hook(|| Rc::new(SearchRun::default()));
+
+    // The list comes from the server once the connection is up; until then
+    // (and with none) the device's copy shows.
+    use_effect(move || {
+        if ctx.api.read().is_some() {
+            notes.load();
+        }
+    });
+
+    // Highlights are drawn on the page once the book is open, and again
+    // whenever the list changes.
+    use_effect({
+        let core = core.clone();
+        move || {
+            let ranges = mark_ranges(&notes.list.read());
+            if *phase.read() != Phase::Reading {
+                return;
+            }
+            let held = core.borrow().clone();
+            if let Some(Engine::Epub(view)) = held.as_ref().map(|c| &c.engine) {
+                let count = ranges.len();
+                let drawn = view.set_marks(ranges);
+                platform::info(&format!(
+                    "pharos: reader marks item={id} count={count} drawn={drawn}"
+                ));
+            }
+        }
+    });
 
     // Opening the book is a chance to send what was queued.
     use_effect({
@@ -1200,9 +1409,12 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     v => v.to_owned(),
                 };
                 let format = head.format;
-                if !matches!(format, Some(BookFormat::Epub | BookFormat::Pdf)) {
+                if !matches!(
+                    format,
+                    Some(BookFormat::Epub | BookFormat::Pdf | BookFormat::Comic)
+                ) {
                     platform::warn(&format!(
-                        "pharos: reader failed item={id} format={format:?} error=not an EPUB or PDF"
+                        "pharos: reader failed item={id} format={format:?} error=not an EPUB, PDF or comic"
                     ));
                     phase.set(Phase::Failed("This book cannot be opened here.".into()));
                     return;
@@ -1213,12 +1425,14 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                 if let Some(user) = kept_user.clone() {
                     check_user_later(user, id, live_api, alive.clone(), core.clone(), phase);
                 }
-                if format == Some(BookFormat::Pdf) {
+                if matches!(format, Some(BookFormat::Pdf | BookFormat::Comic)) {
+                    let comic = format == Some(BookFormat::Comic);
                     is_pdf.set(true);
                     let (bytes, from, fetched) = match book_bytes(
                         id,
                         &head.version,
                         kept_user.as_deref().zip(format),
+                        comic,
                         api.as_ref(),
                         online,
                     )
@@ -1250,6 +1464,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         back,
                         alive.clone(),
                         &bytes,
+                        comic,
                         // The module trapped: say so, with the download, and
                         // let the next open start a fresh module.
                         Box::new({
@@ -1278,13 +1493,18 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                             after_open(
                                 id,
                                 head.title.clone(),
-                                KeptFormat::Pdf,
+                                if comic {
+                                    KeptFormat::Comic
+                                } else {
+                                    KeptFormat::Pdf
+                                },
                                 api.clone(),
                                 opened_core,
                                 auto,
                             );
                             platform::info(&format!(
-                                "pharos: reader opened item={id} format=pdf from={from} bytes={length} ms={:.0} resumed={} at={} version={}",
+                                "pharos: reader opened item={id} format={} from={from} bytes={length} ms={:.0} resumed={} at={} version={}",
+                                if comic { "comic" } else { "pdf" },
                                 platform::now_ms() - began,
                                 saved.is_some(),
                                 at,
@@ -1305,6 +1525,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     id,
                     &head.version,
                     kept_user.as_deref().zip(format),
+                    false,
                     api.as_ref(),
                     online,
                 )
@@ -1435,7 +1656,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                 // A fit-width PDF also takes the vertical arrows, so the
                 // press is read per engine; Escape is common.
                 let pdf_press = match held.as_ref().map(|c| &c.engine) {
-                    Some(Engine::Pdf(pdf)) => Some(pdf_key(press, pdf.fit(), pdf.host_scroll())),
+                    Some(Engine::Pages(pdf)) => Some(pdf_key(press, pdf.fit(), pdf.host_scroll())),
                     _ => None,
                 };
                 let action = key_action(press);
@@ -1459,7 +1680,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     return false;
                 };
                 if let Some(Some(PdfKey::Scroll(dy))) = pdf_press {
-                    if let Engine::Pdf(pdf) = &c.engine {
+                    if let Engine::Pages(pdf) = &c.engine {
                         pdf.scroll_by(dy);
                     }
                     return true;
@@ -1474,10 +1695,22 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                 });
                 true
             });
+            let sel_core = core.clone();
+            let mut selection = selection;
+            let watch = SelectionWatch::new(move || {
+                let held = sel_core.borrow().clone();
+                let now = match held.as_ref().map(|c| &c.engine) {
+                    Some(Engine::Epub(view)) => view.selection(),
+                    _ => None,
+                };
+                if *selection.peek() != now {
+                    selection.set(now);
+                }
+            });
             let (hide_core, hidden_core) = (core.clone(), core);
             let hide = platform::on_page_hide(move || flush(&hide_core));
             let lifecycle = platform::on_page_lifecycle(move || flush(&hidden_core), || {});
-            Rc::new((keys, hide, lifecycle))
+            Rc::new((keys, hide, lifecycle, watch))
         }
     });
 
@@ -1571,6 +1804,178 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
             }
         }
     });
+    let online = notes.online();
+    let busy = *notes.busy.read();
+    let bookmark_here = EventHandler::new({
+        let core = core.clone();
+        move |_: ()| {
+            let held = core.borrow().clone();
+            let Some(c) = held else {
+                return;
+            };
+            let locator = c.engine.locator();
+            if locator.len() > annotate::MAX_LOCATOR_BYTES {
+                note_log(
+                    annotate::Action::Add,
+                    id,
+                    Some(AnnotationKind::Bookmark),
+                    annotate::Outcome::Invalid,
+                    &format!("locator_bytes is {}", locator.len()),
+                );
+                return;
+            }
+            notes.add(
+                NewAnnotation {
+                    kind: AnnotationKind::Bookmark,
+                    place: AnnotationPlace::Locator(locator),
+                    end_locator: String::new(),
+                    quote: String::new(),
+                    note: String::new(),
+                },
+                || {},
+            );
+        }
+    });
+    let add_highlight = move |sel: Selected, note: String| {
+        let note = note.trim().to_owned();
+        if annotate::note_too_long(&note) {
+            return;
+        }
+        notes.add(
+            NewAnnotation {
+                kind: annotate::highlight_kind(&note),
+                place: AnnotationPlace::Locator(sel.start.to_string()),
+                end_locator: sel.end.to_string(),
+                quote: annotate::quote_of(&sel.text),
+                note,
+            },
+            move || {
+                clear_selection();
+                draft.set(None);
+            },
+        );
+    };
+    let go_place = EventHandler::new({
+        let core = core.clone();
+        move |(locator, via): (String, &'static str)| {
+            panel.set(None);
+            platform::focus_by_id(ROOT_ID);
+            let held = core.borrow().clone();
+            if let Some(c) = held {
+                platform::spawn_detached(async move { c.go_place(&locator, via).await });
+            }
+        }
+    });
+    let run_search = EventHandler::new({
+        let (core, run) = (core.clone(), search_run.clone());
+        move |_: ()| {
+            let wanted = super::reader::search_query(&query.peek());
+            hits.set(Vec::new());
+            if wanted.is_empty() {
+                search_line.set(Some("Type a word or phrase to look for.".to_owned()));
+                return;
+            }
+            let held = core.borrow().clone();
+            let Some(c) = held else {
+                return;
+            };
+            let generation = run.0.get().wrapping_add(1);
+            run.0.set(generation);
+            search_line.set(Some("Searching…".to_owned()));
+            let run = run.clone();
+            spawn(async move {
+                let Engine::Epub(view) = &c.engine else {
+                    return;
+                };
+                let began = platform::now_ms();
+                let book = view.book();
+                let sections = book.spine().len();
+                let mut found: Vec<(Locator, String)> = Vec::new();
+                let mut unreadable = 0usize;
+                for spine in 0..sections {
+                    if run.0.get() != generation {
+                        return;
+                    }
+                    let left = (annotate::SEARCH_CAP + 1).saturating_sub(found.len());
+                    match book.section(spine) {
+                        Ok(section) => {
+                            let at = u32::try_from(spine).unwrap_or(u32::MAX);
+                            found.extend(
+                                super::reader::find_in_text(&section.text(), &wanted, left)
+                                    .into_iter()
+                                    .map(|h| {
+                                        (
+                                            Locator {
+                                                spine: at,
+                                                offset: h.offset,
+                                            },
+                                            h.snippet,
+                                        )
+                                    }),
+                            );
+                        }
+                        Err(_) => unreadable += 1,
+                    }
+                    if found.len() > annotate::SEARCH_CAP {
+                        break;
+                    }
+                    // One section at a time, so the page stays responsive.
+                    platform::sleep_ms(0).await;
+                }
+                let capped = found.len() > annotate::SEARCH_CAP;
+                found.truncate(annotate::SEARCH_CAP);
+                platform::info(&format!(
+                    "pharos: reader search item={id} query_chars={} sections={sections} unreadable={unreadable} hits={} capped={capped} ms={:.0}",
+                    wanted.len(),
+                    found.len(),
+                    platform::now_ms() - began
+                ));
+                if run.0.get() == generation {
+                    search_line.set(Some(super::reader::search_summary(found.len(), capped)));
+                    hits.set(found);
+                }
+            });
+        }
+    });
+    let shown_notes = {
+        let list = notes.list.read();
+        let toc = toc.read();
+        let fits = |a: &Annotation| match annotate::spot(a) {
+            annotate::Spot::Text(_) => !pdf,
+            annotate::Spot::Page(_) => pdf,
+            _ => false,
+        };
+        let row = |a: &Annotation| {
+            let locator = match &a.place {
+                AnnotationPlace::Locator(l) => l.clone(),
+                AnnotationPlace::TimeMs(_) => String::new(),
+            };
+            let place = super::reader::place_label(annotate::spot(a), &toc);
+            (
+                a.clone(),
+                locator,
+                place,
+                annotate::when_label(a.created_at_ms),
+            )
+        };
+        let bookmarks: Vec<_> = list
+            .iter()
+            .filter(|a| a.kind == AnnotationKind::Bookmark && fits(a))
+            .map(row)
+            .collect();
+        let marked: Vec<_> = list
+            .iter()
+            .filter(|a| a.kind != AnnotationKind::Bookmark && fits(a))
+            .map(row)
+            .collect();
+        let elsewhere = list.iter().filter(|a| !fits(a)).count();
+        (bookmarks, marked, elsewhere)
+    };
+    let (bookmarks, marked, elsewhere) = shown_notes;
+    let selected = selection.read().clone();
+    let problem = notes.problem.read().clone();
+    let stale = *notes.stale.read();
+    let writing = draft.read().clone();
     let toggle = EventHandler::new(move |which: Panel| {
         let next = if *panel.peek() == Some(which) {
             None
@@ -1602,6 +2007,14 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         onclick: move |_| apply.call(ReaderSettings { pdf_fit: current.pdf_fit.toggled(), ..current }),
                         "{PdfFit::Width.label()}"
                     }
+                    button {
+                        class: "pharos-control",
+                        r#type: "button",
+                        aria_label: "Notes",
+                        aria_pressed: "{open == Some(Panel::Notes)}",
+                        onclick: move |_| toggle.call(Panel::Notes),
+                        "Notes"
+                    }
                 } else {
                     if back.read().is_some() {
                         button {
@@ -1627,6 +2040,41 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         aria_pressed: "{open == Some(Panel::Contents)}",
                         onclick: move |_| toggle.call(Panel::Contents),
                         "Contents"
+                    }
+                    button {
+                        class: "pharos-control",
+                        r#type: "button",
+                        aria_label: "Notes",
+                        aria_pressed: "{open == Some(Panel::Notes)}",
+                        onclick: move |_| toggle.call(Panel::Notes),
+                        "Notes"
+                    }
+                    if let Some(sel) = selected.clone() {
+                        // Pressing these must not move the selection they act on.
+                        button {
+                            class: "pharos-control",
+                            r#type: "button",
+                            disabled: !online || busy,
+                            title: if online { "Highlight the selected text" } else { annotate::NEEDS_CONNECTION },
+                            onmousedown: move |e| e.prevent_default(),
+                            onclick: {
+                                let sel = sel.clone();
+                                move |_| add_highlight(sel.clone(), String::new())
+                            },
+                            "Highlight"
+                        }
+                        button {
+                            class: "pharos-control",
+                            r#type: "button",
+                            disabled: !online || busy,
+                            title: if online { "Add a note to the selected text" } else { annotate::NEEDS_CONNECTION },
+                            onmousedown: move |e| e.prevent_default(),
+                            onclick: move |_| {
+                                draft.set(Some(Draft { editing: None, selected: Some(sel.clone()), text: String::new() }));
+                                panel.set(Some(Panel::Notes));
+                            },
+                            "Add note"
+                        }
                     }
                     button {
                         class: "pharos-control",
@@ -1728,6 +2176,181 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if open == Some(Panel::Notes) {
+                div { class: "pharos-reader-panel pharos-reader-notes", role: "region", aria_label: "Notes",
+                    if let Some(message) = problem.clone() {
+                        p { class: "pharos-reader-notes-problem", role: "alert", "{message}" }
+                    }
+                    if stale {
+                        p { class: "pharos-muted", role: "status", "Showing the ones kept on this device from the last time they loaded." }
+                    }
+                    h3 { class: "pharos-reader-notes-heading", "Bookmarks" }
+                    button {
+                        class: "pharos-button-secondary is-small",
+                        r#type: "button",
+                        disabled: !online || busy,
+                        onclick: move |_| bookmark_here.call(()),
+                        "Bookmark this page"
+                    }
+                    if !online {
+                        p { class: "pharos-muted", "{annotate::NEEDS_CONNECTION}" }
+                    }
+                    if bookmarks.is_empty() {
+                        p { class: "pharos-muted", "No bookmarks yet." }
+                    }
+                    ul {
+                        for (a, locator, place, when) in bookmarks {
+                            li { key: "{a.id}", class: "pharos-reader-note-row",
+                                button {
+                                    class: "pharos-reader-toc-row",
+                                    r#type: "button",
+                                    onclick: move |_| go_place.call((locator.clone(), "bookmark")),
+                                    "{place} · {when}"
+                                }
+                                button {
+                                    class: "pharos-button-quiet is-small",
+                                    r#type: "button",
+                                    aria_label: "Remove the bookmark at {place}",
+                                    disabled: !online || busy,
+                                    onclick: move |_| notes.remove(a.id),
+                                    "Remove"
+                                }
+                            }
+                        }
+                    }
+                    h3 { class: "pharos-reader-notes-heading", "Search" }
+                    if pdf {
+                        p { class: "pharos-muted", "{super::reader::PDF_SEARCH_NOTE}" }
+                    } else {
+                        form {
+                            class: "pharos-reader-search",
+                            role: "search",
+                            onsubmit: move |e| {
+                                e.prevent_default();
+                                run_search.call(());
+                            },
+                            input {
+                                r#type: "search",
+                                aria_label: "Search in this book",
+                                placeholder: "Search in this book",
+                                value: "{query}",
+                                oninput: move |e| query.set(e.value()),
+                            }
+                            button { class: "pharos-button-secondary is-small", r#type: "submit", "Search" }
+                        }
+                        if let Some(line) = search_line.read().clone() {
+                            p { class: "pharos-muted", role: "status", "{line}" }
+                        }
+                        ul {
+                            for (i, (at, snippet)) in hits.read().iter().cloned().enumerate() {
+                                li { key: "{i}",
+                                    button {
+                                        class: "pharos-reader-toc-row",
+                                        r#type: "button",
+                                        onclick: move |_| go_place.call((at.to_string(), "search")),
+                                        span { class: "pharos-muted", "{super::reader::place_label(annotate::Spot::Text(at), &toc.read())} · " }
+                                        "{snippet}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    h3 { class: "pharos-reader-notes-heading", "Highlights and notes" }
+                    if pdf {
+                        p { class: "pharos-muted", "{super::reader::PDF_HIGHLIGHT_NOTE}" }
+                    } else {
+                        if marked.is_empty() && writing.is_none() {
+                            p { class: "pharos-muted", "Select text on the page, then choose Highlight or Add note at the top." }
+                        }
+                        if let Some(d) = writing.clone() {
+                            div { class: "pharos-reader-note-draft", role: "group", aria_label: "Note",
+                                if let Some(sel) = &d.selected {
+                                    blockquote { "{annotate::quote_of(&sel.text)}" }
+                                }
+                                textarea {
+                                    aria_label: "Your note",
+                                    rows: "4",
+                                    value: "{d.text}",
+                                    oninput: move |e| {
+                                        let text = e.value();
+                                        draft.with_mut(|d| {
+                                            if let Some(d) = d {
+                                                d.text = text;
+                                            }
+                                        });
+                                    },
+                                }
+                                if annotate::note_too_long(&d.text) {
+                                    p { role: "alert", "The note is {d.text.len()} bytes; at most {annotate::MAX_NOTE_BYTES} are kept." }
+                                }
+                                button {
+                                    class: "pharos-button-secondary is-small",
+                                    r#type: "button",
+                                    disabled: !online || busy || annotate::note_too_long(&d.text),
+                                    onclick: {
+                                        let d = d.clone();
+                                        move |_| match (d.editing, d.selected.clone()) {
+                                            (Some(aid), _) => notes.edit(aid, d.text.trim().to_owned(), move || draft.set(None)),
+                                            (None, Some(sel)) => add_highlight(sel, d.text.clone()),
+                                            (None, None) => draft.set(None),
+                                        }
+                                    },
+                                    "Save"
+                                }
+                                button {
+                                    class: "pharos-button-quiet is-small",
+                                    r#type: "button",
+                                    onclick: move |_| draft.set(None),
+                                    "Cancel"
+                                }
+                                if !online {
+                                    p { class: "pharos-muted", "{annotate::NEEDS_CONNECTION}" }
+                                }
+                            }
+                        }
+                        ul {
+                            for (a, locator, place, when) in marked {
+                                li { key: "{a.id}", class: "pharos-reader-note-row",
+                                    button {
+                                        class: "pharos-reader-toc-row",
+                                        r#type: "button",
+                                        onclick: move |_| go_place.call((locator.clone(), "highlight")),
+                                        span { class: "pharos-muted", "{annotate::kind_title(a.kind)} · {place} · {when}" }
+                                        if !a.quote.is_empty() {
+                                            q { class: "pharos-reader-note-quote", "{a.quote}" }
+                                        }
+                                        if !a.note.is_empty() {
+                                            span { class: "pharos-reader-note-text", "{a.note}" }
+                                        }
+                                    }
+                                    button {
+                                        class: "pharos-button-quiet is-small",
+                                        r#type: "button",
+                                        aria_label: "Edit the note at {place}",
+                                        disabled: !online || busy,
+                                        onclick: {
+                                            let (aid, text) = (a.id, a.note.clone());
+                                            move |_| draft.set(Some(Draft { editing: Some(aid), selected: None, text: text.clone() }))
+                                        },
+                                        if a.note.is_empty() { "Add note" } else { "Edit note" }
+                                    }
+                                    button {
+                                        class: "pharos-button-quiet is-small",
+                                        r#type: "button",
+                                        aria_label: "Remove the highlight at {place}",
+                                        disabled: !online || busy,
+                                        onclick: move |_| notes.remove(a.id),
+                                        "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if elsewhere > 0 {
+                        p { class: "pharos-muted", "{elsewhere} more are in another format of this book." }
                     }
                 }
             }

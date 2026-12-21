@@ -204,8 +204,60 @@ pub(crate) async fn serve_item_file(
     req: &HttpRequest,
     item: &pharos_core::MediaItem,
 ) -> Result<HttpResponse, actix_web::Error> {
-    let id = item.id;
     let serve_path = served_path(state, item).await;
+    let as_pages = crate::book_pages::PagesRequest::from_query(req.query_string()).is_some();
+    let format = crate::reader_open::ReaderFormat::of(&serve_path, as_pages);
+    let served = serve_book_file(state, req, item, serve_path).await;
+    // V1586 — a book's file going to a reader is counted either way, with
+    // the reason when it did not go.
+    if item.book.is_some() {
+        use crate::reader_open::{record, ReaderOutcome};
+        match &served {
+            Ok(_) => record(item.id, format, ReaderOutcome::Served, "sent"),
+            Err(Refusal::Pages(e)) => {
+                use crate::book_pages::PagesError as E;
+                let outcome = match e {
+                    E::Unsupported(_) => ReaderOutcome::Unsupported,
+                    E::TooLarge { .. } | E::TooManyPages { .. } => ReaderOutcome::TooLarge,
+                    _ => ReaderOutcome::Failed,
+                };
+                record(item.id, format, outcome, &e.to_string());
+            }
+            Err(Refusal::Unreadable(e)) => {
+                record(
+                    item.id,
+                    format,
+                    ReaderOutcome::Failed,
+                    &format!("source unreadable: {e}"),
+                );
+            }
+        }
+    }
+    served.map_err(Refusal::into_error)
+}
+
+/// Why a book's file was not sent.
+enum Refusal {
+    Pages(crate::book_pages::PagesError),
+    Unreadable(std::io::Error),
+}
+
+impl Refusal {
+    fn into_error(self) -> actix_web::Error {
+        match self {
+            Refusal::Pages(e) => pages_refusal(&e),
+            Refusal::Unreadable(_) => error::ErrorNotFound("source unreadable"),
+        }
+    }
+}
+
+async fn serve_book_file(
+    state: &AppState,
+    req: &HttpRequest,
+    item: &pharos_core::MediaItem,
+    serve_path: std::path::PathBuf,
+) -> Result<HttpResponse, Refusal> {
+    let id = item.id;
 
     // B1451 — `maxWidth` / `maxHeight` on an EPUB ask for a copy whose
     // pictures fit that box (a Kobo takes at most 32 MB and 2 MB a picture).
@@ -213,8 +265,10 @@ pub(crate) async fn serve_item_file(
     // V1460 — `pages=pictures` on a PDF asks for its pages drawn as a CBZ,
     // for a reader with no PDF engine. Unlike a slim copy there is no
     // fallback: the PDF is the one file such a client cannot open.
+    // V1586 — a comic asked for that way comes back the same, its pages
+    // fitted to the box (spec 051 FR-501); a CBR is refused with the reason.
     let pages = crate::book_pages::PagesRequest::from_query(req.query_string())
-        .filter(|_| content_type_for(&serve_path) == "application/pdf");
+        .filter(|_| crate::book_pages::draws_pages(&serve_path));
     if let Some(request) = pages {
         let drawn = crate::book_pages::get_or_draw(
             state.books.as_ref(),
@@ -226,7 +280,7 @@ pub(crate) async fn serve_item_file(
         .await;
         return match drawn {
             Ok(copy) => send_file(req, item, &copy).await,
-            Err(e) => Err(pages_refusal(&e)),
+            Err(e) => Err(Refusal::Pages(e)),
         };
     }
 
@@ -268,7 +322,7 @@ async fn send_file(
     req: &HttpRequest,
     item: &pharos_core::MediaItem,
     serve_path: &std::path::Path,
-) -> Result<HttpResponse, actix_web::Error> {
+) -> Result<HttpResponse, Refusal> {
     let id = item.id;
     let file = open_named_file(serve_path).await.map_err(|e| {
         // Carry the offending path AND the underlying io error — "not found"
@@ -280,7 +334,7 @@ async fn send_file(
             error = %e,
             "download: source unreadable"
         );
-        error::ErrorNotFound("source unreadable")
+        Refusal::Unreadable(e)
     })?;
 
     let mut resp = file

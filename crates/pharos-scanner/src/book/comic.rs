@@ -309,6 +309,166 @@ pub fn read_comic_cover(path: &Path) -> Result<Option<Vec<u8>>, ComicError> {
     Ok(Some(bytes))
 }
 
+/// Largest page entry [`visit_comic_pages`] reads into memory. A bigger one
+/// reaches the visitor as an error, so one absurd entry cannot take the
+/// server's memory with it.
+pub const MAX_PAGE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One page handed to [`visit_comic_pages`]'s visitor: its place in reading
+/// order (from 0), its entry name, and its bytes or why they could not be
+/// read.
+#[derive(Debug)]
+pub struct ComicPage {
+    pub index: usize,
+    pub name: String,
+    pub bytes: Result<Vec<u8>, String>,
+}
+
+/// Reads at most [`MAX_PAGE_ENTRY_BYTES`] from `rd`.
+fn read_page_entry(rd: &mut dyn Read, declared: u64) -> Result<Vec<u8>, String> {
+    if declared > MAX_PAGE_ENTRY_BYTES {
+        return Err(format!(
+            "the entry is {declared} bytes; at most {MAX_PAGE_ENTRY_BYTES} are read"
+        ));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+    rd.take(MAX_PAGE_ENTRY_BYTES.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > MAX_PAGE_ENTRY_BYTES {
+        return Err(format!(
+            "the entry is over {MAX_PAGE_ENTRY_BYTES} bytes; at most that many are read"
+        ));
+    }
+    Ok(out)
+}
+
+/// Every page of the comic at `path`, in reading order for zip and in
+/// archive order for tar and 7z (which have no index to seek by); each
+/// carries its reading-order `index`, so a caller that writes them out can
+/// name them in order. Returns the page count. `visit` returning `false`
+/// stops the walk.
+///
+/// Used where a comic is served as pages (ADR-0144, spec 051 FR-501): a page
+/// that cannot be read reaches the visitor as an error rather than ending
+/// the walk, so one broken page costs one page.
+///
+/// # Errors
+///
+/// The archive cannot be opened or read at all, or it is a rar.
+pub fn visit_comic_pages(
+    path: &Path,
+    mut visit: impl FnMut(usize, ComicPage) -> bool,
+) -> Result<usize, ComicError> {
+    let container = ComicContainer::for_path(path).ok_or_else(|| {
+        ComicError::NotAComic(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_string(),
+        )
+    })?;
+    let unreadable = |container: &str| {
+        let container = container.to_owned();
+        move |e: &dyn std::fmt::Display| ComicError::Unreadable {
+            container: container.clone(),
+            detail: e.to_string(),
+        }
+    };
+    let names = match container {
+        ComicContainer::Rar => {
+            return Err(ComicError::RarUnsupported(
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        }
+        ComicContainer::Zip => read_zip(path)?.0,
+        ComicContainer::Tar => read_tar(path)?.0,
+        ComicContainer::SevenZ => read_7z(path)?.0,
+    };
+    let mut pages: Vec<String> = names.into_iter().filter(|n| is_page_entry(n)).collect();
+    pages.sort_by(|a, b| natural_cmp(a, b));
+    pages.dedup();
+    let total = pages.len();
+    let order: std::collections::HashMap<&str, usize> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let open = || std::fs::File::open(path).map_err(|e| ComicError::Open(e.to_string()));
+    match container {
+        ComicContainer::Rar => {}
+        ComicContainer::Zip => {
+            let err = unreadable("zip");
+            let mut zip = zip::ZipArchive::new(open()?).map_err(|e| err(&e))?;
+            for (index, name) in pages.iter().enumerate() {
+                let bytes = match zip.by_name(name) {
+                    Ok(mut entry) => {
+                        let size = entry.size();
+                        read_page_entry(&mut entry, size)
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                let page = ComicPage {
+                    index,
+                    name: name.clone(),
+                    bytes,
+                };
+                if !visit(total, page) {
+                    break;
+                }
+            }
+        }
+        ComicContainer::Tar => {
+            let err = unreadable("tar");
+            let mut archive = tar::Archive::new(open()?);
+            for entry in archive.entries().map_err(|e| err(&e))? {
+                let mut entry = entry.map_err(|e| err(&e))?;
+                let Ok(p) = entry.path() else { continue };
+                let name = p.to_string_lossy().into_owned();
+                let Some(&index) = order.get(name.as_str()) else {
+                    continue;
+                };
+                let size = entry.size();
+                let page = ComicPage {
+                    index,
+                    name,
+                    bytes: read_page_entry(&mut entry, size),
+                };
+                if !visit(total, page) {
+                    break;
+                }
+            }
+        }
+        ComicContainer::SevenZ => {
+            let err = unreadable("7z");
+            let mut reader =
+                sevenz_rust2::ArchiveReader::new(open()?, sevenz_rust2::Password::empty())
+                    .map_err(|e| err(&e))?;
+            let mut going = true;
+            reader
+                .for_each_entries(|entry, rd| {
+                    // Every entry is read past even when unwanted: a solid
+                    // block decodes in order.
+                    let Some(&index) = order.get(entry.name.as_str()).filter(|_| going) else {
+                        return Ok(true);
+                    };
+                    let page = ComicPage {
+                        index,
+                        name: entry.name.clone(),
+                        bytes: read_page_entry(rd, entry.size),
+                    };
+                    going = visit(total, page);
+                    Ok(going)
+                })
+                .map_err(|e| err(&e))?;
+        }
+    }
+    Ok(total)
+}
+
 /// The scan path's decision: a parse failure yields a page-count-less
 /// `BookMeta` rather than dropping the item (V6), and records WHY.
 ///

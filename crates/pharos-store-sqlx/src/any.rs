@@ -1858,6 +1858,79 @@ impl SyncGroupStore for AnyStore {
 }
 
 // ---------------------------------------------------------------------
+// AnnotationStore
+// ---------------------------------------------------------------------
+use pharos_core::AnnotationStore;
+
+impl AnnotationStore for AnyStore {
+    async fn annotations(
+        &self,
+        user: UserId,
+        item: MediaId,
+    ) -> DomainResult<Vec<pharos_core::Annotation>> {
+        match self {
+            AnyStore::Sqlite(s) => s.annotations(user, item).await,
+            AnyStore::Postgres(p) => p.annotations(user, item).await,
+        }
+    }
+
+    async fn add_annotation(
+        &self,
+        user: UserId,
+        item: MediaId,
+        new: pharos_core::NewAnnotation,
+        now_ms: i64,
+        max_per_item: u32,
+    ) -> DomainResult<pharos_core::AddedAnnotation> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                s.add_annotation(user, item, new, now_ms, max_per_item)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                p.add_annotation(user, item, new, now_ms, max_per_item)
+                    .await
+            }
+        }
+    }
+
+    async fn edit_annotation_note(
+        &self,
+        user: UserId,
+        id: u64,
+        note: Option<String>,
+        now_ms: i64,
+    ) -> DomainResult<Option<pharos_core::Annotation>> {
+        match self {
+            AnyStore::Sqlite(s) => s.edit_annotation_note(user, id, note, now_ms).await,
+            AnyStore::Postgres(p) => p.edit_annotation_note(user, id, note, now_ms).await,
+        }
+    }
+
+    async fn annotation(
+        &self,
+        user: UserId,
+        id: u64,
+    ) -> DomainResult<Option<pharos_core::Annotation>> {
+        match self {
+            AnyStore::Sqlite(s) => s.annotation(user, id).await,
+            AnyStore::Postgres(p) => p.annotation(user, id).await,
+        }
+    }
+
+    async fn remove_annotation(
+        &self,
+        user: UserId,
+        id: u64,
+    ) -> DomainResult<Option<pharos_core::Annotation>> {
+        match self {
+            AnyStore::Sqlite(s) => s.remove_annotation(user, id).await,
+            AnyStore::Postgres(p) => p.remove_annotation(user, id).await,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // ReadPositionStore
 // ---------------------------------------------------------------------
 impl ReadPositionStore for AnyStore {
