@@ -18,6 +18,7 @@ pub mod align;
 pub mod cache;
 pub mod embedded;
 pub mod eta;
+pub mod flag;
 pub mod lrc;
 pub mod lrclib;
 pub mod shadow;
