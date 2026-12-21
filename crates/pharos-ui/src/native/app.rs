@@ -90,8 +90,8 @@ use super::versions;
 use super::views::{
     open_route, reveal_palette_row, Busy, ErrorNote, FirstLoad, FlashNote, GroupEndedNote, Hits,
     HomeView, LoadError, LoadFailure, Loading, MarkFavorite, MarkPlayed, Nav, PaletteView,
-    PlayFailure, PlayFromStart, PlaybackFailure, SearchBox, Shell, SignInView, StartFailure,
-    StatusView, StoredMark, TitleView, PALETTE_INPUT,
+    PlayFailure, PlayFromStart, PlaybackFailure, SearchBox, ServerAddressView, Shell, SignInView,
+    StartFailure, StatusView, StoredMark, TitleView, PALETTE_INPUT,
 };
 use super::watch_view::{
     split_position, text_track_id, total_ms, Control, Controls, Skip, UpNextCard, VideoQueueView,
@@ -2900,6 +2900,29 @@ fn NativeApp(route: Route) -> Element {
                 action: Some(("Try again".to_string(), EventHandler::new(move |_| machine.write().apply(Event::Retry)))),
             }
         },
+        Phase::ServerAddress { error } => rsx! {
+            ServerAddressView {
+                error,
+                current: platform::current_server().unwrap_or_default(),
+                on_submit: move |raw: String| {
+                    let chosen = super::tv_page::usable_server(&raw)
+                        .map_err(str::to_owned)
+                        .and_then(|server| platform::set_server(Some(&server)));
+                    if let Err(e) = &chosen {
+                        platform::info(&format!("pharos: server address refused reason={e}"));
+                    }
+                    machine.write().apply(Event::ServerChosen(chosen));
+                },
+                // Keeping the server the app has: stored as chosen, which
+                // also ends a change's request for this screen.
+                on_cancel: platform::current_server().is_some().then(|| {
+                    EventHandler::new(move |_| {
+                        let kept = platform::set_server(platform::current_server().as_deref());
+                        machine.write().apply(Event::ServerChosen(kept));
+                    })
+                }),
+            }
+        },
         Phase::SignIn { error, busy } => rsx! {
             SignInView {
                 error,
@@ -2971,6 +2994,12 @@ async fn connect(
     delay_ms: u32,
 ) {
     platform::sleep_ms(delay_ms).await;
+    // FR-901: nothing to open until a server is chosen.
+    if platform::needs_server() {
+        platform::info("pharos: connect verdict=no_server reason=build_names_none_and_none_stored");
+        machine.write().apply(Event::NoServer { epoch });
+        return;
+    }
     let event = match platform::open(&call("connect", "resume")).await {
         Ok(mut open) => {
             // Published only while the machine still accepts this attempt:
@@ -3148,6 +3177,9 @@ fn Screen(route: Route) -> Element {
             SettingsLayout { current: Section::Account,
                 AccountScreen {}
                 ReaderPasswordsScreen {}
+                if platform::current_server().is_some() {
+                    ServerSettings {}
+                }
             }
         },
         Route::ApproveDevice => {
@@ -4207,6 +4239,65 @@ fn Redirect(to: Route) -> Element {
     let replace = use_context::<Replace>();
     use_effect(move || replace.0.call(to.clone()));
     rsx! { Loading {} }
+}
+
+/// FR-901 (V1611) — the phone's and TV's server, and the way to change it:
+/// after asking, the viewer is signed out, this device's downloads are
+/// marked for removal and the app closes; it opens on the address screen.
+#[component]
+fn ServerSettings() -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut asking = use_signal(|| false);
+    let mut failed = use_signal(|| None::<String>);
+    let server = platform::current_server().unwrap_or_default();
+    let change = move |_| {
+        let mut machine = ctx.machine;
+        if machine.peek().signing_out() {
+            return;
+        }
+        let sent_at = machine.peek().sign_ins();
+        machine.write().apply(Event::SignOutSubmitted);
+        report::forget();
+        spawn(async move {
+            let reply = platform::sign_out().await;
+            let out = sign_out_answered(&mut machine.write(), reply, sent_at);
+            if !out {
+                platform::warn("pharos: server change verdict=stopped reason=sign_out_failed");
+                failed.set(Some(
+                    "Could not sign out, so the server was not changed.".into(),
+                ));
+                return;
+            }
+            forget_kept_books("server-change").await;
+            offline_video::forget_user();
+            super::offline_device::forget_catalogue();
+            // Returns only when it could not mark the change.
+            if let Err(e) = platform::change_server() {
+                platform::warn(&format!("pharos: server change verdict=stopped reason={e}"));
+                failed.set(Some(format!("The server was not changed: {e}")));
+            }
+        });
+    };
+    rsx! {
+        section { class: "pharos-settings-section", aria_label: "Server",
+            h3 { "Server" }
+            p { class: "pharos-muted", "{server}" }
+            if asking() {
+                p { role: "alert",
+                    "Changing server signs you out and removes everything downloaded from {server} on this device. Pharos then closes; open it again to enter the new address."
+                }
+                div { class: "pharos-actions",
+                    button { class: "pharos-button pharos-button-danger", onclick: change, "Change server" }
+                    button { class: "pharos-button pharos-button-quiet", onclick: move |_| asking.set(false), "Keep this server" }
+                }
+            } else {
+                button { class: "pharos-button", onclick: move |_| asking.set(true), "Change server…" }
+            }
+            if let Some(e) = failed() {
+                p { class: "pharos-error", role: "alert", "{e}" }
+            }
+        }
+    }
 }
 
 /// The Account page: the change-password form over the native session.
