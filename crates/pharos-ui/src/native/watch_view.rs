@@ -489,8 +489,9 @@ pub enum Control {
     StartTogether,
     /// Open (`true`) or close the invite panel.
     ShowInvite(bool),
-    /// Put the group's invite link on the clipboard.
-    CopyInvite,
+    /// Send the group's invite link: the share sheet where there is one,
+    /// else the clipboard (FR-604).
+    SendInvite,
     /// Open (`true`) or close the video queue (V853).
     ShowQueue(bool),
     /// Something the viewer did in the video queue.
@@ -587,9 +588,12 @@ pub fn WatchView(
     /// Whether the invite panel shows (with `invite`).
     #[props(default)]
     invite_open: bool,
-    /// What the last invite copy did, for the invite panel.
+    /// What the last invite send did, for the invite panel.
     #[props(default)]
     invite_note: Option<String>,
+    /// This device has a share sheet: the invite offers Share (FR-604).
+    #[props(default)]
+    invite_share: bool,
     /// The video queue, where it can be used: not in a group, where the
     /// group picks what plays (V853).
     #[props(default)]
@@ -1140,7 +1144,8 @@ pub fn WatchView(
                     InvitePanel {
                         url: invite.clone().unwrap_or_default(),
                         note: invite_note,
-                        on_copy: move |_| on_control.call(Control::CopyInvite),
+                        share: invite_share,
+                        on_send: move |_| on_control.call(Control::SendInvite),
                         on_close: move |_| on_control.call(Control::ShowInvite(false)),
                     }
                 }

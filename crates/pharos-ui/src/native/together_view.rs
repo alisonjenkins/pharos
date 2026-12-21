@@ -210,14 +210,19 @@ pub fn MemberStrip(
     }
 }
 
-/// How others join the group: its invite link to send, a Copy button and
-/// what the copy did. Opens under the player's top bar.
+/// How others join the group: its invite link to send, a button that
+/// sends it and what the last send did. The button is Share where this
+/// device has a share sheet and Copy link elsewhere (FR-604). Opens under
+/// the player's top bar.
 #[component]
 pub fn InvitePanel(
     url: String,
-    /// What the last copy did ("Link copied"), if one was tried.
+    /// What the last send did ("Link copied"), if one was tried.
     note: Option<String>,
-    on_copy: EventHandler<()>,
+    /// This device has a share sheet.
+    #[props(default)]
+    share: bool,
+    on_send: EventHandler<()>,
     on_close: EventHandler<()>,
 ) -> Element {
     rsx! {
@@ -240,8 +245,8 @@ pub fn InvitePanel(
                 button {
                     class: "pharos-button",
                     r#type: "button",
-                    onclick: move |_| on_copy.call(()),
-                    "Copy link"
+                    onclick: move |_| on_send.call(()),
+                    if share { "Share" } else { "Copy link" }
                 }
                 button {
                     class: "pharos-button pharos-button-secondary",
@@ -255,6 +260,61 @@ pub fn InvitePanel(
             }
         }
     }
+}
+
+/// What handing a link to the share sheet did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareOutcome {
+    /// The sheet took the link.
+    Shared,
+    /// The person closed the sheet without sharing: nothing to say or fall
+    /// back to.
+    Cancelled,
+    /// The sheet could not open; carries why.
+    Failed(String),
+}
+
+impl ShareOutcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Cancelled => "cancelled",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    /// Only a failed share falls back to the clipboard.
+    pub fn falls_back(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
+/// The note under the invite after a send: a share says nothing, since the
+/// sheet already showed what happened; a copy says whether it landed.
+pub fn invite_note(share: Option<&ShareOutcome>, copied: Option<bool>) -> Option<&'static str> {
+    match (share, copied) {
+        (_, Some(true)) => Some("Link copied"),
+        // The keyboard hint is for a browser's clipboard; after a share sheet
+        // failed (the phone has no clipboard to fall back to) say that.
+        (Some(ShareOutcome::Failed(_)), _) => Some("Could not share the link"),
+        (_, Some(false)) => Some("Press Ctrl+C to copy the link"),
+        _ => None,
+    }
+}
+
+/// The log line for one send of the invite link.
+pub fn invite_send_log(share: Option<&ShareOutcome>, copied: Option<bool>) -> String {
+    let (outcome, reason) = match share {
+        Some(ShareOutcome::Failed(why)) => ("failed", why.as_str()),
+        Some(o) => (o.label(), "none"),
+        None => ("not_offered", "none"),
+    };
+    let fallback = match copied {
+        Some(true) => "copied",
+        Some(false) => "copy_refused",
+        None => "none",
+    };
+    format!("pharos: invite send share={outcome} reason={reason} fallback={fallback}")
 }
 
 /// The invite link's field, selected for a manual copy when the clipboard
@@ -745,7 +805,7 @@ mod tests {
     fn the_invite_panel_shows_the_link_to_copy_and_what_the_copy_did() {
         let link = "https://pharos.example/ui/together/g1";
         let html = render(move || {
-            rsx! { InvitePanel { url: link, note: None, on_copy: |_| {}, on_close: |_| {} } }
+            rsx! { InvitePanel { url: link, note: None, on_send: |_| {}, on_close: |_| {} } }
         });
         assert!(html.contains(&format!(r#"value="{link}""#)), "{html}");
         assert!(html.contains("readonly"), "{html}");
@@ -758,10 +818,63 @@ mod tests {
             rsx! { InvitePanel {
                 url: link,
                 note: Some("Link copied".to_owned()),
-                on_copy: |_| {},
+                on_send: |_| {},
                 on_close: |_| {},
             } }
         });
         assert!(copied.contains(">Link copied<"), "{copied}");
+    }
+
+    /// FR-604: a device with a share sheet offers Share in place of Copy link.
+    #[test]
+    fn the_invite_panel_offers_share_where_there_is_a_share_sheet() {
+        let html = render(|| {
+            rsx! { InvitePanel {
+                url: "https://pharos.example/ui/together/g1",
+                note: None,
+                share: true,
+                on_send: |_| {},
+                on_close: |_| {},
+            } }
+        });
+        assert!(html.contains(">Share<"), "{html}");
+        assert!(!html.contains(">Copy link<"), "{html}");
+    }
+
+    #[test]
+    fn a_send_says_only_what_the_sheet_did_not() {
+        let failed = ShareOutcome::Failed("no_activity".into());
+        assert_eq!(invite_note(Some(&ShareOutcome::Shared), None), None);
+        assert_eq!(invite_note(Some(&ShareOutcome::Cancelled), None), None);
+        assert_eq!(invite_note(Some(&failed), Some(true)), Some("Link copied"));
+        assert_eq!(
+            invite_note(Some(&failed), Some(false)),
+            Some("Could not share the link")
+        );
+        assert_eq!(
+            invite_note(None, Some(false)),
+            Some("Press Ctrl+C to copy the link")
+        );
+        assert!(!ShareOutcome::Cancelled.falls_back());
+        assert!(failed.falls_back());
+    }
+
+    /// The failure path names its cause as the success path names its
+    /// outcome (ODD symmetry).
+    #[test]
+    fn every_invite_send_is_logged_with_its_reason() {
+        let failed = ShareOutcome::Failed("no_activity".into());
+        assert_eq!(
+            invite_send_log(Some(&failed), Some(true)),
+            "pharos: invite send share=failed reason=no_activity fallback=copied"
+        );
+        assert_eq!(
+            invite_send_log(Some(&ShareOutcome::Cancelled), None),
+            "pharos: invite send share=cancelled reason=none fallback=none"
+        );
+        assert_eq!(
+            invite_send_log(None, Some(false)),
+            "pharos: invite send share=not_offered reason=none fallback=copy_refused"
+        );
     }
 }

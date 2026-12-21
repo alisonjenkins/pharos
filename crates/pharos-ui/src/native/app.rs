@@ -83,7 +83,7 @@ use super::subtitles::{
 use super::together::{
     can_watch_together, group_api, GroupClient as _, GroupError, GroupStart, GroupSummary, Groups,
 };
-use super::together_view::{InAGroup, InviteView, NotesView, TogetherView, INVITE_LINK_ID};
+use super::together_view::{self, InAGroup, InviteView, NotesView, TogetherView, INVITE_LINK_ID};
 use super::track_follow;
 use super::trail;
 use super::turn::{self, EpisodeTurn, EPISODE_TURN_KEY};
@@ -9709,25 +9709,30 @@ fn Player(
                     note.set(None);
                     invite_for.set(if open { group_id.clone() } else { None });
                 }
-                Control::CopyInvite => {
+                Control::SendInvite => {
                     let Some(url) = invite_link.clone() else {
                         return;
                     };
                     let mut note = invite_note;
                     spawn(async move {
-                        let copied = platform::copy_text(&url).await;
-                        platform::info(&format!("pharos: invite copy copied={copied}"));
-                        if !copied {
+                        // First, before any other wait: the share sheet needs
+                        // the click's activation.
+                        let shared = if platform::can_share() {
+                            Some(platform::share_link(&url).await)
+                        } else {
+                            None
+                        };
+                        let copied = match &shared {
+                            Some(s) if !s.falls_back() => None,
+                            _ => Some(platform::copy_text(&url).await),
+                        };
+                        platform::info(&together_view::invite_send_log(shared.as_ref(), copied));
+                        if copied == Some(false) {
                             platform::select_field(INVITE_LINK_ID);
                         }
-                        note.set(Some(
-                            if copied {
-                                "Link copied"
-                            } else {
-                                "Press Ctrl+C to copy the link"
-                            }
-                            .to_owned(),
-                        ));
+                        note.set(
+                            together_view::invite_note(shared.as_ref(), copied).map(str::to_owned),
+                        );
                     });
                 }
                 // History first, so a song from a mix or the queue goes back
@@ -10403,6 +10408,7 @@ fn Player(
                 invite,
                 invite_open,
                 invite_note: invite_note(),
+                invite_share: platform::can_share(),
                 queue: video_queue.filter(|_| !grouped).map(|VideoQueueCtx(q, shown)| {
                     let q = q.read();
                     VideoQueueView {
