@@ -347,6 +347,30 @@ impl Default for UserPolicyDto {
 }
 
 impl UserPolicyDto {
+    /// The wire keys [`Self::to_domain`] keeps: the only ones a write can
+    /// change. Every other key is a projection (fixed, or derived from
+    /// `IsAdministrator`), so a selective write naming one would answer
+    /// success and change nothing. Kept honest by
+    /// `tests::the_persisted_policy_fields_are_exactly_what_to_domain_keeps`.
+    pub const PERSISTED_FIELDS: &'static [&'static str] = &[
+        "IsAdministrator",
+        "IsHidden",
+        "IsDisabled",
+        "EnableContentDownloading",
+        "EnableAllFolders",
+        "EnableLiveTvAccess",
+        "LoginAttemptsBeforeLockout",
+        "MaxActiveSessions",
+        "RemoteClientBitrateLimit",
+        "SyncPlayAccess",
+        "EnabledFolders",
+        "MaxParentalRating",
+        "BlockUnratedItems",
+        "BlockedTags",
+        "AllowedTags",
+        "AccessSchedules",
+    ];
+
     pub fn from_domain(p: &UserPolicy) -> Self {
         Self {
             is_administrator: p.admin,
@@ -2937,6 +2961,46 @@ pub fn build_media_attachments(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// V1603 (B1590 review): `PERSISTED_FIELDS` is derived-checked, not
+    /// trusted: for every key the policy DTO emits, changing its value
+    /// changes what `to_domain` stores exactly when the key is listed. A
+    /// field added to `to_domain` without the list, or listed but dropped,
+    /// fails here.
+    #[test]
+    fn the_persisted_policy_fields_are_exactly_what_to_domain_keeps() {
+        use serde_json::Value;
+        let base = UserPolicy::default();
+        let wire = serde_json::to_value(UserPolicyDto::from_domain(&base)).unwrap();
+        let Value::Object(fields) = &wire else {
+            panic!("policy is not an object")
+        };
+        for (key, value) in fields {
+            let changed = match value {
+                Value::Bool(b) => Value::Bool(!b),
+                Value::Number(n) => Value::from(n.as_i64().unwrap() + 1),
+                Value::String(s) => Value::String(format!("{s}x")),
+                Value::Null => Value::from(1),
+                Value::Array(_) if key == "AccessSchedules" => serde_json::json!([
+                    { "DayOfWeek": "Monday", "StartHour": 1.0, "EndHour": 2.0 }
+                ]),
+                Value::Array(_) => serde_json::json!(["x"]),
+                Value::Object(_) => panic!("{key}: nested object not probed"),
+            };
+            let mut probe = wire.clone();
+            probe[key] = changed;
+            let dto: UserPolicyDto = serde_json::from_value(probe).unwrap();
+            let kept = dto.to_domain() != base;
+            assert_eq!(
+                kept,
+                UserPolicyDto::PERSISTED_FIELDS.contains(&key.as_str()),
+                "{key}: to_domain keeps it = {kept}, but PERSISTED_FIELDS disagrees"
+            );
+        }
+        for key in UserPolicyDto::PERSISTED_FIELDS {
+            assert!(fields.contains_key(*key), "{key} is not a policy wire key");
+        }
+    }
 
     /// ADR-0097 — an admin's locked critic rating, a cleared one included,
     /// is what the item answer shows; unlocked, the Tomatometer still wins.

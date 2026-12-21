@@ -244,6 +244,41 @@ async fn a_policy_patch_changes_only_the_fields_it_names() {
     );
 }
 
+/// V1603 (B1590 review): a `PATCH` naming a key the policy object shows but
+/// pharos does not store (`EnableMediaPlayback` is always true; the
+/// management flags follow `IsAdministrator`) is refused, naming the field,
+/// rather than answering 204 for a restriction never applied; and nothing is
+/// written. Disarm check: checking only that the key is on the wire answers
+/// 204.
+#[actix_web::test]
+async fn a_policy_patch_naming_a_field_pharos_does_not_store_is_refused() {
+    let f = seed_rich().await;
+    let g = guest(&f);
+    let before = read_policy(&f, &g).await;
+    let app = test::init_service(build_app(f.state.clone())).await;
+    for key in [
+        "EnableMediaPlayback",
+        "EnableRemoteAccess",
+        "EnableContentDeletion",
+    ] {
+        let req = test::TestRequest::patch()
+            .uri(&format!("/Users/{g}/Policy"))
+            .insert_header(("X-Emby-Token", f.admin_token.as_str()))
+            .set_json(json!({ key: false, "MaxParentalRating": 3 }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 400, "{key}");
+        let body = test::read_body(resp).await;
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(key), "{key}: the refusal names it: {body}");
+    }
+    assert_eq!(
+        read_policy(&f, &g).await,
+        before,
+        "a refused patch wrote nothing"
+    );
+}
+
 /// V1603 (B1590 review): a `PATCH` that does not name `IsDisabled` never
 /// re-enables an account the lockout disabled, even when the lockout lands
 /// while patches are in flight, and concurrent patches of different fields
