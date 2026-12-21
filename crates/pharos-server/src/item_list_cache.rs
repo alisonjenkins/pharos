@@ -86,7 +86,11 @@ impl ItemListCache {
         }
         let started = Instant::now();
         match store.list().await {
-            Ok(list) => {
+            Ok(mut list) => {
+                // FR-906 (V1606): every reader of this list builds something a
+                // user browses (home rows, synth shows and seasons), and an
+                // extra is listed only on its owner's page.
+                list.retain(|i| i.extra.is_none());
                 let items = Arc::new(list);
                 *self.slot.lock().await = Some((gen, Instant::now(), items.clone()));
                 tracing::info!(
@@ -196,6 +200,39 @@ mod tests {
             title: format!("T{id}"),
             ..Default::default()
         }
+    }
+
+    /// V1606: the browse list never carries an extra.
+    #[test]
+    fn the_cached_list_leaves_extras_out() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
+            store.put(item(1)).await.unwrap();
+            store
+                .put(MediaItem {
+                    extra: Some(pharos_core::ExtraOf {
+                        kind: pharos_core::ExtraKind::Trailer,
+                        owner_folder: "/c".into(),
+                        owner_stem: None,
+                    }),
+                    ..item(2)
+                })
+                .await
+                .unwrap();
+            let cache = Arc::new(ItemListCache::new());
+            let ids: Vec<u64> = cache
+                .get(&store, || (0, 0))
+                .await
+                .unwrap()
+                .iter()
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(ids, [1]);
+        });
     }
 
     #[test]

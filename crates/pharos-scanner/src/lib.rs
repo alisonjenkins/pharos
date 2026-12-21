@@ -6,6 +6,7 @@ pub mod audiobook;
 pub mod book;
 pub mod course;
 pub mod detect;
+pub mod extras;
 pub mod ffmpeg;
 pub mod fingerprint;
 pub mod fs;

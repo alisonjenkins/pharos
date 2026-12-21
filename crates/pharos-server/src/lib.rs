@@ -25,6 +25,7 @@ pub mod config;
 pub mod copy_surface;
 pub mod dlna;
 pub(crate) mod episode_fit;
+pub mod extras_backfill;
 pub mod group_ops;
 pub mod health;
 pub mod http_client;
