@@ -51,6 +51,11 @@ pub enum Action {
     CommandFailed,
     /// A member cancelled "Up next", so the group stays on this episode.
     HeldNext,
+    /// A member reacted (FR-907). Shown on the toast only, never kept in the
+    /// log, so a burst of them does not push out what the group did.
+    Reacted {
+        reaction: super::together::Reaction,
+    },
 }
 
 /// An event and who caused it.
@@ -98,6 +103,13 @@ pub fn line(event: &Event) -> String {
         }
         Action::CommandFailed => "Couldn't reach the group. Try again.".to_owned(),
         Action::HeldNext => format!("{} cancelled Up next", subject(who)),
+        Action::Reacted { reaction } => {
+            format!(
+                "{} {}",
+                subject(who),
+                super::together::reaction_face(*reaction).0
+            )
+        }
         Action::PickNotShared { kind } => format!(
             "Couldn't change the group's {}; changed yours",
             match kind {
@@ -227,6 +239,9 @@ impl WaitTracker {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivityLog {
     lines: VecDeque<(String, u64)>,
+    /// The newest reaction (FR-907): it shows on the toast like a line, but
+    /// is not one of the log's lines.
+    reaction: Option<(String, u64)>,
 }
 
 impl ActivityLog {
@@ -238,6 +253,19 @@ impl ActivityLog {
         self.lines.push_back((line(event), now_ms));
     }
 
+    /// Show a reaction on the toast at `now_ms`, without adding a line.
+    pub fn react(&mut self, event: &Event, now_ms: u64) {
+        self.reaction = Some((line(event), now_ms));
+    }
+
+    /// The newest of the last line and the last reaction.
+    fn newest(&self) -> Option<&(String, u64)> {
+        match (self.lines.back(), self.reaction.as_ref()) {
+            (Some(l), Some(r)) => Some(if r.1 >= l.1 { r } else { l }),
+            (l, r) => l.or(r),
+        }
+    }
+
     /// The kept lines, oldest first.
     pub fn lines(&self) -> Vec<String> {
         self.lines.iter().map(|(l, _)| l.clone()).collect()
@@ -245,7 +273,7 @@ impl ActivityLog {
 
     /// The newest line while it is under [`TOAST_MS`] old at `now_ms`.
     pub fn toast(&self, now_ms: u64) -> Option<&str> {
-        let (text, at) = self.lines.back()?;
+        let (text, at) = self.newest()?;
         (now_ms.saturating_sub(*at) < TOAST_MS).then_some(text.as_str())
     }
 
@@ -254,7 +282,7 @@ impl ActivityLog {
     /// for. One timer per toast line, however often the screen redraws.
     pub fn toast_to_time(&self, armed: Option<u64>, now_ms: u64) -> Option<u64> {
         self.toast(now_ms)?;
-        let (_, at) = self.lines.back()?;
+        let (_, at) = self.newest()?;
         (armed != Some(*at)).then_some(*at)
     }
 }
@@ -406,6 +434,15 @@ mod tests {
                 "Sam is following the group's tracks",
             ),
             (by("Sam", Action::HeldNext), "Sam cancelled Up next"),
+            (
+                by(
+                    "Sam",
+                    Action::Reacted {
+                        reaction: super::super::together::Reaction::Clap,
+                    },
+                ),
+                "Sam \u{1F44F}",
+            ),
         ];
         for (event, want) in cases {
             assert_eq!(line(&event), want, "{event:?}");
@@ -459,6 +496,30 @@ mod tests {
         assert_eq!(log.toast(11_000), Some("Ali joined"));
         assert_eq!(log.toast(14_999), Some("Ali joined"));
         assert_eq!(log.toast(15_000), None, "expires at exactly 4 s");
+    }
+
+    /// FR-907: a reaction shows on the toast like a line but is not kept
+    /// among the log's lines; the newer of the two shows.
+    #[test]
+    fn a_reaction_takes_the_toast_but_no_line() {
+        use super::super::together::Reaction;
+        let mut log = ActivityLog::default();
+        log.push(&by("Sam", Action::Joined), 1_000);
+        log.react(
+            &by(
+                "Ali",
+                Action::Reacted {
+                    reaction: Reaction::Love,
+                },
+            ),
+            2_000,
+        );
+        assert_eq!(log.toast(2_000), Some("Ali \u{2764}\u{FE0F}"));
+        assert_eq!(log.lines(), ["Sam joined"]);
+        assert_eq!(log.toast_to_time(None, 2_000), Some(2_000));
+        log.push(&by("Sam", Action::Left), 3_000);
+        assert_eq!(log.toast(3_000), Some("Sam left"));
+        assert_eq!(log.toast(7_000), None);
     }
 
     #[test]

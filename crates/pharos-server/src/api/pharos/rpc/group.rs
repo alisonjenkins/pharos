@@ -12,12 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pharos_api::pharos_capnp::{
     done, group as wire, group_sink, group_summary, group_tracks, group_update,
     membership as member_wire, membership_result, seen_result, track_choice, EndReason,
+    Reaction as WireReaction,
 };
 use pharos_api::track_choice::{self as codec, TrackChoice as WireChoice};
 use pharos_api::{server, Connection, Denial};
 use pharos_jellyfin_api::dto::{wire_item_id, WireId};
 use pharos_sync::group::{GroupHandle, GroupMsg};
-use pharos_sync::messages::{GroupId, GroupTracks, ServerMsg, TrackChoice};
+use pharos_sync::messages::{GroupId, GroupTracks, Reaction, ServerMsg, TrackChoice};
 use pharos_sync::MemberId;
 use tokio::sync::mpsc;
 
@@ -135,6 +136,7 @@ impl Group {
         deps.sinks.insert(reg.member_id, reg.gen, tx);
         let reads = Reads {
             next_held: schema >= NEXT_HELD_SCHEMA_VERSION,
+            reacted: schema >= REACTED_SCHEMA_VERSION,
         };
         let pump = actix_web::rt::spawn(pump(rx, sink, group.clone(), reg.member_id, reads));
         // The capability is not always dropped when its connection closes
@@ -344,6 +346,10 @@ enum Update {
         playlist_item_id: String,
         by: String,
     },
+    Reacted {
+        reaction: Reaction,
+        by: String,
+    },
     Left(String),
     Item {
         item: u64,
@@ -422,6 +428,10 @@ fn translate(msg: &ServerMsg, group: GroupId, epoch_unix_ms: u64) -> Option<Upda
             playlist_item_id: playlist_item_id.clone(),
             by: by.to_string(),
         },
+        ServerMsg::Reacted { reaction, by } => Update::Reacted {
+            reaction: *reaction,
+            by: by.to_string(),
+        },
         ServerMsg::MemberLeft { member_id, .. } => Update::Left(member_id.to_string()),
         ServerMsg::PlayQueue {
             items,
@@ -495,6 +505,11 @@ fn write_update(mut out: group_update::Builder<'_>, update: &Update) {
             held.set_playlist_item_id(playlist_item_id.as_str());
             held.set_by(by.as_str());
         }
+        Update::Reacted { reaction, by } => {
+            let mut reacted = out.init_reacted();
+            reacted.set_reaction(wire_reaction(*reaction));
+            reacted.set_by(by.as_str());
+        }
         Update::Left(id) => out.set_left(id.as_str()),
         Update::Item {
             item,
@@ -515,18 +530,43 @@ fn write_update(mut out: group_update::Builder<'_>, update: &Update) {
 /// The first schemaVersion whose clients read a `nextHeld` update (B1027).
 const NEXT_HELD_SCHEMA_VERSION: u32 = 33;
 
+/// The first schemaVersion whose clients read a `reacted` update (FR-907).
+const REACTED_SCHEMA_VERSION: u32 = 59;
+
+fn wire_reaction(reaction: Reaction) -> WireReaction {
+    match reaction {
+        Reaction::Laugh => WireReaction::Laugh,
+        Reaction::Love => WireReaction::Love,
+        Reaction::Wow => WireReaction::Wow,
+        Reaction::Sad => WireReaction::Sad,
+        Reaction::Clap => WireReaction::Clap,
+    }
+}
+
+fn read_reaction(reaction: WireReaction) -> Reaction {
+    match reaction {
+        WireReaction::Laugh => Reaction::Laugh,
+        WireReaction::Love => Reaction::Love,
+        WireReaction::Wow => Reaction::Wow,
+        WireReaction::Sad => Reaction::Sad,
+        WireReaction::Clap => Reaction::Clap,
+    }
+}
+
 /// The updates a member's client can read. An older client fails the whole
 /// `update` call on a union variant it does not know, and the pump stops
 /// at the first failed call, so such a member would hear nothing more.
 #[derive(Debug, Clone, Copy)]
 struct Reads {
     next_held: bool,
+    reacted: bool,
 }
 
 impl Reads {
     fn takes(self, update: &Update) -> bool {
         match update {
             Update::NextHeld { .. } => self.next_held,
+            Update::Reacted { .. } => self.reacted,
             _ => true,
         }
     }
@@ -1327,6 +1367,19 @@ impl server::membership::Handler for Membership {
                 sender,
                 playlist_item_id,
             })
+            .await;
+        write_done(results.get().init_result(), done);
+        Ok(())
+    }
+
+    async fn react(
+        self: Rc<Self>,
+        params: member_wire::ReactParams,
+        results: &mut member_wire::ReactResults,
+    ) -> Result<(), capnp::Error> {
+        let reaction = read_reaction(params.get()?.get_reaction()?);
+        let done = self
+            .command("react", |sender| GroupMsg::React { sender, reaction })
             .await;
         write_done(results.get().init_result(), done);
         Ok(())

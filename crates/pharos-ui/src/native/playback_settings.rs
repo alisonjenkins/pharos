@@ -102,6 +102,10 @@ pub fn PlaybackView(
     #[props(default)]
     subtitle_mode: String,
     #[props(default)] on_subtitle_mode: EventHandler<String>,
+    /// Reactions show and can be sent when watching together (FR-907).
+    #[props(default = true)]
+    reactions: bool,
+    #[props(default)] on_reactions: EventHandler<bool>,
 ) -> Element {
     let audio_languages = track_language_options(true, &audio_language);
     let subtitle_languages = track_language_options(false, &subtitle_language);
@@ -288,6 +292,23 @@ pub fn PlaybackView(
                                 on_engine.call(engine);
                             }
                         },
+                    }
+                }
+                div { class: "pharos-setting pharos-reactions-setting",
+                    div { class: "pharos-setting-text",
+                        p { class: "pharos-setting-name", id: "reactions-label", "Reactions when watching together" }
+                        p { class: "pharos-setting-help",
+                            "Show what others in your group react with, and offer the reaction buttons. Off hides both on this device."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        id: "reactions",
+                        class: "pharos-switch",
+                        role: "switch",
+                        aria_checked: if reactions { "true" } else { "false" },
+                        aria_labelledby: "reactions-label",
+                        onclick: move |_| on_reactions.call(!reactions),
                     }
                 }
             }

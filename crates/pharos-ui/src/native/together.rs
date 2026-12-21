@@ -318,8 +318,37 @@ pub enum GroupUpdate {
         playlist_item_id: String,
         by: Option<String>,
     },
+    /// Another member, `by`, reacted (FR-907).
+    Reacted {
+        reaction: Reaction,
+        by: Option<String>,
+    },
     /// The group is over for this member, for whatever reason.
     Ended,
+}
+
+pub use pharos_client::group::Reaction;
+
+/// What a reaction looks like on screen and what a screen reader says.
+pub fn reaction_face(reaction: Reaction) -> (&'static str, &'static str) {
+    match reaction {
+        Reaction::Laugh => ("\u{1F602}", "laughing"),
+        Reaction::Love => ("\u{2764}\u{FE0F}", "love"),
+        Reaction::Wow => ("\u{1F62E}", "wow"),
+        Reaction::Sad => ("\u{1F622}", "sad"),
+        Reaction::Clap => ("\u{1F44F}", "applause"),
+    }
+}
+
+/// The name a reaction goes by in logs and the fake's call list.
+pub fn reaction_label(reaction: Reaction) -> &'static str {
+    match reaction {
+        Reaction::Laugh => "laugh",
+        Reaction::Love => "love",
+        Reaction::Wow => "wow",
+        Reaction::Sad => "sad",
+        Reaction::Clap => "clap",
+    }
 }
 
 /// Where a membership's pushed updates go.
@@ -404,6 +433,8 @@ pub trait GroupClient {
     ) -> Result<(), GroupError>;
     /// `false` puts this member on their own tracks ("Just me").
     async fn follow_tracks(&self, follow: bool) -> Result<(), GroupError>;
+    /// Send a reaction to the rest of the group (FR-907).
+    async fn react(&self, reaction: Reaction) -> Result<(), GroupError>;
     /// Keep the group watching the end of entry `playlist_item_id`: every
     /// member's "Up next" stops (B1027). The group drops it if it has moved on.
     async fn hold_next(&self, playlist_item_id: String) -> Result<(), GroupError>;
@@ -780,6 +811,14 @@ impl GroupClient for FakeGroups {
             position_ms,
             playing: true,
         });
+        Ok(())
+    }
+
+    async fn react(&self, reaction: Reaction) -> Result<(), GroupError> {
+        self.log(format!("react({})", reaction_label(reaction)));
+        if self.with_joined(|_| ()).is_none() {
+            return Err(GroupError("Not in a group".into()));
+        }
         Ok(())
     }
 

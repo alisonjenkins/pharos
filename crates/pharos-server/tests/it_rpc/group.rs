@@ -292,6 +292,10 @@ enum Seen {
         playlist_item_id: String,
         by: String,
     },
+    Reacted {
+        reaction: String,
+        by: String,
+    },
 }
 
 /// A track choice as "unset", "off" or the stream index.
@@ -413,6 +417,13 @@ impl server::group_sink::Handler for TestSink {
                 Seen::NextHeld {
                     playlist_item_id: text(h.get_playlist_item_id()),
                     by: text(h.get_by()),
+                }
+            }
+            group_update::Reacted(r) => {
+                let r = r?;
+                Seen::Reacted {
+                    reaction: format!("{:?}", r.get_reaction()?),
+                    by: text(r.get_by()),
                 }
             }
         };
@@ -988,6 +999,41 @@ async fn an_older_client_is_not_sent_the_hold_and_keeps_hearing_the_group() {
     command!(pair.a, pause_request).unwrap();
     let first = until(&mut c_seen, |s| match s {
         Seen::NextHeld { .. } | Seen::Pause { .. } => Some(s.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(first, Seen::Pause { .. }), "{first:?}");
+}
+
+/// V1604: a member whose client predates `reacted` (schemaVersion 59) is
+/// never sent one, so a reaction cannot stop its pump.
+/// Disarm check: with `Reads::takes` always true, C hears no pause.
+#[actix_web::test]
+async fn an_older_client_is_not_sent_reactions_and_keeps_hearing_the_group() {
+    let rig = rig().await;
+    let mut pair = playing_pair(&rig).await;
+    let gid = only_group(&rig).await;
+    let c_session = rig.session(&rig.fx.user_token).await;
+    let (c_sink, mut c_seen) = sink();
+    let _c = join_at(&c_session, "dev-c", &gid, c_sink, 58)
+        .await
+        .unwrap();
+    settle(&mut c_seen).await;
+    command!(
+        pair.a,
+        react_request,
+        set_reaction(pharos_api::pharos_capnp::Reaction::Laugh)
+    )
+    .unwrap();
+    let reacted = until(&mut pair.b_seen, |s| match s {
+        Seen::Reacted { reaction, .. } => Some(reaction.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reacted, "Laugh");
+    command!(pair.a, pause_request).unwrap();
+    let first = until(&mut c_seen, |s| match s {
+        Seen::Reacted { .. } | Seen::Pause { .. } => Some(s.clone()),
         _ => None,
     })
     .await;

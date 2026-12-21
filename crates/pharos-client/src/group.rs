@@ -87,6 +87,49 @@ pub struct MemberSeen {
     pub items: Vec<ItemSeen>,
 }
 
+/// A reaction one member sends the rest of the group (spec 051 FR-907).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reaction {
+    Laugh,
+    Love,
+    Wow,
+    Sad,
+    Clap,
+}
+
+impl Reaction {
+    /// The order the group panel offers them in.
+    pub const ALL: [Reaction; 5] = [
+        Reaction::Laugh,
+        Reaction::Love,
+        Reaction::Wow,
+        Reaction::Sad,
+        Reaction::Clap,
+    ];
+
+    fn to_wire(self) -> pharos_api::pharos_capnp::Reaction {
+        use pharos_api::pharos_capnp::Reaction as W;
+        match self {
+            Reaction::Laugh => W::Laugh,
+            Reaction::Love => W::Love,
+            Reaction::Wow => W::Wow,
+            Reaction::Sad => W::Sad,
+            Reaction::Clap => W::Clap,
+        }
+    }
+
+    fn from_wire(w: pharos_api::pharos_capnp::Reaction) -> Self {
+        use pharos_api::pharos_capnp::Reaction as W;
+        match w {
+            W::Laugh => Reaction::Laugh,
+            W::Love => Reaction::Love,
+            W::Wow => Reaction::Wow,
+            W::Sad => Reaction::Sad,
+            W::Clap => Reaction::Clap,
+        }
+    }
+}
+
 /// What the server pushes to a member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupUpdate {
@@ -126,6 +169,11 @@ pub enum GroupUpdate {
     /// `playlist_item_id`: no "Up next" plays the next item from it.
     NextHeld {
         playlist_item_id: String,
+        by: String,
+    },
+    /// Another member, `by`, reacted (FR-907). Since schemaVersion 59.
+    Reacted {
+        reaction: Reaction,
         by: String,
     },
     /// The group is over for this member, whatever the reason.
@@ -354,6 +402,15 @@ impl NativeMembership {
         })
     }
 
+    /// Sends a reaction to the rest of the group (FR-907). The server passes
+    /// on at most one per member every 750 ms and drops the rest quietly.
+    /// Since schemaVersion 59.
+    pub async fn react(&self, call: &CallInfo, reaction: Reaction) -> Result<(), ClientError> {
+        command!(self, call, react_request, |p| {
+            p.set_reaction(reaction.to_wire());
+        })
+    }
+
     pub async fn follow_tracks(&self, call: &CallInfo, follow: bool) -> Result<(), ClientError> {
         command!(self, call, follow_tracks_request, |p| {
             p.set_follow(follow);
@@ -516,6 +573,13 @@ fn read_update(update: group_update::Reader<'_>) -> Result<GroupUpdate, capnp::E
             GroupUpdate::NextHeld {
                 playlist_item_id: h.get_playlist_item_id()?.to_string()?,
                 by: h.get_by()?.to_string()?,
+            }
+        }
+        group_update::Reacted(r) => {
+            let r = r?;
+            GroupUpdate::Reacted {
+                reaction: Reaction::from_wire(r.get_reaction()?),
+                by: r.get_by()?.to_string()?,
             }
         }
         group_update::Ended(_) => GroupUpdate::Ended,
