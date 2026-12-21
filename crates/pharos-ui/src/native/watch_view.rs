@@ -162,6 +162,9 @@ pub struct Controls {
     pub quality: QualityView,
     /// The subtitle text size, as the Playback page keeps it.
     pub subtitle_size: SubtitleSize,
+    /// The subtitle colour, background and height, kept beside the size
+    /// (051 FR-301).
+    pub subtitle_look: super::subtitle_look::SubtitleLook,
     /// The playing version's 3D packing, and how this device shows it.
     pub packing: Option<Stereo>,
     pub view_mode: ViewMode,
@@ -466,6 +469,9 @@ pub enum Control {
     Version(usize),
     /// Draw subtitles at this size (the Playback page's choice).
     SubtitleSize(SubtitleSize),
+    /// Draw plain subtitles in this colour, on this background, at this
+    /// height (the Playback page's choice, 051 FR-301).
+    SubtitleLook(super::subtitle_look::SubtitleLook),
     /// Show a packed 3D version as one eye or the whole frame.
     ViewMode(ViewMode),
     /// Forget the cap Auto lowered itself to.
@@ -1270,6 +1276,11 @@ pub fn WatchView(
                         SubtitleSizePicker {
                             show: !c.subtitles.is_empty(),
                             size: c.subtitle_size,
+                            on_pick: move |control| on_control.call(control),
+                        }
+                        SubtitleLookPicker {
+                            show: !c.subtitles.is_empty(),
+                            look: c.subtitle_look,
                             on_pick: move |control| on_control.call(control),
                         }
                         ViewModePicker {
@@ -2188,6 +2199,70 @@ fn SubtitleSizePicker(show: bool, size: SubtitleSize, on_pick: EventHandler<Cont
     }
 }
 
+/// The subtitle colour, background and height menus, under Size: the
+/// choices the Playback page offers (051 FR-301). In the settings sheet,
+/// so nothing new sits on the picture.
+#[component]
+fn SubtitleLookPicker(
+    show: bool,
+    look: super::subtitle_look::SubtitleLook,
+    on_pick: EventHandler<Control>,
+) -> Element {
+    use super::subtitle_look::{Background, Colour, Height, SubtitleLook};
+    let wake = try_use_context::<Wake>();
+    if !show {
+        return rsx! {};
+    }
+    let pick = move |next: SubtitleLook| {
+        on_pick.call(Control::SubtitleLook(next));
+        after_pick();
+    };
+    rsx! {
+        SheetRow { caption: "Colour", inline: true,
+            select {
+                class: "pharos-track-picker pharos-subtitle-colour-picker",
+                aria_label: "Subtitle colour",
+                title: "Subtitle colour",
+                onkeydown: move |evt| menu_key(evt, wake),
+                onchange: move |evt: FormEvent| {
+                    pick(SubtitleLook { colour: Colour::parse(&evt.value()), ..look });
+                },
+                for each in Colour::ALL {
+                    option { key: "{each.as_str()}", value: "{each.as_str()}", selected: each == look.colour, "{each.label()}" }
+                }
+            }
+        }
+        SheetRow { caption: "Background", inline: true,
+            select {
+                class: "pharos-track-picker pharos-subtitle-background-picker",
+                aria_label: "Subtitle background",
+                title: "Subtitle background",
+                onkeydown: move |evt| menu_key(evt, wake),
+                onchange: move |evt: FormEvent| {
+                    pick(SubtitleLook { background: Background::parse(&evt.value()), ..look });
+                },
+                for each in Background::ALL {
+                    option { key: "{each.as_str()}", value: "{each.as_str()}", selected: each == look.background, "{each.label()}" }
+                }
+            }
+        }
+        SheetRow { caption: "Height", inline: true,
+            select {
+                class: "pharos-track-picker pharos-subtitle-height-picker",
+                aria_label: "Subtitle height",
+                title: "Subtitle height",
+                onkeydown: move |evt| menu_key(evt, wake),
+                onchange: move |evt: FormEvent| {
+                    pick(SubtitleLook { height: Height::parse(&evt.value()), ..look });
+                },
+                for each in Height::ALL {
+                    option { key: "{each.as_str()}", value: "{each.as_str()}", selected: each == look.height, "{each.label()}" }
+                }
+            }
+        }
+    }
+}
+
 /// The 3D menu, for a packed version: one eye, or the whole frame for a 3D
 /// TV that unpacks it.
 #[component]
@@ -2772,6 +2847,43 @@ mod tests {
         }
         c.subtitles.clear();
         assert!(!render(c).contains("pharos-subtitle-size-picker"));
+    }
+
+    /// 051 FR-301: colour, background and height sit under Size in the
+    /// subtitle menu, showing the viewer's choice, and only with subtitles.
+    #[test]
+    fn the_subtitle_menu_offers_colour_background_and_height() {
+        use crate::native::subtitle_look::{Background, Colour, Height, SubtitleLook};
+        let mut c = controls();
+        c.subtitle_look = SubtitleLook {
+            colour: Colour::Yellow,
+            background: Background::Solid,
+            height: Height::Raised,
+        };
+        let html = render(c.clone());
+        for (class, caption) in [
+            ("pharos-subtitle-colour-picker", "Colour"),
+            ("pharos-subtitle-background-picker", "Background"),
+            ("pharos-subtitle-height-picker", "Height"),
+        ] {
+            assert!(html.contains(class), "{class}: {html}");
+            assert!(
+                html.contains(&format!(
+                    r#"<span aria-hidden="true" class="pharos-sheet-caption is-inline">{caption}</span>"#
+                )),
+                "{caption}: {html}"
+            );
+        }
+        for picked in ["yellow", "solid", "raised"] {
+            assert!(
+                html.contains(&format!(r#"value="{picked}" selected=true"#))
+                    || html.contains(&format!(r#"selected=true value="{picked}""#))
+                    || html.contains(&format!(r#"value="{picked}" selected"#)),
+                "{picked} shown as picked: {html}"
+            );
+        }
+        c.subtitles.clear();
+        assert!(!render(c).contains("pharos-subtitle-colour-picker"));
     }
 
     #[test]

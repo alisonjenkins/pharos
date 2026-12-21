@@ -501,6 +501,32 @@ mod tests {
         assert!(rule(SHEET, &format!("{held}::after")).contains("opacity: 0"));
     }
 
+    /// 051 FR-301: every colour and background but the default has its
+    /// rule, and the cue draws from the variables those rules set.
+    #[test]
+    fn each_subtitle_look_choice_has_its_rule() {
+        use crate::native::subtitle_look::{Background, Colour};
+        for colour in Colour::ALL.into_iter().filter(|c| *c != Colour::default()) {
+            let attr = format!(":root[data-subtitle-colour=\"{}\"]", colour.attr());
+            assert!(
+                rule(SHEET, &attr).contains("--pharos-subtitle-colour"),
+                "{attr}"
+            );
+        }
+        for bg in Background::ALL
+            .into_iter()
+            .filter(|b| *b != Background::default())
+        {
+            let attr = format!(":root[data-subtitle-background=\"{}\"]", bg.as_str());
+            assert!(
+                rule(SHEET, &attr).contains("--pharos-subtitle-box"),
+                "{attr}"
+            );
+        }
+        assert!(SHEET.contains("color: var(--pharos-subtitle-colour)"));
+        assert!(SHEET.contains("background: var(--pharos-subtitle-box)"));
+    }
+
     #[test]
     fn the_subtitle_demo_scales_like_the_player() {
         use crate::native::playback::SubtitleSize;

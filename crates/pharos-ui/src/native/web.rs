@@ -1244,7 +1244,9 @@ fn lift_cues(cues: &JsValue, cue_box: CueBox) {
             );
             let chars_per_line = cue_chars_per_line(cue_box.width * share / 100.0, cue_box.font);
             // Written only when it moves: most relifted cues keep their line.
-            let lifted = lifted_line(&lines, chars_per_line);
+            // A raised look sits further up (051 FR-301).
+            let lifted = lifted_line(&lines, chars_per_line)
+                - super::subtitle_look::current().height.extra_lines();
             if current != Some(lifted) {
                 let _ = js_sys::Reflect::set(&cue, &line, &JsValue::from_f64(lifted));
             }
@@ -4332,6 +4334,30 @@ pub fn apply_subtitle_size(size: SubtitleSize) {
     };
     if let Err(e) = root.set_attribute("data-subtitle-size", size.as_str()) {
         warn(&format!("pharos: subtitle_size apply failed error={e:?}"));
+    }
+}
+
+/// Set the colour, background and height attributes on `<html>` so
+/// `video::cue` draws them, and tell the Rust renderer (051 FR-301). The
+/// caller relifts the cues on screen for a new height.
+pub fn apply_subtitle_look(look: super::subtitle_look::SubtitleLook) {
+    super::subs_web::set_look(look);
+    let Some(root) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+    else {
+        return;
+    };
+    for (name, value) in [
+        ("data-subtitle-colour", look.colour.attr()),
+        ("data-subtitle-background", look.background.as_str()),
+        ("data-subtitle-height", look.height.as_str()),
+    ] {
+        if let Err(e) = root.set_attribute(name, value) {
+            warn(&format!(
+                "pharos: subtitle_look apply failed {name}={value} error={e:?}"
+            ));
+        }
     }
 }
 
