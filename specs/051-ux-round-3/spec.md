@@ -311,8 +311,11 @@ none blocks G1–G8.
   of the picture, and off for anyone who turns them off. (S)
 
 Signal: `pharos_guest_pass_total{outcome}` and an audit line per pass
-minted, used, refused and expired; `pharos_rating_limit_total{outcome}`
-for a refused read; `ui_action` for the rest.
+minted, used, refused and expired; for FR-903 the existing
+`pharos_item_access_denied_total{reason="parental_rating"}` (a refused
+read by id; listings are narrowed in the query) and
+`pharos_live_tv_access_denied_total{reason="unrated_blocked"}`;
+`ui_action` for the rest.
 
 Still open: **[ALISON]** FR-403, a touch gesture for the tile menu.
 
