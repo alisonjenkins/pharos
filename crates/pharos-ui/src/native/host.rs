@@ -318,6 +318,10 @@ pub fn page_origin() -> String {
     String::new()
 }
 
+pub fn link_origin() -> String {
+    String::new()
+}
+
 pub async fn copy_text(_text: &str) -> bool {
     false
 }
