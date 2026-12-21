@@ -344,6 +344,7 @@ fn books_and_songs(user: &mut Option<String>, kept: &mut Vec<OnDevice>) {
             format: match b.format {
                 super::kept::KeptFormat::Epub => pharos_client::api::BookFormat::Epub,
                 super::kept::KeptFormat::Pdf => pharos_client::api::BookFormat::Pdf,
+                super::kept::KeptFormat::Comic => pharos_client::api::BookFormat::Comic,
             },
             fraction: b.fraction,
         })

@@ -20,6 +20,7 @@ web = [
     "dep:js-sys",
     "dep:getrandom02",
     "dep:quire-web",
+    "dep:zip",
 ]
 
 # 025: the Android TV app (`nix run .#android-apk`, or `dx build --platform
@@ -95,6 +96,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "HtmlAnchorElement",
     "HtmlElement",
     "HtmlCanvasElement",
+    "HtmlImageElement",
     "WebGl2RenderingContext",
     "WebGlBuffer",
     "WebGlFramebuffer",
@@ -167,6 +169,10 @@ pharos-hls = { path = "../pharos-hls" }
 # its renderer. Neither knows pharos (V350).
 quire = { path = "../quire" }
 quire-web = { path = "../quire-web", optional = true }
+# The comic reader opens the server's pictures CBZ in the browser; its members
+# are stored, so only the archive reader is needed. The feature matches quire's
+# so the two share one build of the crate.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 serde = { workspace = true }
 serde_json.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }

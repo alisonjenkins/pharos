@@ -666,6 +666,47 @@ pub fn version_href(id: ItemRef, version: &str) -> String {
     format!("/Items/{id}/Download?mediaSourceId={id}-{version}")
 }
 
+/// The box a comic's pages are fitted to by the server. Fixed, so the server
+/// caches one copy per comic whatever the window.
+pub const COMIC_BOX: (u32, u32) = (2400, 3000);
+
+/// Where version `version` of a comic has its pages: the server answers a CBZ
+/// of PNG/JPEG pictures fitted to [`COMIC_BOX`], named `page-0001.png`…, so
+/// every comic container (CBZ, CBT, CB7) reads the same here. A CBR it cannot
+/// read answers 422 with the reason.
+pub fn comic_href(id: ItemRef, version: &str) -> String {
+    let base = version_href(id, version);
+    let joiner = if base.contains('?') { '&' } else { '?' };
+    format!(
+        "{base}{joiner}pages=pictures&maxWidth={}&maxHeight={}",
+        COMIC_BOX.0, COMIC_BOX.1
+    )
+}
+
+/// The page pictures of a comic, in reading order. The server names them
+/// `page-0001.png`… so name order is reading order; the archive's own
+/// directory order may not be. Entries that are not pictures (directories,
+/// stray files) are left out.
+pub fn comic_page_order<S: AsRef<str>>(names: &[S]) -> Vec<usize> {
+    let mut pages: Vec<usize> = (0..names.len())
+        .filter(|&i| comic_page_mime(names[i].as_ref()).is_some())
+        .collect();
+    pages.sort_by(|&a, &b| names[a].as_ref().cmp(names[b].as_ref()));
+    pages
+}
+
+/// The image type of a comic page by its file name; `None` for a file that
+/// is not a page the browser can show.
+pub fn comic_page_mime(name: &str) -> Option<&'static str> {
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    let ext = leaf.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
 /// A version id as it goes in a URL: the server issues ASCII letters, digits
 /// and `-`, and nothing else is let through.
 fn url_safe(version: &str) -> String {
@@ -746,7 +787,10 @@ pub enum BookAction {
 
 pub fn book_action(book: &Book, position: Option<&ReadPosition>) -> BookAction {
     match book.format {
-        BookFormat::Epub | BookFormat::Pdf => BookAction::Read(
+        // A comic opens like a PDF. The title page cannot tell a CBR (which
+        // the server refuses) from a CBZ, so the refusal's reason shows on
+        // the failure screen instead.
+        BookFormat::Epub | BookFormat::Pdf | BookFormat::Comic => BookAction::Read(
             position
                 .and_then(|p| continue_label(p.fraction))
                 .unwrap_or_else(|| "Read".to_owned()),
@@ -754,7 +798,6 @@ pub fn book_action(book: &Book, position: Option<&ReadPosition>) -> BookAction {
         BookFormat::Unreadable => {
             BookAction::Closed("Locked to a Kindle (DRM). Pharos can't open it.")
         }
-        BookFormat::Comic => BookAction::Closed("Comic reading is coming."),
     }
 }
 
@@ -1472,15 +1515,26 @@ mod tests {
             book_action(&book(BookFormat::Pdf), None),
             BookAction::Read("Read".into())
         );
-        for format in [BookFormat::Unreadable, BookFormat::Comic] {
-            assert!(
-                matches!(
-                    book_action(&book(format), Some(&at(0.5))),
-                    BookAction::Closed(_)
-                ),
-                "{format:?}"
-            );
-        }
+        assert_eq!(
+            book_action(&book(BookFormat::Comic), Some(&at(0.5))),
+            BookAction::Read("Continue reading · 50%".into())
+        );
+        assert_eq!(
+            book_action(&book(BookFormat::Comic), None),
+            BookAction::Read("Read".into())
+        );
+        assert!(matches!(
+            book_action(&book(BookFormat::Unreadable), Some(&at(0.5))),
+            BookAction::Closed(_)
+        ));
+        assert_eq!(
+            comic_href(ItemRef::Real(9), ""),
+            "/Items/9/Download?pages=pictures&maxWidth=2400&maxHeight=3000"
+        );
+        assert_eq!(
+            comic_href(ItemRef::Real(9), "cbz"),
+            "/Items/9/Download?mediaSourceId=9-cbz&pages=pictures&maxWidth=2400&maxHeight=3000"
+        );
         assert!(matches!(
             book_action(&book(BookFormat::Unreadable), None),
             BookAction::Closed(line) if line.contains("Kindle")
@@ -1637,5 +1691,34 @@ mod tests {
                 (1, "Two", Some(2)),
             ]
         );
+    }
+
+    #[test]
+    fn comic_pages_read_in_name_order_and_skip_non_pictures() {
+        let names = [
+            "page-0010.jpg",
+            "page-0002.png",
+            "notes.txt",
+            "page-0001.png",
+            "sub/",
+            "page-0003.JPEG",
+        ];
+        let order: Vec<&str> = comic_page_order(&names)
+            .into_iter()
+            .map(|i| names[i])
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "page-0001.png",
+                "page-0002.png",
+                "page-0003.JPEG",
+                "page-0010.jpg"
+            ]
+        );
+        assert_eq!(comic_page_mime("a/page-0001.png"), Some("image/png"));
+        assert_eq!(comic_page_mime("page-0002.jpg"), Some("image/jpeg"));
+        assert_eq!(comic_page_mime("page-0002"), None);
+        assert!(comic_page_order::<&str>(&[]).is_empty());
     }
 }

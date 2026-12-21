@@ -105,6 +105,8 @@ pub fn focus_after_render(id: String) {
     });
 }
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
+mod comic_web;
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod pdf_web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod sw_web;

@@ -20,6 +20,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast as _;
 
 use super::app::{call, this_device, Ctx};
+use super::comic_web::ComicView;
 use super::kept::{resume_place, server_place_to_adopt, KeptFormat};
 use super::kept_web;
 use super::keymap::Mode;
@@ -29,11 +30,11 @@ use super::reader::{
     check_size, flatten_toc, key_action, link_key, margin_label, pdf_key, pdf_locator,
     pdf_progress, pdf_saved_index, progress_label, retry_delay_ms, retryable, save_is_news,
     save_key, saved_fraction, saved_locator, size_cap, swipe_action, tap_action, too_big_message,
-    JumpVia, KeyAction, KeyPress, KeyTarget, PageTheme, PdfFit, PdfKey, PendingSave, PendingSaves,
-    ReaderSettings, SaveGate, SizeVerdict, TocRow, Typeface, LINE_HEIGHTS, MARGINS, OFFLINE_NOTE,
-    PENDING_KEY, SETTINGS_KEY,
+    HostScroll, JumpVia, KeyAction, KeyPress, KeyTarget, PageTheme, PdfFit, PdfKey, PendingSave,
+    PendingSaves, ReaderSettings, SaveGate, SizeVerdict, TocRow, Typeface, LINE_HEIGHTS, MARGINS,
+    OFFLINE_NOTE, PENDING_KEY, SETTINGS_KEY,
 };
-use super::reader::{kept_copy_serves, version_book, version_for_format, version_href};
+use super::reader::{comic_href, kept_copy_serves, version_book, version_for_format, version_href};
 use super::route::Route;
 use super::versions;
 use super::views::{display_name, Nav};
@@ -362,24 +363,75 @@ impl Saver {
     }
 }
 
-/// What draws the open book: quire-web's text view or a PDF canvas.
+/// A book drawn one page at a time: a PDF on a canvas or a comic's pictures.
+/// Every rule that reads or turns pages (keys, places, fit, progress) is the
+/// same for both, so the reader holds one of these in place of either.
+trait Paged {
+    fn index(&self) -> usize;
+    fn count(&self) -> usize;
+    fn fit(&self) -> PdfFit;
+    fn host_scroll(&self) -> HostScroll;
+    fn scroll_by(&self, dy: f64);
+    fn set_fit(&self, fit: PdfFit);
+    fn turn(&self, forward: bool) -> Result<bool, String>;
+    fn go_to(&self, to: usize) -> Result<bool, String>;
+    fn unmount(&self);
+}
+
+macro_rules! paged_view {
+    ($view:ty) => {
+        impl Paged for Rc<$view> {
+            fn index(&self) -> usize {
+                <$view>::index(self)
+            }
+            fn count(&self) -> usize {
+                <$view>::count(self)
+            }
+            fn fit(&self) -> PdfFit {
+                <$view>::fit(self)
+            }
+            fn host_scroll(&self) -> HostScroll {
+                <$view>::host_scroll(self)
+            }
+            fn scroll_by(&self, dy: f64) {
+                <$view>::scroll_by(self, dy)
+            }
+            fn set_fit(&self, fit: PdfFit) {
+                <$view>::set_fit(self, fit)
+            }
+            fn turn(&self, forward: bool) -> Result<bool, String> {
+                <$view>::turn(self, forward)
+            }
+            fn go_to(&self, to: usize) -> Result<bool, String> {
+                <$view>::go_to(self, to)
+            }
+            fn unmount(&self) {
+                <$view>::unmount(self)
+            }
+        }
+    };
+}
+paged_view!(PdfView);
+paged_view!(ComicView);
+
+/// What draws the open book: quire-web's text view or a paged view.
 enum Engine {
     Epub(View),
-    Pdf(Rc<PdfView>),
+    Pages(Box<dyn Paged>),
 }
 
 impl Engine {
     fn locator(&self) -> String {
         match self {
             Engine::Epub(view) => view.locator().to_string(),
-            Engine::Pdf(pdf) => pdf_locator(pdf.index()),
+            Engine::Pages(pdf) => pdf_locator(pdf.index()),
         }
     }
 
     fn progress(&self) -> f64 {
         match self {
             Engine::Epub(view) => view.progress(),
-            Engine::Pdf(pdf) => pdf_progress(pdf.index(), pdf.count()),
+            Engine::Pages(pdf) => pdf_progress(pdf.index(), pdf.count()),
         }
     }
 
@@ -387,14 +439,14 @@ impl Engine {
     fn page(&self) -> Option<(usize, usize)> {
         match self {
             Engine::Epub(_) => None,
-            Engine::Pdf(pdf) => Some((pdf.index(), pdf.count())),
+            Engine::Pages(pdf) => Some((pdf.index(), pdf.count())),
         }
     }
 
     fn unmount(&self) {
         match self {
             Engine::Epub(view) => view.unmount(),
-            Engine::Pdf(pdf) => pdf.unmount(),
+            Engine::Pages(pdf) => pdf.unmount(),
         }
     }
 }
@@ -456,7 +508,7 @@ impl Core {
                 };
                 more.map_err(|e| e.to_string())
             }
-            Engine::Pdf(pdf) => pdf.turn(forward),
+            Engine::Pages(pdf) => pdf.turn(forward),
         };
         match more {
             Ok(more) => self.moved(forward && !more),
@@ -536,7 +588,7 @@ impl Core {
                     .ok_or_else(|| format!("{} is not an EPUB place", place.locator))?;
                 view.go_to(at).await.map_err(|e| e.to_string())?;
             }
-            Engine::Pdf(pdf) => {
+            Engine::Pages(pdf) => {
                 pdf.go_to(pdf_saved_index(&place.locator, usize::MAX))?;
             }
         }
@@ -558,7 +610,7 @@ impl Core {
     fn apply_settings(&self, settings: ReaderSettings) {
         match &self.engine {
             Engine::Epub(view) => view.set_settings(view_settings(settings)),
-            Engine::Pdf(pdf) => pdf.set_fit(settings.pdf_fit),
+            Engine::Pages(pdf) => pdf.set_fit(settings.pdf_fit),
         }
     }
 }
@@ -583,6 +635,7 @@ async fn book_bytes(
     id: ItemRef,
     version: &str,
     kept: Option<(&str, BookFormat)>,
+    comic: bool,
     api: Option<&NativeApi>,
     online: bool,
 ) -> Result<(js_sys::Uint8Array, &'static str, String), (String, String)> {
@@ -644,7 +697,7 @@ async fn book_bytes(
             version,
         ));
     }
-    match fetch_book(id, &version).await {
+    match fetch_book(id, &version, comic).await {
         Ok(bytes) => Ok((bytes, "network", version)),
         Err(message) => Err((message, version)),
     }
@@ -831,15 +884,36 @@ impl Drop for AbortOnDrop {
 /// The book's bytes as the browser holds them, refused before the body is
 /// read when a weak device would hold too many of them. A PDF goes to its
 /// module from here without a copy through this module's memory.
-async fn fetch_book(id: ItemRef, version: &str) -> Result<js_sys::Uint8Array, String> {
+async fn fetch_book(id: ItemRef, version: &str, comic: bool) -> Result<js_sys::Uint8Array, String> {
     let cap = size_cap(this_device(), &platform::user_agent());
     let controller = AbortOnDrop(web_sys::AbortController::new().map_err(|e| format!("{e:?}"))?);
-    let response = Request::get(&version_href(id, version))
+    let href = if comic {
+        comic_href(id, version)
+    } else {
+        version_href(id, version)
+    };
+    let response = Request::get(&href)
         .abort_signal(Some(&controller.0.signal()))
         .send()
         .await
         .map_err(|e| format!("The download failed: {e}"))?;
     if !response.ok() {
+        // A comic the server cannot read (a CBR) answers 422 with the reason
+        // in plain text; that is the line to show.
+        if response.status() == 422 {
+            if let Some(reason) = response
+                .text()
+                .await
+                .ok()
+                .map(|t| t.trim().chars().take(200).collect::<String>())
+                .filter(|t| !t.is_empty())
+            {
+                platform::warn(&format!(
+                    "pharos: reader refused by the server item={id} status=422 reason={reason}"
+                ));
+                return Err(reason);
+            }
+        }
         return Err(format!(
             "The server answered {} {}.",
             response.status(),
@@ -933,7 +1007,7 @@ async fn open_book(
     Ok(Opened { core, toc })
 }
 
-/// Opens a PDF on the page `saved` names, if any.
+/// Opens a PDF, or a comic's pictures, on the page `saved` names, if any.
 #[allow(clippy::too_many_arguments)]
 async fn open_pdf(
     outbox: Rc<Outbox>,
@@ -946,6 +1020,7 @@ async fn open_pdf(
     back: Signal<Option<Locator>>,
     alive: Rc<Cell<bool>>,
     bytes: &js_sys::Uint8Array,
+    comic: bool,
     on_broken: Box<dyn Fn(String)>,
 ) -> Result<Opened, String> {
     let host = web_sys::window()
@@ -956,9 +1031,13 @@ async fn open_pdf(
     // The count is only known once the file is open, so a saved page is held
     // inside the book by the view.
     let wanted = saved.map_or(0, |text| pdf_saved_index(text, usize::MAX));
-    let view = PdfView::open(host, bytes, wanted, settings.pdf_fit, id, on_broken).await?;
+    let view: Box<dyn Paged> = if comic {
+        Box::new(ComicView::open(host, bytes, wanted, settings.pdf_fit, id)?)
+    } else {
+        Box::new(PdfView::open(host, bytes, wanted, settings.pdf_fit, id, on_broken).await?)
+    };
     let core = Rc::new(Core {
-        engine: Engine::Pdf(view),
+        engine: Engine::Pages(view),
         saver: Saver {
             outbox,
             id,
@@ -1200,9 +1279,12 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     v => v.to_owned(),
                 };
                 let format = head.format;
-                if !matches!(format, Some(BookFormat::Epub | BookFormat::Pdf)) {
+                if !matches!(
+                    format,
+                    Some(BookFormat::Epub | BookFormat::Pdf | BookFormat::Comic)
+                ) {
                     platform::warn(&format!(
-                        "pharos: reader failed item={id} format={format:?} error=not an EPUB or PDF"
+                        "pharos: reader failed item={id} format={format:?} error=not an EPUB, PDF or comic"
                     ));
                     phase.set(Phase::Failed("This book cannot be opened here.".into()));
                     return;
@@ -1213,12 +1295,14 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                 if let Some(user) = kept_user.clone() {
                     check_user_later(user, id, live_api, alive.clone(), core.clone(), phase);
                 }
-                if format == Some(BookFormat::Pdf) {
+                if matches!(format, Some(BookFormat::Pdf | BookFormat::Comic)) {
+                    let comic = format == Some(BookFormat::Comic);
                     is_pdf.set(true);
                     let (bytes, from, fetched) = match book_bytes(
                         id,
                         &head.version,
                         kept_user.as_deref().zip(format),
+                        comic,
                         api.as_ref(),
                         online,
                     )
@@ -1250,6 +1334,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         back,
                         alive.clone(),
                         &bytes,
+                        comic,
                         // The module trapped: say so, with the download, and
                         // let the next open start a fresh module.
                         Box::new({
@@ -1278,13 +1363,18 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                             after_open(
                                 id,
                                 head.title.clone(),
-                                KeptFormat::Pdf,
+                                if comic {
+                                    KeptFormat::Comic
+                                } else {
+                                    KeptFormat::Pdf
+                                },
                                 api.clone(),
                                 opened_core,
                                 auto,
                             );
                             platform::info(&format!(
-                                "pharos: reader opened item={id} format=pdf from={from} bytes={length} ms={:.0} resumed={} at={} version={}",
+                                "pharos: reader opened item={id} format={} from={from} bytes={length} ms={:.0} resumed={} at={} version={}",
+                                if comic { "comic" } else { "pdf" },
                                 platform::now_ms() - began,
                                 saved.is_some(),
                                 at,
@@ -1305,6 +1395,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     id,
                     &head.version,
                     kept_user.as_deref().zip(format),
+                    false,
                     api.as_ref(),
                     online,
                 )
@@ -1435,7 +1526,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                 // A fit-width PDF also takes the vertical arrows, so the
                 // press is read per engine; Escape is common.
                 let pdf_press = match held.as_ref().map(|c| &c.engine) {
-                    Some(Engine::Pdf(pdf)) => Some(pdf_key(press, pdf.fit(), pdf.host_scroll())),
+                    Some(Engine::Pages(pdf)) => Some(pdf_key(press, pdf.fit(), pdf.host_scroll())),
                     _ => None,
                 };
                 let action = key_action(press);
@@ -1459,7 +1550,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     return false;
                 };
                 if let Some(Some(PdfKey::Scroll(dy))) = pdf_press {
-                    if let Engine::Pdf(pdf) = &c.engine {
+                    if let Engine::Pages(pdf) = &c.engine {
                         pdf.scroll_by(dy);
                     }
                     return true;
