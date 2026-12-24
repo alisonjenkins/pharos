@@ -19,9 +19,9 @@
 use crate::StoreError;
 use pharos_core::{
     AdminCensus, AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore,
-    DomainError, DomainResult, EntityCounts, ExternalRatings, Fingerprint, Genre, GenreCount,
-    GenreStore, IssuedToken, ItemPerson, Library, LibraryKind, LibraryStore, MediaId, MediaItem,
-    MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore, OverrideSource,
+    DomainError, DomainResult, EntityCounts, ExternalRatings, FailedLogins, Fingerprint, Genre,
+    GenreCount, GenreStore, IssuedToken, ItemPerson, Library, LibraryKind, LibraryStore, MediaId,
+    MediaItem, MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore, OverrideSource,
     PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonKind,
     PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore,
     PreferenceStore, ReadPosition, ReadPositionStore, ResolvedToken, ScanState, SecretString,
@@ -3575,7 +3575,12 @@ impl UserStore for PostgresStore {
     }
 
     #[tracing::instrument(skip(self, patch), fields(user.id = %id))]
-    async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+    async fn update_policy<F, E>(
+        &self,
+        id: UserId,
+        logins: FailedLogins,
+        patch: F,
+    ) -> Result<UserPolicy, E>
     where
         F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
         E: From<AuthError> + Send,
@@ -3600,13 +3605,19 @@ impl UserStore for PostgresStore {
             crate::auth_sqlite::policy_from_parts(i64::from(admin), json.as_deref()),
             census,
         )?;
-        sqlx::query("UPDATE users SET admin = $1, policy_json = $2 WHERE id = $3")
-            .bind(i32::from(policy.admin))
-            .bind(crate::auth_sqlite::policy_to_json(&policy))
-            .bind(id_bytes)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+        // One UPDATE carries the policy and, when asked, the clean count
+        // (V577): they commit together.
+        sqlx::query(
+            "UPDATE users SET admin = $1, policy_json = $2, failed_login_attempts = \
+             CASE WHEN $3 THEN 0 ELSE failed_login_attempts END WHERE id = $4",
+        )
+        .bind(i32::from(policy.admin))
+        .bind(crate::auth_sqlite::policy_to_json(&policy))
+        .bind(logins == FailedLogins::Reset)
+        .bind(id_bytes)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(policy)
     }

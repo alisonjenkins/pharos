@@ -17,8 +17,8 @@ use crate::{
 };
 use actix_web::{error, web, HttpResponse, Responder};
 use pharos_core::{
-    AdminCensus, AuthError, LyricsFlagStore as _, SecretString, TokenStore, UserId, UserPolicy,
-    UserRecord, UserStore,
+    AdminCensus, AuthError, FailedLogins, LyricsFlagStore as _, SecretString, TokenStore, UserId,
+    UserPolicy, UserRecord, UserStore,
 };
 use pharos_store_sqlx::ServerConfigStore;
 use serde::Deserialize;
@@ -584,12 +584,17 @@ async fn set_user_policy(
     // An admin saving an enabled user starts them from a clean count (V577);
     // otherwise the next typo would lock a re-enabled user out again. The
     // reset is idempotent, so it does not depend on reading the old state.
-    let reset_logins = !policy.is_disabled;
+    // The reset rides in the policy write, so a 204 means both landed.
+    let logins = if policy.is_disabled {
+        FailedLogins::Keep
+    } else {
+        FailedLogins::Reset
+    };
     // A whole replace, but through `update_policy` so the last-admin check
     // shares the store's admin-wide lock with every PATCH and delete (V1603).
     let written = state
         .stores
-        .update_policy(target, |current, census| {
+        .update_policy(target, logins, |current, census| {
             if removes_last_admin(&current, Some(&policy), census) {
                 return Err(PatchError::LastAdmin);
             }
@@ -597,7 +602,7 @@ async fn set_user_policy(
         })
         .await;
     match written {
-        Ok(_) => Ok(policy_written(&state, target, reset_logins).await),
+        Ok(_) => Ok(policy_written(&state, target)),
         Err(e) => Err(policy_write_refused(&user, target, "replace", &[], e)),
     }
 }
@@ -753,7 +758,8 @@ fn merge_policy_patch(
 /// come with `PharosMaxParentalRatingLabel`, the label it was picked as: a
 /// label that no longer has that score is refused (409). A patch that would leave no enabled administrator is
 /// refused (400), checked inside the same transaction (V1603). The
-/// failed-login count resets only when the patch itself enables the account.
+/// failed-login count resets only when the patch itself enables the account,
+/// in the same store write as the policy (V577).
 async fn patch_user_policy(
     state: web::Data<AppState>,
     user: AuthUser,
@@ -776,11 +782,17 @@ async fn patch_user_policy(
         )?;
     }
     let patch = &patch;
-    let reset_logins = patch.get("IsDisabled") == Some(&serde_json::Value::Bool(false));
+    // Only a patch that itself enables the account starts it from a clean
+    // count, written in the same transaction as the policy (V577).
+    let logins = if patch.get("IsDisabled") == Some(&serde_json::Value::Bool(false)) {
+        FailedLogins::Reset
+    } else {
+        FailedLogins::Keep
+    };
     let fields = patch.keys().collect::<Vec<_>>();
     match state
         .stores
-        .update_policy(target, |current, census| {
+        .update_policy(target, logins, |current, census| {
             let merged = merge_policy_patch(&current, patch)?;
             if removes_last_admin(&current, Some(&merged), census) {
                 return Err(PatchError::LastAdmin);
@@ -794,21 +806,16 @@ async fn patch_user_policy(
                 admin = %user.0.name, user.id = %target, ?fields,
                 "policy patched"
             );
-            Ok(policy_written(&state, target, reset_logins).await)
+            Ok(policy_written(&state, target))
         }
         Err(e) => Err(policy_write_refused(&user, target, "patch", &fields, e)),
     }
 }
 
-/// After a stored policy write: reset the failed-login count when the write
-/// enabled the account, then tell `target`'s open native connections to
-/// re-check (it may now be disabled).
-async fn policy_written(state: &AppState, target: UserId, reset_logins: bool) -> HttpResponse {
-    if reset_logins {
-        if let Err(e) = state.stores.reset_failed_logins(target).await {
-            tracing::error!(user.id = %target, error = %e, "could not reset failed-login counter on re-enable");
-        }
-    }
+/// After a stored policy write (which already reset the failed-login count
+/// when it enabled the account, V577): tell `target`'s open native
+/// connections to re-check (it may now be disabled).
+fn policy_written(state: &AppState, target: UserId) -> HttpResponse {
     state
         .revocations
         .announce(target, RevokeCause::PolicyChanged);

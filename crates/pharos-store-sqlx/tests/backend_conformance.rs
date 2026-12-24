@@ -11,15 +11,16 @@
 
 use pharos_core::{
     collection_wire_id, genre_wire_id, person_wire_id, studio_wire_id, tag_wire_id,
-    CollectionStore, DetectedSegment, EditTarget, EditableField, ExternalRatings, FoldResume,
-    GenreStore, LibraryKind, LibraryStore, LocalizedText, LockedFields, MediaId, MediaItem,
-    MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaSegmentKind, MediaSegmentStore,
-    MediaStore, MetadataEdit, MetadataEditStore, MetadataTranslationStore, PersistedSyncGroup,
-    PersistedTranscodeSession, PersonKind, PersonRef, PersonStore, PlaylistStore, PreferenceStore,
-    RatingsStore, RatingsTarget, SecretString, SeriesInfo, SeriesMetadata, SeriesMetadataStore,
-    StudioStore, SubtitleCheckStore, SubtitleStyling, SubtitleStylingStore, SyncGroupStore,
-    TagStore, TokenStore, TranscodeSessionStore, TranslationOwner, UserDataStore, UserId,
-    UserItemData, UserPolicy, UserPrefStore, UserRecord, UserStore, SEGMENT_SCHEMA_VERSION,
+    CollectionStore, DetectedSegment, EditTarget, EditableField, ExternalRatings, FailedLogins,
+    FoldResume, GenreStore, LibraryKind, LibraryStore, LocalizedText, LockedFields, MediaId,
+    MediaItem, MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaSegmentKind,
+    MediaSegmentStore, MediaStore, MetadataEdit, MetadataEditStore, MetadataTranslationStore,
+    PersistedSyncGroup, PersistedTranscodeSession, PersonKind, PersonRef, PersonStore,
+    PlaylistStore, PreferenceStore, RatingsStore, RatingsTarget, SecretString, SeriesInfo,
+    SeriesMetadata, SeriesMetadataStore, StudioStore, SubtitleCheckStore, SubtitleStyling,
+    SubtitleStylingStore, SyncGroupStore, TagStore, TokenStore, TranscodeSessionStore,
+    TranslationOwner, UserDataStore, UserId, UserItemData, UserPolicy, UserPrefStore, UserRecord,
+    UserStore, SEGMENT_SCHEMA_VERSION,
 };
 use pharos_store_sqlx::RuntimeConfig;
 
@@ -5232,7 +5233,7 @@ where
     .unwrap();
 
     // Two patches of different fields: both survive.
-    let after = UserStore::update_policy(&store, uid, |mut p, _| {
+    let after = UserStore::update_policy(&store, uid, FailedLogins::Keep, |mut p, _| {
         p.max_parental_rating = Some(10);
         Ok::<_, AuthError>(p)
     })
@@ -5243,7 +5244,7 @@ where
         Some(10),
         "returns what it stored"
     );
-    UserStore::update_policy(&store, uid, |mut p, _| {
+    UserStore::update_policy(&store, uid, FailedLogins::Keep, |mut p, _| {
         p.block_unrated_items.clear();
         Ok::<_, AuthError>(p)
     })
@@ -5255,7 +5256,7 @@ where
 
     // A patch after a disable sees, and keeps, the disabled flag.
     UserStore::disable_user(&store, uid).await.unwrap();
-    UserStore::update_policy(&store, uid, |mut p, _| {
+    UserStore::update_policy(&store, uid, FailedLogins::Keep, |mut p, _| {
         p.max_parental_rating = Some(7);
         Ok::<_, AuthError>(p)
     })
@@ -5269,7 +5270,7 @@ where
     assert_eq!(p.max_parental_rating, Some(7));
 
     // An Err from the patch writes nothing and comes back unchanged.
-    let refused = UserStore::update_policy(&store, uid, |mut p, _| {
+    let refused = UserStore::update_policy(&store, uid, FailedLogins::Keep, |mut p, _| {
         p.max_parental_rating = Some(1);
         Err::<UserPolicy, _>(AuthError::Backend("refused".into()))
     })
@@ -5285,9 +5286,68 @@ where
         "a refused patch is rolled back"
     );
     assert!(matches!(
-        UserStore::update_policy(&store, UserId::new(), |p, _| Ok::<_, AuthError>(p)).await,
+        UserStore::update_policy(&store, UserId::new(), FailedLogins::Keep, |p, _| Ok::<
+            _,
+            AuthError,
+        >(
+            p
+        ))
+        .await,
         Err(AuthError::UserNotFound)
     ));
+
+    // V577: `FailedLogins::Reset` zeroes the failed-login count in the same
+    // write as the policy; `Keep` leaves it; a refused patch leaves both.
+    UserStore::reset_failed_logins(&store, uid).await.unwrap();
+    UserStore::record_failed_login(&store, uid).await.unwrap();
+    UserStore::record_failed_login(&store, uid).await.unwrap();
+    UserStore::update_policy(&store, uid, FailedLogins::Keep, |p, _| {
+        Ok::<_, AuthError>(p)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        UserStore::record_failed_login(&store, uid).await.unwrap(),
+        3,
+        "Keep leaves the count"
+    );
+    let refused = UserStore::update_policy(&store, uid, FailedLogins::Reset, |mut p, _| {
+        p.is_disabled = false;
+        Err::<UserPolicy, _>(AuthError::Backend("refused".into()))
+    })
+    .await;
+    assert!(refused.is_err());
+    assert!(
+        UserStore::get(&store, uid)
+            .await
+            .unwrap()
+            .policy
+            .is_disabled
+    );
+    assert_eq!(
+        UserStore::record_failed_login(&store, uid).await.unwrap(),
+        4,
+        "a refused re-enable keeps the count with the flag"
+    );
+    UserStore::update_policy(&store, uid, FailedLogins::Reset, |mut p, _| {
+        p.is_disabled = false;
+        Ok::<_, AuthError>(p)
+    })
+    .await
+    .unwrap();
+    assert!(
+        !UserStore::get(&store, uid)
+            .await
+            .unwrap()
+            .policy
+            .is_disabled
+    );
+    assert_eq!(
+        UserStore::record_failed_login(&store, uid).await.unwrap(),
+        1,
+        "a re-enable with Reset commits the clean count with the flag"
+    );
+    UserStore::reset_failed_logins(&store, uid).await.unwrap();
 
     // Raced: patch A, patch B and the lockout on separate tasks.
     let store = Arc::new(store);
@@ -5301,7 +5361,7 @@ where
         let a = tokio::spawn({
             let s = Arc::clone(&store);
             async move {
-                UserStore::update_policy(&*s, uid, |mut p, _| {
+                UserStore::update_policy(&*s, uid, FailedLogins::Keep, |mut p, _| {
                     p.max_parental_rating = Some(10);
                     Ok::<_, AuthError>(p)
                 })
@@ -5311,7 +5371,7 @@ where
         let b = tokio::spawn({
             let s = Arc::clone(&store);
             async move {
-                UserStore::update_policy(&*s, uid, |mut p, _| {
+                UserStore::update_policy(&*s, uid, FailedLogins::Keep, |mut p, _| {
                     p.block_unrated_items.clear();
                     Ok::<_, AuthError>(p)
                 })
@@ -5414,7 +5474,7 @@ where
     .await
     .unwrap();
     let mut seen = None;
-    UserStore::update_policy(&store, a_id, |p, c| {
+    UserStore::update_policy(&store, a_id, FailedLogins::Keep, |p, c| {
         seen = Some(c);
         Ok::<_, AuthError>(p)
     })
@@ -5454,13 +5514,19 @@ where
         UserStore::set_policy(&*store, b_id, admin()).await.unwrap();
         let first = tokio::spawn({
             let s = Arc::clone(&store);
-            async move { UserStore::update_policy(&*s, a_id, demote).await.is_ok() }
+            async move {
+                UserStore::update_policy(&*s, a_id, FailedLogins::Keep, demote)
+                    .await
+                    .is_ok()
+            }
         });
         let second = tokio::spawn({
             let s = Arc::clone(&store);
             async move {
                 if round % 2 == 0 {
-                    UserStore::update_policy(&*s, b_id, demote).await.is_ok()
+                    UserStore::update_policy(&*s, b_id, FailedLogins::Keep, demote)
+                        .await
+                        .is_ok()
                 } else {
                     UserStore::delete_checked(&*s, b_id, |p, c| demote(p.clone(), c).map(|_| ()))
                         .await

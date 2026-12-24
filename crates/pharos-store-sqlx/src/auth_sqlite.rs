@@ -2,8 +2,9 @@
 
 use crate::sqlite::SqliteStore;
 use pharos_core::{
-    AdminCensus, AuthError, AuthResult, AuthToken, IssuedToken, ResolvedToken, SecretString,
-    TokenId, TokenScope, TokenSelector, TokenStore, UserId, UserPolicy, UserRecord, UserStore,
+    AdminCensus, AuthError, AuthResult, AuthToken, FailedLogins, IssuedToken, ResolvedToken,
+    SecretString, TokenId, TokenScope, TokenSelector, TokenStore, UserId, UserPolicy, UserRecord,
+    UserStore,
 };
 use uuid::Uuid;
 
@@ -183,7 +184,12 @@ impl UserStore for SqliteStore {
     }
 
     #[tracing::instrument(skip(self, patch), fields(user.id = %id))]
-    async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+    async fn update_policy<F, E>(
+        &self,
+        id: UserId,
+        logins: FailedLogins,
+        patch: F,
+    ) -> Result<UserPolicy, E>
     where
         F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
         E: From<AuthError> + Send,
@@ -208,13 +214,19 @@ impl UserStore for SqliteStore {
         let (admin, json) = row.ok_or(AuthError::UserNotFound)?;
         let census = admin_census(&mut tx, &id_bytes).await?;
         let policy = patch(policy_from_parts(admin, json.as_deref()), census)?;
-        sqlx::query("UPDATE users SET admin = ?, policy_json = ? WHERE id = ?")
-            .bind(i64::from(policy.admin))
-            .bind(policy_to_json(&policy))
-            .bind(id_bytes)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+        // One UPDATE carries the policy and, when asked, the clean count
+        // (V577): they commit together.
+        sqlx::query(
+            "UPDATE users SET admin = ?, policy_json = ?, failed_login_attempts = \
+             CASE WHEN ? THEN 0 ELSE failed_login_attempts END WHERE id = ?",
+        )
+        .bind(i64::from(policy.admin))
+        .bind(policy_to_json(&policy))
+        .bind(logins == FailedLogins::Reset)
+        .bind(id_bytes)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(policy)
     }
