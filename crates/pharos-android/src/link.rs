@@ -112,23 +112,30 @@ pub fn open_in_browser(env: &mut Env, ctx: &JObject, url: &str) -> R<()> {
             &[JValue::Object(&action), JValue::Object(&uri)],
         )
         .map_err(jerr("Intent"))?;
+    // A plain MAIN + APP_BROWSER intent as the selector: Android resolves the
+    // selector to a browser and hands it the VIEW intent above.
     let main = JObject::from(
         env.new_string("android.intent.action.MAIN")
             .map_err(jerr("main action"))?,
     );
+    let selector = env
+        .new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&main)],
+        )
+        .map_err(jerr("selector Intent"))?;
     let browser = JObject::from(
         env.new_string("android.intent.category.APP_BROWSER")
             .map_err(jerr("browser category"))?,
     );
-    let selector = env
-        .call_static_method(
-            jni::jni_str!("android/content/Intent"),
-            jni::jni_str!("makeMainSelectorActivity"),
-            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
-            &[JValue::Object(&main), JValue::Object(&browser)],
-        )
-        .and_then(|v| v.l())
-        .map_err(jerr("makeMainSelectorActivity"))?;
+    env.call_method(
+        &selector,
+        jni::jni_str!("addCategory"),
+        jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+        &[JValue::Object(&browser)],
+    )
+    .map_err(jerr("Intent.addCategory"))?;
     env.call_method(
         &intent,
         jni::jni_str!("setSelector"),
