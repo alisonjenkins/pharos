@@ -345,6 +345,8 @@ pub(crate) enum StreamOutcome {
     UpstreamUnreachable,
     UpstreamStatus,
     PlaylistUnsupported,
+    /// The admission's account read failed: refused, not relayed unchecked.
+    AccessUnchecked,
 }
 
 impl StreamOutcome {
@@ -356,6 +358,7 @@ impl StreamOutcome {
             Self::UpstreamUnreachable => "upstream_unreachable",
             Self::UpstreamStatus => "upstream_status",
             Self::PlaylistUnsupported => "playlist_unsupported",
+            Self::AccessUnchecked => "access_unchecked",
         }
     }
 }
@@ -416,10 +419,17 @@ async fn stream(
 ) -> impl Responder {
     // A `<video>` element's fetch: the sign-in cookie authenticates it, so
     // the URL need not carry the token (B1150, V191).
-    let user = AuthUser(user);
-    // Subscribed before the access check, so a policy write committed after
-    // it reaches the relay below (V1602).
+    // Subscribed before the decisive account read below, so a policy write
+    // either committed before that read (and is seen by it) or is announced
+    // to this receiver (and is heard before any media goes out) (V1602).
     let announced = state.revocations.subscribe();
+    // `MediaUser` resolved the account before the subscription: a write
+    // committed and announced in between would be missed, so the access
+    // check reads the account again now.
+    let user = match admitted(&state, user).await {
+        Ok(user) => AuthUser(user),
+        Err(refused) => return *refused,
+    };
     let Some(backend) = backend_for(&state, &user.0, "stream") else {
         tracing::info!(user = %user.0.name, "live tv stream asked for with no live tv to serve");
         return stream_refused(
@@ -504,8 +514,11 @@ async fn stream(
     metrics::counter!("pharos_live_tv_stream_total", "outcome" => StreamOutcome::Relayed.label())
         .increment(1);
     tracing::info!(channel = %id, user = %user.0.name, content_type, "live tv stream relayed");
+    // The first chunk goes out through the relay, so an announcement that
+    // arrived since the account read is checked before it (V1602).
     let relay = Relay {
         resp,
+        first,
         announced: Some(announced),
         recheck: tokio::time::interval_at(
             tokio::time::Instant::now() + RELAY_RECHECK,
@@ -523,12 +536,62 @@ async fn stream(
             Err(e) => (Err(e), None),
         })
     });
-    let body = futures_util::StreamExt::chain(futures_util::stream::iter(first.map(Ok)), rest);
     HttpResponse::Ok()
         .insert_header((header::CONTENT_TYPE, content_type))
         .insert_header((header::CONTENT_SECURITY_POLICY, RELAY_CSP))
         .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
-        .streaming(body)
+        .streaming(rest)
+}
+
+/// The account a live TV stream is admitted for, read from the store after
+/// the handler subscribed to user-write announcements (the decisive read,
+/// V1602). A disabled or deleted account is refused 401, counted under
+/// `pharos_live_tv_access_denied_total{route="stream"}`; a store error is
+/// refused 503 (`outcome="access_unchecked"`) rather than relayed on the
+/// older snapshot.
+async fn admitted(
+    state: &AppState,
+    resolved: pharos_core::User,
+) -> Result<pharos_core::User, Box<HttpResponse>> {
+    let record = match pharos_core::UserStore::get(&state.stores, resolved.id).await {
+        Ok(record) => record,
+        Err(pharos_core::AuthError::UserNotFound) => {
+            return Err(Box::new(stream_denied(&resolved, RelayStop::AccountGone)));
+        }
+        Err(e) => {
+            tracing::warn!(
+                user_id = %resolved.id.0, user = %resolved.name, error = %e,
+                "live tv stream refused: the account could not be re-read"
+            );
+            return Err(Box::new(stream_refused(
+                StreamOutcome::AccessUnchecked,
+                HttpResponse::ServiceUnavailable().finish(),
+            )));
+        }
+    };
+    if record.policy.is_disabled {
+        return Err(Box::new(stream_denied(
+            &resolved,
+            RelayStop::AccountDisabled,
+        )));
+    }
+    Ok(record.into_user())
+}
+
+/// Refuse a stream whose account was disabled or deleted after `MediaUser`
+/// resolved it.
+fn stream_denied(user: &pharos_core::User, reason: RelayStop) -> HttpResponse {
+    metrics::counter!(
+        "pharos_live_tv_access_denied_total",
+        "route" => "stream",
+        "reason" => reason.label(),
+    )
+    .increment(1);
+    tracing::warn!(
+        user_id = %user.id.0, user = %user.name, reason = reason.label(),
+        "live tv stream refused: the account changed as it was admitted"
+    );
+    HttpResponse::Unauthorized().finish()
 }
 
 /// How often an open relay re-reads its user's policy with no announcement:
@@ -543,6 +606,8 @@ const RELAY_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// account is disabled or it is gone (V1602).
 struct Relay {
     resp: reqwest::Response,
+    /// The chunk read to sniff for a playlist, sent before any other.
+    first: Option<web::Bytes>,
     /// `None` once the announcement channel closed; the timer still runs.
     announced: Option<tokio::sync::broadcast::Receiver<pharos_core::UserId>>,
     recheck: tokio::time::Interval,
@@ -601,6 +666,17 @@ impl RelayStop {
     }
 }
 
+/// The held first chunk, else the next one from upstream.
+async fn upstream_chunk(
+    first: &mut Option<web::Bytes>,
+    resp: &mut reqwest::Response,
+) -> reqwest::Result<Option<web::Bytes>> {
+    match first.take() {
+        Some(bytes) => Ok(Some(bytes)),
+        None => resp.chunk().await,
+    }
+}
+
 /// Waits for the next announcement, or forever once the channel closed.
 async fn next_announcement(
     rx: &mut Option<tokio::sync::broadcast::Receiver<pharos_core::UserId>>,
@@ -617,16 +693,10 @@ impl Relay {
     async fn next_chunk(&mut self) -> Option<Result<web::Bytes, actix_web::Error>> {
         use tokio::sync::broadcast::error::RecvError;
         loop {
+            // Biased: an announcement already waiting is handled before
+            // another chunk goes out, the first one included (V1602).
             let trigger = tokio::select! {
-                chunk = self.resp.chunk() => return match chunk {
-                    Ok(Some(bytes)) => Some(Ok(bytes)),
-                    Ok(None) => None,
-                    Err(e) => {
-                        let e = e.without_url();
-                        tracing::warn!(channel = %self.channel, error = %e, "live tv upstream stream broke");
-                        Some(Err(actix_web::error::ErrorBadGateway(e.to_string())))
-                    }
-                },
+                biased;
                 event = next_announcement(&mut self.announced) => match event {
                     Ok(user) if user == self.user => "announced",
                     Ok(_) => continue,
@@ -637,6 +707,15 @@ impl Relay {
                     }
                 },
                 _ = self.recheck.tick() => "timer",
+                chunk = upstream_chunk(&mut self.first, &mut self.resp) => return match chunk {
+                    Ok(Some(bytes)) => Some(Ok(bytes)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        let e = e.without_url();
+                        tracing::warn!(channel = %self.channel, error = %e, "live tv upstream stream broke");
+                        Some(Err(actix_web::error::ErrorBadGateway(e.to_string())))
+                    }
+                },
             };
             if self.withdrawn(trigger).await {
                 return None;
@@ -886,6 +965,7 @@ mod stream_tests {
             StreamOutcome::UpstreamUnreachable,
             StreamOutcome::UpstreamStatus,
             StreamOutcome::PlaylistUnsupported,
+            StreamOutcome::AccessUnchecked,
         ];
         let labels: std::collections::HashSet<_> = all.iter().map(|o| o.label()).collect();
         assert_eq!(labels.len(), all.len());
