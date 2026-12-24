@@ -40,7 +40,7 @@ name = "pharos"
 # Take the digest from a released APK: apksigner verify --print-certs.
 # [[server.app_links.android]]
 # package = "com.alisonjenkins.pharos.phone"
-# sha256_cert_fingerprints = ["AB:CD:...:EF"]  # 32 colon-separated hex pairs
+# sha256_cert_fingerprints = ["ABCD...EF"]  # 64 hex digits; "AB:CD:..." pairs also work
 
 [obs]
 log_level = "info"
