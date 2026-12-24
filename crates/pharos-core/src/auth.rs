@@ -365,9 +365,12 @@ pub trait UserStore: Send + Sync {
     /// Set only `is_disabled` on the user's policy, leaving every other
     /// field as stored. The lockout uses this instead of `set_policy`, whose
     /// read-modify-write could overwrite a concurrent admin edit (V577).
-    /// One UPDATE, so it takes the same row lock as [`Self::update_policy`]:
-    /// it lands wholly before or after a patch, never inside one (V1603).
-    /// Idempotent.
+    /// It takes the same admin-wide lock as [`Self::update_policy`] (postgres
+    /// advisory lock in its own transaction; sqlite's write lock): it lands
+    /// wholly before or after a patch or a guarded delete, never between
+    /// their census read and commit (V1603). It disables any account, the
+    /// last enabled administrator included (V577); `pharos admin
+    /// enable-user` recovers that from the host. Idempotent.
     fn disable_user(&self, id: UserId) -> impl std::future::Future<Output = AuthResult<()>> + Send;
 }
 

@@ -5459,3 +5459,67 @@ async fn postgres_last_admin_conformance() {
         .expect("connect postgres");
     run_last_admin_conformance(p).await;
 }
+
+/// V1603 / V577 (B1590 review of #1617): the lockout's `disable_user` takes
+/// the admin lock every guarded write takes, so it cannot commit between a
+/// demotion's census read and its commit: held by another transaction, it
+/// waits, and lands once that commits. (SQLite gets this from its database
+/// write lock.) Disarm check: a `disable_user` that is a bare UPDATE on the
+/// pool returns while the lock is held.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_disable_user_waits_for_the_admin_lock() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_disable_user_waits_for_the_admin_lock: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "disable_lock").await;
+    let store = Arc::new(
+        pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+            .await
+            .expect("connect postgres"),
+    );
+    let user = user_record("lock-me");
+    let uid = user.id;
+    UserStore::create(&*store, user).await.unwrap();
+
+    let mut held = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(pharos_store_sqlx::postgres::ADMIN_LOCK_KEY)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let lockout = tokio::spawn({
+        let s = Arc::clone(&store);
+        async move { UserStore::disable_user(&*s, uid).await }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !lockout.is_finished(),
+        "disable_user committed while another write held the admin lock"
+    );
+    assert!(
+        !UserStore::get(&*store, uid)
+            .await
+            .unwrap()
+            .policy
+            .is_disabled
+    );
+    held.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), lockout)
+        .await
+        .expect("disable_user lands once the lock is released")
+        .unwrap()
+        .unwrap();
+    assert!(
+        UserStore::get(&*store, uid)
+            .await
+            .unwrap()
+            .policy
+            .is_disabled
+    );
+}

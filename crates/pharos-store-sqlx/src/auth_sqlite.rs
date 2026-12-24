@@ -311,7 +311,10 @@ impl UserStore for SqliteStore {
     #[tracing::instrument(skip(self), fields(user.id = %id))]
     async fn disable_user(&self, id: UserId) -> AuthResult<()> {
         // A NULL or malformed blob reads as the default policy, so it is
-        // rewritten as `{}` before the flag is set.
+        // rewritten as `{}` before the flag is set. One autocommit UPDATE
+        // takes the database write lock, so it already serialises with the
+        // `BEGIN IMMEDIATE` census of `update_policy` / `delete_checked`
+        // (V1603): it commits wholly before their read or after their commit.
         let res = sqlx::query(
             "UPDATE users SET policy_json = json_set(\
              CASE WHEN json_valid(policy_json) THEN policy_json ELSE '{}' END, \
