@@ -418,10 +418,21 @@ pub const FLAG_ID: &str = "pharos-lyrics-flag";
 /// opens the two reasons. It never changes what plays (FR-304).
 #[component]
 fn LyricsFlag(state: FlagState, on_flag: EventHandler<LyricsFlagReason>) -> Element {
-    let mut open = use_signal(|| false);
+    // A flag that failed before the panel was drawn again (the listener
+    // closed and reopened the lyrics) still shows its failure and the
+    // reasons to send again (CR 5048248080); Cancel closes them.
+    let mut open = use_signal(|| matches!(state, FlagState::Failed(_)));
     let busy = state == FlagState::Sending;
     rsx! {
         div { class: "pharos-lyrics-flag", id: FLAG_ID,
+            // Space and Enter press these buttons; they must not reach the
+            // listen view's keys, where Space plays and pauses (CR
+            // 5048248070). The button's own click still happens.
+            onkeydown: move |evt: KeyboardEvent| {
+                if flag_key_stays(&evt.key()) {
+                    evt.stop_propagation();
+                }
+            },
             match &state {
                 FlagState::Sent(reason) => rsx! {
                     p { class: "pharos-lyrics-flag-sent", role: "status",
@@ -468,6 +479,15 @@ fn LyricsFlag(state: FlagState, on_flag: EventHandler<LyricsFlagReason>) -> Elem
                 },
             }
         }
+    }
+}
+
+/// Whether a key pressed on a flag button stays with the button.
+pub fn flag_key_stays(key: &Key) -> bool {
+    match key {
+        Key::Character(c) => c == " ",
+        Key::Named(NamedKey::Enter) => true,
+        _ => false,
     }
 }
 
@@ -811,6 +831,31 @@ mod tests {
         assert!(html.contains("Flagged as out of time"), "{html}");
         assert!(html.contains("role=\"status\""), "{html}");
         assert!(!html.contains("Lyrics wrong?"), "{html}");
+    }
+
+    /// CR 5048248080: a failure kept from before the panel was drawn again
+    /// shows, with the reasons to send again.
+    #[test]
+    fn a_kept_failure_shows_when_the_panel_is_drawn_again() {
+        let html = render_flag(Some(FlagState::Failed("server said no".into())));
+        assert!(
+            html.contains("Could not flag the lyrics: server said no"),
+            "{html}"
+        );
+        assert!(html.contains(">Wrong song<"), "{html}");
+        assert!(html.contains(">Cancel<"), "{html}");
+    }
+
+    /// CR 5048248070: Space and Enter on a flag button are the button's,
+    /// not the player's; arrows still move on.
+    #[test]
+    fn space_and_enter_on_a_flag_button_stay_with_it() {
+        assert!(flag_key_stays(&Key::Character(" ".into())));
+        assert!(flag_key_stays(&Key::Named(NamedKey::Enter)));
+        assert!(!flag_key_stays(&Key::Named(NamedKey::ArrowDown)));
+        assert!(!flag_key_stays(&Key::Character("k".into())));
+        let html = render_flag(Some(FlagState::Idle));
+        assert!(html.contains("id=\"pharos-lyrics-flag\""), "{html}");
     }
 
     #[test]
