@@ -33,13 +33,16 @@ We will serve `GET /.well-known/assetlinks.json` from `[server.app_links]`:
 ```toml
 [[server.app_links.android]]
 package = "com.alisonjenkins.pharos.phone"
-sha256_cert_fingerprints = ["AB:CD:…"]   # 32 colon-separated hex pairs
+sha256_cert_fingerprints = ["ABCD…"]   # 64 hex digits, as apksigner prints them; "AB:CD:…" pairs too
 ```
 
 - The document is rendered once at boot (`app_links::AppLinksConfig::render`)
   and the same bytes are served to every caller, `application/json`,
   `Cache-Control: public, max-age=3600`. No handler input is read: no
   credential, query, cookie or header shapes it (V1618).
+- A fingerprint is taken as `apksigner verify --print-certs` prints it (64
+  hex digits) or as `keytool -list` does (colon-separated pairs), and is
+  served as uppercase colon-separated pairs, the form Android compares.
 - With no entry the route is not registered and the path is the server's
   ordinary 404 (V1619). A malformed package or fingerprint fails the config
   load and the error names the value.
@@ -57,9 +60,14 @@ activity keeps an `https` link under `/ui/` for the UI, brings
 The UI (`pharos_ui::native::link_in`) takes the link on start or when the
 page is shown again, and opens the page in the app only when the link is to
 the server the app talks to, names a page a link can name, and the device is
-signed in there. Anything else goes to a browser through an
-`APP_BROWSER` selector, so a verified link never comes back to the app
-(V1620). Each verdict logs `pharos: ui_action link_opened from=… verdict=…
+signed in there. A link to the build's server while the app talks to
+another, a page a link does not name, or a signed-out device goes to a
+browser through a plain `MAIN` + `APP_BROWSER` selector, so a verified link
+never comes back to the app. The activity is exported, so another app can
+hand it any `https` link directly, unverified; a link to neither the app's
+server nor the build's is dropped and logged `verdict=refused`, never opened
+in the browser on that app's behalf (V1620). Bringing Pharos forward is no
+more than any app can already do by starting its launcher activity. Each verdict logs `pharos: ui_action link_opened from=… verdict=…
 reason=…`.
 
 ### Threat model of the public route
