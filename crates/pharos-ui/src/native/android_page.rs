@@ -691,30 +691,20 @@ pub fn set_volume(video_id: &str, volume: f64, muted: bool) {
 /// Puts the text track whose `<track id>` is `track_id` in `mode`, and every
 /// other track off. The `<track>` may mount just after the effect that asks,
 /// so a missing one is looked for again for up to 2 s.
-fn set_text_track(video_id: &str, track_id: Option<&str>, mode: &str) {
-    run(format!(
-        "const vid = {vid}, want = {want}, mode = {mode};
-const apply = (left) => {{
-  const v = document.getElementById(vid);
-  const tracks = v ? [...v.textTracks] : [];
-  if (want !== null && !tracks.some((t) => t.id === want)) {{
-    if (left > 0) setTimeout(() => apply(left - 1), 100);
-    return;
-  }}
-  for (const t of tracks) t.mode = t.id === want ? mode : 'disabled';
-}};
-apply(20);",
-        vid = js_str(video_id),
-        want = track_id.map_or_else(|| "null".to_owned(), js_str),
-        mode = js_str(mode),
-    ));
+fn set_text_track(video_id: &str, track_id: Option<&str>, mode: &str, then: &str) {
+    run(tv_page::set_text_track_js(video_id, track_id, mode, then));
 }
 
 /// Shows the text track whose `<track id>` is `track_id`, hiding the rest;
-/// `None` hides them all. The WebView draws the cues itself.
+/// `None` hides them all. The WebView draws the cues itself. The cues are
+/// relifted once the track is showing, which may be after it mounts late
+/// (CR 5048248090), not when this is called.
 pub fn show_text_track(video_id: &str, track_id: Option<&str>) {
-    set_text_track(video_id, track_id, "showing");
-    relift_cues(video_id);
+    let relift = tv_page::relift_cues_js(
+        video_id,
+        super::subtitle_look::current().height.extra_lines(),
+    );
+    set_text_track(video_id, track_id, "showing", &relift);
 }
 
 pub fn lift_cues_as_shown(_video_id: &str) {}
@@ -733,7 +723,7 @@ pub fn relift_cues(video_id: &str) {
 
 /// Loads the text track `track_id` without drawing it, every other off.
 pub fn hide_text_track(video_id: &str, track_id: &str) {
-    set_text_track(video_id, Some(track_id), "hidden");
+    set_text_track(video_id, Some(track_id), "hidden", "");
 }
 
 /// The Rust subtitle driver's handle; the host has no canvas.

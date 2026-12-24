@@ -1025,6 +1025,31 @@ if (c) c.parentElement.style.setProperty("--pharos-ass-lift", "{lift}");"#
     )
 }
 
+/// Sets the mode of each text track of `<video id=video_id>`: `want`'s to
+/// `mode`, the rest off, waiting up to 2 s for a track that mounts late.
+/// `then` runs once the modes are set, and only then (CR 5048248090: a
+/// relift sent beside it ran before a late track showed).
+pub fn set_text_track_js(video_id: &str, want: Option<&str>, mode: &str, then: &str) -> String {
+    let quote = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "const vid = {vid}, want = {want}, mode = {mode};
+const apply = (left) => {{
+  const v = document.getElementById(vid);
+  const tracks = v ? [...v.textTracks] : [];
+  if (want !== null && !tracks.some((t) => t.id === want)) {{
+    if (left > 0) setTimeout(() => apply(left - 1), 100);
+    return;
+  }}
+  for (const t of tracks) t.mode = t.id === want ? mode : 'disabled';
+  {then}
+}};
+apply(20);",
+        vid = quote(video_id),
+        want = want.map_or_else(|| "null".to_owned(), quote),
+        mode = quote(mode),
+    )
+}
+
 /// The script the TV and phone page's `relift_cues` runs: raises the WebView's own
 /// cues of each showing track of `<video id=video_id>` by `extra_lines`
 /// (051 FR-301), or puts back the ones it raised when `extra_lines` is 0.
@@ -1993,6 +2018,19 @@ mod tests {
         let normal = super::relift_cues_js("v", 0.0);
         assert!(normal.contains("const extra = 0;"), "{normal}");
         assert!(normal.contains("c.line = 'auto'"), "{normal}");
+    }
+
+    /// CR 5048248090: the relift runs after the modes are set, inside the
+    /// wait for a late track, not beside it.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_shown_track_is_relifted_once_it_is_showing() {
+        let js = super::set_text_track_js("v", Some("t2"), "showing", "RELIFT();");
+        let set = js.find("t.mode = t.id === want").expect("sets modes");
+        let relift = js.find("RELIFT();").expect("relifts");
+        let wait = js.find("setTimeout").expect("waits");
+        assert!(wait < set && set < relift, "{js}");
+        assert!(js.ends_with("apply(20);"), "{js}");
     }
 
     /// CR review 6018104500 (android_page.rs:3486): an unreadable Location
