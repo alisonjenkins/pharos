@@ -3437,11 +3437,12 @@ impl LibraryStore for PostgresStore {
 }
 
 /// Key of the transaction-scoped advisory lock that every guarded user
-/// write (`update_policy`, `delete_checked`) takes before it reads, so the
+/// write (`update_policy`, `delete_checked`, and the lockout's
+/// `disable_user`) takes before it reads, so the
 /// admin census each one counts cannot change until it commits (V1603). A
 /// row lock on the target alone lets two admins demote themselves at once:
 /// each sees the other still an admin. Arbitrary but fixed: ASCII "phadmins".
-const ADMIN_LOCK_KEY: i64 = 0x7068_6164_6d69_6e73;
+pub const ADMIN_LOCK_KEY: i64 = 0x7068_6164_6d69_6e73;
 
 async fn lock_admins(tx: &mut sqlx::PgConnection) -> AuthResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -3699,18 +3700,26 @@ impl UserStore for PostgresStore {
 
     #[tracing::instrument(skip(self), fields(user.id = %id))]
     async fn disable_user(&self, id: UserId) -> AuthResult<()> {
+        // Under the admin lock, like every guarded write: a disable changes
+        // the enabled-admin census, so it must not commit between another
+        // write's census read and its commit (V1603). Without it a demotion
+        // of admin A and the lockout of admin B could both pass on a census
+        // that still counted the other.
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        lock_admins(&mut tx).await?;
         let res = sqlx::query(
             "UPDATE users SET policy_json = \
              (COALESCE(NULLIF(policy_json, '')::jsonb, '{}'::jsonb) \
               || '{\"is_disabled\": true}'::jsonb)::text WHERE id = $1",
         )
         .bind(id.0.as_bytes().to_vec())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
         if res.rows_affected() == 0 {
             return Err(AuthError::UserNotFound);
         }
+        tx.commit().await.map_err(map_sqlx)?;
         Ok(())
     }
 }

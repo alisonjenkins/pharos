@@ -8,8 +8,8 @@ use argon2::{
     Argon2,
 };
 use pharos_core::{
-    AuthBackend, AuthError, AuthResult, SecretString, User, UserId, UserPolicy, UserRecord,
-    UserStore,
+    AuthBackend, AuthError, AuthResult, FailedLogins, SecretString, User, UserId, UserPolicy,
+    UserRecord, UserStore,
 };
 
 use std::collections::HashMap;
@@ -25,6 +25,18 @@ pub enum CreateUserOutcome {
     Created,
     AlreadyExists,
 }
+
+/// Result of [`BuiltinAuth::enable_user`]: whether the account was disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnableUserOutcome {
+    Enabled,
+    AlreadyEnabled,
+}
+
+/// The way back from a lockout that left no administrator able to sign in,
+/// named in the lockout's log line for an admin account (V577).
+pub const RECOVERY_HINT: &str = "if no other administrator can sign in, run \
+     `pharos admin enable-user --name <name>` on the host";
 
 pub struct BuiltinAuth<U: UserStore> {
     users: U,
@@ -453,10 +465,16 @@ impl<U: UserStore> BuiltinAuth<U> {
         match self.users.disable_user(record.id).await {
             Ok(()) => {
                 metrics::counter!("pharos_login_lockout_total").increment(1);
+                // An administrator is locked out like anyone else (V577:
+                // sparing the last one would hand a guesser unlimited tries
+                // at it). Say so, with the way back, in case none is left.
+                let admin = record.policy.admin;
                 tracing::warn!(
                     user.id = %record.id,
                     attempts = count,
                     limit,
+                    admin,
+                    recovery = if admin { RECOVERY_HINT } else { "" },
                     "user disabled after too many failed logins"
                 );
                 true
@@ -466,6 +484,36 @@ impl<U: UserStore> BuiltinAuth<U> {
                 false
             }
         }
+    }
+
+    /// Re-enable the account named `name` (exact name) and zero its
+    /// failed-login count in the same store write (V577). The host-side
+    /// recovery when the lockout has disabled every administrator
+    /// (`pharos admin enable-user --name …`): it writes the store directly,
+    /// so it needs no one signed in. Returns whether the account was
+    /// disabled before.
+    pub async fn enable_user(&self, name: &str) -> AuthResult<EnableUserOutcome> {
+        let record = self.users.lookup_by_name(name).await?;
+        let mut was_disabled = false;
+        self.users
+            .update_policy(record.id, FailedLogins::Reset, |mut p, _| {
+                was_disabled = p.is_disabled;
+                p.is_disabled = false;
+                Ok::<_, AuthError>(p)
+            })
+            .await?;
+        tracing::warn!(
+            user.id = %record.id,
+            user.name = %record.name,
+            was_disabled,
+            admin = record.policy.admin,
+            "user re-enabled from the host, failed-login count reset"
+        );
+        Ok(if was_disabled {
+            EnableUserOutcome::Enabled
+        } else {
+            EnableUserOutcome::AlreadyEnabled
+        })
     }
 
     /// Create a user with the given plaintext password, hashing it first.
@@ -1417,6 +1465,52 @@ mod tests {
             ),
             "{counted:?}"
         );
+    }
+
+    /// V577 (B1590 review): the lockout disables an administrator too, the
+    /// last one included, and `enable_user` (the `pharos admin enable-user`
+    /// recovery) brings the account back with a clean count, so one typo
+    /// after recovery does not lock it again; a missing name is an error.
+    /// Disarm check: an `enable_user` that keeps the count leaves the next
+    /// wrong password locking the account at once.
+    #[tokio::test]
+    async fn the_host_can_re_enable_a_locked_out_last_admin_with_a_clean_count() {
+        let auth = fresh().await;
+        let user = seed_with_limit(&auth, 2).await;
+        auth.users()
+            .update_policy(user.id, FailedLogins::Keep, |p, _| {
+                Ok::<_, AuthError>(UserPolicy { admin: true, ..p })
+            })
+            .await
+            .unwrap();
+        let _ = auth.judge("ali", &wrong()).await;
+        assert!(matches!(
+            auth.judge("ali", &wrong()).await,
+            Err(Denial::LockedOut { .. })
+        ));
+        assert!(auth.users().get(user.id).await.unwrap().policy.is_disabled);
+
+        assert_eq!(
+            auth.enable_user("ali").await.unwrap(),
+            EnableUserOutcome::Enabled
+        );
+        let back = auth.users().get(user.id).await.unwrap().policy;
+        assert!(!back.is_disabled && back.admin, "{back:?}");
+        assert!(
+            matches!(
+                auth.judge("ali", &wrong()).await,
+                Err(Denial::Refused { .. })
+            ),
+            "the count started clean"
+        );
+        assert_eq!(
+            auth.enable_user("ali").await.unwrap(),
+            EnableUserOutcome::AlreadyEnabled
+        );
+        assert!(matches!(
+            auth.enable_user("nobody").await,
+            Err(AuthError::UserNotFound)
+        ));
     }
 
     /// V577: the change-password check never moves the counter, so a stolen
