@@ -68,6 +68,15 @@ pub enum AdminOp {
         #[arg(long, env = "PHAROS_ADMIN_PASSWORD", hide_env_values = true)]
         password: String,
     },
+    /// Re-enable a user and zero their failed-login count, out-of-band. The
+    /// recovery path when sign-in lockout has disabled an account, including
+    /// the last administrator (V577): it writes the store directly, so it
+    /// works with no administrator able to sign in.
+    EnableUser {
+        /// Username to re-enable.
+        #[arg(long)]
+        name: String,
+    },
     /// Seed the known Playwright compat user (`playwright` /
     /// `playwright-test-pw`) plus a handful of placeholder items.
     /// Idempotent — re-running is a no-op for existing rows.
@@ -149,6 +158,17 @@ mod tests {
                 assert!(admin);
             }
             other => panic!("expected create-user, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_admin_enable_user() {
+        let cli = Cli::try_parse_from(["pharos", "admin", "enable-user", "--name", "ali"]).unwrap();
+        match cli.cmd {
+            Cmd::Admin {
+                op: AdminOp::EnableUser { name },
+            } => assert_eq!(name, "ali"),
+            other => panic!("expected enable-user, got {other:?}"),
         }
     }
 

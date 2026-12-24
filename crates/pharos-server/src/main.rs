@@ -164,6 +164,7 @@ async fn main() -> Result<(), AppError> {
             AdminOp::ResetPassword { name, password } => {
                 reset_password(&cfg, &name, &password).await?
             }
+            AdminOp::EnableUser { name } => enable_user(&cfg, &name).await?,
             #[cfg(debug_assertions)]
             AdminOp::SeedPlaywrightUser => seed_playwright_user(&cfg).await?,
             #[cfg(debug_assertions)]
@@ -1067,6 +1068,35 @@ async fn reset_password(cfg: &Config, name: &str, password: &str) -> Result<(), 
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     writeln!(lock, "reset password for user '{name}'")?;
+    Ok(())
+}
+
+/// Re-enable a user and zero their failed-login count (recovery path, see
+/// `cli::AdminOp::EnableUser`): the way back when the lockout disabled the
+/// last administrator (V577). Writes the store directly.
+async fn enable_user(cfg: &Config, name: &str) -> Result<(), AppError> {
+    use pharos_server::auth::{BuiltinAuth, EnableUserOutcome};
+
+    let stores = Stores::connect_with(&cfg.database.url, cfg.database.pool()).await?;
+    let auth = BuiltinAuth::new(stores.clone());
+    let outcome = auth
+        .enable_user(name)
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(format!("enable user '{name}': {e}"))))?;
+
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    match outcome {
+        EnableUserOutcome::Enabled => {
+            writeln!(lock, "enabled user '{name}'; failed-login count reset")?;
+        }
+        EnableUserOutcome::AlreadyEnabled => {
+            writeln!(
+                lock,
+                "user '{name}' was already enabled; failed-login count reset"
+            )?;
+        }
+    }
     Ok(())
 }
 
