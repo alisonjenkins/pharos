@@ -601,47 +601,85 @@ async fn set_user_policy(
 }
 
 /// Optional PATCH key (a pharos extension, not stored): the rating label the
-/// admin picked for the `MaxParentalRating` score sent beside it. Manage
-/// sends both; Jellyfin clients send only the score and are not checked.
+/// admin picked for the `MaxParentalRating` score sent beside it. Jellyfin
+/// clients send only the score and are not checked.
 const RATING_LABEL_KEY: &str = "PharosMaxParentalRatingLabel";
 
-/// A limit picked as a label must still mean that label: the rating table
-/// can change on a restart while an editor holds the old one, and a stale
-/// score would then admit, or hide, other titles than the label shown
-/// (V1603). Refuses 409 when `label`'s current score is not `sent` (or the
-/// table no longer has it), 400 when the pair is malformed.
-fn check_rating_label(
+/// Optional PATCH key (a pharos extension, not stored): every rating label
+/// the picked option showed for the score. Manage shows ratings that share a
+/// score as one option and sends all of them, so a secondary label that has
+/// since moved is caught too (V1603). Checked alongside [`RATING_LABEL_KEY`]
+/// when both come.
+const RATING_LABELS_KEY: &str = "PharosMaxParentalRatingLabels";
+
+/// The labels a patch names under [`RATING_LABEL_KEY`] (a string) and
+/// [`RATING_LABELS_KEY`] (a non-empty list of strings); 400 when either is
+/// malformed.
+fn rating_labels(
+    label: Option<&serde_json::Value>,
+    labels: Option<&serde_json::Value>,
+) -> Result<Vec<String>, actix_web::Error> {
+    let mut out = Vec::new();
+    if let Some(label) = label {
+        let Some(label) = label.as_str() else {
+            return Err(error::ErrorBadRequest(format!(
+                "{RATING_LABEL_KEY} is a rating name"
+            )));
+        };
+        out.push(label.to_string());
+    }
+    if let Some(labels) = labels {
+        let list = labels.as_array().filter(|l| !l.is_empty()).and_then(|l| {
+            l.iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        });
+        let Some(list) = list else {
+            return Err(error::ErrorBadRequest(format!(
+                "{RATING_LABELS_KEY} is a non-empty list of rating names"
+            )));
+        };
+        out.extend(list);
+    }
+    Ok(out)
+}
+
+/// A limit picked as a rating option must still mean every label the option
+/// showed: the rating table can change on a restart while an editor holds
+/// the old one, and a stale score would then admit, or hide, other titles
+/// than the labels shown (V1603). Refuses 409 naming the first label whose
+/// current score is not `sent` (or that the table no longer has), 400 when
+/// there is no score beside the labels.
+fn check_rating_labels(
     state: &AppState,
     user: &AuthUser,
     target: UserId,
-    label: &serde_json::Value,
+    labels: &[String],
     sent: Option<&serde_json::Value>,
 ) -> Result<(), actix_web::Error> {
-    let Some(label) = label.as_str() else {
-        return Err(error::ErrorBadRequest(format!(
-            "{RATING_LABEL_KEY} is a rating name"
-        )));
-    };
     let Some(sent) = sent.and_then(serde_json::Value::as_i64) else {
         return Err(error::ErrorBadRequest(format!(
-            "{RATING_LABEL_KEY} goes with a MaxParentalRating score"
+            "{RATING_LABELS_KEY} goes with a MaxParentalRating score"
         )));
     };
-    let current = state.parental_ratings.score_of(label);
-    if current.map(i64::from) == Some(sent) {
-        return Ok(());
+    for label in labels {
+        let current = state.parental_ratings.score_of(label);
+        if current.map(i64::from) == Some(sent) {
+            continue;
+        }
+        let reason = match current {
+            Some(now) => format!("rating {label} now scores {now}, not {sent}"),
+            None => format!("rating {label} is no longer in the server's rating table"),
+        };
+        tracing::warn!(
+            admin = %user.0.name, user.id = %target, label, ?labels, sent, ?current, %reason,
+            "age limit refused: the rating table changed"
+        );
+        return Err(error::ErrorConflict(format!(
+            "{reason}; reload the rating list and pick the limit again"
+        )));
     }
-    let reason = match current {
-        Some(now) => format!("rating {label} now scores {now}, not {sent}"),
-        None => format!("rating {label} is no longer in the server's rating table"),
-    };
-    tracing::warn!(
-        admin = %user.0.name, user.id = %target, label, sent, ?current, %reason,
-        "age limit refused: the rating table changed"
-    );
-    Err(error::ErrorConflict(format!(
-        "{reason}; reload the rating list and pick the limit again"
-    )))
+    Ok(())
 }
 
 /// Why a guarded user write failed inside the store's transaction.
@@ -748,8 +786,9 @@ fn merge_policy_patch(
 /// unknown field, or one pharos only projects and does not store
 /// ([`UserPolicyDto::PERSISTED_FIELDS`]), is refused (400) naming it, as it
 /// would otherwise change nothing and answer 204. A `MaxParentalRating` may
-/// come with `PharosMaxParentalRatingLabel`, the label it was picked as: a
-/// label that no longer has that score is refused (409). A patch that would leave no enabled administrator is
+/// come with `PharosMaxParentalRatingLabels`, every label the picked option
+/// showed (or the older single `PharosMaxParentalRatingLabel`): any label
+/// that no longer has that score is refused (409). A patch that would leave no enabled administrator is
 /// refused (400), checked inside the same transaction (V1603). The
 /// failed-login count resets only when the patch itself enables the account,
 /// in the same store write as the policy (V577).
@@ -765,12 +804,15 @@ async fn patch_user_policy(
         return Err(error::ErrorBadRequest("a policy patch is a JSON object"));
     };
     let mut patch = patch.clone();
-    if let Some(label) = patch.remove(RATING_LABEL_KEY) {
-        check_rating_label(
+    let label = patch.remove(RATING_LABEL_KEY);
+    let labels = patch.remove(RATING_LABELS_KEY);
+    if label.is_some() || labels.is_some() {
+        let picked = rating_labels(label.as_ref(), labels.as_ref())?;
+        check_rating_labels(
             &state,
             &user,
             target,
-            &label,
+            &picked,
             patch.get("MaxParentalRating"),
         )?;
     }

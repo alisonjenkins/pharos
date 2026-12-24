@@ -147,13 +147,14 @@ pub enum PolicyEdit {
 }
 
 /// An age rating limit as Manage picks it: the score the server compares,
-/// and the rating label the admin saw it as (`None` for a score the picker
-/// showed with no label). The server refuses the pair if the label no
-/// longer has that score, so the stored limit means what was picked (V1603).
+/// and every rating label the option showed for it (one option can name
+/// several ratings that share a score; empty for a score the picker showed
+/// with no label). The server refuses the pick if any of those labels no
+/// longer has that score, so the stored limit means what was shown (V1603).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RatingLimit {
     pub score: i32,
-    pub label: Option<String>,
+    pub labels: Vec<String>,
 }
 
 /// Jellyfin's `UnratedItem` kinds. The server treats any entry as "every
@@ -176,16 +177,13 @@ pub fn policy_patch(edit: &PolicyEdit) -> serde_json::Value {
     match edit {
         PolicyEdit::Admin(on) => serde_json::json!({ "IsAdministrator": on }),
         PolicyEdit::AgeLimit(None) => serde_json::json!({ "MaxParentalRating": null }),
-        PolicyEdit::AgeLimit(Some(RatingLimit { score, label: None })) => {
+        PolicyEdit::AgeLimit(Some(RatingLimit { score, labels })) if labels.is_empty() => {
             serde_json::json!({ "MaxParentalRating": score })
         }
         // A pharos extension, checked and not stored by the server.
-        PolicyEdit::AgeLimit(Some(RatingLimit {
-            score,
-            label: Some(label),
-        })) => serde_json::json!({
+        PolicyEdit::AgeLimit(Some(RatingLimit { score, labels })) => serde_json::json!({
             "MaxParentalRating": score,
-            "PharosMaxParentalRatingLabel": label,
+            "PharosMaxParentalRatingLabels": labels,
         }),
         PolicyEdit::HideUnrated(on) => {
             let kinds: &[&str] = if *on { UNRATED_KINDS } else { &[] };
@@ -2859,14 +2857,22 @@ mod tests {
         assert_eq!(
             policy_patch(&PolicyEdit::AgeLimit(Some(RatingLimit {
                 score: 13,
-                label: Some("PG-13".into()),
+                labels: vec!["PG-13".into()],
             }))),
-            serde_json::json!({ "MaxParentalRating": 13, "PharosMaxParentalRatingLabel": "PG-13" })
+            serde_json::json!({ "MaxParentalRating": 13, "PharosMaxParentalRatingLabels": ["PG-13"] })
+        );
+        // A group sends every label it showed (B1590 review of #1617).
+        assert_eq!(
+            policy_patch(&PolicyEdit::AgeLimit(Some(RatingLimit {
+                score: 10,
+                labels: vec!["PG".into(), "TV-PG".into()],
+            }))),
+            serde_json::json!({ "MaxParentalRating": 10, "PharosMaxParentalRatingLabels": ["PG", "TV-PG"] })
         );
         assert_eq!(
             policy_patch(&PolicyEdit::AgeLimit(Some(RatingLimit {
                 score: 7,
-                label: None,
+                labels: vec![],
             }))),
             serde_json::json!({ "MaxParentalRating": 7 })
         );

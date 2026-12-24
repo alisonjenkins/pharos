@@ -718,16 +718,18 @@ fn age_limit_options(max: Option<i32>, choices: &[RatingChoice]) -> Vec<(Option<
 }
 
 /// The edit for picking `value` (a score, or "" for no limit) in the age
-/// limit picker: the score with the first label the picker showed for it,
-/// so the server can refuse it if the rating table has changed since.
+/// limit picker: the score with every label the picker showed for it, so the
+/// server can refuse it if the rating table has changed any of them since
+/// (a group's secondary label included, V1603).
 pub fn age_limit_edit(value: &str, choices: &[RatingChoice]) -> PolicyEdit {
     PolicyEdit::AgeLimit(value.parse::<i32>().ok().map(|score| {
         RatingLimit {
             score,
-            label: choices
+            labels: choices
                 .iter()
                 .find(|c| c.score == score)
-                .and_then(|c| c.labels.first().cloned()),
+                .map(|c| c.labels.clone())
+                .unwrap_or_default(),
         }
     }))
 }
@@ -3728,21 +3730,22 @@ mod tests {
             age_limit_edit("13", &choices),
             PolicyEdit::AgeLimit(Some(RatingLimit {
                 score: 13,
-                label: Some("PG-13".into())
+                labels: vec!["PG-13".into()]
             }))
         );
         assert_eq!(
             age_limit_edit("10", &choices),
             PolicyEdit::AgeLimit(Some(RatingLimit {
                 score: 10,
-                label: Some("PG".into())
-            }))
+                labels: vec!["PG".into(), "TV-PG".into()]
+            })),
+            "a group carries every label it showed"
         );
         assert_eq!(
             age_limit_edit("7", &choices),
             PolicyEdit::AgeLimit(Some(RatingLimit {
                 score: 7,
-                label: None
+                labels: vec![]
             }))
         );
         assert_eq!(age_limit_edit("", &choices), PolicyEdit::AgeLimit(None));
@@ -3755,7 +3758,7 @@ mod tests {
     fn a_stale_rating_refusal_is_said_as_an_alert() {
         let limit = PolicyEdit::AgeLimit(Some(RatingLimit {
             score: 13,
-            label: Some("PG-13".into()),
+            labels: vec!["PG-13".into()],
         }));
         assert!(is_stale_rating_refusal(&limit, Some(409)));
         assert!(!is_stale_rating_refusal(&limit, Some(400)));
