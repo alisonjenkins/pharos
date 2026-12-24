@@ -163,14 +163,31 @@ function isVideoRequest(request, url) {
 }
 
 // The stored response for exactly this URL, else the network. `ignoreVary`
-// because the page stored it under its own request headers.
+// because the page stored it under its own request headers. The player's
+// engine asks for a master with `abr=1` (the whole ladder); a download is
+// stored under the master it negotiated, so that one answers too (B1507).
+// pharos-ui's `without_abr` makes the same.
+function withoutAbr(url) {
+  const at = url.indexOf("?");
+  if (at < 0) return url;
+  const params = url.slice(at + 1).split("&");
+  if (!params.includes("abr=1")) return url;
+  const kept = params.filter((p) => p !== "abr=1");
+  return kept.length === 0 ? url.slice(0, at) : url.slice(0, at) + "?" + kept.join("&");
+}
+
 async function downloadedVideo(request) {
   try {
     if (videoCaches === null) await (videoCachesRead || refreshVideoCaches());
-    for (const name of videoCaches) {
-      const cache = await caches.open(name);
-      const hit = await cache.match(request.url, { ignoreVary: true });
-      if (hit) return hit;
+    const keys = [request.url];
+    const stored = withoutAbr(request.url);
+    if (stored !== request.url) keys.push(stored);
+    for (const key of keys) {
+      for (const name of videoCaches) {
+        const cache = await caches.open(name);
+        const hit = await cache.match(key, { ignoreVary: true });
+        if (hit) return hit;
+      }
     }
   } catch (err) {
     // A cache that cannot be read is no reason to fail playback.

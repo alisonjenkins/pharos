@@ -1,6 +1,6 @@
 # ADR-0152: The Android app's page runs the Rust HLS engine as wasm
 
-- **Status:** Accepted
+- **Status:** Accepted; superseded in part by ADR-0165 (the Android default and the hls.js stand-in; the wasm-in-the-page design stays in force)
 - **Date:** 2026-11-20T23:53:00Z
 - **Deciders:** Alison Jenkins
 

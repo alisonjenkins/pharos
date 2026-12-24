@@ -1058,10 +1058,6 @@
             # Logos, favicons and the web manifest (crates/pharos-ui/assets/brand).
             mkdir -p $out/assets/brand
             cp crates/pharos-ui/assets/brand/*.{svg,png,ico,webmanifest} $out/assets/brand/
-            # hls.js, vendored and pinned (ADR-0035); the watch page loads it
-            # from 'self' only where the browser lacks native HLS.
-            install -Dm644 crates/pharos-ui/assets/vendor/hls.min.js $out/assets/vendor/hls.min.js
-            install -Dm644 crates/pharos-ui/assets/vendor/hls.js.LICENSE $out/assets/vendor/hls.js.LICENSE
             # JASSUB, vendored and pinned (ADR-0057); the watch page loads it
             # only to draw an ASS/SSA subtitle.
             for f in crates/pharos-ui/assets/vendor/jassub/*; do

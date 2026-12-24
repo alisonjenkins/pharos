@@ -1309,14 +1309,17 @@ pub fn offline_file_for(
     path_and_query: &str,
 ) -> Option<super::kept_video::StoredFile> {
     let user = last_user();
+    // The engine asks for a master with `abr=1`; the download stored the one
+    // it negotiated (B1507).
+    let path_and_query = super::playback::without_abr(path_and_query);
     stored_for(
         store?,
         user.as_deref(),
-        &super::kept_video::request_key(path_and_query),
+        &super::kept_video::request_key(&path_and_query),
     )
 }
 
-/// Where the phone's hls.js loads a stream from. A master the store holds
+/// Where the phone's HLS engine loads a stream from. A master the store holds
 /// for the signed-in user loads by its path and query on the page's own
 /// origin, so it and every playlist and segment it names (resolved against
 /// it) reach the local handler, which answers stored files from disk,

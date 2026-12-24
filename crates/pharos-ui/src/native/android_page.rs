@@ -44,7 +44,6 @@ use pharos_api::pharos_capnp::bootstrap;
 use pharos_client::api::{Capabilities, ClientEvent, NativeApi};
 use pharos_client::CallInfo;
 
-use super::hls_trace::{Flush, PlayTrace, Report, ENGINE_HLSJS};
 use super::machine::{Probe, SignInReply, SignOutReply};
 use super::playback::{
     Engine, FailureKind, Fatal, LibraryTransition, MediaState, OverlayEffect, PlaybackEngine,
@@ -502,8 +501,8 @@ fn leave_app() {
     }
 }
 
-/// The WebView answers `maybe` for HLS but does not play it well; hls.js
-/// over MSE does (spike 0).
+/// The WebView answers `maybe` for HLS but does not play it well; the Rust
+/// engine over MSE does (spike 0, ADR-0165).
 pub fn plays_hls() -> bool {
     false
 }
@@ -512,13 +511,8 @@ pub fn has_mse() -> bool {
     true
 }
 
-/// See [`tv_page::DEFAULT_MSE_ENGINE`].
-pub fn default_mse_engine() -> super::playback::MseEngine {
-    tv_page::DEFAULT_MSE_ENGINE
-}
-
-/// The Rust engine plays in the page when asked for; hls.js stands in for
-/// the WebView's own HLS (B1366, V1336).
+/// The Rust engine plays in the page, and stands in for the WebView's own
+/// HLS too (B1366, V1336, ADR-0165).
 pub fn hls_engine_used(picked: Engine) -> Option<(Engine, &'static str)> {
     tv_page::hls_engine_used(picked)
 }
@@ -571,7 +565,7 @@ async fn probe_capabilities() {
     let answer = |mime: &str| answers.get(mime).copied().unwrap_or_default();
     let mut caps = super::playback::capabilities(|m| answer(m).0 || answer(m).1, |m| answer(m).1);
     caps.containers = vec![tv_page::NO_DIRECT_PLAY.to_owned()];
-    // The WebView's hls.js plays the copy surface's variable-length fMP4
+    // The page's Rust engine plays the copy surface's variable-length fMP4
     // segments; the server still decides per source whether to offer it.
     caps.copy_surface = true;
     log::info!(
@@ -1514,8 +1508,8 @@ pub fn on_page_lifecycle(
     PageLifecycle(listen(Listener::Hidden(Box::new(on_hidden))))
 }
 
-/// The Rust engine (spec 031) runs in the page as its own wasm module;
-/// hls.js plays the rest of the HLS streams. Video never direct-plays
+/// The Rust engine (spec 031) runs in the page as its own wasm module and
+/// plays every HLS stream (ADR-0165). Video never direct-plays
 /// (`tv_page::NO_DIRECT_PLAY`), but a song's stream is a plain file, so a
 /// direct stream plays from the server with the media token (B1029, V988).
 pub async fn engine(kind: Engine) -> Result<Box<dyn PlaybackEngine>, String> {
@@ -1527,13 +1521,11 @@ pub async fn engine(kind: Engine) -> Result<Box<dyn PlaybackEngine>, String> {
             engine.token = wait_for_media_token().await?;
             Ok(Box::new(engine))
         }
-        Engine::RustHls => {
+        // The WebView does not play HLS itself: the Rust engine stands in
+        // for it (`tv_page::hls_engine_used`).
+        Engine::RustHls | Engine::NativeHls => {
             load_engine().await?;
             Ok(Box::new(PageEngine::default()))
-        }
-        Engine::HlsJs | Engine::NativeHls => {
-            load_hlsjs().await?;
-            Ok(Box::new(HlsJs::default()))
         }
         Engine::Unsupported => Err("this TV cannot play HLS".into()),
     }
@@ -1672,270 +1664,8 @@ impl PlaybackEngine for PageEngine {
     }
 }
 
-/// hls.js, shipped inside the app. Fetched through the proxy it waited on
-/// the server's first answer, and on a slow one (over `PROXY_DEADLINE`) the
-/// player was left with no engine and no video.
-const HLSJS: &str = include_str!("../../assets/vendor/hls.min.js");
-
-/// Run the bundled hls.js in the page once.
-async fn load_hlsjs() -> Result<(), String> {
-    let script = format!(
-        "if (window.Hls) return true; \
-         const s = document.createElement('script'); \
-         s.textContent = {}; \
-         document.head.append(s); \
-         return !!window.Hls;",
-        js_str(HLSJS)
-    );
-    let loaded = match page_eval(&script).join::<bool>().await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("hls.js ran but defined no Hls".into()),
-        Err(e) => Err(format!("hls.js: {e}")),
-    };
-    if let Err(e) = &loaded {
-        log::warn!("pharos: hls.js load failed error={e}");
-    }
-    loaded
-}
-
-/// An hls.js player in the page, at `window.__pharosHls[id]`. Its errors and
-/// fragment loads come back through the bridge; the recovery is chosen here,
-/// as on the web. Dropping it destroys the player.
-#[derive(Default)]
-struct HlsJs {
-    video_id: String,
-    listener: Option<u64>,
-    /// Which attach made the page's player, so a late `Drop` eval cannot
-    /// destroy the one a later attach put at the same id.
-    generation: u64,
-    /// The play's start, seeks, stalls and summaries (V1337); ended once,
-    /// when the play fails, is replaced or dropped.
-    trace: Option<Rc<RefCell<PlayTrace>>>,
-    media_listener: Option<u64>,
-}
-
-impl HlsJs {
-    /// Ends the current play's trace and stops listening to its element.
-    fn end_trace(&mut self, flush: Flush) {
-        if let Some(listener) = self.media_listener.take() {
-            unlisten(listener);
-        }
-        if let Some(trace) = self.trace.take() {
-            let reports = trace.borrow_mut().finish(flush, trace_now());
-            emit_trace(reports);
-        }
-    }
-}
-
-/// Sends what a play's trace reports: the log line, then the client event.
-fn emit_trace(reports: Vec<Report>) {
-    for report in reports {
-        if report.is_warn() {
-            warn(&report.line(ENGINE_HLSJS));
-        } else {
-            info(&report.line(ENGINE_HLSJS));
-        }
-        report_event(report.event(current_path(), ENGINE_HLSJS));
-    }
-}
-
-/// The trace's clock: ms since the app started.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn trace_now() -> u64 {
-    now_ms().max(0.0) as u64
-}
-
-/// Attach generations, shared by hls.js and direct players.
+/// Attach generations, shared by the engine and direct players.
 static NEXT_HLS: AtomicU64 = AtomicU64::new(1);
-
-impl PlaybackEngine for HlsJs {
-    fn attach(
-        &mut self,
-        video_id: &str,
-        url: &str,
-        start_ms: u64,
-        on_fatal: super::playback::OnFatal,
-        on_fragment: super::playback::OnFragment,
-    ) -> Result<(), String> {
-        let id = video_id.to_owned();
-        let budget = RefCell::new(super::playback::RecoveryBudget::new());
-        let log_url = url.split('?').next().unwrap_or_default().to_owned();
-        // A re-attach ends the old play's trace before the new one starts.
-        self.end_trace(Flush::Closed);
-        let trace = Rc::new(RefCell::new(PlayTrace::new(trace_now(), start_ms)));
-        let on_event = {
-            let id = id.clone();
-            let trace = Rc::clone(&trace);
-            move |event: tv_page::HlsEvent| match event {
-                tv_page::HlsEvent::Frag {
-                    bytes,
-                    load_ms,
-                    media_ms,
-                    track,
-                    ..
-                } => {
-                    if track == tv_page::FragTrack::Audio {
-                        return;
-                    }
-                    {
-                        let mut budget = budget.borrow_mut();
-                        budget.fragment_loaded();
-                        // Loads keep coming while playing: each one checks
-                        // whether the play head has passed the last rebuild.
-                        budget.play_head(position_ms(&id));
-                    }
-                    // Every load ends a failure, even a cache hit with no
-                    // timing; the watch decides what counts as a sample.
-                    on_fragment(super::playback::FragmentEvent::Loaded(
-                        super::playback::FragmentLoad {
-                            bytes,
-                            load_ms,
-                            media_ms,
-                        },
-                    ));
-                }
-                tv_page::HlsEvent::Buffered {
-                    bytes,
-                    load_ms,
-                    sn,
-                    ttfb_ms,
-                    track,
-                } => {
-                    let appended = tv_page::appended_of(sn, bytes, ttfb_ms, load_ms, track);
-                    let summary = trace.borrow_mut().appended(appended, trace_now());
-                    emit_trace(summary.into_iter().collect());
-                }
-                tv_page::HlsEvent::Error {
-                    kind,
-                    details,
-                    fatal: false,
-                    status,
-                } if super::playback::hls_refusal(&kind, status, false).is_none() => {
-                    if let Some(event) = super::playback::fragment_load_event(&kind, &details) {
-                        on_fragment(event);
-                    }
-                    log::warn!(
-                        "pharos: playback error engine=hlsjs type={kind} details={details} status={status} fatal=false url={log_url}"
-                    );
-                }
-                tv_page::HlsEvent::Error {
-                    kind,
-                    details,
-                    fatal,
-                    status,
-                } => {
-                    // The stream is in trouble: show the player's own state,
-                    // not the turn, as the browser does.
-                    turn_call(tv_turn::Call::CancelCurrent("engine-fatal"));
-                    if let Some(event) = super::playback::fragment_load_event(&kind, &details) {
-                        on_fragment(event);
-                    }
-                    let mut budget = budget.borrow_mut();
-                    budget.play_head(position_ms(&id));
-                    let action = super::playback::hls_refusal(&kind, status, fatal)
-                        .unwrap_or_else(|| budget.on_fatal(&kind, &details));
-                    log::warn!(
-                        "pharos: playback error engine=hlsjs type={kind} details={details} status={status} fatal={fatal} action={} attempt={} url={log_url}",
-                        action.label(),
-                        budget.attempts(&kind)
-                    );
-                    let p = format!("window.__pharosHls && window.__pharosHls[{}]", js_str(&id));
-                    match action {
-                        super::playback::Recovery::StartLoad => {
-                            run(format!("const p = {p}; if (p) p.startLoad();"));
-                        }
-                        super::playback::Recovery::RecoverMedia => {
-                            run(format!("const p = {p}; if (p) p.recoverMediaError();"));
-                        }
-                        super::playback::Recovery::Fail => {
-                            let reports = trace.borrow_mut().finish(Flush::Fatal, trace_now());
-                            emit_trace(reports);
-                            // A refusal hls.js has not given up on yet stops here.
-                            run(format!("const p = {p}; if (p) p.stopLoad();"));
-                            on_fatal(Fatal::from_hls_answer(&kind, &details, status));
-                        }
-                    }
-                }
-            }
-        };
-        if let Some(old) = self.listener.take() {
-            unlisten(old);
-        }
-        self.listener = Some(listen(Listener::Hls(id.clone(), Box::new(on_event))));
-        let on_media = {
-            let trace = Rc::clone(&trace);
-            move |media: &tv_page::Media| {
-                let Some(signal) = tv_page::signal_of(&media.ev, media.tick) else {
-                    return;
-                };
-                let clip = tv_page::clip_of(media, trace_now());
-                let reports = trace.borrow_mut().observe(signal, &clip);
-                emit_trace(reports);
-            }
-        };
-        self.media_listener = Some(listen(Listener::Media(id.clone(), Box::new(on_media))));
-        self.trace = Some(trace);
-        self.video_id = id.clone();
-        self.generation = NEXT_HLS.fetch_add(1, Ordering::Relaxed);
-        // The previous source's state must not answer for this one:
-        // `video_metadata` would resolve on its `ready` at once.
-        lock(&MEDIA).remove(&id);
-        let start = super::playback::hls_start_position(start_ms);
-        run(format!(
-            r#"
-const id = {id};
-const v = document.getElementById(id);
-if (!v) throw new Error("no <video id=" + id + ">");
-window.__pharosHls = window.__pharosHls || {{}};
-if (window.__pharosHls[id]) window.__pharosHls[id].destroy();
-const token = {token};
-// The G08 has 2.4 GB and swaps: keep 10 s behind the playhead (the
-// default keeps all it can, ~70 s seen) and at most 60 s or 40 MB ahead.
-const h = new Hls({{
-  startPosition: {start},
-  backBufferLength: 10,
-  maxBufferLength: 30,
-  maxMaxBufferLength: 60,
-  maxBufferSize: 40 * 1000 * 1000,
-  xhrSetup: {xhr_setup},
-}});
-h.__pharosGen = {generation};
-window.__pharosHls[id] = h;
-const send = (m) => window.__pharosSend && window.__pharosSend(Object.assign({{ t: "hls", id }}, m));
-h.on(Hls.Events.ERROR, (_, d) => send({{ ev: "error", kind: String(d.type), details: String(d.details), fatal: !!d.fatal, status: (d.response && d.response.code) || 0 }}));
-const fragStats = (ev, d) => {{
-  if (!d.frag || (d.frag.type !== "main" && d.frag.type !== "audio")) return null;
-  const st = d.frag.stats || d.stats || {{}};
-  const l = st.loading || {{}};
-  const from = l.first > 0 ? l.first : l.start;
-  return {{ ev, track: d.frag.type, sn: typeof d.frag.sn === "number" ? d.frag.sn : 0,
-         ttfb_ms: Math.max(0, Math.round((l.first || 0) - (l.start || 0))),
-         bytes: Math.max(0, Math.round(st.loaded || 0)),
-         load_ms: Math.max(0, Math.round((l.end || 0) - (from || 0))),
-         media_ms: Math.max(0, Math.round((d.frag.duration || 0) * 1000)) }};
-}};
-h.on(Hls.Events.FRAG_LOADED, (_, d) => {{
-  const m = fragStats("frag", d);
-  if (m) send(m);
-}});
-h.on(Hls.Events.FRAG_BUFFERED, (_, d) => {{
-  const m = fragStats("buffered", d);
-  if (m) send(m);
-}});
-v.setAttribute({mark}, "hlsjs");
-h.loadSource({url});
-h.attachMedia(v);
-"#,
-            id = js_str(&id),
-            mark = js_str(super::resume::ENGINE_MARK),
-            url = js_str(&hls_source(url)),
-            token = android::token().map_or_else(|| "null".to_owned(), |t| js_str(&t)),
-            generation = self.generation,
-            xhr_setup = super::playback::HLS_XHR_SETUP,
-        ));
-        Ok(())
-    }
-}
 
 /// The Media-scoped token (ADR-0058) a directly played element's `src`
 /// carries, kept fresh by [`keep_media_token`] for the open session.
@@ -2108,12 +1838,12 @@ impl Drop for DirectMedia {
     }
 }
 
-/// The server's own address for a stream path. hls.js loads the playlists
-/// and segments straight from the server, with the token in a header (the
-/// server allows the app's origin): through the page proxy each segment
-/// held a WebView request thread, a JNI copy of the body and the 8 s proxy
-/// deadline.
-/// The URL hls.js loads `url` from, logged with its reason: a downloaded
+/// The server's own address for a stream path. The page's engine loads the
+/// playlists and segments straight from the server, with the token in a
+/// header (the server allows the app's origin): through the page proxy each
+/// segment held a WebView request thread, a JNI copy of the body and the 8 s
+/// proxy deadline.
+/// The URL the page's engine loads `url` from, logged with its reason: a downloaded
 /// master through the page's own origin (the local handler answers it and
 /// everything under it from disk), anything else from the server
 /// (`direct_url`).
@@ -2141,26 +1871,6 @@ fn direct_url(base: &str, url: &str) -> String {
         tv_page::server_url(base, url)
     } else {
         url.to_owned()
-    }
-}
-
-impl Drop for HlsJs {
-    fn drop(&mut self) {
-        self.end_trace(Flush::Closed);
-        if let Some(listener) = self.listener.take() {
-            unlisten(listener);
-        }
-        if self.video_id.is_empty() {
-            return;
-        }
-        run(format!(
-            "const id = {}; const h = window.__pharosHls && window.__pharosHls[id]; \
-             if (h && h.__pharosGen === {}) {{ h.destroy(); delete window.__pharosHls[id]; }}",
-            js_str(&self.video_id),
-            self.generation
-        ));
-        // MEDIA is left alone: a newer engine may already own this id, and
-        // its attach cleared the entry for itself.
     }
 }
 
@@ -2529,8 +2239,6 @@ enum Listener {
     Back(Box<dyn FnMut() -> bool>),
     /// The remote's Back at the first page; true when it used the press.
     Root(Box<dyn FnMut() -> bool>),
-    /// hls.js events for the player on one media element.
-    Hls(String, Box<dyn FnMut(tv_page::HlsEvent)>),
     /// The page's Rust HLS engine's events for the play one attach started
     /// on one media element: its id and its generation.
     Engine(String, u64, Box<dyn FnMut(tv_page::EngineEvent)>),
@@ -3183,17 +2891,6 @@ fn on_bridge(message: Bridge) {
                 }
             }
         }
-        Bridge::Hls { id, event } => {
-            for f in &listeners {
-                if let Ok(mut f) = f.try_lock() {
-                    if let Listener::Hls(on, f) = &mut f.0 {
-                        if *on == id {
-                            f(event.clone());
-                        }
-                    }
-                }
-            }
-        }
         Bridge::Engine { id, gen, event } => match event {
             tv_page::EngineEvent::Line { warn: true, text } => log::warn!("{text}"),
             tv_page::EngineEvent::Line { warn: false, text } => log::info!("{text}"),
@@ -3413,7 +3110,7 @@ const PASSED_ON: [&str; 2] = ["accept", "if-none-match"];
 /// and then panics (`recv_timeout(..).unwrap()` in wry's android module),
 /// which wedges the app. A first transcoded segment, a resume point deep
 /// into a title in particular, can take the server longer than that. A 503
-/// instead is an ordinary load error that hls.js retries.
+/// instead is an ordinary load error that the engine retries.
 const PROXY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
 /// The most redirects one proxied request follows.
 const PROXY_REDIRECTS: usize = 5;

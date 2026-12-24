@@ -116,8 +116,8 @@ test.describe("pharos Dioxus UI watch together", () => {
   // B761/V711: starting a group from the player while the video plays must
   // not seek or stall it. It did: the group's play is struck at the place the
   // group was made, a moment behind the video, and the session seeked back to
-  // it, so the video rebuffered (worst on the HLS engines, which flush).
-  for (const engine of ["direct", "hlsjs", "rust"] as const) {
+  // it, so the video rebuffered (worst on the HLS engine, which flushes).
+  for (const engine of ["direct", "rust"] as const) {
     test(`starting a group mid-playback leaves the video playing smoothly (${engine})`, async ({
       browser,
       request,

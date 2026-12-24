@@ -26,9 +26,9 @@ use super::kept_video::{
     absolute_url, apply_plan, cache_name, cap_from_stored, cap_selected, check_not_kept, find,
     fits, insert_front, interrupted, is_retryable, is_server_failure, missing_files,
     needs_admission, new_record, progress_due, put_is_retryable, renewal, renewed_record,
-    reserved_by, retry_delay_secs, stale_files, still_needed, take, url_path, used_by,
-    KeepVideoRefusal, KeepVideoRequest, KeptState, KeptVideo, RunIds, VideoStore, CAP_KEY,
-    RECORDS_KEY,
+    reserved_by, retry_delay_secs, shell_holds_app, stale_files, still_needed, take, url_path,
+    used_by, KeepVideoRefusal, KeepVideoRequest, KeptState, KeptVideo, RunIds, VideoStore, CAP_KEY,
+    RECORDS_KEY, SHELL_PREFIX,
 };
 use super::platform::{self, info, warn};
 
@@ -681,13 +681,57 @@ async fn download(user: &str, item: &str, run: u64, resume: bool) -> Result<u64,
     }
     drop(results);
 
-    warm_player_script().await.map_err(|reason| {
+    // The player is the app's own wasm (ADR-0165): the video is Ready only
+    // when the worker's shell cache holds the app, else it cannot start
+    // offline.
+    let shell = shell_ready().await.map_err(|reason| {
         warn(&format!(
-            "pharos: video keep player script failed item={item} reason={reason}"
+            "pharos: video keep app shell missing item={item} reason={reason}"
         ));
         Stop::Failed(reason)
     })?;
+    info(&format!(
+        "pharos: video keep app shell ok item={item} cache={shell}"
+    ));
     Ok(if bytes == 0 { estimate } else { bytes })
+}
+
+/// The newest `pharos-shell-*` cache that holds the app's page and wasm,
+/// by name; errs naming what is missing (no worker cache on a first visit,
+/// or a shell without the app).
+async fn shell_ready() -> Result<String, String> {
+    let storage = caches()?;
+    let names: js_sys::Array = JsFuture::from(storage.keys())
+        .await
+        .map_err(|e| describe(&e))?
+        .into();
+    let shells: Vec<String> = names
+        .iter()
+        .filter_map(|k| k.as_string())
+        .filter(|k| k.starts_with(SHELL_PREFIX))
+        .collect();
+    let mut last = "no service worker cache".to_owned();
+    for shell in shells.into_iter().rev() {
+        let cache: web_sys::Cache = JsFuture::from(storage.open(&shell))
+            .await
+            .map_err(|e| describe(&e))?
+            .dyn_into()
+            .map_err(|e| describe(&e))?;
+        let requests: js_sys::Array = JsFuture::from(cache.keys())
+            .await
+            .map_err(|e| describe(&e))?
+            .into();
+        let keys: Vec<String> = requests
+            .iter()
+            .filter_map(|r| r.dyn_into::<web_sys::Request>().ok())
+            .map(|r| r.url())
+            .collect();
+        match shell_holds_app(&shell, &keys) {
+            Ok(()) => return Ok(shell),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 async fn is_cached(cache: &web_sys::Cache, url: &str) -> bool {
@@ -813,68 +857,6 @@ fn publish(user: &str, item: &str, run: u64, done: usize, total: u32, bytes: u64
     if alive && (force || progress_due(LAST_SAVE_MS.with(Cell::get), js_sys::Date::now())) {
         let _ = save();
     }
-}
-
-/// Fetches the player script so the service worker stores it, and checks it
-/// did: an offline start cannot play without it. Errs naming the cause.
-async fn warm_player_script() -> Result<(), String> {
-    let window = web_sys::window().ok_or("no window")?;
-    let response: web_sys::Response = JsFuture::from(window.fetch_with_str(platform::HLSJS_SRC))
-        .await
-        .map_err(|e| format!("player script fetch failed: {}", describe(&e)))?
-        .dyn_into()
-        .map_err(|e| describe(&e))?;
-    if !response.ok() {
-        return Err(format!(
-            "player script {} answered {}",
-            url_path(platform::HLSJS_SRC),
-            response.status()
-        ));
-    }
-    if let Ok(p) = response.blob() {
-        let _ = JsFuture::from(p).await;
-    }
-    let key = absolute_url(&origin(), platform::HLSJS_SRC);
-    let storage = caches()?;
-    // The worker stores it after answering, so give it a moment.
-    for attempt in 0..5 {
-        let hit = JsFuture::from(storage.match_with_str(&key)).await;
-        if hit.is_ok_and(|v| !v.is_undefined()) {
-            info(&format!(
-                "pharos: video keep player script cached attempt={attempt}"
-            ));
-            return Ok(());
-        }
-        platform::sleep_ms(300).await;
-    }
-    // No worker controls this page yet (a first visit): store it in the
-    // shell's cache ourselves, where the worker looks for it offline.
-    let keys: js_sys::Array = JsFuture::from(storage.keys())
-        .await
-        .map_err(|e| describe(&e))?
-        .into();
-    let shell = keys
-        .iter()
-        .filter_map(|k| k.as_string())
-        .find(|k| k.starts_with("pharos-shell-"));
-    let Some(shell) = shell else {
-        return Err(format!(
-            "player script {} not stored: no service worker cache",
-            url_path(platform::HLSJS_SRC)
-        ));
-    };
-    let cache: web_sys::Cache = JsFuture::from(storage.open(&shell))
-        .await
-        .map_err(|e| describe(&e))?
-        .dyn_into()
-        .map_err(|e| describe(&e))?;
-    JsFuture::from(cache.add_with_str(&key))
-        .await
-        .map_err(|e| format!("player script not stored in {shell}: {}", describe(&e)))?;
-    info(&format!(
-        "pharos: video keep player script stored by page cache={shell}"
-    ));
-    Ok(())
 }
 
 async fn run(user: String, item: String, id: u64, resume: bool) {
@@ -1105,18 +1087,6 @@ pub fn register() {
     wasm_bindgen_futures::spawn_local(async {
         let _ = measure_free().await;
     });
-    if with_list(|l| l.iter().any(KeptVideo::ready)) {
-        // A shell deploy drops the cached player script; fetch it again
-        // while online so a ready video still plays offline.
-        wasm_bindgen_futures::spawn_local(async {
-            match warm_player_script().await {
-                Ok(()) => info("pharos: video player script refreshed"),
-                Err(e) => warn(&format!(
-                    "pharos: video player script refresh failed reason={e}"
-                )),
-            }
-        });
-    }
     for v in restart {
         info(&format!(
             "pharos: video keep resume item={} files={}",

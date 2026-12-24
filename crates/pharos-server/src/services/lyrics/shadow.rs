@@ -110,11 +110,17 @@ fn show_score(score: Option<u16>) -> String {
     )
 }
 
-/// Compares `offset_ms`, the line count, then line by line each line's word
-/// count, each word's `at` and `start_ms`, and the line's score within
-/// [`SCORE_TOLERANCE`], in that order; `None` when all are equal. A score on
-/// one side only is a difference.
+/// Compares the lyrics-mismatch verdict (B1479), `offset_ms`, the line
+/// count, then line by line each line's word count, each word's `at` and
+/// `start_ms`, and the line's score within [`SCORE_TOLERANCE`], in that
+/// order; `None` when all are equal. A score on one side only is a
+/// difference. The verdict compares only whether each side gave one, never
+/// what either heard.
 pub fn compare(primary: &Aligned, shadow: &Aligned) -> Option<Difference> {
+    let (pm, sm) = (primary.mismatch.is_some(), shadow.mismatch.is_some());
+    if pm != sm {
+        return differs("mismatch".into(), pm, sm);
+    }
     if primary.offset_ms != shadow.offset_ms {
         return differs("offset_ms".into(), primary.offset_ms, shadow.offset_ms);
     }
@@ -341,6 +347,7 @@ pub(super) mod tests {
                 .collect(),
             offset_ms,
             scores: vec![None; lines.len()],
+            mismatch: None,
         }
     }
 
@@ -525,6 +532,31 @@ pub(super) mod tests {
                 })
             );
         }
+    }
+
+    /// B1479: a lyrics-mismatch verdict on one side only is a difference,
+    /// named without the transcript, even when the timings agree.
+    /// Disarm check: with the verdict not compared, this reports a match.
+    #[test]
+    fn a_mismatch_verdict_on_one_side_only_is_a_difference() {
+        let a = answer(120, &[&[(0, 1000)]]);
+        let mut rejected = a.clone();
+        rejected.mismatch = Some(crate::services::lyrics::align::Heard {
+            text_recall: Some(40),
+            heard_words: 90,
+            text: "grey gulls wheel".into(),
+        });
+        let got = compare(&a, &rejected).expect("the verdicts differ");
+        assert_eq!(
+            got,
+            Difference {
+                field: "mismatch".into(),
+                primary: "false".into(),
+                shadow: "true".into()
+            }
+        );
+        assert!(!format!("{got:?}").contains("gulls"));
+        assert_eq!(compare(&rejected, &rejected.clone()), None);
     }
 
     fn scored(mut a: Aligned, scores: &[Option<u16>]) -> Aligned {

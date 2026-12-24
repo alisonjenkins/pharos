@@ -4,10 +4,8 @@
 //! a login answer reads as the sign-in form's status, and the messages the
 //! page's script sends into Rust.
 
-use pharos_hls::planner::Track;
 use serde::{Deserialize, Serialize};
 
-use super::hls_trace::{Appended, Clip, Signal};
 use super::shell::Shell;
 
 /// The server a build points at when nothing is stored: `PHAROS_TV_SERVER`
@@ -1384,12 +1382,6 @@ pub enum Bridge {
     StyledResize { run: u64 },
     /// A media element's state, after any of its events.
     Media(Media),
-    /// An hls.js event on the player for `id`.
-    Hls {
-        id: String,
-        #[serde(flatten)]
-        event: HlsEvent,
-    },
     /// What the page's Rust HLS engine reports for the player on `id`, from
     /// the play attach `gen` started: a late event of an earlier play on the
     /// same element must not reach the play after it.
@@ -1559,50 +1551,6 @@ fn secs_to_ms(s: f64) -> u64 {
     }
 }
 
-/// What hls.js reported.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "ev", rename_all = "lowercase")]
-pub enum HlsEvent {
-    /// `Hls.Events.ERROR`: its `type` and `details`, and the HTTP status its
-    /// fetch got (0 for none).
-    Error {
-        kind: String,
-        details: String,
-        fatal: bool,
-        #[serde(default)]
-        status: u16,
-    },
-    /// `Hls.Events.FRAG_LOADED` for a main or audio fragment.
-    Frag {
-        bytes: u64,
-        load_ms: u64,
-        media_ms: u64,
-        /// The fragment's sequence number.
-        #[serde(default)]
-        sn: u64,
-        /// Request start to first byte, ms.
-        #[serde(default)]
-        ttfb_ms: u64,
-        #[serde(default)]
-        track: FragTrack,
-    },
-    /// `Hls.Events.FRAG_BUFFERED`: a main or audio fragment parsed and
-    /// appended to the source buffer. Its numbers are the download's, as in
-    /// [`HlsEvent::Frag`].
-    Buffered {
-        #[serde(default)]
-        bytes: u64,
-        #[serde(default)]
-        load_ms: u64,
-        #[serde(default)]
-        sn: u64,
-        #[serde(default)]
-        ttfb_ms: u64,
-        #[serde(default)]
-        track: FragTrack,
-    },
-}
-
 /// What the page's Rust HLS engine (`hls_page`, the `pharos-tv-hls` module)
 /// reports to the app, which owns the log, the telemetry and the player's
 /// state. The engine writes it as JSON; the bridge reads it back.
@@ -1718,70 +1666,15 @@ pub fn engine_client_event(
     })
 }
 
-/// What plays HLS in the Android apps when the Playback setting is unset:
-/// still hls.js, until the Pharos engine has been watched on a TV and a phone
-/// (ADR-0151, T031-49).
-pub const DEFAULT_MSE_ENGINE: super::playback::MseEngine = super::playback::MseEngine::HlsJs;
-
 /// Which engine the Android app really plays for a pick, and why, when it is
-/// another one. The Rust engine runs in the page; the WebView does not play
-/// HLS itself, so hls.js stands in for that (B1366, V1336).
+/// another one. The Rust engine runs in the page and plays every HLS stream:
+/// the WebView does not play HLS itself, so the Rust engine stands in for
+/// that too (B1366, V1336, ADR-0165).
 pub fn hls_engine_used(
     picked: super::playback::Engine,
 ) -> Option<(super::playback::Engine, &'static str)> {
     use super::playback::Engine;
-    matches!(picked, Engine::NativeHls).then_some((Engine::HlsJs, "android"))
-}
-
-/// Which rendition a loaded fragment belongs to (hls.js's `frag.type`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FragTrack {
-    #[default]
-    Main,
-    Audio,
-}
-
-/// The play trace's signal for a media event, `None` for an event the
-/// trace does not read (B1367, V1337). A `timeupdate` reaches Rust only as a
-/// tick.
-pub fn signal_of(ev: &str, tick: bool) -> Option<Signal> {
-    match ev {
-        "playing" => Some(Signal::Playing),
-        "waiting" => Some(Signal::Waiting),
-        "seeking" => Some(Signal::Seeking),
-        "seeked" => Some(Signal::Seeked),
-        "pause" => Some(Signal::Pause),
-        "timeupdate" if tick => Some(Signal::TimeUpdate),
-        _ => None,
-    }
-}
-
-/// The `<video>` as the trace reads it at `now_ms`.
-pub fn clip_of(media: &Media, now_ms: u64) -> Clip {
-    Clip {
-        now_ms,
-        position_ms: secs_to_ms(media.pos),
-        paused: media.paused,
-        ready_state: media.ready,
-        network_state: media.ns,
-        forward_ms: media.fwd,
-        buffered: media.buffered.clone(),
-    }
-}
-
-/// The trace's appended segment for a loaded fragment.
-pub fn appended_of(sn: u64, bytes: u64, ttfb_ms: u64, load_ms: u64, track: FragTrack) -> Appended {
-    Appended {
-        track: match track {
-            FragTrack::Main => Track::Video,
-            FragTrack::Audio => Track::Audio,
-        },
-        index: usize::try_from(sn).unwrap_or_default(),
-        bytes,
-        ttfb_ms,
-        load_ms,
-    }
+    matches!(picked, Engine::NativeHls).then_some((Engine::RustHls, "android"))
 }
 
 /// Read one bridge message; `None` for anything unknown.
@@ -2832,13 +2725,13 @@ mod tests {
             kind: ClientEventKind::PlaybackError,
             level: ClientLevel::Error,
             route: "/watch/1".to_owned(),
-            fields: vec![("engine", "hlsjs".to_owned())],
+            fields: vec![("engine", "rust".to_owned())],
         };
         let once = tagged(event);
         assert_eq!(
             once.fields,
             vec![
-                ("engine", "hlsjs".to_owned()),
+                ("engine", "rust".to_owned()),
                 ("client", "android-tv".to_owned())
             ]
         );
@@ -3810,11 +3703,6 @@ process.stdout.write(JSON.stringify({
             0,
             "a gap at the play head draws no range"
         );
-        assert_eq!(
-            signal_of("progress", false),
-            None,
-            "a progress is not a trace signal"
-        );
     }
 
     /// B1367: the page sends the event type, network state and forward
@@ -3831,63 +3719,6 @@ process.stdout.write(JSON.stringify({
         assert_eq!(
             (m.ev.as_str(), m.ns, m.fwd, m.buffered.as_str()),
             ("waiting", 2, 0, "0-9000,12000-15000")
-        );
-    }
-
-    /// B1367, V1337: the media events the trace reads, and only those.
-    #[test]
-    fn the_trace_reads_playing_waiting_seeks_pause_and_ticks() {
-        assert_eq!(signal_of("playing", false), Some(Signal::Playing));
-        assert_eq!(signal_of("waiting", false), Some(Signal::Waiting));
-        assert_eq!(signal_of("seeking", false), Some(Signal::Seeking));
-        assert_eq!(signal_of("seeked", false), Some(Signal::Seeked));
-        assert_eq!(signal_of("pause", false), Some(Signal::Pause));
-        assert_eq!(signal_of("timeupdate", true), Some(Signal::TimeUpdate));
-        for ignored in ["play", "canplay", "volumechange", "ended", "emptied", ""] {
-            assert_eq!(signal_of(ignored, false), None, "{ignored}");
-        }
-        assert_eq!(signal_of("timeupdate", false), None, "a throttled-out one");
-        assert_eq!(signal_of("", true), None, "a tick with no event type");
-    }
-
-    #[test]
-    fn a_clip_carries_the_media_state_the_trace_reads() {
-        let v = serde_json::json!({"t": "media", "id": "v", "pos": 12.3456, "dur": 20.0,
-            "paused": true, "ended": false, "seeking": false, "ready": 2, "vol": 1.0,
-            "muted": false, "ev": "waiting", "ns": 2, "fwd": 40, "buffered": "0-12400"});
-        let Some(Bridge::Media(m)) = parse_bridge(&v) else {
-            panic!("not media");
-        };
-        assert_eq!(
-            clip_of(&m, 9_000),
-            Clip {
-                now_ms: 9_000,
-                position_ms: 12_346,
-                paused: true,
-                ready_state: 2,
-                network_state: 2,
-                forward_ms: 40,
-                buffered: "0-12400".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn a_fragment_is_an_appended_segment_on_its_own_track() {
-        let video = appended_of(7, 1_000, 30, 200, FragTrack::Main);
-        assert_eq!(
-            (
-                video.track,
-                video.index,
-                video.bytes,
-                video.ttfb_ms,
-                video.load_ms
-            ),
-            (Track::Video, 7, 1_000, 30, 200)
-        );
-        assert_eq!(
-            appended_of(7, 1, 1, 1, FragTrack::Audio).track,
-            Track::Audio
         );
     }
 
@@ -3921,108 +3752,6 @@ process.stdout.write(JSON.stringify({
         };
         assert!(!forwards_to_player(" ", on_button));
         assert!(forwards_to_player("ArrowRight", on_button));
-    }
-
-    #[test]
-    fn hls_events_parse() {
-        let e = serde_json::json!({"t": "hls", "id": "v", "ev": "error",
-            "kind": "networkError", "details": "fragLoadError", "fatal": true});
-        assert_eq!(
-            parse_bridge(&e),
-            Some(Bridge::Hls {
-                id: "v".into(),
-                event: HlsEvent::Error {
-                    kind: "networkError".into(),
-                    details: "fragLoadError".into(),
-                    fatal: true,
-                    status: 0,
-                }
-            })
-        );
-        let refused = serde_json::json!({"t": "hls", "id": "v", "ev": "error",
-            "kind": "networkError", "details": "fragLoadError", "fatal": false, "status": 401});
-        assert!(matches!(
-            parse_bridge(&refused),
-            Some(Bridge::Hls {
-                event: HlsEvent::Error { status: 401, .. },
-                ..
-            })
-        ));
-        let f = serde_json::json!({"t": "hls", "id": "v", "ev": "frag",
-            "bytes": 10, "load_ms": 2, "media_ms": 4000});
-        assert_eq!(
-            parse_bridge(&f),
-            Some(Bridge::Hls {
-                id: "v".into(),
-                event: HlsEvent::Frag {
-                    bytes: 10,
-                    load_ms: 2,
-                    media_ms: 4000,
-                    sn: 0,
-                    ttfb_ms: 0,
-                    track: FragTrack::Main,
-                }
-            }),
-            "an old message is a main fragment with no number"
-        );
-    }
-
-    /// B1367: a fragment says which rendition it is, its number and its
-    /// time to first byte.
-    #[test]
-    fn a_fragment_names_its_track_number_and_first_byte() {
-        let f = serde_json::json!({"t": "hls", "id": "v", "ev": "frag",
-            "bytes": 10, "load_ms": 2, "media_ms": 4000,
-            "sn": 7, "ttfb_ms": 35, "track": "audio"});
-        assert_eq!(
-            parse_bridge(&f),
-            Some(Bridge::Hls {
-                id: "v".into(),
-                event: HlsEvent::Frag {
-                    bytes: 10,
-                    load_ms: 2,
-                    media_ms: 4000,
-                    sn: 7,
-                    ttfb_ms: 35,
-                    track: FragTrack::Audio,
-                }
-            })
-        );
-    }
-
-    /// B1367: the play trace counts a segment once it is appended, which
-    /// hls.js says with `FRAG_BUFFERED`, not when the download ends.
-    #[test]
-    fn a_buffered_fragment_parses_with_defaults() {
-        let b = serde_json::json!({"t": "hls", "id": "v", "ev": "buffered",
-            "bytes": 10, "load_ms": 2, "sn": 7, "ttfb_ms": 35, "track": "audio"});
-        assert_eq!(
-            parse_bridge(&b),
-            Some(Bridge::Hls {
-                id: "v".into(),
-                event: HlsEvent::Buffered {
-                    bytes: 10,
-                    load_ms: 2,
-                    sn: 7,
-                    ttfb_ms: 35,
-                    track: FragTrack::Audio,
-                }
-            })
-        );
-        let bare = serde_json::json!({"t": "hls", "id": "v", "ev": "buffered"});
-        assert_eq!(
-            parse_bridge(&bare),
-            Some(Bridge::Hls {
-                id: "v".into(),
-                event: HlsEvent::Buffered {
-                    bytes: 0,
-                    load_ms: 0,
-                    sn: 0,
-                    ttfb_ms: 0,
-                    track: FragTrack::Main,
-                }
-            })
-        );
     }
 
     #[test]
@@ -4166,11 +3895,10 @@ process.stdout.write(JSON.stringify({
     fn the_android_app_plays_the_rust_engine_and_swaps_only_native_hls() {
         use crate::native::playback::Engine;
         assert_eq!(hls_engine_used(Engine::RustHls), None);
-        assert_eq!(hls_engine_used(Engine::HlsJs), None);
         assert_eq!(hls_engine_used(Engine::Direct), None);
         assert_eq!(
             hls_engine_used(Engine::NativeHls),
-            Some((Engine::HlsJs, "android"))
+            Some((Engine::RustHls, "android"))
         );
     }
 
@@ -4227,9 +3955,15 @@ process.stdout.write(JSON.stringify({
         assert!(script.contains("e.gen === 7"), "{script}");
     }
 
-    /// V1505: Android stays on hls.js until the engine is watched on a device.
+    /// V1506: every HLS stream the Android app plays, whatever was picked,
+    /// plays on the Rust engine (ADR-0165).
     #[test]
-    fn android_keeps_hlsjs_as_its_default() {
-        assert_eq!(DEFAULT_MSE_ENGINE, super::super::playback::MseEngine::HlsJs);
+    fn every_android_hls_play_is_the_rust_engine() {
+        use crate::native::playback::{resolve_engine, Engine};
+        for native_hls in [false, true] {
+            let v = resolve_engine(true, native_hls, true, hls_engine_used);
+            assert_eq!(v.engine, Engine::RustHls, "native_hls={native_hls}");
+            assert!(v.engine.adapts_quality());
+        }
     }
 }

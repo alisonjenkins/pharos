@@ -159,20 +159,6 @@ impl Fatal {
     }
 }
 
-/// What to do about an hls.js error that carried an HTTP status, before the
-/// recovery budget is asked: `Some(Fail)` where no retry can change the
-/// answer, `None` to go on as the error's kind says (B1488).
-///
-/// A 401 or 403 fails at its first sight, fatal or not: hls.js would try the
-/// other renditions and `startLoad` would ask again, each refused the same
-/// way, while an ended session's mark waits to renegotiate. Any other 4xx
-/// hls.js gave up on fails too, since `startLoad` would only repeat it.
-pub fn hls_refusal(kind: &str, status: u16, fatal: bool) -> Option<Recovery> {
-    let refused = kind == "networkError" && (400..500).contains(&status);
-    let denied = matches!(status, 401 | 403);
-    (refused && (fatal || denied)).then_some(Recovery::Fail)
-}
-
 /// One video fragment the engine downloaded, for measuring the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FragmentLoad {
@@ -230,10 +216,8 @@ pub enum Engine {
     Direct,
     /// An HLS playlist the `<video>` element plays itself (Safari).
     NativeHls,
-    /// An HLS playlist played through Media Source Extensions by hls.js.
-    HlsJs,
     /// An HLS playlist played through Media Source Extensions by Pharos's
-    /// own engine (spec 031).
+    /// own engine (spec 031), the only one since hls.js went (ADR-0165).
     RustHls,
     /// HLS with neither native support nor MSE.
     Unsupported,
@@ -243,7 +227,7 @@ impl Engine {
     /// Whether the engine sees each fragment it downloads, which auto quality
     /// needs to judge the connection.
     pub fn reports_fragments(self) -> bool {
-        matches!(self, Engine::HlsJs | Engine::RustHls)
+        matches!(self, Engine::RustHls)
     }
 
     /// Whether the engine picks the quality itself (spec 031 slice 4), so the
@@ -254,134 +238,31 @@ impl Engine {
 }
 
 /// The engine for a stream: native HLS where the browser has it, else the
-/// device's chosen MSE engine where Media Source Extensions exist.
-pub fn choose_engine(is_hls: bool, native_hls: bool, mse: bool, mse_engine: MseEngine) -> Engine {
+/// Rust engine where Media Source Extensions exist (ADR-0165, V1506).
+pub fn choose_engine(is_hls: bool, native_hls: bool, mse: bool) -> Engine {
     match (is_hls, native_hls, mse) {
         (false, _, _) => Engine::Direct,
         (true, true, _) => Engine::NativeHls,
-        (true, false, true) => match mse_engine {
-            MseEngine::HlsJs => Engine::HlsJs,
-            MseEngine::Rust => Engine::RustHls,
-        },
+        (true, false, true) => Engine::RustHls,
         (true, false, false) => Engine::Unsupported,
     }
 }
 
-/// Which engine plays HLS through Media Source Extensions on this device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MseEngine {
-    /// The vendored hls.js (ADR-0035), kept as the way back while the Pharos
-    /// engine is new as the default (ADR-0151).
-    HlsJs,
-    /// Pharos's own engine (ADR-0071), the default wherever a platform does
-    /// not name another (ADR-0151).
-    #[default]
-    Rust,
-}
-
-impl MseEngine {
-    pub const ALL: [MseEngine; 2] = [MseEngine::Rust, MseEngine::HlsJs];
-
-    /// The stored and logged name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MseEngine::HlsJs => "hlsjs",
-            MseEngine::Rust => "rust",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            MseEngine::HlsJs => "hls.js (older)",
-            MseEngine::Rust => "Pharos",
-        }
-    }
-
-    pub fn parse(stored: &str) -> Option<MseEngine> {
-        MseEngine::ALL
-            .into_iter()
-            .find(|e| e.as_str() == stored.trim())
-    }
-}
-
-/// Where this device's [`MseEngine`] choice is kept.
-pub const MSE_ENGINE_KEY: &str = "pharos.player.engine";
-
-/// Why an [`MseEngine`] was picked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngineReason {
-    /// `?engine=` on the page URL, for this page load only.
-    Override,
-    /// The device's Playback setting.
-    Setting,
-    /// Nothing usable chosen.
-    Default,
-}
-
-impl EngineReason {
-    pub fn label(self) -> &'static str {
-        match self {
-            EngineReason::Override => "override",
-            EngineReason::Setting => "setting",
-            EngineReason::Default => "default",
-        }
-    }
-}
-
-/// The MSE engine for this page load: a valid `engine=` in the page's query
-/// `search` wins, then the `stored` setting, then the platform's `default`
-/// (V630, V1505).
-pub fn pick_mse_engine(
-    search: &str,
-    stored: Option<&str>,
-    default: MseEngine,
-) -> (MseEngine, EngineReason) {
-    let asked = search
-        .trim_start_matches('?')
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("engine="))
-        .find_map(MseEngine::parse);
-    if let Some(engine) = asked {
-        return (engine, EngineReason::Override);
-    }
-    match stored.and_then(MseEngine::parse) {
-        Some(engine) => (engine, EngineReason::Setting),
-        None => (default, EngineReason::Default),
-    }
-}
-
-/// Whether [`Engine::RustHls`] can play yet (spec 031 slice 2).
-const RUST_HLS_BUILT: bool = true;
-
-/// The HLS engine a play actually uses once `picked` for `reason`: the
-/// Rust engine hands over to hls.js until it is built.
+/// The HLS engine a play actually uses once `picked`: the platform may play
+/// another (B1366, V1336).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineVerdict {
     pub engine: Engine,
     pub picked: Engine,
-    pub reason: EngineReason,
     /// Why `engine` differs from `picked`, when it does.
     pub fallback: Option<&'static str>,
 }
 
-pub fn engine_verdict(picked: Engine, reason: EngineReason) -> EngineVerdict {
-    engine_verdict_with(picked, reason, RUST_HLS_BUILT)
-}
-
-pub fn engine_verdict_with(
-    picked: Engine,
-    reason: EngineReason,
-    rust_built: bool,
-) -> EngineVerdict {
-    let (engine, fallback) = match picked {
-        Engine::RustHls if !rust_built => (Engine::HlsJs, Some("not_built")),
-        other => (other, None),
-    };
+pub fn engine_verdict(picked: Engine) -> EngineVerdict {
     EngineVerdict {
-        engine,
+        engine: picked,
         picked,
-        reason,
-        fallback,
+        fallback: None,
     }
 }
 
@@ -407,24 +288,24 @@ impl EngineVerdict {
     }
 }
 
-/// The verdict for a stream: the device's pick, the Rust engine's own
-/// fallback, then the platform's substitution (`used` reports what the
-/// platform plays for the pick). The play path and the quality-adapts query
-/// both go through here so they cannot disagree (B1367, V1337).
+/// The verdict for a stream: the pick, then the platform's substitution
+/// (`used` reports what the platform plays for the pick). The play path and
+/// the quality-adapts query both go through here so they cannot disagree
+/// (B1367, V1337).
 pub fn resolve_engine(
     is_hls: bool,
     native_hls: bool,
     mse: bool,
-    (mse_engine, reason): (MseEngine, EngineReason),
     used: impl FnOnce(Engine) -> Option<(Engine, &'static str)>,
 ) -> EngineVerdict {
-    let picked = choose_engine(is_hls, native_hls, mse, mse_engine);
-    engine_verdict(picked, reason).on_platform(used(picked))
+    let picked = choose_engine(is_hls, native_hls, mse);
+    engine_verdict(picked).on_platform(used(picked))
 }
 
-/// Stable fallback cause when [`Engine::RustHls`] hands a stream to `hls.js`.
+/// Why [`Engine::RustHls`] cannot play a stream. With hls.js gone there is
+/// nothing to hand it to, so each is a plain playback error (ADR-0165, V1567).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HlsFallbackCause {
+pub enum HlsRefusal {
     UnsupportedTag,
     NotFmp4,
     Live,
@@ -432,7 +313,7 @@ pub enum HlsFallbackCause {
     NoVariant,
 }
 
-impl HlsFallbackCause {
+impl HlsRefusal {
     pub const ALL: [Self; 5] = [
         Self::UnsupportedTag,
         Self::NotFmp4,
@@ -449,6 +330,39 @@ impl HlsFallbackCause {
             Self::Codec => "codec",
             Self::NoVariant => "no_variant",
         }
+    }
+
+    /// The log line of a play the Rust engine refused, carrying the
+    /// offending `value` (V1567). `url` is logged as its path only: the
+    /// query carries the play session, and on Android this line reaches
+    /// the device log through the page bridge.
+    pub fn line(self, value: &str, url: &str) -> String {
+        format!(
+            "pharos: playback error engine=rust type=unplayable cause={} value={value} fatal=true action=fail url={}",
+            self.label(),
+            super::kept_video::url_path(url)
+        )
+    }
+
+    /// The `playbackError` client event of a refused play (V1567).
+    pub fn event(self, value: &str, route: String) -> ClientEvent {
+        ClientEvent {
+            kind: ClientEventKind::PlaybackError,
+            level: ClientLevel::Error,
+            route,
+            fields: vec![
+                ("engine", "rust".to_owned()),
+                ("type", "unplayable".to_owned()),
+                ("action", "fail".to_owned()),
+                ("cause", self.label().to_owned()),
+                ("value", value.to_owned()),
+            ],
+        }
+    }
+
+    /// The player's failure reason for a refused play.
+    pub fn reason(self, value: &str) -> String {
+        format!("this stream cannot be played ({}: {value})", self.label())
     }
 }
 
@@ -503,10 +417,10 @@ pub fn pick_audio_uri(
 
 fn check_unsupported_tags(
     unsupported: &[pharos_hls::playlist::Unsupported],
-) -> Result<(), (HlsFallbackCause, String)> {
+) -> Result<(), (HlsRefusal, String)> {
     for &item in unsupported {
         if item != pharos_hls::playlist::Unsupported::Live {
-            return Err((HlsFallbackCause::UnsupportedTag, item.label().to_owned()));
+            return Err((HlsRefusal::UnsupportedTag, item.label().to_owned()));
         }
     }
     Ok(())
@@ -514,32 +428,30 @@ fn check_unsupported_tags(
 
 fn check_media_playlist(
     media: &pharos_hls::playlist::MediaPlaylist,
-) -> Result<(), (HlsFallbackCause, String)> {
+) -> Result<(), (HlsRefusal, String)> {
     check_unsupported_tags(&media.unsupported)?;
     if (!media.vod && !media.ended)
         || media
             .unsupported
             .contains(&pharos_hls::playlist::Unsupported::Live)
     {
-        return Err((HlsFallbackCause::Live, "live".to_owned()));
+        return Err((HlsRefusal::Live, "live".to_owned()));
     }
     // Every part of a split film needs its own init.
     if part_layout(media).is_none() {
-        return Err((HlsFallbackCause::NotFmp4, "none".to_owned()));
+        return Err((HlsRefusal::NotFmp4, "none".to_owned()));
     }
     Ok(())
 }
 
 /// The master-level part of [`plan_hls`], checked before any media playlist is fetched.
-pub fn check_master(
-    master: &pharos_hls::playlist::Master,
-) -> Result<(), (HlsFallbackCause, String)> {
+pub fn check_master(master: &pharos_hls::playlist::Master) -> Result<(), (HlsRefusal, String)> {
     check_unsupported_tags(&master.unsupported)?;
     if master
         .unsupported
         .contains(&pharos_hls::playlist::Unsupported::Live)
     {
-        return Err((HlsFallbackCause::Live, "live".to_owned()));
+        return Err((HlsRefusal::Live, "live".to_owned()));
     }
     Ok(())
 }
@@ -550,10 +462,10 @@ pub fn plan_hls(
     video: &pharos_hls::playlist::MediaPlaylist,
     audio: Option<&pharos_hls::playlist::MediaPlaylist>,
     is_type_supported: impl Fn(&str) -> bool,
-) -> Result<Plan, (HlsFallbackCause, String)> {
+) -> Result<Plan, (HlsRefusal, String)> {
     check_master(master)?;
     let Some(variant) = master.variants.first() else {
-        return Err((HlsFallbackCause::NoVariant, "none".to_owned()));
+        return Err((HlsRefusal::NoVariant, "none".to_owned()));
     };
 
     check_media_playlist(video)?;
@@ -576,11 +488,11 @@ pub fn plan_hls(
     };
 
     if !is_type_supported(&video_mime) {
-        return Err((HlsFallbackCause::Codec, video_mime));
+        return Err((HlsRefusal::Codec, video_mime));
     }
     if let Some(ref a_mime) = audio_mime {
         if !is_type_supported(a_mime) {
-            return Err((HlsFallbackCause::Codec, a_mime.clone()));
+            return Err((HlsRefusal::Codec, a_mime.clone()));
         }
     }
 
@@ -673,6 +585,24 @@ pub fn with_abr(url: &str) -> String {
     format!("{url}{sep}abr=1")
 }
 
+/// `url` without the `abr=1` [`with_abr`] adds, for a lookup keyed by the
+/// master a download stored: the engine asks for the ladder, but a kept
+/// copy is stored under the URL it was negotiated with (B1507).
+pub fn without_abr(url: &str) -> std::borrow::Cow<'_, str> {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.into();
+    };
+    if !query.split('&').any(|p| p == "abr=1") {
+        return url.into();
+    }
+    let kept: Vec<&str> = query.split('&').filter(|p| *p != "abr=1").collect();
+    if kept.is_empty() {
+        base.to_owned().into()
+    } else {
+        format!("{base}?{}", kept.join("&")).into()
+    }
+}
+
 /// One rung the Rust engine can switch to: its media playlist and its place in
 /// the ladder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,6 +651,39 @@ pub fn forward_buffer_ms(ranges: &[(u64, u64)], play_ms: u64) -> u64 {
         .iter()
         .find(|&&(start, end)| start <= play_ms && play_ms < end)
         .map_or(0, |&(_, end)| end - play_ms)
+}
+
+/// Whether the engine's 250 ms stall tick must pump the planner itself
+/// (B1589, V1601): the Android bridge stops each
+/// `timeupdate` and `progress` at the document, so the engine's own listeners
+/// on the `<video>` never hear them and the buffer refilled only when it ran
+/// dry. A tick pumps when no `timeupdate` arrived since the last one, so a
+/// browser that delivers them pumps no more often than before; the first
+/// such pump of a play is told once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickPump {
+    heard: bool,
+    told: bool,
+}
+
+impl TickPump {
+    /// A `timeupdate` reached the engine.
+    pub fn heard(&mut self) {
+        self.heard = true;
+    }
+
+    /// One stall tick: `(pump, tell)`, whether to pump and whether to log
+    /// that the tick is now what pumps.
+    pub fn tick(&mut self) -> (bool, bool) {
+        let pump = !std::mem::replace(&mut self.heard, false);
+        let tell = pump && !std::mem::replace(&mut self.told, true);
+        (pump, tell)
+    }
+}
+
+/// The line logged once a play's stall tick starts pumping (`TickPump`).
+pub fn tick_pump_line(tick_ms: i32) -> String {
+    format!("pharos: playback engine=rust pump=tick reason=no_timeupdate tick_ms={tick_ms}")
 }
 
 /// One stall verdict of the Rust engine's watchdog, with the play head's
@@ -893,10 +856,10 @@ pub fn segment_deadlines(device: DeviceClass) -> pharos_hls::retry::Deadlines {
     }
 }
 
-/// How much the Rust engine buffers on `device`. A desktop takes hls.js's
-/// settings ([`hls_buffer_config`]), so a seek ahead lands in data that is
-/// already there as often as it does under hls.js; a TV or phone keeps the
-/// engine's 30 s, the memory it was measured with.
+/// How much the Rust engine buffers on `device`. A desktop takes the
+/// settings hls.js had, so a seek ahead lands in data that is already there
+/// as often as it did under hls.js; a TV or phone keeps the engine's 30 s,
+/// the memory it was measured with.
 pub fn engine_buffer_config(device: DeviceClass) -> pharos_hls::planner::Config {
     use pharos_hls::planner::Config;
     match device {
@@ -1187,19 +1150,19 @@ impl PlannerNoteReport {
 }
 
 impl EngineVerdict {
-    /// The watch page's log line for this verdict (V630).
+    /// The watch page's log line for this verdict (V630). There is no
+    /// choice of engine any more, so an unsubstituted play's reason is
+    /// always `default` (ADR-0165).
     pub fn line(&self) -> String {
         match self.fallback {
             Some(cause) => format!(
-                "pharos: playback engine={} reason=fallback cause={cause} asked={} asked_by={}",
+                "pharos: playback engine={} reason=fallback cause={cause} asked={}",
                 engine_label(self.engine),
                 engine_label(self.picked),
-                self.reason.label()
             ),
             None => format!(
-                "pharos: playback engine={} reason={}",
-                engine_label(self.engine),
-                self.reason.label()
+                "pharos: playback engine={} reason=default",
+                engine_label(self.engine)
             ),
         }
     }
@@ -1211,14 +1174,13 @@ impl EngineVerdict {
             ("renderer", "hls".to_owned()),
             ("mode", engine_label(self.engine).to_owned()),
             ("asked", engine_label(self.picked).to_owned()),
-            ("asked_by", self.reason.label().to_owned()),
         ];
         match self.fallback {
             Some(cause) => {
                 fields.push(("reason", "fallback".to_owned()));
                 fields.push(("cause", cause.to_owned()));
             }
-            None => fields.push(("reason", self.reason.label().to_owned())),
+            None => fields.push(("reason", "default".to_owned())),
         }
         ClientEvent {
             kind: ClientEventKind::RendererMode,
@@ -1234,7 +1196,6 @@ pub fn engine_label(engine: Engine) -> &'static str {
     match engine {
         Engine::Direct => "direct",
         Engine::NativeHls => "native",
-        Engine::HlsJs => "hlsjs",
         Engine::RustHls => "rust",
         Engine::Unsupported => "unsupported",
     }
@@ -2715,7 +2676,9 @@ pub enum MediaRecoveryReport {
 }
 
 impl MediaRecoveryReport {
+    /// `url` is logged as its path only, like [`HlsRefusal::line`].
     pub fn line(&self, url: &str) -> String {
+        let url = super::kept_video::url_path(url);
         match self {
             Self::Error {
                 details,
@@ -2787,45 +2750,27 @@ pub fn start_ms(position_ms: u64, played: bool) -> u64 {
     }
 }
 
-/// hls.js `startPosition` for a start `start_ms` in, in seconds. Always an
-/// explicit time: -1 lets hls.js take the playlist's `EXT-X-START`, which the
-/// server sets to the saved position, so Play from start would resume.
-#[allow(clippy::cast_precision_loss)]
-pub fn hls_start_position(start_ms: u64) -> f64 {
-    start_ms as f64 / 1000.0
-}
-
-/// Seconds hls.js aims to hold ahead of the play head. Above its 30 s
-/// default so a long-latency viewer rides out a slow segment, and short
+/// Seconds a desktop's engine aims to hold ahead of the play head, the
+/// figure hls.js was given before it went (ADR-0165). Above the engine's
+/// 30 s default so a long-latency viewer rides out a slow segment, and short
 /// enough that a 12 Mbps stream (~67 MB) plus the back buffer stays under
 /// the ~80 MiB video quota Chromium gives low-memory devices (B1325).
 pub const HLS_FORWARD_S: f64 = 45.0;
 
-/// Ceiling on the forward target, which hls.js raises above
+/// Ceiling on the forward target, which the engine raises above
 /// `HLS_FORWARD_S` for a stream whose `HLS_FORWARD_BYTES` lasts longer.
 pub const HLS_FORWARD_CEILING_S: f64 = 120.0;
 
-/// Seconds kept behind the play head. hls.js keeps everything by default,
-/// which fills the browser's SourceBuffer quota a few minutes in; each
-/// eviction then halves the forward ceiling, down to about two segments
-/// (B1325, V1296). Matches the TV page's hls.js.
-pub const HLS_BACK_S: f64 = 10.0;
-
-/// Bytes whose play time hls.js takes as the forward target when that is
+/// Bytes whose play time the engine takes as the forward target when that is
 /// longer than `HLS_FORWARD_S`: 60 MB is 120 s of a 4 Mbps transcode. It
 /// lengthens the look-ahead of a low-bitrate stream and never caps it.
 pub const HLS_FORWARD_BYTES: f64 = 60_000_000.0;
 
-/// hls.js's `xhrSetup` for a cross-origin page (the TV app), given a `token`
-/// binding. A URL carrying `PlaySessionId` is authorized by that capability
-/// (B1090, V1050), so it goes without the token header: a custom header makes
-/// every new segment URL a CORS-preflighted request, and the preflight cache is
-/// keyed per URL (B1399, V1369).
-pub const HLS_XHR_SETUP: &str = "(xhr, url) => { if (token && !/[?&]PlaySessionId=/i.test(url)) xhr.setRequestHeader('X-Emby-Token', token); }";
-
 /// Whether a stream request to `url` carries the token in a header: every
-/// one whose address names no play session, the rule [`HLS_XHR_SETUP`] gives
-/// hls.js.
+/// one whose address names no play session. A URL carrying `PlaySessionId` is
+/// authorized by that capability (B1090, V1050), so it goes without the token
+/// header: a custom header makes every new segment URL a CORS-preflighted
+/// request, and the preflight cache is keyed per URL (B1399, V1369).
 pub fn wants_token_header(url: &str) -> bool {
     let query = url.split_once('?').map_or("", |(_, query)| query);
     !query.split('&').any(|pair| {
@@ -2833,41 +2778,6 @@ pub fn wants_token_header(url: &str) -> bool {
             .next()
             .is_some_and(|name| name.eq_ignore_ascii_case("PlaySessionId"))
     })
-}
-
-/// The buffer settings handed to hls.js, as `(config key, value)`.
-pub fn hls_buffer_config() -> [(&'static str, f64); 4] {
-    [
-        ("maxBufferLength", HLS_FORWARD_S),
-        ("maxMaxBufferLength", HLS_FORWARD_CEILING_S),
-        ("backBufferLength", HLS_BACK_S),
-        ("maxBufferSize", HLS_FORWARD_BYTES),
-    ]
-}
-
-/// Watches hls.js's forward ceiling (`maxMaxBufferLength`), which hls.js
-/// lowers on its own after buffer-full errors and evictions and never
-/// raises again. Each drop below the last reading is reported once, with
-/// both values.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct BufferCeiling {
-    last_s: Option<f64>,
-}
-
-impl BufferCeiling {
-    /// `Some((from_s, to_s))` when `now_s` is below the last value seen.
-    /// A missing or non-finite reading is ignored.
-    pub fn observe(&mut self, now_s: f64) -> Option<(f64, f64)> {
-        if !now_s.is_finite() || now_s <= 0.0 {
-            return None;
-        }
-        let cut = self
-            .last_s
-            .filter(|last| now_s < *last)
-            .map(|from| (from, now_s));
-        self.last_s = Some(now_s);
-        cut
-    }
 }
 
 /// One trickplay thumbnail: the tile it is on and where in the tile.
@@ -3627,19 +3537,6 @@ mod tests {
     }
 
     #[test]
-    fn hls_xhr_setup_sends_the_token_only_without_a_play_session() {
-        // No JS engine runs here, so the callback is pinned whole: dropping the
-        // negation or the case-insensitive flag changes the text and fails.
-        // Its behaviour was checked in node against `?PlaySessionId=`,
-        // `&playSessionId=` (no header) and a URL without one (header).
-        assert_eq!(
-            HLS_XHR_SETUP,
-            "(xhr, url) => { if (token && !/[?&]PlaySessionId=/i.test(url)) \
-             xhr.setRequestHeader('X-Emby-Token', token); }"
-        );
-    }
-
-    #[test]
     fn a_failed_segment_fetch_tells_a_failure_or_a_timeout() {
         use pharos_hls::retry::Cause;
         for (cause, timed_out) in [
@@ -3686,38 +3583,6 @@ mod tests {
         assert_eq!(DeviceClass::from_label("fridge"), None);
     }
 
-    #[test]
-    fn hls_buffer_config_bounds_the_back_buffer_and_lengthens_the_forward_one() {
-        let config: std::collections::HashMap<_, _> = hls_buffer_config().into_iter().collect();
-        assert_eq!(config.get("backBufferLength"), Some(&10.0));
-        assert_eq!(config.get("maxBufferLength"), Some(&45.0));
-        assert_eq!(config.get("maxMaxBufferLength"), Some(&120.0));
-        assert_eq!(config.get("maxBufferSize"), Some(&60_000_000.0));
-        let forward = config.get("maxBufferLength").copied().unwrap_or_default();
-        let ceiling = config
-            .get("maxMaxBufferLength")
-            .copied()
-            .unwrap_or_default();
-        assert!(forward <= ceiling, "hls.js caps the target at the ceiling");
-    }
-
-    #[test]
-    fn buffer_ceiling_reports_each_drop_once_with_both_values() {
-        let mut ceiling = BufferCeiling::default();
-        assert_eq!(ceiling.observe(120.0), None);
-        assert_eq!(ceiling.observe(60.0), Some((120.0, 60.0)));
-        assert_eq!(ceiling.observe(60.0), None);
-        assert_eq!(ceiling.observe(12.0), Some((60.0, 12.0)));
-        assert_eq!(ceiling.observe(f64::NAN), None);
-        assert_eq!(ceiling.observe(0.0), None);
-        assert_eq!(ceiling.observe(30.0), None, "a rise is not a cut");
-        assert_eq!(
-            ceiling.observe(20.0),
-            Some((30.0, 20.0)),
-            "a cut after a rise is measured from the rise"
-        );
-    }
-
     /// B1160: only hls.js media it could not parse or append counts as
     /// damage; a stall or a missing codec does not, nor does the network.
     #[test]
@@ -3757,25 +3622,10 @@ mod tests {
         }
     }
 
-    /// V1479: an hls.js fetch the server refused fails as the server's
-    /// failure at once, and a 401 does not wait for hls.js to give up.
+    /// V1479: a stream fetch the server refused fails as the server's
+    /// failure, naming the status.
     #[test]
-    fn an_hlsjs_refusal_fails_at_once_as_the_servers() {
-        assert_eq!(
-            hls_refusal("networkError", 401, false),
-            Some(Recovery::Fail)
-        );
-        assert_eq!(
-            hls_refusal("networkError", 403, false),
-            Some(Recovery::Fail)
-        );
-        assert_eq!(hls_refusal("networkError", 404, true), Some(Recovery::Fail));
-        // A level gone while others play: hls.js may switch away from it.
-        assert_eq!(hls_refusal("networkError", 404, false), None);
-        // The server's own failure and a lost network keep their retries.
-        assert_eq!(hls_refusal("networkError", 503, true), None);
-        assert_eq!(hls_refusal("networkError", 0, true), None);
-        assert_eq!(hls_refusal("mediaError", 401, true), None);
+    fn a_refused_fetch_fails_as_the_servers() {
         let refused = Fatal::from_hls_answer("networkError", "fragLoadError", 401);
         assert_eq!(refused.kind, FailureKind::Server);
         assert!(refused.reason.contains("HTTP 401"), "{}", refused.reason);
@@ -5074,76 +4924,15 @@ mod tests {
         );
     }
 
+    /// V1506: native HLS where the browser has it, else the Rust engine
+    /// wherever MSE exists; nothing else is left to pick (ADR-0165).
     #[test]
-    fn hls_prefers_native_then_hlsjs() {
-        let js = MseEngine::HlsJs;
-        assert_eq!(choose_engine(false, false, false, js), Engine::Direct);
-        assert_eq!(choose_engine(false, true, true, js), Engine::Direct);
-        assert_eq!(choose_engine(true, true, true, js), Engine::NativeHls);
-        assert_eq!(choose_engine(true, false, true, js), Engine::HlsJs);
-        assert_eq!(choose_engine(true, false, false, js), Engine::Unsupported);
-    }
-
-    #[test]
-    fn the_rust_engine_only_replaces_hlsjs() {
-        let rust = MseEngine::Rust;
-        assert_eq!(choose_engine(false, false, true, rust), Engine::Direct);
-        assert_eq!(choose_engine(true, true, true, rust), Engine::NativeHls);
-        assert_eq!(choose_engine(true, false, true, rust), Engine::RustHls);
-        assert_eq!(choose_engine(true, false, false, rust), Engine::Unsupported);
-    }
-
-    /// V630: override, then setting, then default; junk falls through.
-    #[test]
-    fn mse_engine_is_override_then_setting_then_default() {
-        use EngineReason::{Default, Override, Setting};
-        let pick = |search, stored| pick_mse_engine(search, stored, MseEngine::Rust);
-        assert_eq!(pick("", None), (MseEngine::Rust, Default));
-        assert_eq!(pick("", Some("rust")), (MseEngine::Rust, Setting));
-        assert_eq!(pick("", Some("hlsjs")), (MseEngine::HlsJs, Setting));
-        assert_eq!(pick("", Some("shaka")), (MseEngine::Rust, Default));
-        assert_eq!(
-            pick("?a=1&engine=rust", Some("hlsjs")),
-            (MseEngine::Rust, Override)
-        );
-        assert_eq!(
-            pick("?engine=hlsjs", Some("rust")),
-            (MseEngine::HlsJs, Override)
-        );
-        assert_eq!(
-            pick("?engine=nope", Some("hlsjs")),
-            (MseEngine::HlsJs, Setting)
-        );
-        assert_eq!(pick("?xengine=hlsjs", None), (MseEngine::Rust, Default));
-        assert_eq!(
-            pick("?engine=nope&engine=rust", Some("hlsjs")),
-            (MseEngine::Rust, Override)
-        );
-    }
-
-    /// V1505: with nothing chosen the platform's default plays, whichever it is.
-    #[test]
-    fn the_platform_default_plays_when_nothing_is_chosen() {
-        for default in MseEngine::ALL {
-            assert_eq!(
-                pick_mse_engine("", None, default),
-                (default, EngineReason::Default)
-            );
-            assert_eq!(
-                pick_mse_engine("?engine=nope", Some("shaka"), default),
-                (default, EngineReason::Default)
-            );
-        }
-        assert_eq!(MseEngine::default(), MseEngine::Rust);
-        assert_eq!(MseEngine::ALL[0], MseEngine::Rust);
-    }
-
-    #[test]
-    fn mse_engine_names_round_trip_and_are_distinct() {
-        for engine in MseEngine::ALL {
-            assert_eq!(MseEngine::parse(engine.as_str()), Some(engine));
-        }
-        assert_ne!(MseEngine::HlsJs.as_str(), MseEngine::Rust.as_str());
+    fn hls_prefers_native_then_the_rust_engine() {
+        assert_eq!(choose_engine(false, false, false), Engine::Direct);
+        assert_eq!(choose_engine(false, true, true), Engine::Direct);
+        assert_eq!(choose_engine(true, true, true), Engine::NativeHls);
+        assert_eq!(choose_engine(true, false, true), Engine::RustHls);
+        assert_eq!(choose_engine(true, false, false), Engine::Unsupported);
     }
 
     #[test]
@@ -5151,7 +4940,6 @@ mod tests {
         let all = [
             Engine::Direct,
             Engine::NativeHls,
-            Engine::HlsJs,
             Engine::RustHls,
             Engine::Unsupported,
         ];
@@ -5162,12 +4950,7 @@ mod tests {
     #[test]
     fn only_the_rust_engine_adapts_quality() {
         assert!(Engine::RustHls.adapts_quality());
-        for e in [
-            Engine::HlsJs,
-            Engine::NativeHls,
-            Engine::Direct,
-            Engine::Unsupported,
-        ] {
+        for e in [Engine::NativeHls, Engine::Direct, Engine::Unsupported] {
             assert!(!e.adapts_quality(), "{e:?}");
         }
     }
@@ -5176,6 +4959,24 @@ mod tests {
     fn with_abr_adds_the_flag_to_either_query_shape() {
         assert_eq!(with_abr("/m.m3u8"), "/m.m3u8?abr=1");
         assert_eq!(with_abr("/m.m3u8?api_key=k"), "/m.m3u8?api_key=k&abr=1");
+    }
+
+    /// B1507: the flag comes off again for a lookup of a stored master,
+    /// whatever else the query holds; nothing else is touched.
+    #[test]
+    fn without_abr_undoes_with_abr() {
+        for url in [
+            "/m.m3u8",
+            "/m.m3u8?PlaySessionId=p",
+            "/videos/1/master.m3u8?a=1&b=2",
+            "http://local/videos/1/master.m3u8?s=1",
+        ] {
+            assert_eq!(without_abr(&with_abr(url)), url);
+            assert_eq!(without_abr(url), url);
+        }
+        assert_eq!(without_abr("/m.m3u8?abr=1&s=1"), "/m.m3u8?s=1");
+        assert_eq!(without_abr("/m.m3u8?abr=10"), "/m.m3u8?abr=10");
+        assert_eq!(without_abr("/m.m3u8?xabr=1"), "/m.m3u8?xabr=1");
     }
 
     const ABR_MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:7\n\
@@ -5535,75 +5336,66 @@ mod tests {
     }
 
     #[test]
-    fn only_mse_engines_report_fragments() {
-        assert!(Engine::HlsJs.reports_fragments());
+    fn only_the_mse_engine_reports_fragments() {
         assert!(Engine::RustHls.reports_fragments());
         assert!(!Engine::NativeHls.reports_fragments());
         assert!(!Engine::Direct.reports_fragments());
     }
 
-    /// V630: one verdict per play, naming what plays, what was asked and why.
+    /// V630: one verdict per play, naming what plays and why.
     #[test]
-    fn the_rust_engine_hands_over_to_hlsjs_until_built_and_says_so() {
-        let v = engine_verdict_with(Engine::RustHls, EngineReason::Override, false);
-        assert_eq!(v.engine, Engine::HlsJs);
-        assert_eq!(v.fallback, Some("not_built"));
-        assert_eq!(
-            v.line(),
-            "pharos: playback engine=hlsjs reason=fallback cause=not_built asked=rust asked_by=override"
-        );
+    fn the_rust_engine_plays_as_picked_and_says_so() {
+        let v = engine_verdict(Engine::RustHls);
+        assert_eq!((v.engine, v.fallback), (Engine::RustHls, None));
+        assert_eq!(v.line(), "pharos: playback engine=rust reason=default");
         let event = v.report();
         assert_eq!(event.kind, ClientEventKind::RendererMode);
         for field in [
             ("renderer", "hls"),
-            ("mode", "hlsjs"),
+            ("mode", "rust"),
             ("asked", "rust"),
-            ("asked_by", "override"),
-            ("reason", "fallback"),
-            ("cause", "not_built"),
+            ("reason", "default"),
         ] {
             assert!(
                 event.fields.contains(&(field.0, field.1.to_owned())),
                 "{field:?}"
             );
         }
-
-        let built = engine_verdict(Engine::RustHls, EngineReason::Override);
-        assert_eq!((built.engine, built.fallback), (Engine::RustHls, None));
-        assert_eq!(built.line(), "pharos: playback engine=rust reason=override");
     }
 
-    /// B1367, V1337: a stored `rust` setting on a platform that plays hls.js
-    /// instead does not adapt quality; the verdict, not the pick, decides.
+    /// B1367, V1337: the verdict, not the pick, decides whether quality
+    /// adapts: the Android app's stand-in for native HLS is the Rust engine.
     #[test]
     fn resolved_engine_follows_the_platform_substitution() {
-        let rust = (MseEngine::Rust, EngineReason::Setting);
-        let android = |_| Some((Engine::HlsJs, "android"));
-        let v = resolve_engine(true, false, true, rust, android);
-        assert_eq!((v.engine, v.picked), (Engine::HlsJs, Engine::RustHls));
-        assert!(!v.engine.adapts_quality());
-        let v = resolve_engine(true, false, true, rust, |_| None);
-        assert_eq!(v.engine, Engine::RustHls);
+        let android =
+            |picked| (picked == Engine::NativeHls).then_some((Engine::RustHls, "android"));
+        let v = resolve_engine(true, true, true, android);
+        assert_eq!((v.engine, v.picked), (Engine::RustHls, Engine::NativeHls));
         assert!(v.engine.adapts_quality());
+        let v = resolve_engine(true, true, true, |_| None);
+        assert_eq!(v.engine, Engine::NativeHls);
+        assert!(!v.engine.adapts_quality());
+        let v = resolve_engine(true, false, true, android);
+        assert_eq!((v.engine, v.fallback), (Engine::RustHls, None));
     }
 
     /// B1366, V1336: a platform that plays another engine than the one asked
     /// reports the one that plays, with the platform as the cause.
     #[test]
     fn a_platform_handover_names_the_engine_that_plays() {
-        let asked = engine_verdict(Engine::RustHls, EngineReason::Setting);
-        let v = asked.on_platform(Some((Engine::HlsJs, "android")));
+        let asked = engine_verdict(Engine::NativeHls);
+        let v = asked.on_platform(Some((Engine::RustHls, "android")));
         assert_eq!(
             (v.engine, v.picked, v.fallback),
-            (Engine::HlsJs, Engine::RustHls, Some("android"))
+            (Engine::RustHls, Engine::NativeHls, Some("android"))
         );
         assert_eq!(
             v.line(),
-            "pharos: playback engine=hlsjs reason=fallback cause=android asked=rust asked_by=setting"
+            "pharos: playback engine=rust reason=fallback cause=android asked=native"
         );
         for field in [
-            ("mode", "hlsjs"),
-            ("asked", "rust"),
+            ("mode", "rust"),
+            ("asked", "native"),
             ("reason", "fallback"),
             ("cause", "android"),
         ] {
@@ -5615,15 +5407,87 @@ mod tests {
         assert_eq!(asked.on_platform(None), asked);
     }
 
+    /// V1567: a stream the Rust engine cannot play fails as an error that
+    /// names the cause and the offending value, in the log line and the
+    /// client event; nothing takes the play over.
     #[test]
-    fn hls_fallback_cause_tokens_are_distinct() {
-        let labels: std::collections::BTreeSet<_> = HlsFallbackCause::ALL
-            .into_iter()
-            .map(HlsFallbackCause::label)
-            .collect();
-        assert_eq!(labels.len(), HlsFallbackCause::ALL.len());
+    fn a_refused_stream_fails_naming_its_cause_and_value() {
+        let line = HlsRefusal::Codec.line(r#"video/mp4; codecs="hvc1""#, "/v/master.m3u8");
         assert_eq!(
-            HlsFallbackCause::ALL.map(HlsFallbackCause::label),
+            line,
+            r#"pharos: playback error engine=rust type=unplayable cause=codec value=video/mp4; codecs="hvc1" fatal=true action=fail url=/v/master.m3u8"#
+        );
+        assert!(!line.contains("hlsjs"), "{line}");
+        let event = HlsRefusal::Live.event("live", "/watch/1".to_owned());
+        assert_eq!(event.kind, ClientEventKind::PlaybackError);
+        assert_eq!(event.level, ClientLevel::Error);
+        for field in [
+            ("engine", "rust"),
+            ("type", "unplayable"),
+            ("action", "fail"),
+            ("cause", "live"),
+            ("value", "live"),
+        ] {
+            assert!(
+                event.fields.contains(&(field.0, field.1.to_owned())),
+                "{field:?}"
+            );
+        }
+        assert!(!event.fields.iter().any(|(_, v)| v == "fallback"));
+        assert_eq!(
+            HlsRefusal::NotFmp4.reason("none"),
+            "this stream cannot be played (not_fmp4: none)"
+        );
+    }
+
+    /// The play session in a stream's query never reaches an error line:
+    /// on Android those lines go to the device log through the page bridge.
+    #[test]
+    fn error_lines_leave_the_play_session_out_of_the_url() {
+        let url = "https://media.example/Videos/abc/master.m3u8?PlaySessionId=secret&abr=1";
+        let refused = HlsRefusal::Live.line("live", url);
+        assert!(
+            refused.ends_with(" url=/Videos/abc/master.m3u8"),
+            "{refused}"
+        );
+        let failed = MediaRecoveryReport::Error {
+            details: "rebuildFailed".to_owned(),
+            message: "gone".to_owned(),
+            verdict: MediaVerdict::Fail { attempt: 0 },
+            at_ms: 0,
+        }
+        .line(url);
+        assert!(failed.ends_with(" url=/Videos/abc/master.m3u8"), "{failed}");
+        for line in [refused, failed] {
+            assert!(!line.contains("PlaySessionId"), "{line}");
+            assert!(!line.contains("secret"), "{line}");
+        }
+    }
+
+    /// A tick pumps only when no `timeupdate` came since the last one, and
+    /// says so once per play: without it the Android page's engine refilled
+    /// only when the buffer ran dry.
+    #[test]
+    fn the_stall_tick_pumps_only_without_timeupdates_and_says_so_once() {
+        let mut t = TickPump::default();
+        assert_eq!(t.tick(), (true, true), "nothing heard: pump, and tell");
+        assert_eq!(t.tick(), (true, false), "still nothing: pump, told already");
+        t.heard();
+        assert_eq!(t.tick(), (false, false), "a timeupdate pumped already");
+        assert_eq!(t.tick(), (true, false));
+        assert_eq!(
+            tick_pump_line(250),
+            "pharos: playback engine=rust pump=tick reason=no_timeupdate tick_ms=250"
+        );
+    }
+
+    #[test]
+    fn hls_refusal_tokens_are_distinct() {
+        let labels: std::collections::BTreeSet<_> =
+            HlsRefusal::ALL.into_iter().map(HlsRefusal::label).collect();
+        assert_eq!(labels.len(), HlsRefusal::ALL.len());
+        assert_eq!(
+            HlsRefusal::ALL.map(HlsRefusal::label),
             ["unsupported_tag", "not_fmp4", "live", "codec", "no_variant"]
         );
     }
@@ -5756,7 +5620,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan_hls(&ts_audio_master, &ts_media, None, |_| true).map_err(|(c, _)| c),
-            Err(HlsFallbackCause::NotFmp4)
+            Err(HlsRefusal::NotFmp4)
         );
 
         // A split film: a part per file, each after a discontinuity with its
@@ -5812,7 +5676,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan_hls(&avc_master, &headless, None, |_| true).map_err(|(c, _)| c),
-            Err(HlsFallbackCause::NotFmp4)
+            Err(HlsRefusal::NotFmp4)
         );
 
         let live_media = parse_media(
@@ -5826,22 +5690,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan_hls(&avc_master, &live_media, Some(&fmp4_media), |_| true),
-            Err((HlsFallbackCause::Live, "live".to_owned()))
+            Err((HlsRefusal::Live, "live".to_owned()))
         );
 
         assert_eq!(
             plan_hls(&avc_master, &fmp4_media, Some(&fmp4_media), |m| !m
                 .contains("opus")),
-            Err((
-                HlsFallbackCause::Codec,
-                r#"audio/mp4; codecs="opus""#.to_owned()
-            ))
+            Err((HlsRefusal::Codec, r#"audio/mp4; codecs="opus""#.to_owned()))
         );
         assert_eq!(
             plan_hls(&avc_master, &fmp4_media, Some(&fmp4_media), |m| !m
                 .contains("avc1")),
             Err((
-                HlsFallbackCause::Codec,
+                HlsRefusal::Codec,
                 r#"video/mp4; codecs="avc1.640028""#.to_owned()
             ))
         );
@@ -5859,13 +5720,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan_hls(&avc_master, &encrypted_media, None, |_| true),
-            Err((HlsFallbackCause::UnsupportedTag, "encrypted".to_owned()))
+            Err((HlsRefusal::UnsupportedTag, "encrypted".to_owned()))
         );
 
         let empty_master = parse_master("#EXTM3U\n", "http://pharos.local/master.m3u8").unwrap();
         assert_eq!(
             plan_hls(&empty_master, &fmp4_media, None, |_| true),
-            Err((HlsFallbackCause::NoVariant, "none".to_owned()))
+            Err((HlsRefusal::NoVariant, "none".to_owned()))
         );
     }
 
@@ -5886,17 +5747,6 @@ mod tests {
             ranges_to_ms(&[(12.012, 18.018), (0.0, 6.006), (-1.0, 0.0), (5.0, 5.0)]),
             vec![(0, 6_006), (12_012, 18_018)]
         );
-    }
-
-    #[test]
-    fn hlsjs_plays_as_picked() {
-        let v = engine_verdict(Engine::HlsJs, EngineReason::Default);
-        assert_eq!((v.engine, v.fallback), (Engine::HlsJs, None));
-        assert_eq!(v.line(), "pharos: playback engine=hlsjs reason=default");
-        assert!(v
-            .report()
-            .fields
-            .contains(&("reason", "default".to_owned())));
     }
 
     /// A browser without WebM still offers VP9: codecs are asked about in
@@ -6160,8 +6010,8 @@ mod tests {
             took_ms: 1_800,
         });
         assert_eq!(
-            resumed.line("u"),
-            "pharos: playback recovered engine=rust type=mediaError action=recover_media attempt=1 at_ms=42300 took_ms=1800 url=u"
+            resumed.line("/u"),
+            "pharos: playback recovered engine=rust type=mediaError action=recover_media attempt=1 at_ms=42300 took_ms=1800 url=/u"
         );
         let e = resumed.event(String::new());
         assert_eq!(e.level, ClientLevel::Info);
@@ -6265,12 +6115,6 @@ mod tests {
         assert_eq!(start_ms(90_000, false), 90_000);
         assert_eq!(start_ms(90_000, true), 0);
         assert_eq!(start_ms(0, false), 0);
-    }
-
-    #[test]
-    fn a_start_from_zero_is_an_explicit_zero_not_the_playlist_start() {
-        assert_eq!(hls_start_position(0), 0.0);
-        assert_eq!(hls_start_position(90_500), 90.5);
     }
 
     /// Feeds `(dropped, presented)` totals once a second from t=0 and returns
