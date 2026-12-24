@@ -7,6 +7,11 @@
 //! link over through [`LinkHost`]; nothing here is Android-specific, so the
 //! decision is tested on the host.
 //!
+//! The link activity is exported, so another app can hand it any `https`
+//! link directly, unverified. Only a link to the app's server or the
+//! server the build's link filter names is acted on; any other is dropped
+//! (`verdict=refused`), never opened in the browser on another app's behalf.
+//!
 //! Every verdict is logged as `ui_action link_opened from=… verdict=…
 //! reason=…`, the refusals with the value that decided them (ODD).
 
@@ -23,6 +28,9 @@ pub struct LinkHost {
     pub signed_in: fn() -> bool,
     /// The server the app talks to, e.g. `https://media.example`.
     pub server: fn() -> String,
+    /// The server whose links the build's filter claims (the manifest's
+    /// host), which a verified link always names.
+    pub link_server: &'static str,
     /// Opens `url` in a browser, never back in this app.
     pub open_in_browser: fn(&str) -> Result<(), String>,
 }
@@ -42,6 +50,8 @@ pub enum Verdict {
     Open { path: String, route: Route },
     /// Hand the link to a browser.
     Browser,
+    /// Drop it: no verified link names this server, so another app sent it.
+    Refused,
 }
 
 /// Pages a shared link can name: what Share and the invite produce, and
@@ -60,15 +70,22 @@ fn linkable(route: &Route) -> bool {
     )
 }
 
-/// The verdict for `url` and why; `reason` is a bounded label.
-pub fn decide(url: &str, server: &str, signed_in: bool) -> (Verdict, &'static str) {
-    let server = server.trim_end_matches('/');
-    let Some(rest) = strip_prefix_ignore_case(url, server) else {
-        return (Verdict::Browser, "other_server");
+/// The verdict for `url` and why; `reason` is a bounded label. `server` is
+/// the app's, `link_server` the one the build's link filter names.
+pub fn decide(
+    url: &str,
+    server: &str,
+    link_server: &str,
+    signed_in: bool,
+) -> (Verdict, &'static str) {
+    let Some(rest) = path_on(url, server) else {
+        // A verified link names the build's server; the app may since have
+        // been pointed at another one, and the browser still opens it.
+        return match path_on(url, link_server) {
+            Some(_) => (Verdict::Browser, "other_server"),
+            None => (Verdict::Refused, "foreign_link"),
+        };
     };
-    if !rest.starts_with('/') {
-        return (Verdict::Browser, "other_server");
-    }
     let bare = rest.split(['?', '#']).next().unwrap_or_default();
     let mount = format!("{MOUNT}/");
     if !bare.to_ascii_lowercase().starts_with(&mount) {
@@ -86,10 +103,14 @@ pub fn decide(url: &str, server: &str, signed_in: bool) -> (Verdict, &'static st
     (Verdict::Open { path, route }, "signed_in")
 }
 
-fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &s[prefix.len()..])
+/// The path of `url` (from its `/`) when `url` is on `origin`: the same
+/// scheme and host, compared without case, and nothing more before the path
+/// (a longer host or a port is another origin).
+fn path_on<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
+    let origin = origin.trim_end_matches('/');
+    let head = url.get(..origin.len())?;
+    let rest = &url[origin.len()..];
+    (head.eq_ignore_ascii_case(origin) && rest.starts_with('/')).then_some(rest)
 }
 
 /// Takes the host's pending link, if any, and acts on it: returns the path
@@ -101,7 +122,11 @@ pub fn take(from: &str) -> Option<String> {
     let url = (host.take)()?;
     let server = (host.server)();
     let signed_in = (host.signed_in)();
-    let (verdict, reason) = decide(&url, &server, signed_in);
+    let (verdict, reason) = decide(&url, &server, host.link_server, signed_in);
+    // The link's origin and the page it names, not the link itself: an
+    // invite's group id lets its holder in.
+    let origin = origin_of(&url);
+    let names = path_of(&url).map_or("none", |p| Route::parse(p).name());
     match verdict {
         Verdict::Open { path, route } => {
             super::platform::info(&format!(
@@ -110,11 +135,14 @@ pub fn take(from: &str) -> Option<String> {
             ));
             Some(path)
         }
+        Verdict::Refused => {
+            super::platform::warn(&format!(
+                "pharos: ui_action link_opened from={from} verdict=refused reason={reason} link_origin={origin} names={names} server={server} link_server={}",
+                host.link_server
+            ));
+            None
+        }
         Verdict::Browser => {
-            // The link's origin and the page it names, not the link itself:
-            // an invite's group id lets its holder in.
-            let origin = origin_of(&url);
-            let names = path_of(&url).map_or("none", |p| Route::parse(p).name());
             match (host.open_in_browser)(&url) {
                 Ok(()) => super::platform::info(&format!(
                     "pharos: ui_action link_opened from={from} verdict=browser reason={reason} link_origin={origin} names={names} server={server}"
@@ -148,11 +176,12 @@ mod tests {
     use super::*;
 
     const SERVER: &str = "https://media.example";
+    const BUILT_FOR: &str = "https://built.example";
 
     fn opens(url: &str) -> Option<(String, &'static str)> {
-        match decide(url, SERVER, true) {
+        match decide(url, SERVER, BUILT_FOR, true) {
             (Verdict::Open { path, route }, _) => Some((path, route.name())),
-            (Verdict::Browser, _) => None,
+            _ => None,
         }
     }
 
@@ -179,12 +208,7 @@ mod tests {
     fn the_browser_gets_what_the_app_should_not_open() {
         let cases = [
             (
-                "https://other.example/ui/together/abc",
-                true,
-                "other_server",
-            ),
-            (
-                "https://media.example.evil/ui/together/abc",
+                "https://built.example/ui/together/abc",
                 true,
                 "other_server",
             ),
@@ -203,10 +227,33 @@ mod tests {
         ];
         for (url, signed_in, want) in cases {
             assert_eq!(
-                decide(url, SERVER, signed_in),
+                decide(url, SERVER, BUILT_FOR, signed_in),
                 (Verdict::Browser, want),
                 "{url}"
             );
+        }
+    }
+
+    /// The link activity is exported: a link no verified flow would bring
+    /// (another host, a look-alike host, a port, plain http) is dropped, not
+    /// opened in the browser on another app's behalf.
+    #[test]
+    fn a_link_for_neither_server_is_refused() {
+        for url in [
+            "https://other.example/ui/together/abc",
+            "https://media.example.evil/ui/together/abc",
+            "https://built.example.evil/ui/title/4721",
+            "https://media.example:8443/ui/together/abc",
+            "http://media.example/ui/together/abc",
+            "https://media.example",
+        ] {
+            for signed_in in [true, false] {
+                assert_eq!(
+                    decide(url, SERVER, BUILT_FOR, signed_in),
+                    (Verdict::Refused, "foreign_link"),
+                    "{url}"
+                );
+            }
         }
     }
 
@@ -223,6 +270,7 @@ mod tests {
         let (verdict, _) = decide(
             "https://media.example/ui/together",
             "https://media.example/",
+            BUILT_FOR,
             true,
         );
         assert!(matches!(
