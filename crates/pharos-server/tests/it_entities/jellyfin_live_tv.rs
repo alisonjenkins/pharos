@@ -866,6 +866,123 @@ async fn saving_an_age_limit_that_withholds_live_tv_ends_an_open_relay() {
     assert_eq!(counted, 1);
 }
 
+/// A fake provider whose `/live/gated` signals `hit` when asked, then holds
+/// its answer until `release`, then streams like [`endless_provider`]: lets a
+/// test commit a policy write after the relay's admission read and before
+/// its first chunk.
+fn gated_provider(
+    hit: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+) -> actix_test::TestServer {
+    actix_test::start(move || {
+        let (hit, release) = (hit.clone(), release.clone());
+        App::new().route(
+            "/live/gated",
+            web::get().to(move || {
+                let (hit, release) = (hit.clone(), release.clone());
+                async move {
+                    hit.notify_one();
+                    release.notified().await;
+                    let chunks = futures_util::stream::unfold((), |()| async {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        Some((
+                            Ok::<_, actix_web::Error>(web::Bytes::from_static(b"TS")),
+                            (),
+                        ))
+                    });
+                    actix_web::HttpResponse::Ok()
+                        .insert_header(("content-type", "video/mp2t"))
+                        .streaming(chunks)
+                }
+            }),
+        )
+    })
+}
+
+/// V1602 (B1590 review of #1617): a restrictive policy write that commits
+/// and is announced after the relay's admission read, while it waits on the
+/// upstream, ends the stream before any media goes out: the relay is
+/// subscribed before that read and handles a waiting announcement before
+/// each chunk, the first one included. Disarm check: sending the sniffed
+/// first chunk ahead of the relay (as before) lets one chunk through.
+#[actix_web::test]
+async fn a_policy_write_during_admission_lets_no_live_tv_through() {
+    use std::sync::Arc;
+    let (hit, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let provider = gated_provider(hit.clone(), release.clone());
+    let m3u = format!(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"live\",Live\nhttp://{}/live/gated\n",
+        provider.addr()
+    );
+    let (state, _token, _td) = seed_state_with_m3u(&m3u).await;
+    let admin = UserId::new();
+    state
+        .stores
+        .create(UserRecord {
+            id: admin,
+            name: "admin".into(),
+            password_hash: SecretString::new("x"),
+            policy: UserPolicy {
+                admin: true,
+                ..UserPolicy::default()
+            },
+        })
+        .await
+        .unwrap();
+    let admin_token = state.stores.issue(admin, "a").await.unwrap();
+    let kid = UserId::new();
+    state
+        .stores
+        .create(UserRecord {
+            id: kid,
+            name: "kid".into(),
+            password_hash: SecretString::new("x"),
+            policy: UserPolicy {
+                max_parental_rating: Some(10),
+                ..UserPolicy::default()
+            },
+        })
+        .await
+        .unwrap();
+    let kid_token = state.stores.issue(kid, "k").await.unwrap();
+    let app = test::init_service(build_app(state)).await;
+
+    let watch = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/LiveTv/Channels/live/Stream")
+            .insert_header(("X-Emby-Token", kid_token.0.expose()))
+            .to_request(),
+    );
+    let edit = async {
+        hit.notified().await;
+        let saved = test::call_service(
+            &app,
+            test::TestRequest::patch()
+                .uri(&format!("/Users/{}/Policy", kid.0.simple()))
+                .insert_header(("X-Emby-Token", admin_token.0.expose()))
+                .set_json(serde_json::json!({ "BlockUnratedItems": ["Movie"] }))
+                .to_request(),
+        )
+        .await
+        .status();
+        release.notify_one();
+        saved
+    };
+    let (resp, saved) = tokio::join!(watch, edit);
+    assert_eq!(saved, 204);
+    assert_eq!(resp.status(), 200, "admitted before the write");
+    let mut body = resp.into_body();
+    assert_eq!(
+        next_chunk(&mut body, std::time::Duration::from_secs(5)).await,
+        Ok(None),
+        "no live TV after the write that withheld it"
+    );
+}
+
 /// V1602 (B1590 review): the channel logo is public (ADR 0040), so a
 /// credential the store cannot check is served as anonymous, the redirect,
 /// not a 503, counted under `pharos_live_tv_logo_unchecked_total`; a
