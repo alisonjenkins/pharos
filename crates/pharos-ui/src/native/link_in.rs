@@ -104,27 +104,33 @@ pub fn decide(
 }
 
 /// The path of `url` (from its `/`) when `url` is on `origin`: the same
-/// scheme and host, compared without case, and nothing more before the path
-/// (a longer host or another port is another origin). An `https` link that
-/// spells out the default `:443` is on a portless `https` origin, as the
-/// manifest's link filter (which has no port) claims it.
+/// scheme and authority, compared without case. The default `https` port is
+/// the same origin whether spelled out (`:443`) or not, on either side, as
+/// the manifest's link filter (which has no port) claims both; any other
+/// port, or a longer host, is another origin.
 fn path_on<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
-    let origin = origin.trim_end_matches('/');
-    let head = url.get(..origin.len())?;
-    if !head.eq_ignore_ascii_case(origin) {
-        return None;
-    }
-    let mut rest = &url[origin.len()..];
-    let portless_https = origin
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-        && !origin[8..].contains(':');
-    if portless_https {
-        if let Some(after) = rest.strip_prefix(":443") {
-            rest = after;
+    let (url_origin, rest) = split_origin(url)?;
+    let (want, tail) = split_origin(origin.trim_end_matches('/'))?;
+    (tail.is_empty() && url_origin == want && rest.starts_with('/')).then_some(rest)
+}
+
+/// `scheme://authority` of `s`, lowercased and with a default `https` port
+/// dropped, and the rest of `s` after it.
+fn split_origin(s: &str) -> Option<(String, &str)> {
+    let at = s.find("://")?;
+    let scheme = s[..at].to_ascii_lowercase();
+    let after = &s[at + 3..];
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let mut authority = after[..end].to_ascii_lowercase();
+    if scheme == "https" {
+        if let Some(bare) = authority.strip_suffix(":443") {
+            authority = bare.to_owned();
         }
     }
-    rest.starts_with('/').then_some(rest)
+    if authority.is_empty() {
+        return None;
+    }
+    Some((format!("{scheme}://{authority}"), &after[end..]))
 }
 
 /// Takes the host's pending link, if any, and acts on it: returns the path
@@ -287,6 +293,35 @@ mod tests {
                 true
             ),
             (Verdict::Browser, "other_server")
+        );
+        // The other way round: the server is configured with `:443`.
+        assert_eq!(
+            decide(
+                "https://media.example/ui/together/abc",
+                "https://media.example:443",
+                "https://built.example:443/",
+                true
+            )
+            .1,
+            "signed_in"
+        );
+        assert_eq!(
+            decide(
+                "https://built.example/ui/together/abc",
+                SERVER,
+                "https://built.example:443",
+                true
+            ),
+            (Verdict::Browser, "other_server")
+        );
+        assert_eq!(
+            decide(
+                "https://media.example/ui/together/abc",
+                "https://media.example:8443",
+                BUILT_FOR,
+                true
+            ),
+            (Verdict::Refused, "foreign_link")
         );
         assert_eq!(
             decide(
