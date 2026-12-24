@@ -104,6 +104,10 @@ pub struct SubtitleStyle {
     pub base_size: f32,
     /// Preferred family for plain text; empty uses the default font.
     pub font: String,
+    /// Outline drawn round plain text, as a share of its size; 0 draws
+    /// none. The box is what keeps plain text readable unless the viewer
+    /// takes it away (spec 051 FR-301), when this does.
+    pub outline_em: f32,
 }
 
 impl Default for SubtitleStyle {
@@ -118,6 +122,7 @@ impl Default for SubtitleStyle {
             size_scale: 1.0,
             base_size: 0.046,
             font: String::new(),
+            outline_em: 0.0,
         }
     }
 }

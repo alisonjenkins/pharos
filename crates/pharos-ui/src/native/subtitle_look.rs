@@ -124,6 +124,10 @@ impl Background {
     }
 }
 
+/// The outline round plain text drawn with no box, as a share of its size:
+/// about 3 px round Medium text on a 1080p picture.
+const NONE_OUTLINE_EM: f32 = 0.06;
+
 /// Lines a raised cue sits above where it would otherwise.
 pub const RAISED_LINES: f64 = 2.0;
 /// The Rust renderer's gap below a raised cue, as a share of the picture's
@@ -178,6 +182,11 @@ impl SubtitleLook {
     pub fn apply(self, mut style: SubtitleStyle) -> SubtitleStyle {
         style.text = self.colour.rgba();
         style.backdrop[3] = self.background.alpha();
+        // With no box, an outline keeps the text readable on a light
+        // picture, as the browser's `::cue` halo does (CR 5048248085).
+        if self.background == Background::None {
+            style.outline_em = NONE_OUTLINE_EM;
+        }
         if self.height == Height::Raised {
             style.bottom_margin = RAISED_BOTTOM_MARGIN;
         }
@@ -247,6 +256,8 @@ mod tests {
         }
         .apply(base.clone());
         assert_eq!(none.backdrop[3], 0);
+        assert!(none.outline_em > 0.0, "no box keeps an outline");
+        assert_eq!(base.outline_em, 0.0);
         let solid = SubtitleLook {
             background: Background::Solid,
             ..SubtitleLook::default()
