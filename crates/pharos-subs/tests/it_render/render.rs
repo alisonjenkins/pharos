@@ -305,3 +305,27 @@ fn bidi_text_draws_in_visual_order() {
     let f = r.frame(1000, &vp());
     assert_eq!(count(&f, MaskKind::Backdrop), 1);
 }
+
+/// 051 FR-301 (CR 5048248085): plain text has no outline under its box,
+/// and gets one when the viewer takes the box away, so it stays readable
+/// on a light picture.
+#[test]
+fn plain_text_is_outlined_only_when_asked() {
+    let kinds = |style: SubtitleStyle| {
+        let mut r = renderer_with(TWO_LINE_SRT);
+        r.set_style(style);
+        r.frame(2000, &vp())
+            .masks
+            .iter()
+            .map(|m| m.kind)
+            .collect::<Vec<_>>()
+    };
+    let boxed = kinds(SubtitleStyle::default());
+    assert!(boxed.contains(&MaskKind::Backdrop), "{boxed:?}");
+    assert!(!boxed.contains(&MaskKind::Border), "{boxed:?}");
+    let mut bare = SubtitleStyle::default();
+    bare.backdrop[3] = 0;
+    bare.outline_em = 0.06;
+    let outlined = kinds(bare);
+    assert!(outlined.contains(&MaskKind::Border), "{outlined:?}");
+}

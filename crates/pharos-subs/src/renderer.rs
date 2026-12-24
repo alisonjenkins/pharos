@@ -676,7 +676,13 @@ fn resolve_runs(
             let a = ov.alpha.get(i).copied().flatten().unwrap_or(base[3]);
             *c = [rgb[0], rgb[1], rgb[2], a];
         }
-        let bord = ov.bord.unwrap_or(if plain { 0.0 } else { style.outline });
+        // Plain text's outline is a share of its pixel size, not script
+        // units (`k` is 1 for plain).
+        let bord = ov.bord.unwrap_or(if plain {
+            sub.outline_em * size
+        } else {
+            style.outline
+        });
         let shad = ov.shad.unwrap_or(if plain { 0.0 } else { style.shadow });
         let k = if plain { 1.0 } else { ky };
         out.push(RunFmt {
