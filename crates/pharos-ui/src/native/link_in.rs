@@ -105,12 +105,26 @@ pub fn decide(
 
 /// The path of `url` (from its `/`) when `url` is on `origin`: the same
 /// scheme and host, compared without case, and nothing more before the path
-/// (a longer host or a port is another origin).
+/// (a longer host or another port is another origin). An `https` link that
+/// spells out the default `:443` is on a portless `https` origin, as the
+/// manifest's link filter (which has no port) claims it.
 fn path_on<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
     let origin = origin.trim_end_matches('/');
     let head = url.get(..origin.len())?;
-    let rest = &url[origin.len()..];
-    (head.eq_ignore_ascii_case(origin) && rest.starts_with('/')).then_some(rest)
+    if !head.eq_ignore_ascii_case(origin) {
+        return None;
+    }
+    let mut rest = &url[origin.len()..];
+    let portless_https = origin
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        && !origin[8..].contains(':');
+    if portless_https {
+        if let Some(after) = rest.strip_prefix(":443") {
+            rest = after;
+        }
+    }
+    rest.starts_with('/').then_some(rest)
 }
 
 /// Takes the host's pending link, if any, and acts on it: returns the path
@@ -255,6 +269,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The link filter has no port, so Android hands over a link that spells
+    /// out `:443`; it is the same origin and opens.
+    #[test]
+    fn the_default_https_port_is_the_same_origin() {
+        assert_eq!(
+            opens("https://media.example:443/ui/together/abc"),
+            Some(("/ui/together/abc".into(), "together_group"))
+        );
+        assert_eq!(
+            decide(
+                "https://built.example:443/ui/together/abc",
+                SERVER,
+                BUILT_FOR,
+                true
+            ),
+            (Verdict::Browser, "other_server")
+        );
+        assert_eq!(
+            decide(
+                "https://media.example:4430/ui/together/abc",
+                SERVER,
+                BUILT_FOR,
+                true
+            ),
+            (Verdict::Refused, "foreign_link")
+        );
     }
 
     #[test]
