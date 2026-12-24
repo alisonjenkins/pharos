@@ -64,6 +64,7 @@ fn main() {
                 pharos_ui::native::android::load_server().as_deref(),
             )
         },
+        link_server: pharos_ui::native::tv_page::DEFAULT_SERVER,
         open_in_browser: activity::open_in_browser,
     });
     log::info!(
