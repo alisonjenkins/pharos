@@ -334,6 +334,55 @@ async fn an_age_limit_picked_from_a_stale_rating_list_is_refused() {
     assert_eq!(read_policy(&f, &g).await["MaxParentalRating"], 3);
 }
 
+/// V1603 (B1590 review of #1617): Manage shows ratings that share a score as
+/// one option and sends every label of it (`PharosMaxParentalRatingLabels`);
+/// the pick is refused 409, writing nothing, when any of them, not only the
+/// first, no longer has the score. A malformed list is 400. Disarm check:
+/// checking only the first label stores the pick with the moved secondary
+/// label (204).
+#[actix_web::test]
+async fn an_age_limit_whose_secondary_label_moved_is_refused() {
+    let f = seed_rich().await;
+    let g = guest(&f);
+    let patch = |body: Value| {
+        let (f, g) = (&f, &g);
+        async move { patch_policy(f, &f.admin_token, g, body).await }
+    };
+    let pg13 = f.state.parental_ratings.score_of("PG-13").unwrap();
+    let r = f.state.parental_ratings.score_of("R").unwrap();
+    assert_ne!(pg13, r);
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": pg13, "PharosMaxParentalRatingLabels": ["PG-13", "pg-13"] }))
+            .await,
+        204
+    );
+    assert_eq!(read_policy(&f, &g).await["MaxParentalRating"], pg13);
+    // "R" stands in for a label shown in the PG-13 group that has since moved.
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": pg13 - 1, "PharosMaxParentalRatingLabels": ["PG-13", "R"] }))
+            .await,
+        409
+    );
+    assert_eq!(
+        patch(json!({ "MaxParentalRating": r, "PharosMaxParentalRatingLabels": ["R", "PG-13"] }))
+            .await,
+        409,
+        "the secondary label is checked too"
+    );
+    assert_eq!(
+        read_policy(&f, &g).await["MaxParentalRating"],
+        pg13,
+        "nothing written"
+    );
+    for bad in [json!([]), json!("PG-13"), json!([13])] {
+        assert_eq!(
+            patch(json!({ "MaxParentalRating": pg13, "PharosMaxParentalRatingLabels": bad })).await,
+            400,
+            "{bad}"
+        );
+    }
+}
+
 /// V1603 (B1590 review): a `PATCH` that does not name `IsDisabled` never
 /// re-enables an account the lockout disabled, even when the lockout lands
 /// while patches are in flight, and concurrent patches of different fields
