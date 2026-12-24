@@ -392,6 +392,41 @@ async fn a_policy_patch_never_re_enables_a_locked_account() {
     }
 }
 
+/// V577 (B1590 review): a `PATCH` naming `IsDisabled: false` starts the
+/// account from a clean failed-login count in the same store write as the
+/// flag, so a 204 means both landed; a patch that does not enable the account
+/// leaves the count. Disarm check: dropping the reset from the policy write
+/// (the old separate, unchecked reset removed) leaves the count at 3.
+#[actix_web::test]
+async fn a_policy_patch_that_re_enables_clears_the_failed_count_with_the_flag() {
+    use pharos_core::UserStore;
+    let f = seed_rich().await;
+    let g = guest(&f);
+    for _ in 0..2 {
+        f.state.stores.record_failed_login(f.user_id).await.unwrap();
+    }
+    f.state.stores.disable_user(f.user_id).await.unwrap();
+    assert_eq!(
+        patch_policy(&f, &f.admin_token, &g, json!({ "IsHidden": true })).await,
+        204
+    );
+    assert_eq!(
+        f.state.stores.record_failed_login(f.user_id).await.unwrap(),
+        3,
+        "a patch that does not enable the account keeps the count"
+    );
+    assert_eq!(
+        patch_policy(&f, &f.admin_token, &g, json!({ "IsDisabled": false })).await,
+        204
+    );
+    assert_eq!(read_policy(&f, &g).await["IsDisabled"], false);
+    assert_eq!(
+        f.state.stores.record_failed_login(f.user_id).await.unwrap(),
+        1,
+        "the re-enable committed the clean count with the flag"
+    );
+}
+
 // ---- backlog T68: persist the full policy field set ----
 
 #[actix_web::test]

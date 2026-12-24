@@ -246,6 +246,19 @@ pub struct AdminCensus {
     pub other_enabled_admins: usize,
 }
 
+/// What a policy write does to the account's consecutive-failed-login
+/// count (V577). An admin enabling an account starts it from a clean count,
+/// written in the same transaction as the policy so the two cannot part: a
+/// re-enable that committed with the old count would let the next typo lock
+/// the account again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedLogins {
+    /// Leave the count as stored.
+    Keep,
+    /// Zero it with the policy write.
+    Reset,
+}
+
 /// Persistence of users (incl. password hashes).
 pub trait UserStore: Send + Sync {
     fn create(
@@ -298,9 +311,14 @@ pub trait UserStore: Send + Sync {
     /// (postgres `pg_advisory_xact_lock`, sqlite's database write lock), so
     /// a last-admin check made in `patch` cannot pass on a count another
     /// in-flight write is about to change.
+    ///
+    /// With [`FailedLogins::Reset`] the failed-login count is zeroed by the
+    /// same write, so the policy and the clean count commit together or not
+    /// at all (an `Err` from `patch` leaves both as they were) (V577).
     fn update_policy<F, E>(
         &self,
         id: UserId,
+        logins: FailedLogins,
         patch: F,
     ) -> impl std::future::Future<Output = Result<UserPolicy, E>> + Send
     where
