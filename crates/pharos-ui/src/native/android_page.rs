@@ -708,10 +708,9 @@ fn set_text_track(video_id: &str, track_id: Option<&str>, mode: &str, then: &str
 /// relifted once the track is showing, which may be after it mounts late
 /// (CR 5048248090), not when this is called.
 pub fn show_text_track(video_id: &str, track_id: Option<&str>) {
-    let relift = tv_page::relift_cues_js(
-        video_id,
-        super::subtitle_look::current().height.extra_lines(),
-    );
+    // Reads the raise when it runs: the viewer may change the height while
+    // the track is still mounting (CR 5048804664).
+    let relift = tv_page::relift_cues_js(video_id, None);
     set_text_track(video_id, track_id, "showing", &relift);
 }
 
@@ -725,7 +724,7 @@ pub fn lift_cues_as_shown(_video_id: &str) {}
 pub fn relift_cues(video_id: &str) {
     run(tv_page::relift_cues_js(
         video_id,
-        super::subtitle_look::current().height.extra_lines(),
+        Some(super::subtitle_look::current().height.extra_lines()),
     ));
 }
 
@@ -2075,6 +2074,8 @@ pub fn apply_subtitle_look(look: super::subtitle_look::SubtitleLook) {
     set_root_attribute("data-subtitle-colour", look.colour.attr());
     set_root_attribute("data-subtitle-background", look.background.as_str());
     set_root_attribute("data-subtitle-height", look.height.as_str());
+    // Before any track shows, so a relift that runs as one mounts reads it.
+    run(tv_page::raise_set_js(look.height.extra_lines()));
 }
 
 pub fn apply_device(device: super::playback::DeviceClass) {
