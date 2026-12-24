@@ -1048,15 +1048,27 @@ apply(20);",
     )
 }
 
-/// The script the TV and phone page's `relift_cues` runs: raises the WebView's own
-/// cues of each showing track of `<video id=video_id>` by `extra_lines`
-/// (051 FR-301), or puts back the ones it raised when `extra_lines` is 0.
-pub fn relift_cues_js(video_id: &str, extra_lines: f64) -> String {
+/// Where the page keeps the lines raised cues sit up by, so a relift that
+/// runs late (after a track mounts) reads the height chosen by then, not
+/// the one when it was sent (CR 5048804664).
+const RAISE_GLOBAL: &str = "window.__pharosSubRaise";
+
+/// Keeps `lines` as the page's raise, for the relifts that read it later.
+pub fn raise_set_js(lines: f64) -> String {
+    format!("{RAISE_GLOBAL} = {lines};")
+}
+
+/// The script the TV and phone page's `relift_cues` runs: raises the
+/// WebView's own cues of each showing track of `<video id=video_id>`
+/// (051 FR-301), or puts back the ones it raised. `Some(lines)` first keeps
+/// `lines` as the page's raise; `None` reads the page's raise as it runs.
+pub fn relift_cues_js(video_id: &str, extra_lines: Option<f64>) -> String {
     format!(
         "(() => {{
   const v = document.getElementById({vid});
   if (!v) return;
-  const extra = {extra};
+  {keep}
+  const extra = Number({raise}) || 0;
   const lift = (t) => {{
     for (const c of Array.from(t.activeCues || [])) {{
       if (c.vertical || c.region) continue;
@@ -1077,7 +1089,8 @@ pub fn relift_cues_js(video_id: &str, extra_lines: f64) -> String {
   }}
 }})();",
         vid = serde_json::to_string(video_id).unwrap_or_else(|_| "\"\"".to_owned()),
-        extra = extra_lines,
+        keep = extra_lines.map_or_else(String::new, raise_set_js),
+        raise = RAISE_GLOBAL,
     )
 }
 
@@ -1901,15 +1914,19 @@ mod tests {
     /// the raised ones back at 0.
     #[test]
     fn the_cue_relift_script_raises_by_the_extra_lines() {
-        let raised = super::relift_cues_js("pharos-\"video", 2.0);
+        let raised = super::relift_cues_js("pharos-\"video", Some(2.0));
         assert!(
             raised.contains(r#"getElementById("pharos-\"video")"#),
             "{raised}"
         );
-        assert!(raised.contains("const extra = 2;"), "{raised}");
+        assert!(raised.contains("window.__pharosSubRaise = 2;"), "{raised}");
+        assert!(
+            raised.contains("const extra = Number(window.__pharosSubRaise) || 0;"),
+            "{raised}"
+        );
         assert!(raised.contains("split('\\n')"), "{raised}");
-        let normal = super::relift_cues_js("v", 0.0);
-        assert!(normal.contains("const extra = 0;"), "{normal}");
+        let normal = super::relift_cues_js("v", Some(0.0));
+        assert!(normal.contains("window.__pharosSubRaise = 0;"), "{normal}");
         assert!(normal.contains("c.line = 'auto'"), "{normal}");
     }
 
@@ -1918,6 +1935,11 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn a_shown_track_is_relifted_once_it_is_showing() {
+        // The late relift keeps no height of its own: it reads the page's
+        // as it runs (CR 5048804664).
+        let late = super::relift_cues_js("v", None);
+        assert!(!late.contains("window.__pharosSubRaise ="), "{late}");
+        assert!(late.contains("Number(window.__pharosSubRaise)"), "{late}");
         let js = super::set_text_track_js("v", Some("t2"), "showing", "RELIFT();");
         let set = js.find("t.mode = t.id === want").expect("sets modes");
         let relift = js.find("RELIFT();").expect("relifts");
