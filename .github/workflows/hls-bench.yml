@@ -1,6 +1,7 @@
 name: hls-bench
-# Spec 031 T031-17: hls.js and the Rust HLS engine on the same seeded stream,
-# in Chromium and Firefox, compared in the job summary. The JSON runs are
+# Spec 031 T031-17: the Rust HLS engine on the same seeded stream, in
+# Chromium and Firefox, tabled in the job summary (hls.js, the engine it was
+# compared with, went in ADR-0165). The JSON runs are
 # kept as an artifact so a regression can be read against earlier ones.
 on:
   workflow_dispatch:

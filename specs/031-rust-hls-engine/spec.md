@@ -67,6 +67,8 @@ A viewer opens Settings, Playback, and picks the player for one device: "Pharos"
 
 **Acceptance**: the choice is stored per device (`localStorage`), `?engine=rust` and `?engine=hlsjs` override it for one page load, and the player logs `pharos: playback engine=<rust|hlsjs> reason=<setting|override|default|fallback>` and reports it as a client event (V630).
 
+**Superseded (ADR-0165, T031-49)**: hls.js is gone, so there is nothing to choose. The setting, the stored choice and `?engine=` are removed; every MSE stream plays on the Rust engine, on the web and in the Android apps (V1506), and the player logs `pharos: playback engine=rust reason=default`, or `reason=fallback cause=<platform> asked=<engine>` where a platform substitutes.
+
 ## User story 2 - A video plays, seeks and resumes on the Rust engine (Priority: P1)
 
 A viewer with the Rust engine selected opens a film at a resume point, watches, seeks forward past the buffer and back, changes audio track and lets auto quality step down.
@@ -124,7 +126,7 @@ A viewer on the Rust engine watches over a link that drops from fast to slow and
 | V636 | Buffered media stays within the forward and back targets, and a `QuotaExceededError` lowers the forward target instead of failing | planner unit test; e2e buffered-range sampling |
 | V637 | A failed segment request is retried with backoff up to a limit, then reported as a fatal `networkError` | planner unit test with a fake clock |
 | V638 | A media error rebuilds the MediaSource at the current position, within `RecoveryBudget` | adapter e2e with a corrupt segment |
-| V639 | A stream the engine cannot play falls back to hls.js before the first append, with the named reason logged and reported | unit tests per unsupported feature; e2e |
+| V639 | A stream the engine cannot play falls back to hls.js before the first append, with the named reason logged and reported. Superseded by V1567 (ADR-0165): it fails as `Unplayable`, naming its cause and value | unit tests per unsupported feature; e2e |
 | V640 | Every engine failure path logs and reports the fields its success path records, with `engine=rust` | log/event tests with a disarm check |
 | V641 | `OnFragment` reports the same bytes and first-to-last-byte time as `fragment_load` does for hls.js on the same segment | adapter test against recorded timings |
 | V642 | Dropping the engine leaves no request, listener or timer running | e2e: close the player, assert no further segment requests |

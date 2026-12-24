@@ -8,15 +8,16 @@ import {
   signIn,
 } from "../lib/together";
 
-// Spec 031 T031-02: play one stream for a fixed time on a named MSE engine
-// and write what it did as JSON, so hls.js and the Rust engine can be
-// compared on the same stream, browser and machine (T031-03, T031-17).
+// Spec 031 T031-02: play one stream for a fixed time on the MSE engine and
+// write what it did as JSON, so runs can be compared on the same stream,
+// browser and machine (T031-03, T031-17). hls.js was the other engine until
+// it went (ADR-0165); its last numbers are in the HLS audit.
 //
 // Off unless PHAROS_HLS_BENCH is set, so the Dioxus suite skips it:
 //   PHAROS_HLS_BENCH=1 just compat-dioxus-full on 8096 playwright.hls-bench.config.ts
 //
 // Env:
-//   PHAROS_BENCH_ENGINES  comma list of hlsjs,rust (default both)
+//   PHAROS_BENCH_ENGINES  comma list of engines; only rust is left (default rust)
 //   PHAROS_BENCH_SECONDS  play time per run, seek included (default 30)
 //   PHAROS_BENCH_ITEM     path suffix of the seeded item (default /fixture-1.webm)
 //   PHAROS_BENCH_OUT      directory for the JSON (default test-results/hls-bench)
@@ -25,7 +26,7 @@ import {
 // buffered ranges once a second, long tasks and JS heap. Long tasks and heap
 // are Chromium only (Firefox has neither API) and are null there.
 
-const ENGINES = (process.env.PHAROS_BENCH_ENGINES ?? "hlsjs,rust")
+const ENGINES = (process.env.PHAROS_BENCH_ENGINES ?? "rust")
   .split(",")
   .map((e) => e.trim())
   .filter(Boolean);
@@ -56,7 +57,7 @@ for (const engine of ENGINES) {
       !process.env.PHAROS_HLS_BENCH,
       "set PHAROS_HLS_BENCH=1 to run the HLS bench",
     );
-    expect(["hlsjs", "rust"], "PHAROS_BENCH_ENGINES").toContain(engine);
+    expect(["rust"], "PHAROS_BENCH_ENGINES").toContain(engine);
     test.setTimeout((SECONDS + 90) * 1000);
 
     const { api, movie, nativeId } = await seededMovie(request, ITEM);
@@ -224,7 +225,7 @@ for (const engine of ENGINES) {
             .longTasks,
       );
 
-      const fellBack = lines.filter((l) => l.includes("fallback="));
+      const fellBack = lines.filter((l) => l.includes("reason=fallback"));
       const chosen =
         lines.find((l) => /pharos: playback engine=\w+ reason=/.test(l)) ??
         null;
@@ -255,7 +256,7 @@ for (const engine of ENGINES) {
       writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
       console.log(`hls bench: wrote ${file}`);
 
-      // A run that fell back measured the other engine.
+      // A run the platform handed to another engine measured that one.
       expect(fellBack, "the engine fell back").toEqual([]);
       expect(chosen, lines.join("\n")).toContain(`engine=${engine} `);
       expect(seek?.to_playing_ms, "the seek never played").not.toBeNull();

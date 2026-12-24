@@ -19,8 +19,8 @@ use wasm_bindgen::{JsCast as _, JsValue};
 use super::machine::{Probe, SignInReply, SignOutReply};
 use super::playback::{
     cue_chars_per_line, cue_font_px, cue_width_share, is_loading, lifted_line, Engine, FailureKind,
-    Fatal, FragmentEvent, FragmentLoad, LibraryTransition, MediaState, OnFatal, OnFragment,
-    OverlayEffect, PlaybackEngine, Recovery, RecoveryBudget, SubtitleSize,
+    Fatal, LibraryTransition, MediaState, OnFatal, OnFragment, OverlayEffect, PlaybackEngine,
+    SubtitleSize,
 };
 
 const SESSION: &str = "/pharos/session";
@@ -403,18 +403,13 @@ pub fn plays_hls() -> bool {
 
 const HLS_MIME: &str = "application/vnd.apple.mpegurl";
 
-/// Whether Media Source Extensions exist, which hls.js plays through.
+/// Whether Media Source Extensions exist, which the Rust engine plays through.
 pub fn has_mse() -> bool {
     web_sys::window().is_some_and(|w| {
         ["MediaSource", "ManagedMediaSource"]
             .iter()
             .any(|name| js_sys::Reflect::has(&w, &JsValue::from_str(name)).unwrap_or(false))
     })
-}
-
-/// The browser plays HLS with the Pharos engine unless told otherwise (ADR-0151).
-pub fn default_mse_engine() -> super::playback::MseEngine {
-    super::playback::MseEngine::Rust
 }
 
 /// The engine this platform plays `picked` with when it is not `picked`
@@ -3429,14 +3424,10 @@ pub fn on_page_lifecycle(
     PageLifecycle { visibility, show }
 }
 
-/// The engine for `kind`, loading hls.js first when it is needed.
+/// The engine for `kind`.
 pub async fn engine(kind: Engine) -> Result<Box<dyn PlaybackEngine>, String> {
     match kind {
         Engine::Direct | Engine::NativeHls => Ok(Box::new(NativeVideo::default())),
-        Engine::HlsJs => {
-            load_script(HLSJS_SRC, "Hls").await?;
-            Ok(Box::new(HlsJs::default()))
-        }
         Engine::RustHls => Ok(Box::new(super::hls_web::RustHls::default())),
         Engine::Unsupported => Err("this browser cannot play HLS".into()),
     }
@@ -3534,33 +3525,6 @@ impl Drop for NativeVideo {
     }
 }
 
-/// The vendored hls.js (ADR-0035), served from this origin so the CSP's
-/// `script-src 'self'` covers it.
-pub(super) const HLSJS_SRC: &str = "/ui/assets/vendor/hls.min.js";
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_name = Hls)]
-    #[derive(Clone)]
-    type HlsPlayer;
-    #[wasm_bindgen(constructor, js_class = "Hls")]
-    fn new(config: &JsValue) -> HlsPlayer;
-    #[wasm_bindgen(method, js_class = "Hls", js_name = loadSource)]
-    fn load_source(this: &HlsPlayer, url: &str);
-    #[wasm_bindgen(method, js_class = "Hls", js_name = attachMedia)]
-    fn attach_media(this: &HlsPlayer, media: &web_sys::HtmlMediaElement);
-    #[wasm_bindgen(method, js_class = "Hls")]
-    fn on(this: &HlsPlayer, event: &str, listener: &js_sys::Function);
-    #[wasm_bindgen(method, js_class = "Hls")]
-    fn destroy(this: &HlsPlayer);
-    #[wasm_bindgen(method, js_class = "Hls", js_name = startLoad)]
-    fn start_load(this: &HlsPlayer);
-    #[wasm_bindgen(method, js_class = "Hls", js_name = stopLoad)]
-    fn stop_load(this: &HlsPlayer);
-    #[wasm_bindgen(method, js_class = "Hls", js_name = recoverMediaError)]
-    fn recover_media_error(this: &HlsPlayer);
-}
-
 /// Add the `<script>` at `src` once and wait for it; `global` is the name
 /// it defines, which shows it already ran.
 pub(super) async fn load_script(src: &str, global: &str) -> Result<(), String> {
@@ -3590,7 +3554,8 @@ pub(super) async fn load_script(src: &str, global: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The vendored JASSUB (ADR-0057), served from this origin like hls.js.
+/// The vendored JASSUB (ADR-0057), served from this origin so the CSP's
+/// `script-src 'self'` covers it.
 const JASSUB_DIR: &str = "/ui/assets/vendor/jassub";
 /// How long the renderer may take to load its wasm, fonts and script and get
 /// ready to draw before the player gives up on it and keeps the WebVTT; a
@@ -3894,257 +3859,6 @@ pub(super) fn js_message(e: &JsValue) -> String {
         .unwrap_or_else(|| format!("{e:?}"))
 }
 
-/// Plays an HLS playlist through hls.js and Media Source Extensions.
-#[derive(Default)]
-pub(super) struct HlsJs {
-    player: Option<HlsPlayer>,
-    /// The token its requests carry (the Rust engine's fallback on the
-    /// Android app's page, which has no cookie for the server).
-    token: Option<Rc<str>>,
-    ceiling: Rc<RefCell<super::playback::BufferCeiling>>,
-    _listeners: Vec<Closure<dyn FnMut(JsValue, JsValue)>>,
-}
-
-impl HlsJs {
-    /// An hls.js player whose requests carry `token` under
-    /// [`wants_token_header`](super::playback::wants_token_header).
-    pub(super) fn with_token(token: Option<Rc<str>>) -> Self {
-        let mut hls = Self::default();
-        hls.token = token;
-        hls
-    }
-}
-
-impl PlaybackEngine for HlsJs {
-    fn attach(
-        &mut self,
-        video_id: &str,
-        url: &str,
-        start_ms: u64,
-        on_fatal: OnFatal,
-        on_fragment: OnFragment,
-    ) -> Result<(), String> {
-        let video = video_element(video_id).ok_or_else(|| format!("no <video id={video_id}>"))?;
-        let config = js_sys::Object::new();
-        let start = super::playback::hls_start_position(start_ms);
-        js_sys::Reflect::set(&config, &"startPosition".into(), &start.into())
-            .map_err(|e| format!("{e:?}"))?;
-        for (key, value) in super::playback::hls_buffer_config() {
-            js_sys::Reflect::set(&config, &key.into(), &value.into())
-                .map_err(|e| format!("hls.js config {key}={value}: {e:?}"))?;
-        }
-        // The Android app's page has no cookie for the server: hls.js sends
-        // the token its Rust engine sends, under the same rule.
-        let xhr_setup = self.token.clone().map(|token| {
-            Closure::<dyn FnMut(JsValue, JsValue)>::new(move |xhr: JsValue, url: JsValue| {
-                let url = url.as_string().unwrap_or_default();
-                if !super::playback::wants_token_header(&url) {
-                    return;
-                }
-                let method = |name: &str| {
-                    js_sys::Reflect::get(&xhr, &name.into())
-                        .ok()
-                        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-                };
-                // hls.js calls this before it opens the request, and a header
-                // can only be set on an open one: open it here, as hls.js's
-                // docs allow, and hls.js then sends it without reopening.
-                let unopened = js_sys::Reflect::get(&xhr, &"readyState".into())
-                    .ok()
-                    .and_then(|state| state.as_f64())
-                    .is_some_and(|state| state == 0.0);
-                if unopened {
-                    if let Some(open) = method("open") {
-                        let args =
-                            js_sys::Array::of3(&"GET".into(), &url.as_str().into(), &true.into());
-                        if let Err(e) = open.apply(&xhr, &args) {
-                            warn(&format!(
-                                "pharos: hls.js xhrSetup could not open the request: {}",
-                                js_message(&e)
-                            ));
-                            return;
-                        }
-                    }
-                }
-                if let Some(set) = method("setRequestHeader") {
-                    if let Err(e) =
-                        set.call2(&xhr, &"X-Emby-Token".into(), &JsValue::from_str(&token))
-                    {
-                        warn(&format!(
-                            "pharos: hls.js xhrSetup could not set the token header: {}",
-                            js_message(&e)
-                        ));
-                    }
-                }
-            })
-        });
-        if let Some(setup) = &xhr_setup {
-            js_sys::Reflect::set(&config, &"xhrSetup".into(), setup.as_ref())
-                .map_err(|e| format!("hls.js config xhrSetup: {e:?}"))?;
-        }
-        let player = HlsPlayer::new(&config);
-        let budget = Rc::new(RefCell::new(RecoveryBudget::new()));
-        self.ceiling = Rc::new(RefCell::new(super::playback::BufferCeiling::default()));
-        let on_error = {
-            let (player, budget, url) = (player.clone(), Rc::clone(&budget), url.to_owned());
-            let on_fragment = Rc::clone(&on_fragment);
-            let video = video.clone();
-            let ceiling = Rc::clone(&self.ceiling);
-            Closure::<dyn FnMut(JsValue, JsValue)>::new(move |_event, data: JsValue| {
-                check_ceiling(&player, &ceiling);
-                let field = |name: &str| {
-                    js_sys::Reflect::get(&data, &name.into())
-                        .ok()
-                        .and_then(|v| v.as_string().or_else(|| v.as_bool().map(|b| b.to_string())))
-                        .unwrap_or_default()
-                };
-                let (kind, details, fatal) = (field("type"), field("details"), field("fatal"));
-                let fatal = fatal == "true";
-                let status = js_number(&data, &["response", "code"]) as u16;
-                let refusal = super::playback::hls_refusal(&kind, status, fatal);
-                if let Some(event) = super::playback::fragment_load_event(&kind, &details) {
-                    on_fragment(event);
-                }
-                if !fatal && refusal.is_none() {
-                    warn(&format!(
-                        "pharos: playback error engine=hlsjs type={kind} details={details} status={status} fatal=false url={url}"
-                    ));
-                    report_event(hls_event(ClientLevel::Warn, &kind, &details, "none", 0));
-                    return;
-                }
-                // The stream is in trouble: show the player's own state, not the turn.
-                super::turn_web::turn_cancel_current("engine-fatal");
-                let mut budget = budget.borrow_mut();
-                budget.play_head(seconds_to_ms(video.current_time()));
-                let action = refusal.unwrap_or_else(|| budget.on_fatal(&kind, &details));
-                let attempt = budget.attempts(&kind);
-                warn(&format!(
-                    "pharos: playback error engine=hlsjs type={kind} details={details} status={status} fatal={fatal} action={} attempt={attempt} url={url}",
-                    action.label(),
-                ));
-                report_event(hls_event(
-                    ClientLevel::Error,
-                    &kind,
-                    &details,
-                    action.label(),
-                    attempt,
-                ));
-                match action {
-                    Recovery::StartLoad => player.start_load(),
-                    Recovery::RecoverMedia => player.recover_media_error(),
-                    Recovery::Fail => {
-                        // A refusal hls.js has not given up on yet stops here.
-                        player.stop_load();
-                        on_fatal(Fatal::from_hls_answer(&kind, &details, status));
-                    }
-                }
-            })
-        };
-        let on_loaded = {
-            let budget = Rc::clone(&budget);
-            let (player, ceiling) = (player.clone(), Rc::clone(&self.ceiling));
-            let video = video.clone();
-            Closure::<dyn FnMut(JsValue, JsValue)>::new(move |_, data: JsValue| {
-                if main_fragment_sn(&data).is_some() {
-                    let mut budget = budget.borrow_mut();
-                    budget.fragment_loaded();
-                    // Loads keep coming while playing: each one checks
-                    // whether the play head has passed the last rebuild.
-                    budget.play_head(seconds_to_ms(video.current_time()));
-                }
-                check_ceiling(&player, &ceiling);
-                if let Some(load) = fragment_load(&data) {
-                    on_fragment(FragmentEvent::Loaded(load));
-                }
-            })
-        };
-        player.on("hlsError", on_error.as_ref().unchecked_ref());
-        player.on("hlsFragLoaded", on_loaded.as_ref().unchecked_ref());
-        mark_engine(&video, "hlsjs");
-        player.load_source(url);
-        player.attach_media(&video);
-        self.player = Some(player);
-        self._listeners = vec![on_error, on_loaded];
-        self._listeners.extend(xhr_setup);
-        Ok(())
-    }
-}
-
-/// Reports a cut hls.js made to its forward buffer ceiling since the last
-/// check (B1325).
-fn check_ceiling(player: &HlsPlayer, ceiling: &RefCell<super::playback::BufferCeiling>) {
-    let now_s = js_number(player, &["config", "maxMaxBufferLength"]);
-    let Some((from_s, to_s)) = ceiling.borrow_mut().observe(now_s) else {
-        return;
-    };
-    warn(&format!(
-        "pharos: hls.js cut its forward buffer ceiling engine=hlsjs from_s={from_s} to_s={to_s}"
-    ));
-    let mut event = hls_event(ClientLevel::Warn, "bufferCeiling", "reduced", "none", 0);
-    event.fields.push(("from_s", from_s.to_string()));
-    event.fields.push(("to_s", to_s.to_string()));
-    report_event(event);
-}
-
-/// A number at `path` in the hls.js object `from`, 0 when absent.
-fn js_number(from: &JsValue, path: &[&str]) -> f64 {
-    let mut at = from.clone();
-    for key in path {
-        at = js_sys::Reflect::get(&at, &(*key).into()).unwrap_or(JsValue::UNDEFINED);
-    }
-    at.as_f64().unwrap_or(0.0)
-}
-
-/// The sequence number of a loaded main fragment; `None` for audio or subtitles.
-fn main_fragment_sn(data: &JsValue) -> Option<u64> {
-    let frag = js_sys::Reflect::get(data, &"frag".into()).ok()?;
-    let kind = js_sys::Reflect::get(&frag, &"type".into())
-        .ok()?
-        .as_string();
-    if kind.as_deref() != Some("main") {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some(js_number(data, &["frag", "sn"]).max(0.0) as u64)
-}
-
-/// The download an `hlsFragLoaded` event reports; `None` for audio and
-/// subtitle fragments. A load with no usable timing still ends a failure,
-/// so it is kept; the watch decides what counts as a sample.
-fn fragment_load(data: &JsValue) -> Option<FragmentLoad> {
-    let kind = js_sys::Reflect::get(data, &"frag".into())
-        .ok()
-        .and_then(|f| js_sys::Reflect::get(&f, &"type".into()).ok())
-        .and_then(|t| t.as_string());
-    if kind.as_deref() != Some("main") {
-        return None;
-    }
-    let bytes = js_number(data, &["stats", "loaded"]);
-    let end = js_number(data, &["stats", "loading", "end"]);
-    let first = js_number(data, &["stats", "loading", "first"]);
-    let start = if first > 0.0 {
-        first
-    } else {
-        js_number(data, &["stats", "loading", "start"])
-    };
-    let seconds = js_number(data, &["frag", "duration"]);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some(FragmentLoad {
-        bytes: bytes.max(0.0) as u64,
-        load_ms: (end - start).max(0.0) as u64,
-        media_ms: (seconds * 1000.0).max(0.0) as u64,
-    })
-}
-
-impl Drop for HlsJs {
-    fn drop(&mut self) {
-        if let Some(player) = self.player.take() {
-            check_ceiling(&player, &self.ceiling);
-            player.destroy();
-        }
-    }
-}
-
 /// Console lines carry URLs; their credentials stay out of the console, which
 /// ends up in screenshots and pasted logs.
 pub fn warn(message: &str) {
@@ -4238,27 +3952,6 @@ fn send(api: NativeApi, events: Vec<ClientEvent>) {
             warn(&format!("pharos: client event submit failed: {e}"));
         }
     });
-}
-
-fn hls_event(
-    level: ClientLevel,
-    kind: &str,
-    details: &str,
-    action: &str,
-    attempt: u32,
-) -> ClientEvent {
-    ClientEvent {
-        kind: ClientEventKind::PlaybackError,
-        level,
-        route: current_path(),
-        fields: vec![
-            ("engine", "hlsjs".to_owned()),
-            ("type", kind.to_owned()),
-            ("details", details.to_owned()),
-            ("action", action.to_owned()),
-            ("attempt", attempt.to_string()),
-        ],
-    }
 }
 
 pub fn info(message: &str) {

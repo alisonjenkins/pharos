@@ -42,17 +42,17 @@ use super::platform::{self, OpenError};
 use super::playback::{
     crossfade_ms, device_class, fade_volume, format_tier_drop, max_bitrate_label,
     offered_subtitles, parse_crossfade, parse_max_bitrate, parse_tier_drop, parse_volume_setting,
-    pick_mse_engine, position_at, preview_set, resolve_engine, restart_styled, rust_subtitle_url,
-    shown_font_urls, shown_generation, shown_timing_state, source_of_styled, start_ms,
-    starting_tier, starting_tier_line, styled_subtitle_signals, styled_subtitle_url,
-    styled_track_url, subtitle_switch, tier_drop_line, tier_drop_report, tier_spared_line,
-    timing_needs_poll, timing_poll_delay_ms, up_next_at, up_next_pill, volume_setting,
-    with_generation, DeviceClass, EffectsDetail, EffectsLevel, Engine, EngineReason, FailureKind,
-    Fatal, FragmentEvent, LibraryTransition, MediaEvent, MediaState, MseEngine, OnFatal,
-    OnFragment, Outgoing, OverlayEffect, PlaybackEngine, RendererFrames, ReportClock, SubtitleSize,
-    SubtitleSwitch, Tier, TierDrop, TierVerdict, UpNext, UpNextStep, CROSSFADE_KEY,
-    EFFECTS_DETAIL_KEY, EFFECTS_LEVEL_KEY, LIBRARY_TRANSITION_KEY, MAX_BITRATE_KEY, MSE_ENGINE_KEY,
-    OVERLAY_EFFECT_KEY, SPEAKER_COLOURS_KEY, SUBTITLE_SIZE_KEY, TIER_DROP_KEY, VOLUME_KEY,
+    position_at, preview_set, resolve_engine, restart_styled, rust_subtitle_url, shown_font_urls,
+    shown_generation, shown_timing_state, source_of_styled, start_ms, starting_tier,
+    starting_tier_line, styled_subtitle_signals, styled_subtitle_url, styled_track_url,
+    subtitle_switch, tier_drop_line, tier_drop_report, tier_spared_line, timing_needs_poll,
+    timing_poll_delay_ms, up_next_at, up_next_pill, volume_setting, with_generation, DeviceClass,
+    EffectsDetail, EffectsLevel, Engine, FailureKind, Fatal, FragmentEvent, LibraryTransition,
+    MediaEvent, MediaState, OnFatal, OnFragment, Outgoing, OverlayEffect, PlaybackEngine,
+    RendererFrames, ReportClock, SubtitleSize, SubtitleSwitch, Tier, TierDrop, TierVerdict, UpNext,
+    UpNextStep, CROSSFADE_KEY, EFFECTS_DETAIL_KEY, EFFECTS_LEVEL_KEY, LIBRARY_TRANSITION_KEY,
+    MAX_BITRATE_KEY, OVERLAY_EFFECT_KEY, SPEAKER_COLOURS_KEY, SUBTITLE_SIZE_KEY, TIER_DROP_KEY,
+    VOLUME_KEY,
 };
 use super::playback_settings;
 use super::ports::{native_audio, offline_store};
@@ -1156,38 +1156,10 @@ fn hls_engine_adapts() -> bool {
         true,
         platform::plays_hls(),
         platform::has_mse(),
-        mse_engine_choice(),
         platform::hls_engine_used,
     )
     .engine
     .adapts_quality()
-}
-
-/// This page load's HLS engine and why (V630).
-fn mse_engine_choice() -> (MseEngine, EngineReason) {
-    let stored = stored_mse_engine_raw();
-    pick_mse_engine(
-        &platform::current_search(),
-        stored.as_deref(),
-        platform::default_mse_engine(),
-    )
-}
-
-fn stored_mse_engine_raw() -> Option<String> {
-    platform::stored_theme(MSE_ENGINE_KEY).unwrap_or_else(|e| {
-        platform::warn(&format!("pharos: engine storage read failed error={e}"));
-        None
-    })
-}
-
-/// The engine this device's Playback setting names; the platform's default when unset.
-fn stored_mse_engine() -> MseEngine {
-    pick_mse_engine(
-        "",
-        stored_mse_engine_raw().as_deref(),
-        platform::default_mse_engine(),
-    )
-    .0
 }
 
 thread_local! {
@@ -4959,7 +4931,6 @@ fn PlaybackScreen() -> Element {
     let mut max_quality = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let mut subtitle_size = use_signal(stored_subtitle_size);
     let mut crossfade = use_signal(crossfade_seconds);
-    let mut mse_engine = use_signal(stored_mse_engine);
     let mut episode_turn = use_signal(stored_episode_turn);
     rsx! {
         playback_settings::PlaybackView {
@@ -5000,24 +4971,6 @@ fn PlaybackScreen() -> Element {
             on_crossfade: move |seconds| {
                 set_crossfade_seconds(seconds);
                 crossfade.set(seconds);
-            },
-            engine: mse_engine(),
-            on_engine: move |engine: MseEngine| {
-                // Only a saved choice is shown: the engine is read at the next play.
-                if let Err(e) = platform::store_theme(MSE_ENGINE_KEY, engine.as_str()) {
-                    platform::warn(&format!(
-                        "pharos: engine storage write failed engine={} error={e}",
-                        engine.as_str()
-                    ));
-                    notify(
-                        notice,
-                        format!("Could not save the streaming engine on this device: {e}."),
-                        true,
-                    );
-                    return;
-                }
-                mse_engine.set(engine);
-                platform::info(&format!("pharos: engine set={}", engine.as_str()));
             },
         }
     }
@@ -6222,7 +6175,6 @@ fn offline_playing(
         true,
         native_hls,
         platform::has_mse(),
-        mse_engine_choice(),
         platform::hls_engine_used,
     );
     let engine = verdict.engine;
@@ -6832,7 +6784,6 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                         decision.is_hls(),
                         platform::plays_hls(),
                         platform::has_mse(),
-                        mse_engine_choice(),
                         platform::hls_engine_used,
                     );
                     let engine = verdict.engine;
@@ -8104,7 +8055,15 @@ fn Player(
                             );
                             // The lines timed so far replace their guesses
                             // now; the rest stay guessed until a later answer.
-                            if next.lines.iter().any(|l| !l.words.is_empty()) {
+                            // Another lyric (a repick, B1479) replaces the
+                            // one shown at once, timed or not.
+                            let shown = aligned
+                                .peek()
+                                .clone()
+                                .filter(|(at, _)| *at == id)
+                                .map(|(_, l)| l)
+                                .or_else(|| lyrics.peek().clone().and_then(Result::ok).flatten());
+                            if super::lyrics::pending_replaces(shown.as_ref(), &next) {
                                 aligned.set(Some((id, next)));
                             }
                         }
@@ -10805,7 +10764,7 @@ mod tests {
             url: copy.master_url.clone(),
             start_ms: 0,
             from_start: false,
-            engine: Engine::HlsJs,
+            engine: Engine::RustHls,
             session: format!("{}-0", offline_video::OFFLINE_SESSION),
             grant: RefCell::new(None),
             grant_gen: Cell::new(1),

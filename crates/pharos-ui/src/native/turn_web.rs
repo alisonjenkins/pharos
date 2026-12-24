@@ -143,13 +143,6 @@ pub fn turn_cancel(item: &str, reason: &str) {
     }
 }
 
-/// Stop whatever turn is running: the engine playing it hit a fatal error.
-pub fn turn_cancel_current(reason: &str) {
-    if ACTIVE.with(|a| a.borrow().is_some()) {
-        finish(reason);
-    }
-}
-
 fn begin(item: &str, dir: Direction, outgoing: Option<HtmlCanvasElement>, from: &str) -> bool {
     let Some(doc) = document() else {
         return false;

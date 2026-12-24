@@ -621,6 +621,25 @@ pub fn absolute_url(origin: &str, url: &str) -> String {
     }
 }
 
+/// Cache Storage names of the service worker's app shell (`assets/sw.js`).
+pub const SHELL_PREFIX: &str = "pharos-shell-";
+
+/// What a shell cache must hold for a downloaded video to start offline:
+/// the app's page (the worker keys `index.html` as `/ui/`) and its wasm,
+/// which is the player since hls.js went (ADR-0165). `keys` are the
+/// cache's request URLs. Errs naming what is missing, so a download is not
+/// recorded Ready when the app itself cannot load offline.
+pub fn shell_holds_app(shell: &str, keys: &[String]) -> Result<(), String> {
+    let page = keys.iter().any(|k| url_path(k) == "/ui/");
+    let wasm = keys.iter().any(|k| url_path(k).ends_with(".wasm"));
+    match (page, wasm) {
+        (true, true) => Ok(()),
+        (false, true) => Err(format!("app shell {shell} has no page")),
+        (true, false) => Err(format!("app shell {shell} has no wasm")),
+        (false, false) => Err(format!("app shell {shell} has no page or wasm")),
+    }
+}
+
 /// The path of `url`, with no query, for log lines (the query carries the
 /// play session).
 pub fn url_path(url: &str) -> &str {
@@ -1310,6 +1329,35 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    /// A download is Ready only when the shell holds the page and the wasm
+    /// that play it offline (ADR-0165): the check names what is missing.
+    #[test]
+    fn the_app_shell_must_hold_the_page_and_its_wasm() {
+        let keys = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let shell = "pharos-shell-1";
+        assert_eq!(
+            shell_holds_app(
+                shell,
+                &keys(&[
+                    "https://h.example/ui/",
+                    "https://h.example/ui/assets/pharos-ui-web_bg-1.wasm",
+                ])
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            shell_holds_app(shell, &keys(&["https://h.example/ui/"])),
+            Err("app shell pharos-shell-1 has no wasm".to_owned())
+        );
+        assert_eq!(
+            shell_holds_app(shell, &keys(&["https://h.example/ui/a.wasm"])),
+            Err("app shell pharos-shell-1 has no page".to_owned())
+        );
+        assert_eq!(
+            shell_holds_app(shell, &[]),
+            Err("app shell pharos-shell-1 has no page or wasm".to_owned())
+        );
+    }
 
     /// CR 4666431623 / 4667502228: a write's count is given back by the task
     /// that owns the guard, not by the caller's future: a caller dropped
@@ -2330,10 +2378,15 @@ mod tests {
         assert!(sw.contains(&format!("const VIDEO_PREFIX = \"{CACHE_PREFIX}\"")));
         assert!(
             sw.contains("\"/ui/assets/vendor/\""),
-            "the player script is cached"
+            "the vendored subtitle renderer is cached"
         );
         assert!(sw.contains("\"videos-changed\""));
-        assert!(sw.contains("cache.match(request.url, { ignoreVary: true })"));
+        assert!(sw.contains("const keys = [request.url];"));
+        assert!(sw.contains("cache.match(key, { ignoreVary: true })"));
+        // B1507: the master the engine asks for (`abr=1`) finds the one the
+        // download stored, as `without_abr` does on the phone.
+        assert!(sw.contains("const stored = withoutAbr(request.url);"));
+        assert!(sw.contains(r#"params.filter((p) => p !== "abr=1")"#));
         assert!(
             !sw.contains("ignoreSearch"),
             "the query names the play session"

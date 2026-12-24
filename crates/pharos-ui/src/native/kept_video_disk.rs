@@ -15176,10 +15176,11 @@ pub(crate) mod tests {
         assert!(hit("/Items/1/Images/Primary").is_none());
     }
 
-    /// A kept video plays with no network: hls.js is given the stored
-    /// master on the page's own origin (never the server's URL), and that
-    /// master and the first playlist it names are answered from disk, with
-    /// no request to the server.
+    /// A kept video plays with no network: the page's engine is given the
+    /// stored master on the page's own origin (never the server's URL), and
+    /// that master, as the engine asks for it (`abr=1`, B1507), and the
+    /// first playlist it names are answered from disk, with no request to
+    /// the server.
     #[tokio::test]
     async fn a_kept_videos_master_and_first_playlist_are_served_locally() {
         let rig = Rig::new("hls-local");
@@ -15202,7 +15203,13 @@ pub(crate) mod tests {
             crate::native::offline_video::offline_file_for(Some(&*store), key)
                 .and_then(|f| std::fs::read(&f.path).ok())
         };
-        let master = local(&source.unwrap()).expect("the master was not served locally");
+        let source = source.unwrap();
+        let master = local(&source).expect("the master was not served locally");
+        assert_eq!(
+            local(&crate::native::playback::with_abr(&source)).as_deref(),
+            Some(master.as_slice()),
+            "the master the engine asks for (abr=1) was not served locally"
+        );
         let text = String::from_utf8(master).unwrap();
         let first = text
             .lines()
@@ -15510,7 +15517,7 @@ pub(crate) mod tests {
         assert!(store.indexed_file("u1", MASTER_KEY).is_none());
     }
 
-    /// `rel` resolved against `base`'s folder, as hls.js does.
+    /// `rel` resolved against `base`'s folder, as the engine does.
     fn resolve_against(base: &str, rel: &str) -> String {
         if rel.starts_with('/') || rel.contains("://") {
             return rel.to_owned();
