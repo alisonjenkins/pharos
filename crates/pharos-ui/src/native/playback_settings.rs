@@ -97,7 +97,17 @@ pub fn PlaybackView(
     #[props(default)]
     subtitle_mode: String,
     #[props(default)] on_subtitle_mode: EventHandler<String>,
+    /// The account's "Play the next episode by itself", as stored: empty
+    /// (on, the default), `true` or `false` (051 FR-201).
+    #[props(default)]
+    next_episode: String,
+    #[props(default)] on_next_episode: EventHandler<String>,
 ) -> Element {
+    let next_episode_choices = vec![
+        ("true".to_owned(), "On".to_owned()),
+        ("false".to_owned(), "Off".to_owned()),
+    ];
+    let next_episode_on = super::unattended::plays_next_by_itself(&next_episode);
     let audio_languages = track_language_options(true, &audio_language);
     let subtitle_languages = track_language_options(false, &subtitle_language);
     let modes = SUBTITLE_MODES
@@ -195,6 +205,22 @@ pub fn PlaybackView(
                 }
             }
             div { class: "pharos-settings-group", id: "track-settings",
+                div { class: "pharos-setting pharos-next-episode",
+                    div { class: "pharos-setting-text",
+                        p { class: "pharos-setting-name", id: "next-episode-label", "Play the next episode by itself" }
+                        p { id: "next-episode-help", class: "pharos-setting-help",
+                            "On, Up next counts down at the end of an episode and plays the next. Off, it shows the next episode and waits for you. Saved to your account, so it applies on every device."
+                        }
+                    }
+                    Choices {
+                        id: "next-episode",
+                        labelled_by: "next-episode-label",
+                        described_by: "next-episode-help".to_owned(),
+                        options: next_episode_choices,
+                        selected: super::unattended::next_episode_value(next_episode_on).to_owned(),
+                        on_pick: move |value: String| on_next_episode.call(value),
+                    }
+                }
                 div { class: "pharos-setting pharos-audio-language",
                     div { class: "pharos-setting-text",
                         p { class: "pharos-setting-name", id: "audio-language-label", "Preferred audio language" }
@@ -498,5 +524,41 @@ mod tests {
         assert!(!html.contains("Streaming engine"), "{html}");
         assert!(!html.contains("id=\"engine-"), "{html}");
         assert!(!html.contains("hls.js"), "{html}");
+    }
+
+    fn next_episode_page(stored: &str) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            |stored: String| {
+                rsx! {
+                    PlaybackView {
+                        notice: None,
+                        max_quality: 0,
+                        on_max_quality: |_| {},
+                        subtitle_size: SubtitleSize::default(),
+                        on_subtitle_size: |_| {},
+                        crossfade_s: 0,
+                        on_crossfade: |_| {},
+                        next_episode: stored,
+                    }
+                }
+            },
+            stored.to_owned(),
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    /// 051 FR-201: the switch is on the Playback page, saved to the
+    /// account, and on until the account says off.
+    #[test]
+    fn the_next_episode_switch_is_on_unless_the_account_says_off() {
+        for (stored, on) in [("", true), ("true", true), ("false", false)] {
+            let html = next_episode_page(stored);
+            assert!(html.contains("Play the next episode by itself"), "{html}");
+            let picked = pressed(&html, "next-episode");
+            assert_eq!(picked.len(), 1, "{html}");
+            let want = if on { "On" } else { "Off" };
+            assert!(picked[0].contains(want), "{stored:?}: {picked:?}");
+        }
     }
 }

@@ -31,6 +31,10 @@ pub(super) const DESCRIPTION_LANGUAGE: &str = "description.language";
 const PLAYBACK_AUDIO_LANGUAGE: &str = "playback.audio_language";
 const PLAYBACK_SUBTITLE_LANGUAGE: &str = "playback.subtitle_language";
 const PLAYBACK_SUBTITLE_MODE: &str = "playback.subtitle_mode";
+/// "Play the next episode by itself" (spec 051 FR-203): the bytes `true` or
+/// `false`, kept as the configuration's `EnableNextEpisodeAutoPlay` bool.
+/// Absent means the client's default, on.
+const PLAYBACK_NEXT_EPISODE_AUTO_PLAY: &str = "playback.next_episode_auto_play";
 
 /// The newest "what's new" entry this user has been shown (spec 027,
 /// ADR-0065): a decimal number of at most [`MAX_WHATS_NEW_DIGITS`] digits.
@@ -51,6 +55,7 @@ const ALLOWED_KEYS: &[&str] = &[
     PLAYBACK_AUDIO_LANGUAGE,
     PLAYBACK_SUBTITLE_LANGUAGE,
     PLAYBACK_SUBTITLE_MODE,
+    PLAYBACK_NEXT_EPISODE_AUTO_PLAY,
     WHATS_NEW_SEEN,
     MIX_SAVED,
 ];

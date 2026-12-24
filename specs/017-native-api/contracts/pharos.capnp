@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 50;
+const schemaVersion :UInt32 = 55;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -567,7 +567,7 @@ enum EventKind {               # closed catalogue, 016 contracts/events.md
   groupDrift @19; groupHardSeek @20; groupWait @21; playbackResume @22;
   playbackStart @23; playbackSummary @24;
   autoplayRefused @25;         # the browser refused to start a video unasked (038 FR-407). Since schemaVersion 43.
-
+  upNext @26;                  # the Up next card played on, waited, asked "Still watching?", was answered or timed out (051 FR-201..203). Since schemaVersion 55.
 }
 enum Level { error @0; warn @1; info @2; }
 struct TelemetryEvent {

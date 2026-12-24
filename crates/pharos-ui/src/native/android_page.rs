@@ -2850,6 +2850,9 @@ fn on_bridge(message: Bridge) {
                 "pharos: page visibility hidden={hidden} paused_videos={paused} path={}",
                 current_path()
             );
+            // The screen wake goes with the app: a phone playing music in
+            // a pocket must not keep its screen lit (051 FR-206).
+            screen_wake_visibility(hidden);
             if !hidden {
                 return;
             }
@@ -3592,5 +3595,120 @@ pub fn use_server_proxy() {
                 responder.respond(response);
             });
         });
+    }
+}
+
+// ---- keep the screen on (051 FR-206) ---------------------------------------
+
+/// `PowerManager.SCREEN_BRIGHT_WAKE_LOCK | ON_AFTER_RELEASE`. The window's
+/// `FLAG_KEEP_SCREEN_ON` is the usual way, but it must be set on the UI
+/// thread, which this Rust code does not run on; a screen wake lock may be
+/// taken from any thread, keeps the TV's screensaver away as well, and
+/// needs only the normal `WAKE_LOCK` permission both manifests ask for.
+const SCREEN_WAKE_FLAGS: i32 = 0x0000_000a | 0x2000_0000;
+
+/// The app's screen wake lock, made on first use and kept for the process.
+static SCREEN_WAKE: Mutex<Option<jni::refs::Global<jni::objects::JObject<'static>>>> =
+    Mutex::new(None);
+
+/// What the page wants, whatever the app's visibility.
+static SCREEN_WAKE_WANTED: Mutex<Option<&'static str>> = Mutex::new(None);
+/// The app is off the screen (Home, another app, the TV's input).
+static SCREEN_WAKE_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Keep the screen on (`Some(reason)`) or let it sleep (`None`). The lock is
+/// let go while the app is hidden and taken again when it shows, while
+/// wanted. Logged as `pharos: screen wake held|released|failed reason=…`.
+pub fn keep_screen_on(reason: Option<&'static str>) {
+    *SCREEN_WAKE_WANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
+    let hidden = SCREEN_WAKE_HIDDEN.load(Ordering::Relaxed);
+    set_screen_wake(reason.filter(|_| !hidden));
+}
+
+fn screen_wake_visibility(hidden: bool) {
+    SCREEN_WAKE_HIDDEN.store(hidden, Ordering::Relaxed);
+    let wanted = *SCREEN_WAKE_WANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if wanted.is_some() {
+        set_screen_wake(wanted.filter(|_| !hidden));
+    }
+}
+
+fn set_screen_wake(reason: Option<&'static str>) {
+    let mut lock = SCREEN_WAKE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let done: Result<&'static str, String> = {
+        let ctx = ndk_context::android_context();
+        // SAFETY: tao put the process's JavaVM and the activity in the
+        // context at start-up, and both live as long as the app.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) };
+        vm.attach_current_thread_for_scope(|env| -> Result<&'static str, jni::errors::Error> {
+            if lock.is_none() {
+                let raw: jni::sys::jobject = ctx.context().cast();
+                let activity = unsafe { env.as_cast_raw::<jni::objects::JObject>(&raw)? };
+                let name = jni::objects::JObject::from(env.new_string("power")?);
+                let manager = env
+                    .call_method(
+                        &activity,
+                        jni::jni_str!("getSystemService"),
+                        jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                        &[jni::objects::JValue::Object(&name)],
+                    )
+                    .and_then(|v| v.l())?;
+                let tag = jni::objects::JObject::from(env.new_string("pharos:screen")?);
+                let wake = env
+                    .call_method(
+                        &manager,
+                        jni::jni_str!("newWakeLock"),
+                        jni::jni_sig!("(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;"),
+                        &[
+                            jni::objects::JValue::Int(SCREEN_WAKE_FLAGS),
+                            jni::objects::JValue::Object(&tag),
+                        ],
+                    )
+                    .and_then(|v| v.l())?;
+                // One acquire, one release: no counting.
+                env.call_method(
+                    &wake,
+                    jni::jni_str!("setReferenceCounted"),
+                    jni::jni_sig!("(Z)V"),
+                    &[false.into()],
+                )?;
+                *lock = Some(env.new_global_ref(&wake)?);
+            }
+            let Some(wake) = lock.as_ref() else {
+                return Ok("none");
+            };
+            let held = env
+                .call_method(wake, jni::jni_str!("isHeld"), jni::jni_sig!("()Z"), &[])
+                .and_then(|v| v.z())?;
+            match (reason, held) {
+                (Some(_), false) => {
+                    env.call_method(wake, jni::jni_str!("acquire"), jni::jni_sig!("()V"), &[])?;
+                    Ok("held")
+                }
+                (None, true) => {
+                    env.call_method(wake, jni::jni_str!("release"), jni::jni_sig!("()V"), &[])?;
+                    Ok("released")
+                }
+                _ => Ok("unchanged"),
+            }
+        })
+        .map_err(|e| e.to_string())
+    };
+    match done {
+        Ok("unchanged") => {}
+        Ok(verdict) => log::info!(
+            "pharos: screen wake {verdict} reason={}",
+            reason.unwrap_or("none")
+        ),
+        Err(e) => log::warn!(
+            "pharos: screen wake failed want={} error={e}",
+            reason.is_some()
+        ),
     }
 }

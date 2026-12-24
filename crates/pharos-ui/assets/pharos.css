@@ -3421,6 +3421,28 @@ body:has(.pharos-stage.is-full .pharos-stage-slot:not([inert]) .pharos-connectio
   font-size: 0.85rem;
   opacity: 0.85;
 }
+/* "Still watching?" and a card that waits (051 FR-201, FR-202): no
+   countdown bar, so the buttons keep their gap below the text. */
+.pharos-up-next.is-asking .pharos-up-next-actions,
+.pharos-up-next-count + .pharos-up-next-actions {
+  margin-top: 0.6rem;
+}
+/* The sleep timer's time left, beside its menu (051 FR-205). */
+.pharos-sleep-status {
+  font-size: 0.85rem;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.pharos-queue-sleep {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0 0.5rem;
+}
+.pharos-queue-sleep-label {
+  font-size: 0.85rem;
+  opacity: 0.85;
+}
 .pharos-up-next-bar {
   height: 3px;
   margin: 0.45rem 0 0.6rem;
