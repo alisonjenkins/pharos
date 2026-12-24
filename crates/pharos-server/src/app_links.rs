@@ -42,10 +42,12 @@ pub struct AppLinksConfig {
 pub struct AndroidApp {
     /// The application id, e.g. `com.example.pharos.phone`.
     pub package: String,
-    /// SHA-256 digests of the signing certificates, as `apksigner verify
-    /// --print-certs` or `keytool -list` print them: 32 bytes as hex pairs,
-    /// colon-separated. List the upload key and, for a store-signed build, the
-    /// store's key too. Case does not matter; the document carries uppercase.
+    /// SHA-256 digests of the signing certificates: 32 bytes as 64 hex
+    /// digits, either as `apksigner verify --print-certs` prints them (no
+    /// separators) or as `keytool -list` does (colon-separated pairs). List
+    /// the upload key and, for a store-signed build, the store's key too. Case
+    /// does not matter; the document carries uppercase colon-separated pairs,
+    /// the form Android compares.
     pub sha256_cert_fingerprints: Vec<String>,
 }
 
@@ -57,7 +59,7 @@ pub enum AppLinksError {
     #[error("android[{index}] ({package}) lists no sha256_cert_fingerprints")]
     NoFingerprint { index: usize, package: String },
     #[error(
-        "android[{index}] ({package}) fingerprint {value:?} is not 32 colon-separated hex pairs"
+        "android[{index}] ({package}) fingerprint {value:?} is not a SHA-256 digest (64 hex digits, optionally as colon-separated pairs)"
     )]
     Fingerprint {
         index: usize,
@@ -160,15 +162,27 @@ fn is_application_id(s: &str) -> bool {
     segments >= 2
 }
 
-/// `ab:CD:…` (32 pairs) → `AB:CD:…`; anything else → `None`.
+/// `ab:CD:…` (32 pairs) or `abCD…` (64 digits, as apksigner prints it) →
+/// `AB:CD:…`; anything else → `None`.
 fn normalise_fingerprint(s: &str) -> Option<String> {
     let s = s.trim();
-    let pairs: Vec<&str> = s.split(':').collect();
-    let ok = pairs.len() == 32
-        && pairs
-            .iter()
-            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
-    ok.then(|| s.to_ascii_uppercase())
+    let digits: String = if s.contains(':') {
+        let pairs: Vec<&str> = s.split(':').collect();
+        if pairs.len() != 32 || pairs.iter().any(|p| p.len() != 2) {
+            return None;
+        }
+        pairs.concat()
+    } else {
+        s.to_owned()
+    };
+    if digits.len() != 64 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let upper = digits.to_ascii_uppercase();
+    let pairs: Vec<&str> = (0..32)
+        .filter_map(|i| upper.get(i * 2..i * 2 + 2))
+        .collect();
+    Some(pairs.join(":"))
 }
 
 /// Mounts [`PATH`] when there is a document; otherwise nothing, and the path
@@ -285,7 +299,9 @@ mod tests {
     fn a_bad_fingerprint_is_refused_with_its_value() {
         let short = &PRINT[..PRINT.len() - 3];
         let no_colons = PRINT.replace(':', "");
-        for bad in [short, no_colons.as_str(), "zz", ""] {
+        let short_digits = &no_colons[..62];
+        let odd_split = format!("{}:{}", &no_colons[..3], &no_colons[3..]);
+        for bad in [short, short_digits, odd_split.as_str(), "zz", ""] {
             let cfg = AppLinksConfig {
                 android: vec![app("com.example.app", &[PRINT, bad])],
             };
@@ -299,6 +315,22 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// apksigner prints the digest without separators; it is accepted and
+    /// served in the colon-separated form Android compares.
+    #[test]
+    fn an_apksigner_digest_is_served_as_pairs() {
+        let digits = PRINT.replace(':', "");
+        let cfg = AppLinksConfig {
+            android: vec![app("com.example.app", &[digits.as_str()])],
+        };
+        cfg.validate().unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&cfg.render().unwrap()).unwrap();
+        assert_eq!(
+            doc[0]["target"]["sha256_cert_fingerprints"][0],
+            PRINT.to_ascii_uppercase()
+        );
     }
 
     #[test]
