@@ -1172,7 +1172,12 @@ mod tests {
             }
             Err(AuthError::UserNotFound)
         }
-        async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+        async fn update_policy<F, E>(
+            &self,
+            id: UserId,
+            logins: pharos_core::FailedLogins,
+            patch: F,
+        ) -> Result<UserPolicy, E>
         where
             F: FnOnce(UserPolicy, pharos_core::AdminCensus) -> Result<UserPolicy, E> + Send,
             E: From<AuthError> + Send,
@@ -1184,7 +1189,12 @@ mod tests {
                 .find(|r| r.id == id)
                 .ok_or(AuthError::UserNotFound)?;
             rec.policy = patch(rec.policy.clone(), census)?;
-            Ok(rec.policy.clone())
+            let policy = rec.policy.clone();
+            drop(g);
+            if logins == pharos_core::FailedLogins::Reset {
+                self.failed.lock().await.remove(&id);
+            }
+            Ok(policy)
         }
         async fn delete_checked<F, E>(&self, id: UserId, check: F) -> Result<(), E>
         where

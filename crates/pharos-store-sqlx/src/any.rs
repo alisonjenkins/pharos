@@ -8,16 +8,16 @@ use crate::sqlite::SqliteStore;
 use crate::{RuntimeConfig, ServerConfigStore, StoreError};
 use pharos_core::{
     AdminCensus, AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore,
-    DomainResult, EntityCounts, Fingerprint, GenreCount, GenreStore, IssuedToken, ItemPerson,
-    Library, LibraryKind, LibraryStore, MediaFacets, MediaId, MediaItem, MediaQuery, MediaStore,
-    PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonRef,
-    PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore, PreferenceStore,
-    ReadPosition, ReadPositionStore, ReaderPasswordStore, ResolvedToken, ScanState, SearchQuery,
-    SecretString, SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore, SeriesKeyUpdate,
-    SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride, Studio, StudioCount,
-    StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenRecord, TokenScope,
-    TokenSelector, TokenStore, TranscodeSessionStore, UserDataStore, UserId, UserItemData,
-    UserPolicy, UserRecord, UserStore,
+    DomainResult, EntityCounts, FailedLogins, Fingerprint, GenreCount, GenreStore, IssuedToken,
+    ItemPerson, Library, LibraryKind, LibraryStore, MediaFacets, MediaId, MediaItem, MediaQuery,
+    MediaStore, PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails,
+    PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore,
+    PreferenceStore, ReadPosition, ReadPositionStore, ReaderPasswordStore, ResolvedToken,
+    ScanState, SearchQuery, SecretString, SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore,
+    SeriesKeyUpdate, SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride,
+    Studio, StudioCount, StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId,
+    TokenRecord, TokenScope, TokenSelector, TokenStore, TranscodeSessionStore, UserDataStore,
+    UserId, UserItemData, UserPolicy, UserRecord, UserStore,
 };
 
 #[derive(Clone)]
@@ -2069,14 +2069,19 @@ impl UserStore for AnyStore {
         }
     }
 
-    async fn update_policy<F, E>(&self, id: UserId, patch: F) -> Result<UserPolicy, E>
+    async fn update_policy<F, E>(
+        &self,
+        id: UserId,
+        logins: FailedLogins,
+        patch: F,
+    ) -> Result<UserPolicy, E>
     where
         F: FnOnce(UserPolicy, AdminCensus) -> Result<UserPolicy, E> + Send,
         E: From<AuthError> + Send,
     {
         match self {
-            AnyStore::Sqlite(s) => s.update_policy(id, patch).await,
-            AnyStore::Postgres(p) => p.update_policy(id, patch).await,
+            AnyStore::Sqlite(s) => s.update_policy(id, logins, patch).await,
+            AnyStore::Postgres(p) => p.update_policy(id, logins, patch).await,
         }
     }
 
