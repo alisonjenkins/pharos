@@ -795,11 +795,18 @@ fn stored_subtitle_look() -> SubtitleLook {
     }
 }
 
+/// The subtitle look every screen shows: the Playback page and the player
+/// read and write this one value, so a choice made on one is the other's
+/// at once (CR 5048248065: the player kept its own copy from mount and a
+/// pick there saved the stale parts back).
+static SUBTITLE_LOOK: GlobalSignal<SubtitleLook> = Signal::global(stored_subtitle_look);
+
 /// Keeps `look` for this device and draws subtitles with it now, relifting
 /// the cues on screen for a new height. It applies even when it could not
 /// be kept; the first write error comes back so the page can say so.
 fn set_subtitle_look(look: SubtitleLook) -> Result<(), String> {
     SESSION_SUBTITLE_LOOK.with(|s| s.set(Some(look)));
+    *SUBTITLE_LOOK.write() = look;
     let mut kept = Ok(());
     for (key, value) in [
         (subtitle_look::COLOUR_KEY, look.colour.as_str()),
@@ -5005,7 +5012,6 @@ fn PlaybackScreen() -> Element {
     );
     let mut max_quality = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let mut subtitle_size = use_signal(stored_subtitle_size);
-    let mut subtitle_look = use_signal(stored_subtitle_look);
     let mut crossfade = use_signal(crossfade_seconds);
     let mut mse_engine = use_signal(stored_mse_engine);
     let mut episode_turn = use_signal(stored_episode_turn);
@@ -5044,12 +5050,11 @@ fn PlaybackScreen() -> Element {
                 }
                 subtitle_size.set(size);
             },
-            subtitle_look: subtitle_look(),
+            subtitle_look: SUBTITLE_LOOK(),
             on_subtitle_look: move |look: SubtitleLook| {
                 if let Err(e) = set_subtitle_look(look) {
                     show(notice, not_saved("the subtitle look", &e, Lasts::UntilReload));
                 }
-                subtitle_look.set(look);
             },
             crossfade_s: crossfade(),
             on_crossfade: move |seconds| {
@@ -7862,7 +7867,6 @@ fn Player(
     // Taken at mount: the video this one replaces was paused, or not.
     let start_paused = use_hook(|| was_paused.0.get());
     let mut sub_size = use_signal(stored_subtitle_size);
-    let mut sub_look = use_signal(stored_subtitle_look);
     let mut view_mode = use_signal(stored_view_mode);
     let vr = use_resource(platform::vr_supported);
     let mut failed = use_signal(|| None::<PlayFailure>);
@@ -9716,7 +9720,6 @@ fn Player(
                     if let Err(e) = set_subtitle_look(look) {
                         platform::warn(&format!("pharos: subtitle_look not kept error={e}"));
                     }
-                    sub_look.set(look);
                 }
                 Control::ViewMode(mode) => {
                     store_view_mode(mode);
@@ -10150,7 +10153,7 @@ fn Player(
         live_position: Some(position),
         live_buffered: Some(buffered),
         subtitle_size: sub_size(),
-        subtitle_look: sub_look(),
+        subtitle_look: SUBTITLE_LOOK(),
         packing: versions::playing_stereo(&p.detail.versions, &p.version),
         // A burned subtitle or the browser's own cues may sit in a letterbox
         // bar, so those stay (V977, B1215).
@@ -11826,6 +11829,44 @@ mod tests {
         assert_eq!(stored_subtitle_size(), SubtitleSize::Medium);
         store_subtitle_size(SubtitleSize::Large).unwrap();
         assert_eq!(stored_subtitle_size(), SubtitleSize::Large);
+    }
+
+    /// CR 5048248065: a look chosen on one screen is the one every other
+    /// screen shows, so a later pick there keeps it rather than saving back
+    /// the look that screen mounted with.
+    #[test]
+    fn a_subtitle_look_chosen_anywhere_is_shown_everywhere() {
+        use subtitle_look::{Background, Colour};
+        #[component]
+        fn Shows(name: &'static str) -> Element {
+            let look = SUBTITLE_LOOK();
+            rsx! { p { "{name}={look.colour.as_str()}/{look.background.as_str()}" } }
+        }
+        let mut dom = VirtualDom::new(|| {
+            let mut step = use_signal(|| 0_u32);
+            use_hook(move || {
+                // The player picks yellow; later the Playback page picks a
+                // solid box from what it shows.
+                let _ = set_subtitle_look(SubtitleLook {
+                    colour: Colour::Yellow,
+                    ..SUBTITLE_LOOK()
+                });
+                let _ = set_subtitle_look(SubtitleLook {
+                    background: Background::Solid,
+                    ..SUBTITLE_LOOK()
+                });
+                step.set(1);
+            });
+            rsx! {
+                Shows { name: "player" }
+                Shows { name: "settings" }
+            }
+        });
+        dom.rebuild_in_place();
+        dom.render_immediate_to_vec();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("player=yellow/solid"), "{html}");
+        assert!(html.contains("settings=yellow/solid"), "{html}");
     }
 
     /// The maximum-quality choice caps video and leaves a song as stored
