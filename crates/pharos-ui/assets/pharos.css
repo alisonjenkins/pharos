@@ -162,6 +162,72 @@ body {
   background: var(--px-color-surface);
   outline: none;
 }
+/* 051 FR-404: hand-made playlists. */
+.pharos-playlist-pick {
+  width: min(22rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 4rem);
+  overflow-y: auto;
+}
+.pharos-playlist-pick-title,
+.pharos-playlist-pick-note {
+  margin: 0;
+  padding: 0.4rem 1rem;
+}
+.pharos-playlist-pick-title {
+  font-weight: 600;
+}
+.pharos-playlist-pick-new,
+.pharos-queue-save-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+}
+.pharos-playlist-pick-new .pharos-input,
+.pharos-queue-save-form .pharos-input {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+.pharos-queue-save-form {
+  padding: 0.25rem 0;
+}
+.pharos-mix-tile-kind {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: var(--px-type-step--1);
+}
+.pharos-playlist {
+  max-width: 48rem;
+  padding: var(--px-space-unit) 0;
+}
+.pharos-playlist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+.pharos-playlist-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pharos-playlist-entry {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+  border-bottom: var(--px-border) solid var(--px-color-border);
+}
+.pharos-playlist-entry-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
 
 /* The last listing under the next one's load (B822). */
 /* The frame a screen sits in, busy or not, so it is never remounted by
