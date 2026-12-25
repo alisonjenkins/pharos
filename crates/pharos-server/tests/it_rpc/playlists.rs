@@ -250,6 +250,18 @@ async fn refusals_store_nothing_and_say_why() {
                 Err("invalid: items".to_owned())
             );
             assert!(list(&guest).await.is_empty());
+            // Only an album expands: a synthetic id that names none (here,
+            // nothing at all) is refused, not read as zero songs added.
+            let mut req = playlists(&guest).create_request();
+            req.get().init_ctx();
+            req.get().set_name("Folder");
+            req.get().init_items(1).get(0).set_synth(424_242);
+            let reply = req.send().promise.await.unwrap();
+            assert_eq!(
+                info(reply.get().unwrap().get_result().unwrap()),
+                Err("invalid: items".to_owned())
+            );
+            assert!(list(&guest).await.is_empty());
             let (theirs, _, _) = create(&admin, "Admin's", &[SONG_A]).await.unwrap();
             assert_eq!(
                 entries(&guest, &theirs).await,
@@ -283,12 +295,13 @@ async fn refusals_store_nothing_and_say_why() {
         )
     };
     assert_eq!(n("create", "invalid_name"), 1);
-    assert_eq!(n("create", "invalid_items"), 1);
+    assert_eq!(n("create", "invalid_items"), 2);
     assert_eq!(n("add", "not_found"), 1);
     let text = logs.text();
     assert!(
         text.contains("playlist call refused")
-            && text.contains(&format!("item={BOOK} reason=book")),
+            && text.contains(&format!("item={BOOK} reason=book"))
+            && text.contains("reason=not_album"),
         "{text}"
     );
 }
