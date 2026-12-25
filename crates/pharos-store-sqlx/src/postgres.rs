@@ -3115,31 +3115,46 @@ impl PlaylistStore for PostgresStore {
         wire_id: &str,
         item_ids: &[MediaId],
     ) -> DomainResult<Option<u64>> {
+        Ok(self
+            .add_playlist_items_within(wire_id, item_ids, u64::MAX)
+            .await?
+            .map(|r| r.unwrap_or(0)))
+    }
+
+    #[tracing::instrument(skip(self, item_ids))]
+    async fn add_playlist_items_within(
+        &self,
+        wire_id: &str,
+        item_ids: &[MediaId],
+        cap: u64,
+    ) -> DomainResult<Option<Result<u64, u64>>> {
+        let backend = |e: sqlx::Error| DomainError::Backend(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some((pid,)) =
-            sqlx::query_as::<_, (i64,)>("SELECT id FROM playlists WHERE wire_id = $1")
+            sqlx::query_as::<_, (i64,)>("SELECT id FROM playlists WHERE wire_id = $1 FOR UPDATE")
                 .bind(wire_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .map_err(backend)?
         else {
             return Ok(None);
         };
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-        let (mut next_order,) = sqlx::query_as::<_, (i64,)>(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlist_items WHERE playlist_id = $1",
+        let (held, mut next_order) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COALESCE(MAX(sort_order), -1) + 1 FROM playlist_items WHERE playlist_id = $1",
         )
         .bind(pid)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        .map_err(backend)?;
+        let held = u64::try_from(held).unwrap_or(0);
+        if held.saturating_add(item_ids.len() as u64) > cap {
+            return Ok(Some(Err(held)));
+        }
         let mut added = 0u64;
         for item in item_ids {
             let item_i64 = i64::try_from(*item)
                 .map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
+            // Each add is a fresh entry — a playlist may hold an item twice.
             let entry_id = uuid::Uuid::new_v4().simple().to_string();
             sqlx::query(
                 "INSERT INTO playlist_items (playlist_id, entry_id, item_id, sort_order) \
@@ -3151,14 +3166,12 @@ impl PlaylistStore for PostgresStore {
             .bind(next_order)
             .execute(&mut *tx)
             .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
+            .map_err(backend)?;
             added += 1;
             next_order += 1;
         }
-        tx.commit()
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-        Ok(Some(added))
+        tx.commit().await.map_err(backend)?;
+        Ok(Some(Ok(added)))
     }
 
     #[tracing::instrument(skip(self, entry_ids))]

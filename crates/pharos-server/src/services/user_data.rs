@@ -576,6 +576,19 @@ pub async fn folder_items(
     Ok(items)
 }
 
+/// Whether synthesised `id` (its 32-hex wire id) names an album, not a
+/// series, season or artist, or nothing. What a user may see of it is
+/// filtered by [`folder_items`].
+pub async fn is_album(state: &AppState, id: &str) -> bool {
+    use crate::api::jellyfin::items::{resolve_parent_filter, ParentResolution};
+    matches!(
+        resolve_parent_filter(state, Some(id)).await,
+        Ok(ParentResolution::Filter(
+            pharos_core::ParentFilter::Album { .. }
+        ))
+    )
+}
+
 /// The tracks among `all` under album or artist `id`; none when `id` names
 /// neither.
 async fn music_folder_items(

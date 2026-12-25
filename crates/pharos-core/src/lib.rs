@@ -2247,6 +2247,19 @@ pub trait PlaylistStore: Send + Sync {
         item_ids: &[MediaId],
     ) -> impl std::future::Future<Output = DomainResult<Option<u64>>> + Send;
 
+    /// [`Self::add_playlist_items`], but only while the playlist then holds
+    /// at most `cap` entries: the count and the append run in one
+    /// transaction that locks the playlist, so two appends, from this server
+    /// or another sharing the store, cannot both take the last slots.
+    /// Answers `Some(Ok(added))`, `Some(Err(held))` when it would pass `cap`
+    /// (nothing is written), or `None` for no such playlist.
+    fn add_playlist_items_within(
+        &self,
+        wire_id: &str,
+        item_ids: &[MediaId],
+        cap: u64,
+    ) -> impl std::future::Future<Output = DomainResult<Option<Result<u64, u64>>>> + Send;
+
     /// Remove the entries whose `entry_id` is in `entry_ids` from the
     /// playlist named by `wire_id`, then re-pack the remaining order.
     /// Returns `Some(entries removed)`, or `None` when the wire id matches

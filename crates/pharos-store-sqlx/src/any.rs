@@ -1424,6 +1424,18 @@ impl PlaylistStore for AnyStore {
         }
     }
 
+    async fn add_playlist_items_within(
+        &self,
+        wire_id: &str,
+        item_ids: &[MediaId],
+        cap: u64,
+    ) -> DomainResult<Option<Result<u64, u64>>> {
+        match self {
+            AnyStore::Sqlite(s) => s.add_playlist_items_within(wire_id, item_ids, cap).await,
+            AnyStore::Postgres(p) => p.add_playlist_items_within(wire_id, item_ids, cap).await,
+        }
+    }
+
     async fn remove_playlist_entries(
         &self,
         wire_id: &str,
