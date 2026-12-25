@@ -239,6 +239,10 @@ fn decode_width(s: &str) -> Option<f64> {
 pub struct Stage {
     /// The item playing; none when nothing is.
     pub item: Option<ItemRef>,
+    /// The [`Stage::play`] whose start the play queue has heard
+    /// (`Queue::started`): until it has, the queue still holds the entry
+    /// that start will take (CR #1618).
+    pub heard: Option<u32>,
     pub view: View,
     /// The view to use when the player leaves full: floating or mini.
     pub compact: View,
@@ -276,6 +280,7 @@ impl Default for Stage {
             next: None,
             video: false,
             lift: false,
+            heard: None,
         }
     }
 }
@@ -579,6 +584,22 @@ impl Stage {
             store(WIDTH_KEY, &format!("{w:.0}"));
         }
         self.keep_spot();
+    }
+
+    /// The queue has heard play `play` start.
+    pub fn queue_heard(&mut self, play: u32) {
+        self.heard = Some(play);
+    }
+
+    /// The item playing once the queue has heard its start, so it will not
+    /// take an entry from the queue again; none before, or when nothing
+    /// plays.
+    pub fn started_item(&self) -> Option<ItemRef> {
+        if self.heard == Some(self.play) {
+            self.item
+        } else {
+            None
+        }
     }
 
     /// Stop showing anything. A song gap being timed ends with it: a
@@ -1379,6 +1400,22 @@ mod tests {
         let mut stage = Stage::default();
         stage.follow(&Route::Watch(ItemRef::Real(id)));
         stage
+    }
+
+    /// A started, C chosen, then A again before C's start reached the
+    /// queue: the new A play has not been heard, so it is not yet the
+    /// queue's started item even though A is on the stage (CR #1618).
+    #[test]
+    fn a_play_counts_as_started_only_once_the_queue_heard_it() {
+        let a = ItemRef::Real(1);
+        let mut stage = playing_full(1);
+        assert_eq!(stage.started_item(), None, "not heard yet");
+        stage.queue_heard(stage.play);
+        assert_eq!(stage.started_item(), Some(a));
+        stage.follow(&Route::Watch(ItemRef::Real(3)));
+        stage.follow(&Route::Watch(a));
+        assert_eq!(stage.item, Some(a));
+        assert_eq!(stage.started_item(), None, "the new A play is loading");
     }
 
     #[test]
