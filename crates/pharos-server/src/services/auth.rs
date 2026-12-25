@@ -1049,10 +1049,11 @@ fn last_used_due(token_id: &str, now: i64) -> bool {
 }
 
 /// [`last_used_due`] over `seen`, which never holds more than `cap`: past it,
-/// stale entries are pruned, and when every entry is fresh (a burst of
-/// one-off tokens) it starts over rather than scan a growing map on every
-/// insert. Each token then stamps again at most once, so the cost stays
-/// bounded and the stamp stays a hint.
+/// stale entries are pruned, and when every entry is still fresh (a burst
+/// of one-off tokens) the new token is neither remembered nor stamped,
+/// counted as outcome="skipped". The fresh entries keep throttling their
+/// tokens, so writes stay bounded; the skipped token's "last used" waits
+/// for room, as the stamp is a hint.
 fn due_and_remember(
     seen: &mut std::collections::HashMap<String, i64>,
     token_id: &str,
@@ -1068,9 +1069,8 @@ fn due_and_remember(
     if seen.len() >= cap {
         seen.retain(|_, at| now.saturating_sub(*at) < LAST_USED_GRANULARITY_SECS);
         if seen.len() >= cap {
-            metrics::counter!("pharos_token_last_used_total", "outcome" => "forgotten")
-                .increment(seen.len() as u64);
-            seen.clear();
+            metrics::counter!("pharos_token_last_used_total", "outcome" => "skipped").increment(1);
+            return false;
         }
     }
     seen.insert(token_id.to_owned(), now);
@@ -1298,21 +1298,35 @@ mod tests {
         assert!(last_used_due("g8-a", now + LAST_USED_GRANULARITY_SECS));
     }
 
-    /// CodeRabbit on batch #1618: a burst of fresh tokens kept the map at
-    /// the cap, scanning it on every insert. Disarm check: without the
-    /// clear, the map holds 5 after the fifth token.
+    /// CodeRabbit on batch #1618: the map never grows past its cap, and a
+    /// full map of fresh entries keeps them, so those tokens stay throttled
+    /// (clearing it let every token write again). A token over the cap is
+    /// skipped until an entry goes stale. Disarm check: with the clear
+    /// back, t0 is due again at once.
     #[test]
     fn the_last_used_map_never_grows_past_its_cap() {
         let mut seen = std::collections::HashMap::new();
         let now = 1_900_000_000;
-        for i in 0..10 {
+        for i in 0..4 {
             assert!(due_and_remember(&mut seen, &format!("t{i}"), now, 4));
-            assert!(seen.len() <= 4, "{} after t{i}", seen.len());
+        }
+        for i in 4..10 {
+            assert!(
+                !due_and_remember(&mut seen, &format!("t{i}"), now, 4),
+                "t{i}"
+            );
+            assert_eq!(seen.len(), 4);
         }
         assert!(
-            !due_and_remember(&mut seen, "t9", now + 1, 4),
-            "still remembered"
+            !due_and_remember(&mut seen, "t0", now + 1, 4),
+            "t0 still throttled"
         );
+        let later = now + LAST_USED_GRANULARITY_SECS;
+        assert!(
+            due_and_remember(&mut seen, "t9", later, 4),
+            "room once stale"
+        );
+        assert!(seen.len() <= 4);
     }
 
     #[test]
