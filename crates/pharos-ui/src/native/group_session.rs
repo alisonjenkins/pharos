@@ -689,6 +689,9 @@ struct Inner {
     /// fallback runs (051 FR-204). Outlives a new membership, whose
     /// fallback then decides.
     sleep_stop: Option<u64>,
+    /// When that stop comes due (env clock, ms): kept as it is when an
+    /// automatic rejoin carries the stop, so reconnects cannot put it off.
+    sleep_due_ms: i64,
     /// Bumped when a membership starts or stops; loops and delayed actions
     /// of an older one stand down.
     epoch: u64,
@@ -944,9 +947,13 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             attempts = attempts.saturating_add(1);
             // Out of the old membership without a `leave`: that would end
             // the seat this join takes back, and publish the viewer out.
-            self.inner.borrow_mut().active = false;
+            let lost = {
+                let mut inner = self.inner.borrow_mut();
+                inner.active = false;
+                inner.epoch
+            };
             let epoch = self.prepare(None).await;
-            self.carry_sleep_stop(epoch);
+            self.carry_sleep_stop(lost, epoch);
             let made = self.client.join(&id, self.sink(epoch)).await;
             let error = match self.began(epoch, made).await {
                 Ok(_) => break Ok(()),
@@ -1048,7 +1055,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         // reached, so none reaches the new group.
         let commands = std::mem::take(&mut inner.commands);
         let (draining, in_flight) = (inner.draining, inner.in_flight);
-        let sleep_stop = inner.sleep_stop;
+        let (sleep_stop, sleep_due_ms) = (inner.sleep_stop, inner.sleep_due_ms);
         *inner = Inner {
             epoch,
             player,
@@ -1058,6 +1065,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             in_flight,
             joining: true,
             sleep_stop,
+            sleep_due_ms,
             ..Inner::default()
         };
         inner.state.watching = watching.or(shown);
@@ -1184,6 +1192,8 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             let mut inner = self.inner.borrow_mut();
             inner.epoch += 1;
             inner.leaving = true;
+            // A join still out is over too: its late answer is stale.
+            inner.joining = false;
             std::mem::replace(&mut inner.active, false)
         };
         self.reset_rate();
@@ -1551,6 +1561,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             if ended {
                 inner.epoch += 1;
                 inner.active = false;
+                inner.joining = false;
             }
             (actions, wait, settles)
         };
@@ -1961,12 +1972,13 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         let epoch = {
             let mut inner = self.inner.borrow_mut();
             inner.sleep_stop = Some(inner.epoch);
+            inner.sleep_due_ms = self.env.now_ms() + i64::from(SLEEP_PAUSE_WAIT_MS);
             inner.epoch
         };
         // The stop's deadline runs from now, not from when the queue reaches
         // the pause (commands ahead of it may each take their own timeout):
         // still owed then, the fallback runs, queued or not.
-        self.arm_sleep_deadline(epoch);
+        self.arm_sleep_deadline(epoch, SLEEP_PAUSE_WAIT_MS);
         // Runs the fallback at once if the queue drops this command unsent
         // (its membership ended before it was reached) or cuts it off.
         let guard = SleepPauseGuard {
@@ -1990,35 +2002,34 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         true
     }
 
-    /// An automatic rejoin of the same group began membership `epoch`: a
-    /// sleep stop owed in the lost one is this one's now, with a deadline
-    /// of its own, however the rejoin ends (a group the viewer picks is
-    /// not carried over).
-    fn carry_sleep_stop(&self, epoch: u64) {
-        let carried = {
+    /// An automatic rejoin of the same group moved from membership `lost`
+    /// to `epoch`: a sleep stop owed in `lost` (and only there: not one of
+    /// another membership kept across a join) is this one's now, due when
+    /// it was due, however the rejoin ends. A group the viewer picks is not
+    /// carried over.
+    fn carry_sleep_stop(&self, lost: u64, epoch: u64) {
+        let wait_ms = {
             let mut inner = self.inner.borrow_mut();
-            let was = inner.sleep_stop.filter(|e| *e != epoch);
-            if was.is_some() {
-                inner.sleep_stop = Some(epoch);
+            if lost == epoch || inner.sleep_stop != Some(lost) {
+                return;
             }
-            was
+            inner.sleep_stop = Some(epoch);
+            inner.sleep_due_ms.saturating_sub(self.env.now_ms()).max(0)
         };
-        if let Some(was) = carried {
-            self.env.info(&format!(
-                "pharos: sleep timer stop kept reason=rejoining epoch={was} now={epoch}"
-            ));
-            self.arm_sleep_deadline(epoch);
-        }
+        self.env.info(&format!(
+            "pharos: sleep timer stop kept reason=rejoining epoch={lost} now={epoch} due_in_ms={wait_ms}"
+        ));
+        self.arm_sleep_deadline(epoch, u32::try_from(wait_ms).unwrap_or(u32::MAX));
     }
 
-    /// The sleep stop owed in membership `epoch` comes due in
-    /// [`SLEEP_PAUSE_WAIT_MS`], on a task of its own.
-    fn arm_sleep_deadline(&self, epoch: u64) {
+    /// The sleep stop owed in membership `epoch` comes due in `wait_ms`, on
+    /// a task of its own.
+    fn arm_sleep_deadline(&self, epoch: u64, wait_ms: u32) {
         let Some(me) = self.me() else {
             return;
         };
         self.env.spawn(Box::pin(async move {
-            me.env.sleep(SLEEP_PAUSE_WAIT_MS).await;
+            me.env.sleep(wait_ms).await;
             me.sleep_stop_due(epoch, &format!("not paused after {SLEEP_PAUSE_WAIT_MS} ms"));
         }));
     }
@@ -3491,6 +3502,67 @@ mod tests {
         let _ = poll_once(&mut rejoin);
     }
 
+    /// A stop owed by group A, kept across the viewer's join of B, is not
+    /// carried by B's own automatic rejoin.
+    #[test]
+    fn a_rejoin_carries_only_the_stop_of_the_membership_it_takes_back() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        let a = rig.session.inner.borrow().epoch;
+        rig.env.settle();
+        // The viewer's join of B begins a new membership.
+        rig.session.inner.borrow_mut().active = false;
+        assert!(Box::pin(rig.session.prepare(None)).now_or_never().is_some());
+        let b = rig.session.inner.borrow().epoch;
+        assert_ne!(a, b);
+        rig.session.carry_sleep_stop(b, b + 1);
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            Some(a),
+            "not carried"
+        );
+    }
+
+    /// The viewer leaves while an automatic rejoin's join is out: the stop
+    /// it carried still pauses here, the stale join notwithstanding.
+    #[test]
+    fn a_leave_during_a_rejoin_does_not_block_the_sleep_stop() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        hold_join(&rig.groups);
+        let mut rejoin = Box::pin(rig.session.rejoin("reconnect"));
+        assert!(!poll_once(&mut rejoin));
+        let carried = rig.session.inner.borrow().epoch;
+        assert!(rig.session.inner.borrow().joining);
+        assert!(!rig.session.leave_here(), "the rejoin was not active yet");
+        assert!(!rig.session.inner.borrow().joining, "its join is over");
+        rig.session.sleep_stop_due(carried, "deadline");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+        let _ = poll_once(&mut rejoin);
+    }
+
+    /// A carried stop keeps its first deadline: reconnects do not put it
+    /// off.
+    #[test]
+    fn a_carried_sleep_stop_keeps_its_deadline() {
+        let rig = rig();
+        assert!(rig.session.pause_group());
+        let a = rig.session.inner.borrow().epoch;
+        let due = rig.session.inner.borrow().sleep_due_ms;
+        rig.env.now.set(rig.env.now.get() + 3_000);
+        rig.session.carry_sleep_stop(a, a + 1);
+        assert_eq!(rig.session.inner.borrow().sleep_due_ms, due);
+        assert!(rig
+            .env
+            .logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("reason=rejoining") && l.contains("due_in_ms=2000")));
+    }
+
     /// The rejoin completes before the stop comes due: the stop was carried
     /// over when the rejoin began, so the old pause's late discard finds
     /// nothing and the carried deadline stops playback.
@@ -3531,7 +3603,7 @@ mod tests {
         rig.session.inner.borrow_mut().active = false;
         assert!(Box::pin(rig.session.prepare(None)).now_or_never().is_some());
         let now = rig.session.inner.borrow().epoch;
-        rig.session.carry_sleep_stop(now);
+        rig.session.carry_sleep_stop(old, now);
         rig.session.sleep_stop_due(old, "dropped unsent");
         assert_eq!(
             rig.session.inner.borrow().sleep_stop,
