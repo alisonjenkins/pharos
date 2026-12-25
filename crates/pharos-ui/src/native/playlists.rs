@@ -453,8 +453,8 @@ pub fn PlaylistScreen(id: String) -> Element {
             music.map(|QueueCtx(q)| q)
         };
         if let Some(mut queue) = queue {
-            let playing = stage.and_then(|super::stage::StageCtx(s)| s.peek().started_item());
-            queue_list(&mut queue.write(), tracks, playing);
+            let playing = stage.and_then(|super::stage::StageCtx(s)| s.peek().started_item(video));
+            queue_list(&mut queue.write(), tracks, playing, video);
         }
         if let Some(nav) = nav {
             nav.0.call(Route::Watch(first.id));
@@ -653,15 +653,18 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
 /// player goes on and never starts it again, so it would stay at the
 /// queue's head and play twice: it is left out (CR #1618). A closed player
 /// gives none, and so does a play still loading (its neighbours pending),
-/// whose start takes the first entry itself when it lands.
+/// whose start takes the first entry itself when it lands. The video queue
+/// (`video`) never records a started item (`Queue::current`): its take on
+/// mounting is what `playing` stands for there.
 pub fn queue_list(
     queue: &mut super::queue::Queue,
     mut tracks: Vec<Track>,
     playing: Option<ItemRef>,
+    video: bool,
 ) {
     if tracks
         .first()
-        .is_some_and(|t| playing == Some(t.id) && queue.current() == Some(t.id))
+        .is_some_and(|t| playing == Some(t.id) && (video || queue.current() == Some(t.id)))
     {
         tracks.remove(0);
     }
@@ -974,7 +977,7 @@ mod tests {
         let mut q = super::super::queue::Queue::default();
         q.started(ItemRef::Real(2), None, 0);
         let (_, tracks) = play_tracks(&list, ItemKind::Audio);
-        queue_list(&mut q, tracks, Some(ItemRef::Real(2)));
+        queue_list(&mut q, tracks, Some(ItemRef::Real(2)), false);
         let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![ItemRef::Real(1)]);
         // Started once, but its player since closed: a new player takes the
@@ -982,7 +985,7 @@ mod tests {
         let mut q = super::super::queue::Queue::default();
         q.started(ItemRef::Real(2), None, 0);
         let (_, tracks) = play_tracks(&list, ItemKind::Audio);
-        queue_list(&mut q, tracks, None);
+        queue_list(&mut q, tracks, None, false);
         assert_eq!(q.upcoming().len(), 2);
         q.started(ItemRef::Real(2), None, 0);
         let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
@@ -993,7 +996,19 @@ mod tests {
         let mut q = super::super::queue::Queue::default();
         q.started(ItemRef::Real(7), None, 0);
         let (_, tracks) = play_tracks(&list, ItemKind::Audio);
-        queue_list(&mut q, tracks, Some(ItemRef::Real(2)));
+        queue_list(&mut q, tracks, Some(ItemRef::Real(2)), false);
         assert_eq!(q.upcoming().len(), 2, "kept until the start lands");
+        // A film already in the compact player: the video queue never
+        // records it as current, and its take is past, so it is left out.
+        let films = [
+            item(5, "Film A", ItemKind::Movie),
+            item(6, "Film B", ItemKind::Movie),
+        ];
+        let mut q = super::super::queue::Queue::default();
+        let (video, tracks) = play_tracks(&films, ItemKind::Movie);
+        assert!(video);
+        queue_list(&mut q, tracks, Some(ItemRef::Real(5)), true);
+        let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![ItemRef::Real(6)]);
     }
 }

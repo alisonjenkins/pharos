@@ -7240,6 +7240,10 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let Some(VideoQueueCtx(mut q, _)) = video_queue else {
             return;
         };
+        // Past here this play takes nothing more from the video queue.
+        if let Some(play) = slot.play() {
+            ctx_stage.write().video_queue_heard(play);
+        }
         if group_view.peek().drives(id) {
             return;
         }

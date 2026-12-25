@@ -243,6 +243,9 @@ pub struct Stage {
     /// (`Queue::started`): until it has, the queue still holds the entry
     /// that start will take (CR #1618).
     pub heard: Option<u32>,
+    /// The same for the video queue, whose entry a play takes as its screen
+    /// mounts (V853): from then on that play takes none.
+    pub heard_video: Option<u32>,
     pub view: View,
     /// The view to use when the player leaves full: floating or mini.
     pub compact: View,
@@ -281,6 +284,7 @@ impl Default for Stage {
             video: false,
             lift: false,
             heard: None,
+            heard_video: None,
         }
     }
 }
@@ -591,11 +595,17 @@ impl Stage {
         self.heard = Some(play);
     }
 
-    /// The item playing once the queue has heard its start, so it will not
-    /// take an entry from the queue again; none before, or when nothing
-    /// plays.
-    pub fn started_item(&self) -> Option<ItemRef> {
-        if self.heard == Some(self.play) {
+    /// The video queue has had play `play`'s take.
+    pub fn video_queue_heard(&mut self, play: u32) {
+        self.heard_video = Some(play);
+    }
+
+    /// The item playing once the queue (the video queue when `video`) has
+    /// heard its start, so it will not take an entry from that queue again;
+    /// none before, or when nothing plays.
+    pub fn started_item(&self, video: bool) -> Option<ItemRef> {
+        let heard = if video { self.heard_video } else { self.heard };
+        if heard == Some(self.play) {
             self.item
         } else {
             None
@@ -1409,13 +1419,17 @@ mod tests {
     fn a_play_counts_as_started_only_once_the_queue_heard_it() {
         let a = ItemRef::Real(1);
         let mut stage = playing_full(1);
-        assert_eq!(stage.started_item(), None, "not heard yet");
+        assert_eq!(stage.started_item(false), None, "not heard yet");
         stage.queue_heard(stage.play);
-        assert_eq!(stage.started_item(), Some(a));
+        assert_eq!(stage.started_item(false), Some(a));
+        assert_eq!(stage.started_item(true), None, "the video queue's own");
         stage.follow(&Route::Watch(ItemRef::Real(3)));
         stage.follow(&Route::Watch(a));
         assert_eq!(stage.item, Some(a));
-        assert_eq!(stage.started_item(), None, "the new A play is loading");
+        assert_eq!(stage.started_item(false), None, "the new A play is loading");
+        // A video's play takes from the video queue as it mounts (CR #1618).
+        stage.video_queue_heard(stage.play);
+        assert_eq!(stage.started_item(true), Some(a));
     }
 
     #[test]
