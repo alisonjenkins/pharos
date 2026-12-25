@@ -370,17 +370,25 @@ fn queue_item(
             // The queue is the signed-in user's; one that changed hands
             // while the songs were fetched (a sign-out, another sign-in)
             // must not get this user's album (CR).
-            let owner = queue.peek().owner().map(str::to_owned);
+            // Until the account is known the queue has no owner, and the
+            // songs could not be told from another user's: say so now.
+            let Some(owner) = queue.peek().owner().map(str::to_owned) else {
+                platform::info(&format!(
+                    "pharos: tile menu queue verdict=refused reason=no_queue_owner item={}",
+                    item.id
+                ));
+                say(format!("Could not queue {name}: still signing in."), true);
+                return;
+            };
             spawn_forever(async move {
                 let action = if next { "play_next" } else { "add_to_queue" };
                 let listed =
                     list_all(&api, &call("tile_menu", action), item.id, None, INDEX_ORDER).await;
                 let now = queue.peek().owner().map(str::to_owned);
-                if owner.is_none() || now != owner {
+                if now.as_deref() != Some(owner.as_str()) {
                     platform::info(&format!(
-                        "pharos: tile menu queue verdict=dropped reason=queue_changed_hands item={} had_owner={} has_owner={}",
+                        "pharos: tile menu queue verdict=dropped reason=queue_changed_hands item={} has_owner={}",
                         item.id,
-                        owner.is_some(),
                         now.is_some()
                     ));
                     return;
