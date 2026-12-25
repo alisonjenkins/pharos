@@ -552,24 +552,26 @@ pub trait TokenStore: Send + Sync {
     ) -> impl std::future::Future<Output = AuthResult<Vec<TokenRecord>>> + Send;
 
     /// Revoke every token belonging to `user` whose `device_id` matches
-    /// the supplied value. Returns the number of rows dropped so the
-    /// caller can 404 on a stale id.
+    /// the supplied value. Returns what the delete itself removed (rows,
+    /// so the caller can 404 on a stale id, and the live sessions among
+    /// them, for the audit).
     fn revoke_tokens_by_device(
         &self,
         user: UserId,
         device_id: &str,
-    ) -> impl std::future::Future<Output = AuthResult<u64>> + Send;
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// Revoke every session token `user` holds except `keep` (all of them
     /// when `keep` is `None`). API keys (`device_id` starting with
     /// [`API_KEY_DEVICE_PREFIX`]) are not sessions and are never touched.
-    /// Returns the number of rows dropped. A `keep` that is not one of the
-    /// user's tokens spares nothing.
+    /// `keep`'s own child tokens (the media and manage tokens of the kept
+    /// session) stay with it. Returns what the delete itself removed. A
+    /// `keep` that is not one of the user's tokens spares nothing.
     fn revoke_sessions_except(
         &self,
         user: UserId,
         keep: Option<&str>,
-    ) -> impl std::future::Future<Output = AuthResult<u64>> + Send;
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// How many sessions `user` holds besides the one on `device_id`: the
     /// distinct devices with a live full-scope login token, API keys and
@@ -620,6 +622,19 @@ pub struct SessionRecord {
     /// When any of its tokens was last used, unix seconds; `None` when
     /// none has been since 051 began recording it.
     pub last_used_unix_secs: Option<i64>,
+}
+
+/// What a revoke removed, read from the delete itself (`RETURNING`), so a
+/// count or audit line never names a token a concurrent request took first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Revoked {
+    /// Rows the delete removed (children cascading with a parent not
+    /// counted).
+    pub rows: u64,
+    /// The live sessions among them, one per device, as
+    /// [`TokenStore::sessions_for`] would have listed them: full-scope,
+    /// parentless, unexpired, not API keys.
+    pub sessions: Vec<SessionRecord>,
 }
 
 /// Per-token metadata exposed to admin endpoints. The actual token
