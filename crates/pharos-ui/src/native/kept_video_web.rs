@@ -221,11 +221,21 @@ fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
     }
     let delete = caches()?.delete(&cache_name(user));
     let owner = user.to_owned();
+    // The account's finished downloads as the clearing starts: their bytes
+    // go with the cache, so their records must too before the marker does
+    // (a record kept over a removal whose save failed would come back
+    // Ready with no files). One still running rewrites its files after.
+    let finished: Vec<String> = with_list(|l| {
+        l.iter()
+            .filter(|v| v.user == owner && v.ready())
+            .map(|v| v.item.clone())
+            .collect()
+    });
     let promise = wasm_bindgen_futures::future_to_promise(async move {
         let cleared = match JsFuture::from(delete).await {
-            Ok(_) => {
+            Ok(_) => drop_records(&owner, &finished).and_then(|()| {
                 mark_cleanup(&owner, false).map_err(|e| format!("cleanup list not saved: {e}"))
-            }
+            }),
             Err(e) => Err(describe(&e)),
         };
         CLEARING.with(|c| c.borrow_mut().remove(&owner));
@@ -244,6 +254,20 @@ fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
     });
     CLEARING.with(|c| c.borrow_mut().insert(user.to_owned(), promise.clone()));
     Ok(promise)
+}
+
+/// Drops `items` of `user` still listed, saved: Err when the save fails, so
+/// the cleanup stays on file and runs again.
+fn drop_records(user: &str, items: &[String]) -> Result<(), String> {
+    let dropped = with_list(|l| {
+        let before = l.len();
+        l.retain(|v| !(v.user == user && v.ready() && items.contains(&v.item)));
+        before - l.len()
+    });
+    if dropped == 0 {
+        return Ok(());
+    }
+    save().map_err(|e| format!("records not saved: {e}"))
 }
 
 /// Before anything is written to `user`'s cache: a delete of it still in
@@ -1108,6 +1132,11 @@ impl VideoStore for WebVideoStore {
     }
 
     fn inventory_error(&self) -> Option<String> {
+        // A failed read is tried again here, so storage that recovered
+        // lets the next claim go on without a reload.
+        if INDEX_UNREADABLE.with(|u| u.borrow_mut().take()).is_some() {
+            LIST.with(|cell| *cell.borrow_mut() = None);
+        }
         with_list(|_| ());
         INDEX_UNREADABLE.with(|u| u.borrow().clone())
     }
@@ -1117,11 +1146,22 @@ impl VideoStore for WebVideoStore {
         // the one owner of that delete: a per-file delete spawned here
         // could run after the account signed in again and take its new
         // files.
-        if with_list(|l| take(l, user, item)).is_some() {
-            let _ = save();
-            info(&format!(
+        let Some(record) = with_list(|l| take(l, user, item)) else {
+            return;
+        };
+        match save() {
+            Ok(()) => info(&format!(
                 "pharos: video keep record forgotten item={item} reason=another_account owner={user}"
-            ));
+            )),
+            // Put back: removed only in memory, a reload would bring it
+            // back Ready over a cache already cleared. Still listed, it
+            // leaves the claim incomplete, and the next claim tries again.
+            Err(e) => {
+                warn(&format!(
+                    "pharos: video keep record kept item={item} reason=save_failed owner={user} error={e}"
+                ));
+                with_list(|l| l.push(record));
+            }
         }
     }
 
