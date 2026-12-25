@@ -258,12 +258,15 @@ pub fn ListenView(
     // Lyrics, karaoke and the visualiser are sound with a picture: the
     // screen stays on while the song plays here, and may sleep once it is
     // paused or this view goes (051 FR-206).
+    // Each view's want is its own: a song mounted ahead, paused, does not
+    // release the playing song's.
     let sounding = !media.paused;
+    let wake_id = use_hook(super::unattended::screen_wake_id);
     use_effect(use_reactive!(|sounding| {
         let reason = if karaoke_on() { "karaoke" } else { "listen" };
-        platform::keep_screen_on(sounding.then_some(reason));
+        super::unattended::want_screen_on(wake_id, sounding.then_some(reason));
     }));
-    use_drop(|| platform::keep_screen_on(None));
+    use_drop(move || super::unattended::want_screen_on(wake_id, None));
     // A choice below that this device could not store (FR-705).
     let not_stored = use_signal(move || not_stored);
     let shortcuts = use_shortcuts(media, previous, next, on_control).for_song();
