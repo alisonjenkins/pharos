@@ -44,6 +44,7 @@ mod resume_position;
 mod revocation;
 mod revocation_sites;
 mod session;
+mod sign_out_devices;
 mod styled_track;
 mod subtitle_timing;
 mod telemetry;
