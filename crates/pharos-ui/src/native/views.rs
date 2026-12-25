@@ -25,6 +25,7 @@ use super::queue::video_kind;
 use super::reader;
 use super::route::Route;
 use super::seen::{self, MemberSeen};
+use super::tile_menu::{MenuAt, TileRail};
 use super::together::can_watch_together;
 use super::together_view::InThisGroup;
 use super::versions;
@@ -43,6 +44,25 @@ pub const MAIN_ID: &str = "pharos-main";
 /// says it could not mark (B824).
 #[derive(Clone, Copy)]
 pub struct MarkPlayed(pub EventHandler<(ItemRef, bool, String)>);
+
+/// A title to take off Continue watching or Continue listening, from a
+/// tile's menu or its title page (051 FR-401).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResumeRemoval {
+    pub id: ItemRef,
+    pub kind: ItemKind,
+    pub name: String,
+    /// Where it resumed, which the Undo puts back.
+    pub position_ms: u64,
+    /// `continue_watching` or `continue_listening`.
+    pub rail: &'static str,
+}
+
+/// Takes a title off Continue watching or listening, provided by the app
+/// root: it clears the resume position, reloads the screen and offers an
+/// Undo (051 FR-401).
+#[derive(Clone, Copy)]
+pub struct RemoveResume(pub EventHandler<ResumeRemoval>);
 
 /// The last watched mark the server stored, `(item, played)`, provided by
 /// the app root: a grid that does not reload with the screen shows it on
@@ -211,6 +231,13 @@ pub fn Link(
     /// text alone does not say.
     #[props(default)]
     label: Option<String>,
+    /// A right click or long press on the link: a tile opens its menu
+    /// (051 FR-402).
+    #[props(default)]
+    on_context_menu: Option<EventHandler<MouseEvent>>,
+    /// A key pressed on the link: a tile opens its menu on the Menu key.
+    #[props(default)]
+    on_key: Option<EventHandler<KeyboardEvent>>,
     children: Element,
 ) -> Element {
     let nav = use_context::<Nav>();
@@ -228,6 +255,16 @@ pub fn Link(
                 if evt.modifiers().is_empty() {
                     evt.prevent_default();
                     nav.0.call(to.clone());
+                }
+            },
+            oncontextmenu: move |evt: MouseEvent| {
+                if let Some(h) = on_context_menu {
+                    h.call(evt);
+                }
+            },
+            onkeydown: move |evt: KeyboardEvent| {
+                if let Some(h) = on_key {
+                    h.call(evt);
                 }
             },
             {children}
@@ -626,12 +663,29 @@ pub fn LoadFailure(error: LoadError, on_retry: EventHandler<()>) -> Element {
 /// the page: fixed over the screen, an alert for a failure and a status
 /// otherwise (B824).
 #[component]
-pub fn FlashNote(text: String, error: bool) -> Element {
+pub fn FlashNote(
+    text: String,
+    error: bool,
+    /// The line offers an Undo (051 FR-401).
+    #[props(default)]
+    undo: bool,
+    #[props(default)] on_undo: EventHandler<()>,
+) -> Element {
     rsx! {
         p {
             class: if error { "pharos-flash pharos-flash-error" } else { "pharos-flash" },
             role: if error { "alert" } else { "status" },
             "{text}"
+            if undo {
+                " "
+                button {
+                    class: "pharos-button pharos-button-secondary pharos-flash-undo",
+                    r#type: "button",
+                    "data-key-action": "undo",
+                    onclick: move |_| on_undo.call(()),
+                    "Undo"
+                }
+            }
         }
     }
 }
@@ -886,16 +940,16 @@ pub fn HomeView(home: Home) -> Element {
                 EmptyHome { admin }
             }
             if !home.resume.is_empty() {
-                Rail { title: "Continue watching", items: home.resume.clone(), play: true, row: 0 }
+                Rail { title: "Continue watching", items: home.resume.clone(), play: true, row: 0, menu_rail: TileRail::ContinueWatching }
             }
             if !home.next_up.is_empty() {
-                Rail { title: "Next up", items: home.next_up.clone(), play: true, row: next_up_row }
+                Rail { title: "Next up", items: home.next_up.clone(), play: true, row: next_up_row, menu_rail: TileRail::NextUp }
             }
             for (at, rail) in before_music.iter().enumerate() {
                 LibraryRail { key: "{rail.library.id}", rail: (*rail).clone(), row: before_music_row + at }
             }
             if !home.listening.is_empty() {
-                Rail { title: "Continue listening", items: home.listening.clone(), row: listening_row }
+                Rail { title: "Continue listening", items: home.listening.clone(), row: listening_row, menu_rail: TileRail::ContinueListening }
             }
             for (at, rail) in music_rails.iter().enumerate() {
                 LibraryRail { key: "{rail.library.id}", rail: (*rail).clone(), row: music_row + at }
@@ -944,6 +998,7 @@ fn LibraryRail(rail: HomeRail, row: usize) -> Element {
             link: Route::Browse(rail.library.id),
             items: rail.latest.clone(),
             row,
+            menu_rail: TileRail::Latest,
         }
     }
 }
@@ -976,6 +1031,9 @@ pub fn Rail(
     /// Where the rail sits among the home page's rails, from the top.
     #[props(default)]
     row: Option<usize>,
+    /// Which rail it is, for its tiles' menus (051 FR-402).
+    #[props(default)]
+    menu_rail: super::tile_menu::TileRail,
 ) -> Element {
     // How many tiles have their art, growing as the rail scrolls (B1374).
     let mut shown = use_signal(|| RAIL_FIRST_ART);
@@ -1043,7 +1101,7 @@ pub fn Rail(
                     }
                 },
                 for (at, item) in items.into_iter().enumerate() {
-                    li { key: "{item.id}", PosterTile { item: item.clone(), read, play, art: near && at < shown() } }
+                    li { key: "{item.id}", PosterTile { item: item.clone(), read, play, art: near && at < shown(), rail: menu_rail } }
                 }
             }
         }
@@ -1490,10 +1548,23 @@ pub fn PosterTile(
     /// Draw the art; a rail leaves it out until it scrolls near (B1374).
     #[props(default = true)]
     art: bool,
+    /// The rail the tile is on, for its menu (051 FR-402).
+    #[props(default)]
+    rail: TileRail,
 ) -> Element {
     let play = play && item.kind.playable();
     let nav = use_context::<Nav>();
     let mut hold = use_signal(TileHold::default);
+    // 051 FR-402: the tile's menu, by right click or the Menu key; never
+    // drawn on the tile itself (B1340).
+    let offered = super::tile_menu::use_menu_offered() && !read;
+    let mut menu = use_signal(|| None::<MenuAt>);
+    let tile_id = super::tile_menu::tile_id(item.id, rail);
+    let close_to = tile_id.clone();
+    let close_menu = move |_| {
+        menu.set(None);
+        super::focus_after_render(close_to.clone());
+    };
     let to = if read {
         Route::Read(item.id)
     } else {
@@ -1511,7 +1582,32 @@ pub fn PosterTile(
     let progress = progress_percent(&item);
     let rated = !ratings(item.kind, item.imdb_rating, item.critic_rating).is_empty();
     rsx! {
-        Link { to, class: "pharos-poster",
+        Link { to, class: "pharos-poster", id: offered.then(|| tile_id.clone()),
+            on_context_menu: move |evt: MouseEvent| {
+                // A held finger plays rather than opening the link's menu;
+                // on touch the tile's own menu is on the title page instead
+                // (FR-403), so a long press on a tile that does not play
+                // keeps the browser's.
+                if hold.peek().touch {
+                    if play {
+                        evt.prevent_default();
+                    }
+                    return;
+                }
+                if offered {
+                    evt.prevent_default();
+                    let p = evt.client_coordinates();
+                    menu.set(Some(MenuAt::Pointer(p.x, p.y)));
+                }
+            },
+            on_key: move |evt: KeyboardEvent| {
+                // The Menu key on a keyboard or a remote; Shift+F10 arrives
+                // as a contextmenu event at the link's own place.
+                if offered && evt.key() == Key::Named(NamedKey::ContextMenu) {
+                    evt.prevent_default();
+                    menu.set(Some(MenuAt::Key));
+                }
+            },
             // The whole tile takes the hold, its name and lines as well as
             // its art (B1341): the Link itself takes no handlers, so they
             // sit on this box, which draws nothing of its own.
@@ -1519,7 +1615,7 @@ pub fn PosterTile(
                 onpointerleave: move |_| if play { hold_release(hold) },
                 onpointerdown: move |evt: PointerEvent| {
                     let touch = evt.pointer_type() != "mouse";
-                    if play && hold.peek().touch != touch {
+                    if (play || offered) && hold.peek().touch != touch {
                         hold.write().touch = touch;
                     }
                     if play && evt.is_primary() && evt.trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary) {
@@ -1534,13 +1630,6 @@ pub fn PosterTile(
                         evt.prevent_default();
                         evt.stop_propagation();
                         hold_clear(hold);
-                    }
-                },
-                // A held finger plays rather than opening the link's menu; a
-                // mouse's right click keeps the menu.
-                oncontextmenu: move |evt: MouseEvent| {
-                    if play && hold.peek().touch {
-                        evt.prevent_default();
                     }
                 },
                 div { class: "pharos-poster-art",
@@ -1589,6 +1678,9 @@ pub fn PosterTile(
         // drawn, so neither the arrows nor Tab stop on it.
         if play {
             Link { to: Route::Watch(item.id), class: "pharos-poster-play", label: play_label, "Play" }
+        }
+        if let Some(at) = menu() {
+            super::tile_menu::TileMenu { item: item.clone(), rail, at, on_close: close_menu }
         }
     }
 }
@@ -1715,6 +1807,7 @@ pub fn TitleView(
     use_ends_at_refresh();
     use_key_mode(Mode::Detail);
     use_arrival_focus(detail.item.id, MAIN_ACTION);
+    let remove_resume = try_use_context::<RemoveResume>();
     let item = &detail.item;
     let group_rows = if seen.is_empty() {
         Vec::new()
@@ -1864,6 +1957,37 @@ pub fn TitleView(
                                     "data-key-action": "restart",
                                     onclick: move |_| on_play_from_start.call(id),
                                     "Play from start"
+                                }
+                            }
+                        }
+                    }
+                    // 051 FR-401/FR-403: the tile menu's Remove, here for
+                    // touch, where a hold plays instead.
+                    if item.kind.playable() && resume && !offline {
+                        if let Some(RemoveResume(remove)) = remove_resume {
+                            {
+                                let removal = ResumeRemoval {
+                                    id: item.id,
+                                    kind: item.kind,
+                                    name: display_name(item),
+                                    position_ms: item.position_ms,
+                                    rail: if item.kind == ItemKind::Audio { "continue_listening" } else { "continue_watching" },
+                                };
+                                let text = if item.kind == ItemKind::Audio { "Remove from Continue listening" } else { "Remove from Continue watching" };
+                                rsx! {
+                                    button {
+                                        class: "pharos-button pharos-button-secondary",
+                                        r#type: "button",
+                                        "data-key-action": "remove-resume",
+                                        onclick: move |_| {
+                                            platform::info(&format!(
+                                                "pharos: ui_action=title.remove_resume item={} kind={:?} rail={}",
+                                                removal.id, removal.kind, removal.rail
+                                            ));
+                                            remove.call(removal.clone());
+                                        },
+                                        "{text}"
+                                    }
                                 }
                             }
                         }
@@ -2512,6 +2636,7 @@ mod tests {
                 use_context_provider(|| {
                     MarkFavorite(EventHandler::new(|_: (ItemRef, bool, String)| {}))
                 });
+                use_context_provider(|| RemoveResume(EventHandler::new(|_: ResumeRemoval| {})));
                 body()
             },
             body,
@@ -4033,6 +4158,10 @@ mod tests {
             "nothing to resume: {html}"
         );
         assert!(
+            !html.contains("Remove from Continue"),
+            "nothing to remove: {html}"
+        );
+        assert!(
             html.contains(">Watch together<") && !html.contains("Resume together"),
             "nothing to resume together: {html}"
         );
@@ -4063,6 +4192,12 @@ mod tests {
         let html = render(move || rsx! { TitleView { detail: detail.clone() } });
         assert!(html.contains(">Resume<"), "{html}");
         assert!(html.contains(">Play from start<"), "{html}");
+        // 051 FR-401/FR-403: the tile menu's Remove is on the title page.
+        assert!(
+            html.contains(">Remove from Continue watching<")
+                && html.contains(r#"data-key-action="remove-resume""#),
+            "{html}"
+        );
         assert!(html.contains(">Resume together<"), "{html}");
         assert!(html.contains(">Watch together from start<"), "{html}");
 
@@ -4640,6 +4775,51 @@ mod tests {
         let mut film = item(ItemKind::Movie);
         film.name = "Film AX".into();
         assert_eq!(page_name(&film), "Film AX");
+    }
+
+    /// 051 FR-402, B1340: a tile on Continue watching carries the id its
+    /// menu returns focus to, and draws nothing of the menu until it is
+    /// opened: no badge, no hint. The menu, once open, lists the actions as
+    /// buttons in a labelled dialog, Remove first.
+    #[test]
+    fn a_tile_hides_its_menu_until_opened() {
+        let mut film = item(ItemKind::Movie);
+        film.id = ItemRef::Real(9);
+        film.name = "Film A".into();
+        film.position_ms = 5_000;
+        film.runtime_ms = 100_000;
+        let shown = film.clone();
+        let html = render(move || {
+            rsx! { PosterTile { item: shown.clone(), play: true, rail: TileRail::ContinueWatching } }
+        });
+        assert!(
+            html.contains(r#"id="pharos-tile-continue_watching-9""#),
+            "{html}"
+        );
+        assert!(!html.contains("pharos-tile-menu"), "{html}");
+        assert!(!html.contains("Remove from"), "{html}");
+
+        let html = render(move || {
+            rsx! {
+                super::super::tile_menu::TileMenu {
+                    item: film.clone(),
+                    rail: TileRail::ContinueWatching,
+                    at: MenuAt::Key,
+                    on_close: |_| {},
+                }
+            }
+        });
+        assert!(
+            html.contains(r#"role="dialog""#)
+                && html.contains(r#"aria-label="Options for Film A""#),
+            "{html}"
+        );
+        let remove = html
+            .find(">Remove from Continue watching<")
+            .expect("Remove");
+        let watched = html.find(">Mark watched<").expect("Mark watched");
+        let favourite = html.find(">Favourite<").expect("Favourite");
+        assert!(remove < watched && watched < favourite, "{html}");
     }
 
     /// B1340, V1311: a resume tile opens its title page and plays on a

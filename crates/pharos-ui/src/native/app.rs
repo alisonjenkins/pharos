@@ -92,8 +92,8 @@ use super::versions;
 use super::views::{
     open_route, reveal_palette_row, Busy, ErrorNote, FirstLoad, FlashNote, GroupEndedNote, Hits,
     HomeView, LoadError, LoadFailure, Loading, MarkFavorite, MarkPlayed, Nav, PaletteView,
-    PlayFailure, PlayFromStart, PlaybackFailure, SearchBox, Shell, SignInView, StartFailure,
-    StatusView, StoredMark, TitleView, PALETTE_INPUT,
+    PlayFailure, PlayFromStart, PlaybackFailure, RemoveResume, SearchBox, Shell, SignInView,
+    StartFailure, StatusView, StoredMark, TitleView, PALETTE_INPUT,
 };
 use super::watch_view::{
     split_position, text_track_id, total_ms, Control, Controls, Skip, UpNextCard, VideoQueueView,
@@ -2000,20 +2000,177 @@ const FLASH_MS: u32 = 7000;
 pub(super) struct Flash {
     line: Signal<Option<Notice>>,
     generation: Signal<u32>,
+    /// What the line's Undo puts back, while it shows one (051 FR-401).
+    undo: Signal<Option<UndoResume>>,
+}
+
+/// How long a line with an Undo stays up (051 FR-401).
+const UNDO_MS: u32 = 5000;
+
+/// A title taken off Continue watching or listening, and where it resumed:
+/// what the flash line's Undo sends back.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct UndoResume {
+    pub(super) id: ItemRef,
+    pub(super) position_ms: u64,
+    pub(super) name: String,
+    pub(super) rail: &'static str,
 }
 
 impl Flash {
-    pub(super) fn say(mut self, text: String, error: bool) {
+    fn new() -> Self {
+        Self {
+            line: Signal::new(None),
+            generation: Signal::new(0),
+            undo: Signal::new(None),
+        }
+    }
+
+    pub(super) fn say(self, text: String, error: bool) {
+        self.show(Notice { text, error }, None, FLASH_MS);
+    }
+
+    /// A line with an Undo that puts `undo` back, up for [`UNDO_MS`].
+    pub(super) fn offer_undo(self, text: String, undo: UndoResume) {
+        platform::info(&format!(
+            "pharos: flash undo offered item={} rail={} position_ms={}",
+            undo.id, undo.rail, undo.position_ms
+        ));
+        self.show(Notice { text, error: false }, Some(undo), UNDO_MS);
+    }
+
+    /// Takes the line down at once (its Undo was pressed).
+    fn clear(mut self) {
         let this = self.generation.peek().wrapping_add(1);
         self.generation.set(this);
-        self.line.set(Some(Notice { text, error }));
-        spawn(async move {
-            platform::sleep_ms(FLASH_MS).await;
+        self.line.set(None);
+        self.undo.set(None);
+    }
+
+    fn show(mut self, line: Notice, undo: Option<UndoResume>, ms: u32) {
+        let this = self.generation.peek().wrapping_add(1);
+        self.generation.set(this);
+        self.line.set(Some(line));
+        self.undo.set(undo);
+        // Not the caller's scope: a menu that said it has closed by now,
+        // and its tasks with it.
+        spawn_forever(async move {
+            platform::sleep_ms(ms).await;
             if self.generation.try_peek().is_ok_and(|g| *g == this) {
                 self.line.set(None);
+                self.undo.set(None);
             }
         });
     }
+}
+
+/// Sets where `id` resumes for the signed-in user: what Remove from
+/// Continue watching (0) and its Undo (the old position) send.
+type SendResume = Rc<
+    dyn Fn(
+        ItemRef,
+        u64,
+        CallInfo,
+    ) -> Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, ClientError>>>>,
+    >,
+>;
+
+fn send_resume(api: Signal<Option<NativeApi>>) -> SendResume {
+    Rc::new(move |id, position_ms, call| {
+        let api = api.peek().clone()?;
+        Some(Box::pin(async move {
+            api.set_resume_position(&call, id, position_ms).await
+        }))
+    })
+}
+
+/// Takes a title off Continue watching or listening (051 FR-401): the
+/// server clears its resume position, the rails reload, and the flash line
+/// offers an Undo with the position it had. A refusal says so.
+fn remove_resume_handler(
+    send: SendResume,
+    machine: Signal<Machine>,
+    flash: Flash,
+    mut marks: Signal<u32>,
+) -> EventHandler<super::views::ResumeRemoval> {
+    EventHandler::new(move |r: super::views::ResumeRemoval| {
+        let Some(sent) = send(r.id, 0, call("tile_menu", "remove_resume")) else {
+            return;
+        };
+        let session = machine.peek().session();
+        spawn(async move {
+            let result = sent.await;
+            match settle_session(machine, session, result) {
+                Ok(_) => {
+                    platform::info(&format!(
+                        "pharos: resume remove verdict=removed item={} kind={:?} rail={} before_ms={}",
+                        r.id, r.kind, r.rail, r.position_ms
+                    ));
+                    flash.offer_undo(
+                        removed_line(&r.name, r.rail),
+                        UndoResume {
+                            id: r.id,
+                            position_ms: r.position_ms,
+                            name: r.name,
+                            rail: r.rail,
+                        },
+                    );
+                }
+                Err(e) => {
+                    platform::warn(&format!(
+                        "pharos: resume remove verdict=failed item={} rail={} error={e}",
+                        r.id, r.rail
+                    ));
+                    flash.say(format!("Couldn't remove {}: {e}", r.name), true);
+                }
+            }
+            marks += 1;
+        });
+    })
+}
+
+/// The Undo on the flash line: puts the title's old position back, so it
+/// returns to its place on the rail.
+fn undo_resume_handler(
+    send: SendResume,
+    machine: Signal<Machine>,
+    flash: Flash,
+    mut marks: Signal<u32>,
+) -> EventHandler<UndoResume> {
+    EventHandler::new(move |u: UndoResume| {
+        flash.clear();
+        let Some(sent) = send(u.id, u.position_ms, call("flash", "undo_remove_resume")) else {
+            return;
+        };
+        let session = machine.peek().session();
+        spawn(async move {
+            let result = sent.await;
+            match settle_session(machine, session, result) {
+                Ok(_) => platform::info(&format!(
+                    "pharos: resume remove verdict=undone item={} rail={} position_ms={}",
+                    u.id, u.rail, u.position_ms
+                )),
+                Err(e) => {
+                    platform::warn(&format!(
+                        "pharos: resume remove verdict=undo_failed item={} rail={} error={e}",
+                        u.id, u.rail
+                    ));
+                    flash.say(format!("Couldn't put back {}: {e}", u.name), true);
+                }
+            }
+            marks += 1;
+        });
+    })
+}
+
+/// What the flash line says once a title is off its rail.
+pub(super) fn removed_line(name: &str, rail: &str) -> String {
+    let from = match rail {
+        "continue_listening" => "Continue listening",
+        _ => "Continue watching",
+    };
+    format!("Removed {name} from {from}.")
 }
 
 /// Which of an item's marks a [`mark_handler`] stores.
@@ -2261,10 +2418,7 @@ fn NativeApp(route: Route) -> Element {
     let scan = use_signal(crate::views::scan_progress::ScanView::default);
     use_context_provider(|| crate::views::scan_progress::ScanWatch(scan));
     super::live::use_live_updates(api, marks, library_rev, scan);
-    let flash = Flash {
-        line: use_signal(|| None),
-        generation: use_signal(|| 0),
-    };
+    let flash = use_hook(Flash::new);
     use_context_provider(|| flash);
     let mut offline = use_signal(|| None::<Rc<OfflineLibrary>>);
     let offline_shown = use_memo(move || offline.read().is_some());
@@ -2551,6 +2705,13 @@ fn NativeApp(route: Route) -> Element {
             stored,
         ))
     });
+    // 051 FR-401: Remove from Continue watching, and the flash line's Undo.
+    let resume_send = use_hook(|| send_resume(api));
+    let remove_send = resume_send.clone();
+    use_context_provider(|| {
+        RemoveResume(remove_resume_handler(remove_send, machine, flash, marks))
+    });
+    let undo_resume = use_hook(|| undo_resume_handler(resume_send, machine, flash, marks));
     let search = Search {
         text: use_signal(String::new),
         find: use_signal(Find::default),
@@ -2896,7 +3057,16 @@ fn NativeApp(route: Route) -> Element {
                     ErrorNote { message }
                 }
                 if let Some(line) = flash.line.read().clone() {
-                    FlashNote { text: line.text, error: line.error }
+                    FlashNote {
+                        text: line.text,
+                        error: line.error,
+                        undo: flash.undo.read().is_some(),
+                        on_undo: move |_| {
+                            if let Some(u) = flash.undo.peek().clone() {
+                                undo_resume.call(u);
+                            }
+                        },
+                    }
                 }
                 Screen { route: route.clone() }
                 StageView {}
@@ -11532,10 +11702,7 @@ mod tests {
             });
             let stored: Stored = use_signal(|| None);
             let marks = use_signal(|| 0u32);
-            let flash = Flash {
-                line: use_signal(|| None),
-                generation: use_signal(|| 0),
-            };
+            let flash = use_hook(Flash::new);
             let handler = use_hook(|| {
                 let send: SendMark = Rc::new(|_, _, _| {
                     let answer = ANSWER.with(|a| a.borrow_mut().take())?;
@@ -11599,6 +11766,116 @@ mod tests {
             offline_video::forget_user();
             now
         }
+    }
+
+    /// 051 FR-401, V1582: Remove sends 0 and the flash line offers an Undo
+    /// carrying the old position; the Undo sends that position back and
+    /// takes the line down. Disarm check: with `offer_undo` swapped for
+    /// `say`, no Undo is held and the second half fails.
+    #[test]
+    fn remove_from_continue_watching_offers_an_undo_that_sends_the_old_place() {
+        type Parts = (
+            EventHandler<super::super::views::ResumeRemoval>,
+            EventHandler<UndoResume>,
+            Flash,
+            Signal<u32>,
+        );
+        thread_local! {
+            static SENT: RefCell<Vec<(ItemRef, u64, String)>> = const { RefCell::new(Vec::new()) };
+            static PARTS: RefCell<Option<Parts>> = const { RefCell::new(None) };
+        }
+        fn root() -> Element {
+            let machine = use_signal(|| {
+                let mut m = app_machine();
+                m.apply(Event::Resumed { epoch: 0 });
+                m
+            });
+            let marks = use_signal(|| 0u32);
+            let flash = use_hook(Flash::new);
+            let send: SendResume = use_hook(|| {
+                Rc::new(|id, position_ms, call: CallInfo| {
+                    SENT.with(|s| {
+                        s.borrow_mut()
+                            .push((id, position_ms, call.ui_action.clone()))
+                    });
+                    Some(Box::pin(async move { Ok(position_ms) }) as _)
+                })
+            });
+            let remove = use_hook(|| remove_resume_handler(send.clone(), machine, flash, marks));
+            let undo = use_hook(|| undo_resume_handler(send.clone(), machine, flash, marks));
+            PARTS.with(|p| p.replace(Some((remove, undo, flash, marks))));
+            rsx! { div {} }
+        }
+        let id: ItemRef = "7".parse().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let (remove, undo, flash, marks) = PARTS.with(|p| p.borrow_mut().take()).unwrap();
+        let settle = |dom: &mut VirtualDom, want: u32| {
+            rt.block_on(async {
+                for _ in 0..200 {
+                    if dom.in_runtime(|| *marks.peek()) >= want {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(20),
+                        dom.wait_for_work(),
+                    )
+                    .await;
+                    dom.render_immediate_to_vec();
+                }
+            });
+        };
+        dom.in_runtime(|| {
+            remove.call(super::super::views::ResumeRemoval {
+                id,
+                kind: ItemKind::Movie,
+                name: "Film A".into(),
+                position_ms: 1_200_000,
+                rail: "continue_watching",
+            })
+        });
+        platform::take_info_lines();
+        settle(&mut dom, 1);
+        // The host's timers do not wait, so the line is down again by now:
+        // its log line says what it offered.
+        let lines = platform::take_info_lines();
+        assert!(
+            lines.iter().any(|l| l
+                == "pharos: flash undo offered item=7 rail=continue_watching position_ms=1200000"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("resume remove verdict=removed item=7")),
+            "{lines:?}"
+        );
+
+        dom.in_runtime(|| {
+            undo.call(UndoResume {
+                id,
+                position_ms: 1_200_000,
+                name: "Film A".into(),
+                rail: "continue_watching",
+            })
+        });
+        settle(&mut dom, 2);
+        assert_eq!(dom.in_runtime(|| flash.undo.peek().clone()), None);
+        assert_eq!(
+            removed_line("Film A", "continue_watching"),
+            "Removed Film A from Continue watching."
+        );
+        assert_eq!(
+            SENT.with(|s| s.borrow().clone()),
+            vec![
+                (id, 0, "remove_resume".to_owned()),
+                (id, 1_200_000, "undo_remove_resume".to_owned()),
+            ]
+        );
     }
 
     /// CR 4638660942: only an accepted resume notes a newer server's

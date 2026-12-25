@@ -154,6 +154,7 @@ pub mod style_picker;
 mod subs_web;
 pub mod subtitle_look;
 pub mod subtitles;
+pub mod tile_menu;
 pub mod together;
 pub mod together_view;
 // The device token and its user in one file (android.rs keeps it; builds on
