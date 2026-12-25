@@ -17,6 +17,7 @@ use pharos_client::api::{
     PlaybackGrant, TrackPicks, Watched,
 };
 use pharos_client::mix::MixSpec;
+use pharos_client::offline_progress::Verdict;
 use pharos_client::{CallInfo, ClientError};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -291,6 +292,45 @@ impl NativeCatalogue {
 
     pub fn is_closed(&self) -> bool {
         self.closed.get()
+    }
+
+    /// Whether `self` and `other` are the same connection (not merely the
+    /// same server): a reconnect makes a new one.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.closed, &other.closed)
+    }
+
+    /// The signed-in user's id, as the server names it.
+    pub async fn user_id(&self) -> Result<String, ContentError> {
+        let me = bounded("who am i", &self.closed, self.api.me(&self.info)).await?;
+        Ok(me.id)
+    }
+
+    /// Sends one place played offline (ADR-0167). The answer keeps the
+    /// server's own error kind, which decides whether the record is retried
+    /// ([`pharos_client::offline_progress::next`]); a closed socket or a
+    /// call with no answer in time is an outage, so the record is kept.
+    pub async fn record_progress(
+        &self,
+        id: ItemRef,
+        position_ms: u64,
+        finished: bool,
+        at_ms: i64,
+    ) -> Result<Verdict, ClientError> {
+        if self.closed.get() {
+            return Err(ClientError::Rpc(capnp::Error::disconnected(
+                "connection closed".into(),
+            )));
+        }
+        let call = self
+            .api
+            .record_progress(&self.info, id, position_ms, finished, at_ms);
+        tokio::select! {
+            r = call => r,
+            () = tokio::time::sleep(tv_auth::CALL_TIMEOUT) => Err(ClientError::Rpc(
+                capnp::Error::failed("timed out".into()),
+            )),
+        }
     }
 
     pub async fn media_token(&self) -> Result<MediaToken, ContentError> {
