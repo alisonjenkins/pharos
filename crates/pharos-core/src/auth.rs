@@ -589,8 +589,11 @@ pub trait TokenStore: Send + Sync {
         user: UserId,
     ) -> impl std::future::Future<Output = AuthResult<Vec<TokenRecord>>> + Send;
 
-    /// Revoke every token belonging to `user` whose `device_id` matches
-    /// the supplied value. Returns what the delete itself removed (rows,
+    /// Revoke every session (parentless token) belonging to `user` whose
+    /// `device_id` matches the supplied value; their children go with them
+    /// by the `parent_hash` cascade. A child's own device id is a reserved
+    /// label, not a device, so a session that happens to carry that id
+    /// never takes another session's children. Returns what the delete itself removed (rows,
     /// so the caller can 404 on a stale id, and the live sessions among
     /// them, for the audit).
     fn revoke_tokens_by_device(

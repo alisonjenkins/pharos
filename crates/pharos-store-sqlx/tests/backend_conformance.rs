@@ -572,6 +572,28 @@ where
             "revoke_tokens_by_device takes the child"
         );
 
+        // A session whose device id is a child's reserved one (an older
+        // client's) takes only its own family, never another session's
+        // children (CR on batch #1618). Disarm check: without the
+        // parentless clause the delete takes the other session's child.
+        let owner = TokenStore::issue_with_ttl(&store, uid, "p-owner", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let theirs = child_of(owner.id.clone()).await;
+        let lookalike =
+            TokenStore::issue_with_ttl(&store, uid, "child-device", 3600, TokenScope::Full)
+                .await
+                .unwrap();
+        let gone = TokenStore::revoke_tokens_by_device(&store, uid, "child-device")
+            .await
+            .unwrap();
+        assert_eq!(gone.rows, 1);
+        assert!(!live(&lookalike.secret).await);
+        assert!(live(&theirs.secret).await, "another session's child stays");
+        TokenStore::revoke(&store, owner.secret.0.expose())
+            .await
+            .unwrap();
+
         // By session sweep; the kept token's own children are not counted.
         let parent = TokenStore::issue_with_ttl(&store, uid, "p-sweep", 3600, TokenScope::Full)
             .await
