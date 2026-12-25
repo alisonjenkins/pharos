@@ -2376,8 +2376,15 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Seat<C, E> {
             return Rc::clone(session);
         }
         let session = make();
-        *current = Some(Rc::clone(&session));
+        let old = current.replace(Rc::clone(&session));
         drop(current);
+        // The video is the new session's now: the old one lets go of it,
+        // so nothing it still finishes (a sleep pause failing late) can
+        // reach the successor's player.
+        if let Some(old) = old.filter(|o| !Rc::ptr_eq(o, &session)) {
+            old.set_player(None);
+            (self.log)("pharos: group player released reason=session_replaced");
+        }
         if let Some(video) = self.video.borrow().as_ref() {
             session.set_watching(Some(video.item));
             session.set_player(Some(Rc::clone(&video.player)));
@@ -4501,6 +4508,46 @@ mod tests {
 
     fn logged_with(logged: &Rc<RefCell<Vec<String>>>, prefix: &str) -> bool {
         logged.borrow().iter().any(|m| m.starts_with(prefix))
+    }
+
+    /// The group ends while the sleep pause is out and a new session takes
+    /// the stage's video: the old session's late failure must not pause
+    /// the successor's player.
+    #[test]
+    fn a_late_sleep_pause_failure_leaves_a_successor_sessions_player_alone() {
+        let (seat, logged) = seat();
+        let seat = Rc::new(seat);
+        let env = TestEnv::default();
+        env.now.set(100_000);
+        let video = Rc::new(TestPlayer::default());
+        seat.attach(ItemRef::Real(7), video.clone());
+        let groups = FakeGroups::with_groups(vec![summary()]);
+        let first = seat.session(|| Session::new(groups.clone(), env.clone()));
+        assert!(matches!(first.join("g1").now_or_never(), Some(Ok(_))));
+        env.settle();
+        groups.refuse_pause();
+        let (old, stage, env2) = (Rc::clone(&first), Rc::clone(&seat), env.clone());
+        let successor = Rc::new(RefCell::new(None));
+        let made = Rc::clone(&successor);
+        groups.on_pause(move || {
+            old.deliver(GroupUpdate::Ended);
+            let next = stage.session(|| new_session(&env2));
+            *made.borrow_mut() = Some(next);
+        });
+        video.paused.set(false);
+        video.log.borrow_mut().clear();
+        assert!(first.pause_group());
+        env.settle();
+        let next = successor.borrow().clone();
+        assert!(
+            next.is_some_and(|n| !Rc::ptr_eq(&n, &first)),
+            "a new session"
+        );
+        assert!(video.log.borrow().iter().all(|c| c != "pause"));
+        assert!(logged_with(
+            &logged,
+            "pharos: group player released reason=session_replaced"
+        ));
     }
 
     #[test]
