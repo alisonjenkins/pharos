@@ -681,6 +681,9 @@ type QueuedCommand = (u64, String, LocalBoxFuture<'static, Result<(), GroupError
 struct Inner {
     state: GroupState,
     active: bool,
+    /// A membership's join or create is out: `prepare` began it and its
+    /// answer has not come back. Not yet `active`, but not ended either.
+    joining: bool,
     /// Bumped when a membership starts or stops; loops and delayed actions
     /// of an older one stand down.
     epoch: u64,
@@ -1046,6 +1049,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             commands,
             draining,
             in_flight,
+            joining: true,
             ..Inner::default()
         };
         inner.state.watching = watching.or(shown);
@@ -1062,6 +1066,12 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         epoch: u64,
         made: Result<GroupSummary, GroupError>,
     ) -> Result<GroupSummary, GroupError> {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.epoch == epoch {
+                inner.joining = false;
+            }
+        }
         let summary = made?;
         let stale = {
             let inner = self.inner.borrow();
@@ -1936,13 +1946,14 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
                 Either::Left((Err(e), _)) => e,
                 Either::Right(_) => GroupError(format!("no answer after {SLEEP_PAUSE_WAIT_MS} ms")),
             };
-            let (now, active) = {
+            let (now, active, joining) = {
                 let inner = me.inner.borrow();
-                (inner.epoch, inner.active)
+                (inner.epoch, inner.active, inner.joining)
             };
             // The membership ended (the group ended, or it was left) and
-            // none followed: no group to leave, but the stop still holds.
-            if now != epoch && !active {
+            // none followed or is being joined: no group to leave, but the
+            // stop still holds.
+            if now != epoch && !active && !joining {
                 let player = me.inner.borrow().player.clone();
                 if let Some(player) = player {
                     player.pause();
@@ -1953,8 +1964,8 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
                 ));
                 return Err(failed);
             }
-            // Another group joined meanwhile: its membership is not this
-            // pause's to leave or pause.
+            // Another group joined meanwhile, or its join is still out: that
+            // membership is not this pause's to leave or pause.
             if now != epoch {
                 me.env.info(&format!(
                     "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={}",
@@ -2365,8 +2376,15 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Seat<C, E> {
             return Rc::clone(session);
         }
         let session = make();
-        *current = Some(Rc::clone(&session));
+        let old = current.replace(Rc::clone(&session));
         drop(current);
+        // The video is the new session's now: the old one lets go of it,
+        // so nothing it still finishes (a sleep pause failing late) can
+        // reach the successor's player.
+        if let Some(old) = old.filter(|o| !Rc::ptr_eq(o, &session)) {
+            old.set_player(None);
+            (self.log)("pharos: group player released reason=session_replaced");
+        }
         if let Some(video) = self.video.borrow().as_ref() {
             session.set_watching(Some(video.item));
             session.set_player(Some(Rc::clone(&video.player)));
@@ -3197,6 +3215,30 @@ mod tests {
             "no group to leave"
         );
         assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// A sleep pause that fails while another group's join is still out
+    /// (the epoch moved on, nothing active yet) leaves that join's player
+    /// alone.
+    #[test]
+    fn a_sleep_pause_failure_during_a_successor_join_leaves_its_player_alone() {
+        let rig = rig();
+        rig.groups.refuse_pause();
+        let session = Rc::clone(&rig.session);
+        rig.groups.on_pause(move || {
+            assert!(Box::pin(session.prepare(None)).now_or_never().is_some());
+        });
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert!(rig.session.inner.borrow().joining, "the join is still out");
+        assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
+        assert!(rig
+            .env
+            .logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("fallback=skipped reason=membership_changed")));
     }
 
     /// A leave that never answers does not hold the sleep timer's stop:
@@ -4466,6 +4508,46 @@ mod tests {
 
     fn logged_with(logged: &Rc<RefCell<Vec<String>>>, prefix: &str) -> bool {
         logged.borrow().iter().any(|m| m.starts_with(prefix))
+    }
+
+    /// The group ends while the sleep pause is out and a new session takes
+    /// the stage's video: the old session's late failure must not pause
+    /// the successor's player.
+    #[test]
+    fn a_late_sleep_pause_failure_leaves_a_successor_sessions_player_alone() {
+        let (seat, logged) = seat();
+        let seat = Rc::new(seat);
+        let env = TestEnv::default();
+        env.now.set(100_000);
+        let video = Rc::new(TestPlayer::default());
+        seat.attach(ItemRef::Real(7), video.clone());
+        let groups = FakeGroups::with_groups(vec![summary()]);
+        let first = seat.session(|| Session::new(groups.clone(), env.clone()));
+        assert!(matches!(first.join("g1").now_or_never(), Some(Ok(_))));
+        env.settle();
+        groups.refuse_pause();
+        let (old, stage, env2) = (Rc::clone(&first), Rc::clone(&seat), env.clone());
+        let successor = Rc::new(RefCell::new(None));
+        let made = Rc::clone(&successor);
+        groups.on_pause(move || {
+            old.deliver(GroupUpdate::Ended);
+            let next = stage.session(|| new_session(&env2));
+            *made.borrow_mut() = Some(next);
+        });
+        video.paused.set(false);
+        video.log.borrow_mut().clear();
+        assert!(first.pause_group());
+        env.settle();
+        let next = successor.borrow().clone();
+        assert!(
+            next.is_some_and(|n| !Rc::ptr_eq(&n, &first)),
+            "a new session"
+        );
+        assert!(video.log.borrow().iter().all(|c| c != "pause"));
+        assert!(logged_with(
+            &logged,
+            "pharos: group player released reason=session_replaced"
+        ));
     }
 
     #[test]
