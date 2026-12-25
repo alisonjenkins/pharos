@@ -2060,19 +2060,10 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             ));
             return;
         }
-        // The same group taken back after a lost connection (not one the
-        // viewer chose): the stop is still owed, now in the new
-        // membership, with a deadline of its own.
-        if now != epoch && self.rejoining.get() {
-            self.inner.borrow_mut().sleep_stop = Some(now);
-            self.env.info(&format!(
-                "pharos: sleep timer stop kept reason=rejoining epoch={epoch} now={now} error={why}"
-            ));
-            self.arm_sleep_deadline(now);
-            return;
-        }
-        // Another group joined meanwhile, or its join is still out: that
-        // membership is not this pause's to leave or pause.
+        // An automatic rejoin carries the stop to its own membership when it
+        // begins it (`carry_sleep_stop`), so a stop owed in another epoch
+        // was not carried: another group joined meanwhile, or its join is
+        // still out. That membership is not this pause's to leave or pause.
         if now != epoch {
             self.env.info(&format!(
                 "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={why}"
@@ -3461,6 +3452,45 @@ mod tests {
         );
     }
 
+    /// The viewer joins a group on the same session while an automatic
+    /// rejoin is still out: the stop the rejoin carried is not moved onto
+    /// that join, whose player keeps playing.
+    #[test]
+    fn a_carried_sleep_stop_leaves_a_join_the_viewer_started_alone() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        // The rejoin is held at its join's answer.
+        hold_join(&rig.groups);
+        let mut rejoin = Box::pin(rig.session.rejoin("reconnect"));
+        assert!(!poll_once(&mut rejoin));
+        let carried = rig.session.inner.borrow().epoch;
+        assert_eq!(rig.session.inner.borrow().sleep_stop, Some(carried));
+        assert!(rig.session.rejoining.get());
+        // The viewer's own join, on the same session, completes first.
+        assert!(matches!(
+            Box::pin(rig.session.join("g1")).now_or_never(),
+            Some(Ok(_))
+        ));
+        rig.env.settle();
+        assert!(rig.session.rejoining.get(), "the rejoin has not returned");
+        // The carried deadline comes due, and any deadline it could have
+        // moved onto the viewer's join after it.
+        let theirs = rig.session.inner.borrow().epoch;
+        assert_ne!(theirs, carried);
+        rig.session.sleep_stop_due(carried, "deadline");
+        rig.session.sleep_stop_due(theirs, "deadline");
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            None,
+            "not moved onto it"
+        );
+        assert!(rig.session.view().active, "the viewer's join stays");
+        assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
+        let _ = poll_once(&mut rejoin);
+    }
+
     /// The rejoin completes before the stop comes due: the stop was carried
     /// over when the rejoin began, so the old pause's late discard finds
     /// nothing and the carried deadline stops playback.
@@ -3497,10 +3527,11 @@ mod tests {
         assert!(rig.session.pause_group());
         rig.env.settle();
         let old = rig.session.inner.borrow().epoch;
-        rig.session.rejoining.set(true);
+        // As the rejoin begins its membership.
         rig.session.inner.borrow_mut().active = false;
         assert!(Box::pin(rig.session.prepare(None)).now_or_never().is_some());
         let now = rig.session.inner.borrow().epoch;
+        rig.session.carry_sleep_stop(now);
         rig.session.sleep_stop_due(old, "dropped unsent");
         assert_eq!(
             rig.session.inner.borrow().sleep_stop,
@@ -3509,7 +3540,6 @@ mod tests {
         );
         assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
         // Back in the same group: the re-armed deadline makes the stop hold.
-        rig.session.rejoining.set(false);
         {
             let mut inner = rig.session.inner.borrow_mut();
             inner.joining = false;
