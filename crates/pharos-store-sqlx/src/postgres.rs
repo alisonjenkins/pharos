@@ -3971,7 +3971,7 @@ impl TokenStore for PostgresStore {
     ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
         let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
-            "DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2 RETURNING device_id, client, created_at, last_used_at, \
+            "DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2 AND parent_hash IS NULL RETURNING device_id, client, created_at, last_used_at, \
             CASE WHEN scope IS NULL AND parent_hash IS NULL \
             AND (expires_at IS NULL OR expires_at > $3) \
             AND substr(device_id, 1, length($4)) <> $4 \

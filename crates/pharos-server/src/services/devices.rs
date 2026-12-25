@@ -165,11 +165,23 @@ pub async fn sign_out_device(
             SignOutError::NotFound(device_id.to_owned()),
         );
     }
-    if device_of_token(state, token).await?.as_deref() == Some(device_id) {
-        return refuse(
-            "this_device",
-            SignOutError::ThisDevice(device_id.to_owned()),
-        );
+    match device_of_token(state, token).await?.as_deref() {
+        // The caller's own session was revoked after it was let in: with
+        // no device to tell apart, this could end another sign-in on the
+        // caller's own device, so nothing goes.
+        None => {
+            return refuse(
+                "caller_signed_out",
+                SignOutError::NotFound(device_id.to_owned()),
+            );
+        }
+        Some(own) if own == device_id => {
+            return refuse(
+                "this_device",
+                SignOutError::ThisDevice(device_id.to_owned()),
+            );
+        }
+        Some(_) => {}
     }
     let listed = devices_of(state, user)
         .await
