@@ -133,9 +133,15 @@ pub fn actions(item: &Item, rail: TileRail, queues: Queues) -> Vec<MenuAction> {
         out.push(MenuAction::PlayNext);
         out.push(MenuAction::AddToQueue);
     }
+    // A box set's id names no folder the server can mark (CR), so it has no
+    // Favourite entry either.
     let favourable = !matches!(
         item.kind,
-        ItemKind::Library | ItemKind::Person | ItemKind::Channel | ItemKind::Other
+        ItemKind::Library
+            | ItemKind::Person
+            | ItemKind::Channel
+            | ItemKind::Collection
+            | ItemKind::Other
     );
     if favourable {
         out.push(if item.favorite {
@@ -361,9 +367,25 @@ fn queue_item(
                 say(format!("Could not queue {name}."), true);
                 return;
             };
+            // The queue is the signed-in user's; one that changed hands
+            // while the songs were fetched (a sign-out, another sign-in)
+            // must not get this user's album (CR).
+            let owner = queue.peek().owner().map(str::to_owned);
             spawn_forever(async move {
                 let action = if next { "play_next" } else { "add_to_queue" };
-                match list_all(&api, &call("tile_menu", action), item.id, None, INDEX_ORDER).await {
+                let listed =
+                    list_all(&api, &call("tile_menu", action), item.id, None, INDEX_ORDER).await;
+                let now = queue.peek().owner().map(str::to_owned);
+                if owner.is_none() || now != owner {
+                    platform::info(&format!(
+                        "pharos: tile menu queue verdict=dropped reason=queue_changed_hands item={} had_owner={} has_owner={}",
+                        item.id,
+                        owner.is_some(),
+                        now.is_some()
+                    ));
+                    return;
+                }
+                match listed {
                     Ok(items) => {
                         let songs: Vec<Track> = items
                             .iter()
@@ -480,6 +502,23 @@ mod tests {
 
     /// V853: in a group the video queue is not offered, so neither are its
     /// entries; a series has no queue entries at all.
+    /// CR: a box set's synthetic id names no folder the server can mark, so
+    /// it gets no Favourite entry; a kind with no actions at all (one this
+    /// app cannot read) gets no menu, which `PosterTile` checks.
+    /// Disarm check: with `Collection` dropped from the list, a box set
+    /// offers Favourite again.
+    #[test]
+    fn box_sets_offer_no_favourite_and_unknown_kinds_nothing() {
+        let all = Queues {
+            video: true,
+            music: true,
+        };
+        assert!(!actions(&item(ItemKind::Collection), TileRail::Other, all)
+            .iter()
+            .any(|a| matches!(a, MenuAction::Favourite | MenuAction::Unfavourite)));
+        assert!(actions(&item(ItemKind::Other), TileRail::Other, all).is_empty());
+    }
+
     #[test]
     fn queue_entries_need_their_queue() {
         let film = item(ItemKind::Movie);

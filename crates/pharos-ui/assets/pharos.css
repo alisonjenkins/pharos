@@ -129,6 +129,13 @@ body {
   inset: 0;
   z-index: 40;
 }
+/* A tile still running its arrival effect has a transform, which would make
+   it the fixed menu's containing block and throw the menu off the pointer
+   (CR): the effect ends at once while its menu is open. Where :has() is not
+   supported the menu sits off for the effect's last moments only. */
+.pharos-arrive:has(.pharos-tile-menu) {
+  animation: none;
+}
 .pharos-tile-menu {
   position: fixed;
   z-index: 41;
