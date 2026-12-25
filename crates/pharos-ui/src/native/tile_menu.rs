@@ -272,7 +272,11 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
         }
         on_close.call(());
     });
+    // The page behind is inert while the menu is up, so Tab, Home and the
+    // TV's focus moves stay inside it and Escape keeps reaching it (CR).
+    super::views::use_modal_hold(".pharos-tile-menu-root");
     rsx! {
+        div { class: "pharos-tile-menu-root",
         div {
             class: "pharos-tile-menu-scrim",
             onclick: move |evt: MouseEvent| {
@@ -288,6 +292,7 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
             class,
             style,
             role: "dialog",
+            aria_modal: "true",
             aria_label: "Options for {name}",
             "data-tile-menu": "{rail.label()}",
             onkeydown: move |evt: KeyboardEvent| {
@@ -312,6 +317,7 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
                     {action.text(kind, rail)}
                 }
             }
+        }
         }
     }
 }
