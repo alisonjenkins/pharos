@@ -598,7 +598,7 @@ where
             0,
             "the kept parent's child is not counted"
         );
-        let kept_child = child_of(keep_id).await;
+        let kept_child = child_of(keep_id.clone()).await;
         let swept = TokenStore::revoke_sessions_except(&store, uid, Some(keep.0.expose()))
             .await
             .unwrap();
@@ -615,6 +615,39 @@ where
             "only parent sessions are named: {:?}",
             swept.sessions
         );
+
+        // Kept by a child (a manage token resuming the native API): the
+        // child resolves to its parent's session, so the parent, the child
+        // and its siblings all stay, and the device is the parent's (CR on
+        // batch #1618).
+        let other =
+            TokenStore::issue_with_ttl(&store, uid, "p-other-sweep", 3600, TokenScope::Full)
+                .await
+                .unwrap();
+        let sibling = child_of(keep_id.clone()).await;
+        assert_eq!(
+            TokenStore::session_device_for_token(&store, kept_child.secret.0.expose())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("p-keep"),
+            "a child answers its session's device, not its own id"
+        );
+        assert_eq!(
+            TokenStore::device_for_token(&store, kept_child.secret.0.expose())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("child-device"),
+            "device_for_token still answers the token's own"
+        );
+        TokenStore::revoke_sessions_except(&store, uid, Some(kept_child.secret.0.expose()))
+            .await
+            .unwrap();
+        assert!(live(&keep).await, "the child's parent stays");
+        assert!(live(&kept_child.secret).await, "the keeping child stays");
+        assert!(live(&sibling.secret).await, "its sibling stays");
+        assert!(!live(&other.secret).await, "another session goes");
 
         // An expired child is not counted; a missing parent is refused; a
         // child of one parent survives another parent's revoke.
