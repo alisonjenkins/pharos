@@ -2030,6 +2030,11 @@ pub(super) struct UndoResume {
     pub(super) position_ms: u64,
     pub(super) name: String,
     pub(super) rail: &'static str,
+    /// The signed-in session that removed it ([`Machine::session`]): an
+    /// Undo is sent only from that same session, never on behalf of whoever
+    /// signs in after. A reconnect starts a new session too, so it also
+    /// takes the Undo away: the safe side.
+    pub(super) session: u32,
 }
 
 impl Flash {
@@ -2131,6 +2136,7 @@ fn remove_resume_handler(
                             position_ms: r.position_ms,
                             name: r.name,
                             rail: r.rail,
+                            session,
                         },
                     );
                 }
@@ -2157,10 +2163,17 @@ fn undo_resume_handler(
 ) -> EventHandler<UndoResume> {
     EventHandler::new(move |u: UndoResume| {
         flash.clear();
+        let session = machine.peek().session();
+        if session != u.session {
+            platform::info(&format!(
+                "pharos: resume remove verdict=undo_refused reason=other_session item={} removed_in={} current={session}",
+                u.id, u.session
+            ));
+            return;
+        }
         let Some(sent) = send(u.id, u.position_ms, call("flash", "undo_remove_resume")) else {
             return;
         };
-        let session = machine.peek().session();
         // The flash line that held the Undo is cleared above, so a task
         // scoped to it would never run.
         spawn_forever(async move {
@@ -3118,7 +3131,13 @@ fn NativeApp(route: Route) -> Element {
                     FlashNote {
                         text: line.text,
                         error: line.error,
-                        undo: flash.undo.read().is_some(),
+                        // Offered only to the session that removed it: a
+                        // sign-out, sign-in or reconnect takes it away.
+                        undo: flash
+                            .undo
+                            .read()
+                            .as_ref()
+                            .is_some_and(|u| u.session == machine.read().session()),
                         on_undo: move |_| {
                             // Taken out first: an `if let` on the peek would
                             // hold its borrow while the handler clears it.
@@ -12438,6 +12457,7 @@ mod tests {
             EventHandler<UndoResume>,
             Flash,
             Signal<u32>,
+            Signal<Machine>,
         );
         thread_local! {
             static SENT: RefCell<Vec<(ItemRef, u64, String)>> = const { RefCell::new(Vec::new()) };
@@ -12462,7 +12482,7 @@ mod tests {
             });
             let remove = use_hook(|| remove_resume_handler(send.clone(), machine, flash, marks));
             let undo = use_hook(|| undo_resume_handler(send.clone(), machine, flash, marks));
-            PARTS.with(|p| p.replace(Some((remove, undo, flash, marks))));
+            PARTS.with(|p| p.replace(Some((remove, undo, flash, marks, machine))));
             rsx! { div {} }
         }
         let id: ItemRef = "7".parse().unwrap();
@@ -12472,7 +12492,8 @@ mod tests {
             .unwrap();
         let mut dom = VirtualDom::new(root);
         dom.rebuild_in_place();
-        let (remove, undo, flash, marks) = PARTS.with(|p| p.borrow_mut().take()).unwrap();
+        let (remove, undo, flash, marks, machine) = PARTS.with(|p| p.borrow_mut().take()).unwrap();
+        let session = dom.in_runtime(|| machine.peek().session());
         let settle = |dom: &mut VirtualDom, want: u32| {
             rt.block_on(async {
                 for _ in 0..200 {
@@ -12520,6 +12541,26 @@ mod tests {
                 position_ms: 1_200_000,
                 name: "Film A".into(),
                 rail: "continue_watching",
+                session: session + 1,
+            })
+        });
+        // An Undo from another session than the one that removed it sends
+        // nothing.
+        let lines = platform::take_info_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("verdict=undo_refused reason=other_session item=7")),
+            "{lines:?}"
+        );
+        assert_eq!(SENT.with(|s| s.borrow().len()), 1);
+        dom.in_runtime(|| {
+            undo.call(UndoResume {
+                id,
+                position_ms: 1_200_000,
+                name: "Film A".into(),
+                rail: "continue_watching",
+                session,
             })
         });
         settle(&mut dom, 2);
