@@ -17,6 +17,7 @@ pub mod person;
 pub mod play_holds;
 pub mod play_state;
 pub mod playback;
+pub mod playlists;
 pub mod reader_password;
 pub mod search;
 pub mod segments;

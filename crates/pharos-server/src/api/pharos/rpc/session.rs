@@ -17,6 +17,7 @@ use super::events::{Events, Subscriptions};
 use super::group::Group;
 use super::library::Library;
 use super::playback::Playback;
+use super::playlists::Playlists;
 use super::prefs::{Prefs, DIAGNOSTICS_OPT_IN};
 use super::socket::MessageBucket;
 use super::telemetry::{Telemetry, TELEMETRY_BATCHES_PER_SECOND, TELEMETRY_BATCH_BURST};
@@ -226,6 +227,19 @@ impl server::session::Handler for Session {
         results
             .get()
             .set_user_data(server::user_data::client(UserData::new(self), &conn));
+        Ok(())
+    }
+
+    /// Never refused, like `library`; each call checks the session itself.
+    async fn playlists(
+        self: Rc<Self>,
+        _params: wire::PlaylistsParams,
+        results: &mut wire::PlaylistsResults,
+    ) -> Result<(), capnp::Error> {
+        let conn = Rc::clone(&self.conn);
+        results
+            .get()
+            .set_playlists(server::playlists::client(Playlists::new(self), &conn));
         Ok(())
     }
 

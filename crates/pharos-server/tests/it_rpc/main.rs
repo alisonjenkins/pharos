@@ -33,6 +33,7 @@ mod my_devices;
 mod password;
 mod person;
 mod playback;
+mod playlists;
 mod prefs;
 mod quick_connect;
 mod read_position;
