@@ -57,6 +57,8 @@ pub enum MenuAction {
     MarkUnplayed,
     PlayNext,
     AddToQueue,
+    /// 051 FR-404.
+    AddToPlaylist,
     Favourite,
     Unfavourite,
 }
@@ -70,6 +72,7 @@ impl MenuAction {
             Self::MarkUnplayed => "mark_unplayed",
             Self::PlayNext => "play_next",
             Self::AddToQueue => "add_to_queue",
+            Self::AddToPlaylist => "add_to_playlist",
             Self::Favourite => "favourite",
             Self::Unfavourite => "unfavourite",
         }
@@ -91,6 +94,7 @@ impl MenuAction {
             Self::MarkUnplayed => undone,
             Self::PlayNext => "Play next",
             Self::AddToQueue => "Add to queue",
+            Self::AddToPlaylist => "Add to playlist",
             Self::Favourite => "Favourite",
             Self::Unfavourite => "Remove from favourites",
         }
@@ -103,6 +107,8 @@ impl MenuAction {
 pub struct Queues {
     pub video: bool,
     pub music: bool,
+    /// The app root draws the Add to playlist dialog.
+    pub playlists: bool,
 }
 
 /// What `item`'s menu offers on `rail`, in order.
@@ -132,6 +138,9 @@ pub fn actions(item: &Item, rail: TileRail, queues: Queues) -> Vec<MenuAction> {
     if queued {
         out.push(MenuAction::PlayNext);
         out.push(MenuAction::AddToQueue);
+    }
+    if queues.playlists && super::playlists::listable(item.kind) {
+        out.push(MenuAction::AddToPlaylist);
     }
     let favourable = !matches!(
         item.kind,
@@ -193,6 +202,7 @@ pub fn use_queues() -> Queues {
     Queues {
         video: try_use_context::<VideoQueueCtx>().is_some() && !in_group,
         music: try_use_context::<QueueCtx>().is_some(),
+        playlists: try_use_context::<super::playlists::PlaylistPick>().is_some(),
     }
 }
 
@@ -214,6 +224,7 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
     let music_queue = try_use_context::<QueueCtx>();
     let flash = try_use_context::<Flash>();
     let ctx = try_use_context::<Ctx>();
+    let pick = try_use_context::<super::playlists::PlaylistPick>();
     let entries = actions(&item, rail, queues);
     let first = first_id(item.id, rail);
     use_hook({
@@ -258,6 +269,14 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
                     mark.call((id, action == MenuAction::Favourite, name));
                 }
             }
+            MenuAction::AddToPlaylist => super::playlists::ask_to_add(
+                pick,
+                super::playlists::PickRequest {
+                    items: vec![id],
+                    name,
+                    from: "tile_menu",
+                },
+            ),
             MenuAction::PlayNext | MenuAction::AddToQueue => {
                 let next = action == MenuAction::PlayNext;
                 let queue = if video_kind(item.kind) {
@@ -423,6 +442,7 @@ mod tests {
     const BOTH: Queues = Queues {
         video: true,
         music: true,
+        playlists: true,
     };
 
     /// FR-402: a part-watched film on Continue watching offers every action,
@@ -438,6 +458,7 @@ mod tests {
                 MenuAction::MarkPlayed,
                 MenuAction::PlayNext,
                 MenuAction::AddToQueue,
+                MenuAction::AddToPlaylist,
                 MenuAction::Favourite,
             ]
         );
@@ -477,6 +498,7 @@ mod tests {
         let music_only = Queues {
             video: false,
             music: true,
+            playlists: false,
         };
         assert!(!actions(&film, TileRail::Other, music_only).contains(&MenuAction::PlayNext));
         assert!(actions(&item(ItemKind::Album), TileRail::Other, music_only)
@@ -501,6 +523,7 @@ mod tests {
             MenuAction::MarkUnplayed,
             MenuAction::PlayNext,
             MenuAction::AddToQueue,
+            MenuAction::AddToPlaylist,
             MenuAction::Favourite,
             MenuAction::Unfavourite,
         ];

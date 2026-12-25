@@ -3227,7 +3227,10 @@ pub fn MusicLibraryView(title: String, library: ItemRef, artists: Page, albums: 
                         }
                     },
                 ),
-                MusicTab::Playlists => rsx! { mixes::MixShelf {} },
+                MusicTab::Playlists => rsx! {
+                    super::playlists::PlaylistShelf {}
+                    mixes::MixShelf {}
+                },
                 MusicTab::Albums => on_source(
                     "albums",
                     rsx! { MusicAlbums { library, first: albums.clone(), order } },
@@ -4140,6 +4143,23 @@ pub fn QueueButtons(
         .flatten()
         .filter(|_| mix.is_some());
     let mix_label = format!("Start a mix like {name}");
+    // 051 FR-404: Add to playlist beside the queue buttons, for a song, an
+    // album on its page, and a film or episode on its page.
+    let pick = try_use_context::<super::playlists::PlaylistPick>();
+    let listed: Vec<ItemRef> = match (kind, album) {
+        (QueueTarget::AlbumPage, Some(album)) => vec![album],
+        (QueueTarget::Song | QueueTarget::AlbumPage | QueueTarget::VideoPage, _) => {
+            tracks.iter().map(|t| t.id).collect()
+        }
+        _ => Vec::new(),
+    };
+    let playlist_label = format!("Add {name} to a playlist");
+    let playlist_from = match kind {
+        QueueTarget::Song => "song",
+        QueueTarget::AlbumPage => "album",
+        _ => "title",
+    };
+    let playlist_name = name.clone();
     // In a group the group picks what plays, and the player ignores the
     // video queue, so nothing offers to fill it (V853).
     let Some(mut queue) = queue.filter(|_| !(kind.video() && in_group)) else {
@@ -4277,6 +4297,27 @@ pub fn QueueButtons(
                 },
                 Icon { path: ICON_QUEUE_ADD }
                 if labelled { span { class: "pharos-button-label", "Add to queue" } }
+            }
+            if pick.is_some() && !listed.is_empty() {
+                button {
+                    class: "{button_class} pharos-playlist-add",
+                    r#type: "button",
+                    title: "{playlist_label}",
+                    "data-key-action": "playlist-add",
+                    "data-key-row-only": row_only.then_some("true"),
+                    aria_label: "{playlist_label}",
+                    onclick: move |evt: MouseEvent| {
+                        evt.stop_propagation();
+                        evt.prevent_default();
+                        super::playlists::ask_to_add(pick, super::playlists::PickRequest {
+                            items: listed.clone(),
+                            name: playlist_name.clone(),
+                            from: playlist_from,
+                        });
+                    },
+                    Icon { path: super::playlists::ICON_PLAYLIST }
+                    if labelled { span { class: "pharos-button-label", "Add to playlist" } }
+                }
             }
             if let (Some(song), Some(MixCtx(mut mix))) = (mix_song, mix) {
                 button {

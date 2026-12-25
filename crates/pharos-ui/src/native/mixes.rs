@@ -835,7 +835,12 @@ pub fn MixShelf() -> Element {
                                         Icon { path: ICON_MIX }
                                     }
                                     span { class: "pharos-mix-tile-name", "{m.name}" }
-                                    span { id: "{rules_id}", class: "pharos-muted pharos-mix-tile-rules", {describe(&m.spec)} }
+                                    span { id: "{rules_id}", class: "pharos-muted pharos-mix-tile-rules",
+                                        // 051 FR-404: marked a mix beside the hand-made lists.
+                                        span { class: "pharos-mix-tile-kind", "Mix" }
+                                        " · "
+                                        {describe(&m.spec)}
+                                    }
                                 }
                                 // Beside the button, not in it: a button's
                                 // content is not announced as a live region.
