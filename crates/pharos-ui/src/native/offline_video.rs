@@ -1173,6 +1173,8 @@ fn claim_while_current(user: &str) -> bool {
         ));
         return true;
     };
+    // A cleanup an earlier claim could not finish goes again first.
+    store.retry_cleanup(user);
     let verdict = claim_downloads_from(
         owner.as_deref(),
         user,
@@ -1209,9 +1211,12 @@ fn claim_while_current(user: &str) -> bool {
         )),
         OwnerVerdict::Removed { previous, count } => {
             // A store whose removal leaves bytes behind (the web's cache,
-            // cleared after the record) drops the whole account's storage.
-            for p in previous.split(',') {
-                store.forget_account(p);
+            // cleared after the record) drops the whole account's storage;
+            // one still pending from an earlier claim was retried above.
+            if *count > 0 {
+                for p in previous.split(',') {
+                    store.forget_account(p);
+                }
             }
             super::platform::info(&format!(
                 "pharos: downloads owner verdict=removed reason=another_account previous={previous} user={user} removed={count}"
@@ -1220,6 +1225,21 @@ fn claim_while_current(user: &str) -> bool {
         OwnerVerdict::Incomplete { previous, left } => super::platform::warn(&format!(
             "pharos: downloads owner verdict=incomplete reason=removal_failed previous={previous} user={user} left={left}"
         )),
+    }
+    // Complete only once no other account's storage is left to clear: a
+    // store that clears it later (the web's cache) keeps it listed until
+    // then, and the next claim tries again.
+    let pending: Vec<String> = store
+        .pending_cleanup()
+        .into_iter()
+        .filter(|u| u != user)
+        .collect();
+    if !pending.is_empty() {
+        super::platform::info(&format!(
+            "pharos: downloads owner verdict=cleanup_pending user={user} pending={}",
+            pending.join(",")
+        ));
+        return false;
     }
     if !matches!(verdict, OwnerVerdict::Incomplete { .. }) && owner.as_deref() != Some(user) {
         record_owner(user);
@@ -2004,6 +2024,98 @@ pub(crate) mod tests {
         STORE.with(|s| *s.borrow_mut() = None);
         QUEUED.with(|q| *q.borrow_mut() = None);
         OWNER.with(|o| *o.borrow_mut() = None);
+    }
+
+    /// A claim over a store whose account cleanup finishes later (the
+    /// web's cache) is not complete until the cleanup is: the owner moves
+    /// only at a later claim that finds it done, and the pending cleanup is
+    /// tried again then (CR on batch #1618). Disarm check: without the
+    /// pending check the owner is "bob" after the first claim.
+    #[test]
+    fn a_claim_waits_for_the_previous_accounts_cleanup() {
+        OWNER.with(|o| *o.borrow_mut() = Some(Some("alice".to_owned())));
+        QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+        let store = std::sync::Arc::new(Lagging::default());
+        store
+            .held
+            .lock()
+            .unwrap()
+            .push(("alice".to_owned(), "m1".to_owned()));
+        STORE.with(|s| *s.borrow_mut() = Some(store.clone()));
+        let at = set_identity(Identity::User("bob".to_owned()));
+        claim_downloads("bob", at);
+        assert!(store.held.lock().unwrap().is_empty(), "alice's record went");
+        assert_eq!(*store.pending.lock().unwrap(), ["alice"]);
+        assert_eq!(
+            read_owner().unwrap().as_deref(),
+            Some("alice"),
+            "not complete yet"
+        );
+        claim_downloads("bob", at);
+        assert!(
+            store.pending.lock().unwrap().is_empty(),
+            "retried, and done"
+        );
+        assert_eq!(read_owner().unwrap().as_deref(), Some("bob"));
+        STORE.with(|s| *s.borrow_mut() = None);
+        set_identity(Identity::Unknown);
+        QUEUED.with(|q| *q.borrow_mut() = None);
+        OWNER.with(|o| *o.borrow_mut() = None);
+    }
+
+    /// A store whose `forget_account` finishes only when retried.
+    #[derive(Default)]
+    struct Lagging {
+        held: std::sync::Mutex<Vec<(String, String)>>,
+        pending: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl VideoStore for Lagging {
+        fn owners(&self) -> Vec<String> {
+            self.held
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(u, _)| u.clone())
+                .collect()
+        }
+        fn videos(&self, user: &str) -> Vec<KeptVideo> {
+            self.held
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(u, _)| u == user)
+                .map(|(_, i)| video(i, "v", KeptState::Ready))
+                .collect()
+        }
+        fn start(&self, _: KeepVideoRequest) -> Result<(), KeepVideoRefusal> {
+            Ok(())
+        }
+        fn remove(&self, user: &str, item: &str) {
+            self.held
+                .lock()
+                .unwrap()
+                .retain(|(u, i)| !(u == user && i == item));
+        }
+        fn forget_account(&self, user: &str) {
+            self.pending.lock().unwrap().push(user.to_owned());
+        }
+        fn pending_cleanup(&self) -> Vec<String> {
+            self.pending.lock().unwrap().clone()
+        }
+        fn retry_cleanup(&self, _except: &str) {
+            self.pending.lock().unwrap().clear();
+        }
+        fn save_position(&self, _: &str, _: &str, _: u64) {}
+        fn cap_bytes(&self) -> u64 {
+            0
+        }
+        fn used_bytes(&self, _: &str) -> u64 {
+            0
+        }
+        fn free_bytes(&self) -> u64 {
+            0
+        }
     }
 
     /// A store holding `(user, item)` downloads, which `remove` deletes.
