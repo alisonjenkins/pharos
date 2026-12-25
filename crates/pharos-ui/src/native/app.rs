@@ -2381,6 +2381,9 @@ pub(crate) fn use_me<A: Clone + 'static, M: Clone + 'static>(
                 return Stamped { session, me: None };
             }
             on_me(&me);
+            // Places played offline wait for a known user: the kick when the
+            // session came found none, so send them now (spec 051 FR-102).
+            super::offline_progress::kick();
             Stamped {
                 session,
                 me: Some(me),
