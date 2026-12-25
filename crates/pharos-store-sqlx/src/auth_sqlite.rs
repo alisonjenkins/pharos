@@ -334,7 +334,14 @@ impl SqliteStore {
             .bind(now)
             .bind(crate::auth_token::hash(token)),
             TokenSelector::Device(device_id) => sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = ?1 AND (c.expires_at IS NULL OR c.expires_at > ?2) AND p.device_id = ?3",
+                // The descendants of the device's sessions (parentless), however
+                // nested, as the delete's cascade takes them: never the
+                // children of a child that carries the label.
+                "WITH RECURSIVE fam(h) AS ( \
+                   SELECT token_hash FROM auth_tokens WHERE user_id = ?1 AND device_id = ?3 AND parent_hash IS NULL \
+                   UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                 SELECT COUNT(*) FROM auth_tokens c WHERE c.parent_hash IS NOT NULL \
+                 AND c.token_hash IN (SELECT h FROM fam) AND (c.expires_at IS NULL OR c.expires_at > ?2)",
             )
             .bind(user_bytes)
             .bind(now)
@@ -343,8 +350,8 @@ impl SqliteStore {
             // as the delete leaves it.
             TokenSelector::AllExcept(keep) => sqlx::query_as::<_, (i64,)>(
                 "WITH RECURSIVE up(h, parent) AS ( \
-                   SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?4 AS TEXT) AND user_id = ?1 \
-                   UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent), \
+                   SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?4 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?2) \
+                   UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > ?2), \
                  root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
                  fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
                  SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = ?1 AND (c.expires_at IS NULL OR c.expires_at > ?2) AND substr(p.device_id, 1, length(?3)) <> ?3 \
@@ -593,8 +600,8 @@ impl TokenStore for SqliteStore {
                 // its family down from there, in this one statement.
                 sqlx::query_as(
                     "WITH RECURSIVE up(h, parent) AS ( \
-                       SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?3 AS TEXT) AND user_id = ?1 \
-                       UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent), \
+                       SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?3 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?4) \
+                       UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > ?4), \
                      root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
                      fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
                      DELETE FROM auth_tokens WHERE user_id = ?1 \

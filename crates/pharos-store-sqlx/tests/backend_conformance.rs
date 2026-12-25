@@ -593,6 +593,41 @@ where
             .await
             .unwrap();
 
+        // The device count takes the device's sessions' descendants only:
+        // a child carrying the label is not a session, and its own child
+        // is not counted (CR on batch #1618). Disarm check: joining on any
+        // parent with the label counts 2.
+        let host = TokenStore::issue_with_ttl(&store, uid, "p-host", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let labelled = TokenStore::issue_child_with_ttl(
+            &store,
+            uid,
+            "p-label",
+            3600,
+            TokenScope::Full,
+            &host.id,
+        )
+        .await
+        .unwrap();
+        let _grand = child_of(labelled.id.clone()).await;
+        let session = TokenStore::issue_with_ttl(&store, uid, "p-label", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let _own = child_of(session.id.clone()).await;
+        assert_eq!(
+            TokenStore::count_live_children(&store, uid, TokenSelector::Device("p-label"))
+                .await
+                .unwrap(),
+            1
+        );
+        TokenStore::revoke(&store, host.secret.0.expose())
+            .await
+            .unwrap();
+        TokenStore::revoke(&store, session.secret.0.expose())
+            .await
+            .unwrap();
+
         // On a caller's behalf: only while the caller's session is live and
         // on another device, checked in the delete itself (CR on batch
         // #1618). A child token speaks for its session.
@@ -814,6 +849,25 @@ where
         .await
         .unwrap();
         assert_eq!(none.rows, 0, "a gone kept session revokes nothing");
+        // An expired kept session is gone too (CR on batch #1618). Disarm
+        // check: without the expiry in the chain, it revokes the rest.
+        let expired_keep =
+            TokenStore::issue_with_ttl(&store, uid, "p-expired-keep", -10, TokenScope::Full)
+                .await
+                .unwrap();
+        let none = TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrRevokeNothing(
+                expired_keep.secret.0.expose(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.rows, 0, "an expired kept session revokes nothing");
+        TokenStore::revoke(&store, expired_keep.secret.0.expose())
+            .await
+            .unwrap();
         assert!(live(&leaving.secret).await && live(&keep).await);
         let swept = TokenStore::revoke_sessions_except(
             &store,
