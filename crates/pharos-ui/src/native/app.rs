@@ -3382,7 +3382,16 @@ async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_ap
     use super::unattended::{fade_volume, SLEEP_FADE_MS, SLEEP_FADE_STEPS};
     let state = io.read().state(VIDEO_ID);
     if state.paused {
-        platform::info("pharos: sleep timer pause skipped reason=already_paused");
+        // Paused here is not paused in the group: a group Play may already
+        // be scheduled to start this player, so the group still hears the
+        // stop (no fade: nothing is sounding).
+        if group.is_some_and(|g| g.pause_group()) {
+            platform::info(
+                "pharos: sleep timer paused by=group faded=false reason=already_paused_here",
+            );
+        } else {
+            platform::info("pharos: sleep timer pause skipped reason=already_paused");
+        }
         return;
     }
     if !state.muted {
