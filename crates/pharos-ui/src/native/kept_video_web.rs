@@ -59,8 +59,9 @@ thread_local! {
     static INDEX_UNREADABLE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Downloads with their account's cache open, writing: the ones a
     /// claim's clearing waits for. One still waiting in `open_cache` is not
-    /// here (051 FR-803).
-    static WRITERS: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
+    /// here (051 FR-803). Counted per key: a resumed run can start before
+    /// the paused one's future ends, and each drops only its own.
+    static WRITERS: RefCell<HashMap<(String, String), u32>> = RefCell::new(HashMap::new());
 }
 
 /// The URL a stored key is fetched from: the key itself, or the key under
@@ -218,9 +219,10 @@ async fn open_cache(user: &str) -> Result<web_sys::Cache, String> {
 /// promise settles only once both are done, so nothing reopens the cache
 /// while a marker that would delete it again is still on file; on either
 /// failure it rejects and the account stays listed for the next claim or
-/// the next open. A `claim`'s clearing also stays listed while a download
-/// of the account still runs ([`super::kept_video::clearing_may_finish`]).
-fn start_clearing(user: &str, claim: bool) -> Result<js_sys::Promise, String> {
+/// the next open. It also stays listed while a download of the account
+/// that has the cache open still runs
+/// ([`super::kept_video::clearing_may_finish`]).
+fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
     if let Some(running) = CLEARING.with(|c| c.borrow().get(user).cloned()) {
         return Ok(running);
     }
@@ -232,10 +234,11 @@ fn start_clearing(user: &str, claim: bool) -> Result<js_sys::Promise, String> {
             // meanwhile lost files to it and goes too.
             Ok(_) => super::kept_video::settle_cleared_records(
                 &owner,
-                claim,
                 |f| with_list(|l| f(l)),
                 save,
-                &|item| WRITERS.with(|w| w.borrow().contains(&(owner.clone(), item.to_owned()))),
+                &|item| {
+                    WRITERS.with(|w| w.borrow().contains_key(&(owner.clone(), item.to_owned())))
+                },
             )
             .map_err(|e| format!("records not settled: {e}"))
             .and_then(|()| {
@@ -275,7 +278,7 @@ async fn cleared_first(user: &str) -> Result<(), String> {
     ));
     let promise = match running {
         Some(running) => running,
-        None => start_clearing(user, false)?,
+        None => start_clearing(user)?,
     };
     JsFuture::from(promise)
         .await
@@ -630,14 +633,14 @@ struct Writing((String, String));
 impl Writing {
     fn new(user: &str, item: &str) -> Self {
         let key = (user.to_owned(), item.to_owned());
-        WRITERS.with(|w| w.borrow_mut().insert(key.clone()));
+        WRITERS.with(|w| *w.borrow_mut().entry(key.clone()).or_insert(0) += 1);
         Self(key)
     }
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        WRITERS.with(|w| w.borrow_mut().remove(&self.0));
+        WRITERS.with(|w| super::kept_video::leave_writers(&mut w.borrow_mut(), &self.0));
     }
 }
 
@@ -1104,7 +1107,7 @@ impl VideoStore for WebVideoStore {
             return Err(e);
         }
         // Listed, so a delete that cannot start is retried by the next claim.
-        if let Err(e) = start_clearing(user, true) {
+        if let Err(e) = start_clearing(user) {
             warn(&format!(
                 "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
             ));

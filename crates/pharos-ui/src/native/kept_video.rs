@@ -634,7 +634,22 @@ pub fn request_line(key: &str, verdict: Verdict, bytes: u64) -> String {
     )
 }
 
-/// Whether a claim's clearing of `user`'s cache may take the account off
+/// One run of a download leaves the writers of its key, counted, so an
+/// overlapping run (a resume before the paused run's future ends) stays
+/// registered until it ends too.
+pub fn leave_writers(
+    writers: &mut std::collections::HashMap<(String, String), u32>,
+    key: &(String, String),
+) {
+    if let Some(n) = writers.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            writers.remove(key);
+        }
+    }
+}
+
+/// Whether a clearing of `user`'s cache may take the account off
 /// the cleanup list: not while a download of theirs that is `writing` (has
 /// the cache open) still runs, which could finish Ready over files the
 /// delete took. One still waiting to open it writes only after the
@@ -655,12 +670,14 @@ pub fn clearing_may_finish(
 
 /// Once `user`'s whole cache is deleted (051 FR-803): every finished
 /// download of theirs listed *now* lost its files, one that turned Ready
-/// while the delete ran included, so all of them go, saved; then, for a
-/// `claim`'s clearing, one still running holds the account on the cleanup
-/// list ([`clearing_may_finish`]). Err leaves it listed.
+/// while the delete ran included, so all of them go, saved; then a
+/// download of theirs that was `writing` (had the cache open) holds the
+/// account on the cleanup list ([`clearing_may_finish`]), whichever
+/// clearing this is: a claim's, or one a returning account's open waits
+/// on. A download still waiting to open the cache holds nothing. Err
+/// leaves it listed.
 pub fn settle_cleared_records(
     user: &str,
-    claim: bool,
     edit: impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
     save: impl FnOnce() -> Result<(), String>,
     writing: &dyn Fn(&str) -> bool,
@@ -674,13 +691,9 @@ pub fn settle_cleared_records(
             .collect();
     });
     drop_finished_records(user, &finished, &edit, save)?;
-    if claim {
-        let mut verdict = Ok(());
-        edit(&mut |list| verdict = clearing_may_finish(list, user, writing));
-        verdict
-    } else {
-        Ok(())
-    }
+    let mut verdict = Ok(());
+    edit(&mut |list| verdict = clearing_may_finish(list, user, writing));
+    verdict
 }
 
 /// Drops `user`'s finished downloads among `items` from the list `edit`
@@ -2276,7 +2289,7 @@ mod tests {
         // The delete runs; a1 finishes meanwhile.
         list.borrow_mut()[0].state = KeptState::Ready;
         let writing = |_: &str| true;
-        assert!(settle_cleared_records("alice", true, edit, save, &writing).is_ok());
+        assert!(settle_cleared_records("alice", edit, save, &writing).is_ok());
         let kept: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
         assert_eq!(kept, ["b1"]);
         // Still running when the delete settles: a claim's clearing waits.
@@ -2289,12 +2302,28 @@ mod tests {
                 bytes: 0,
             },
         ));
-        assert!(settle_cleared_records("alice", true, edit, || Ok(()), &writing).is_err());
-        assert!(settle_cleared_records("alice", false, edit, || Ok(()), &writing).is_ok());
+        // Any clearing, a returning account's open's too (CR on batch
+        // #1618: that one skipped the check).
+        assert!(settle_cleared_records("alice", edit, || Ok(()), &writing).is_err());
         assert!(
-            settle_cleared_records("alice", true, edit, || Ok(()), &|_| false).is_ok(),
+            settle_cleared_records("alice", edit, || Ok(()), &|_| false).is_ok(),
             "a2 only waits for the cache"
         );
+    }
+
+    /// Two overlapping runs of one download: the first to end leaves the
+    /// other registered (CR on batch #1618). Disarm check: removing the
+    /// key outright drops the second run's registration.
+    #[test]
+    fn an_overlapping_run_stays_a_writer_until_it_ends() {
+        let key = ("alice".to_owned(), "a1".to_owned());
+        let mut writers = std::collections::HashMap::new();
+        *writers.entry(key.clone()).or_insert(0) += 1;
+        *writers.entry(key.clone()).or_insert(0) += 1;
+        leave_writers(&mut writers, &key);
+        assert!(writers.contains_key(&key), "the successor still writes");
+        leave_writers(&mut writers, &key);
+        assert!(writers.is_empty());
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {
