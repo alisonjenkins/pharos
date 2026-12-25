@@ -960,6 +960,15 @@ impl VideoStore for WebVideoStore {
         with_list(|l| l.iter().filter(|v| v.user == user).cloned().collect())
     }
 
+    fn owners(&self) -> Vec<String> {
+        with_list(|l| {
+            let mut users: Vec<String> = l.iter().map(|v| v.user.clone()).collect();
+            users.sort();
+            users.dedup();
+            users
+        })
+    }
+
     fn start(&self, request: KeepVideoRequest) -> Result<(), KeepVideoRefusal> {
         if let Err(e) = caches() {
             warn(&format!(
