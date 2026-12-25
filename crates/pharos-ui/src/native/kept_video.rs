@@ -634,6 +634,20 @@ pub fn request_line(key: &str, verdict: Verdict, bytes: u64) -> String {
     )
 }
 
+/// Whether a claim's clearing of `user`'s cache may take the account off
+/// the cleanup list: not while a download of theirs still runs, which could
+/// finish Ready over files the delete took. Err names it; the account stays
+/// listed and the next claim clears again.
+pub fn clearing_may_finish(list: &[KeptVideo], user: &str) -> Result<(), String> {
+    match list
+        .iter()
+        .find(|v| v.user == user && matches!(v.state, KeptState::Downloading { .. }))
+    {
+        Some(v) => Err(format!("download still running item={}", v.item)),
+        None => Ok(()),
+    }
+}
+
 /// Drops `user`'s finished downloads among `items` from the list `edit`
 /// opens, then `save`s it (051 FR-803, a cleared cache's records). When the
 /// save fails they are put back, so a retry without a reload finds and
@@ -2169,6 +2183,28 @@ mod tests {
         // The reload: what storage holds.
         let reloaded: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
         assert_eq!(reloaded, ["b1"]);
+    }
+
+    /// A download still running keeps a claim's clearing listed, so it is
+    /// cleared again once it stops (CR on batch #1618); another account's,
+    /// or a finished or failed one, does not.
+    #[test]
+    fn a_running_download_keeps_the_clearing_listed() {
+        let running = KeptState::Downloading {
+            done: 1,
+            total: 3,
+            bytes: 10,
+        };
+        let list = vec![
+            video("alice", "a1", KeptState::Ready),
+            video("alice", "a2", KeptState::Failed { reason: "x".into() }),
+            video("bob", "b1", running.clone()),
+        ];
+        assert!(clearing_may_finish(&list, "alice").is_ok());
+        let mut list = list;
+        list.push(video("alice", "a3", running));
+        let e = clearing_may_finish(&list, "alice").unwrap_err();
+        assert!(e.contains("item=a3"), "{e}");
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {

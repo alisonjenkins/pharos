@@ -214,8 +214,9 @@ async fn open_cache(user: &str) -> Result<web_sys::Cache, String> {
 /// promise settles only once both are done, so nothing reopens the cache
 /// while a marker that would delete it again is still on file; on either
 /// failure it rejects and the account stays listed for the next claim or
-/// the next open.
-fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
+/// the next open. A `claim`'s clearing also stays listed while a download
+/// of the account still runs ([`super::kept_video::clearing_may_finish`]).
+fn start_clearing(user: &str, claim: bool) -> Result<js_sys::Promise, String> {
     if let Some(running) = CLEARING.with(|c| c.borrow().get(user).cloned()) {
         return Ok(running);
     }
@@ -233,9 +234,20 @@ fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
     });
     let promise = wasm_bindgen_futures::future_to_promise(async move {
         let cleared = match JsFuture::from(delete).await {
-            Ok(_) => drop_records(&owner, &finished).and_then(|()| {
-                mark_cleanup(&owner, false).map_err(|e| format!("cleanup list not saved: {e}"))
-            }),
+            Ok(_) => drop_records(&owner, &finished)
+                // A claim's: a download of the account still running could
+                // finish Ready over what the delete took. A returning
+                // account's own new download is what waits here instead.
+                .and_then(|()| {
+                    if claim {
+                        with_list(|l| super::kept_video::clearing_may_finish(l, &owner))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| {
+                    mark_cleanup(&owner, false).map_err(|e| format!("cleanup list not saved: {e}"))
+                }),
             Err(e) => Err(describe(&e)),
         };
         CLEARING.with(|c| c.borrow_mut().remove(&owner));
@@ -277,7 +289,7 @@ async fn cleared_first(user: &str) -> Result<(), String> {
     ));
     let promise = match running {
         Some(running) => running,
-        None => start_clearing(user)?,
+        None => start_clearing(user, false)?,
     };
     JsFuture::from(promise)
         .await
@@ -1087,7 +1099,7 @@ impl VideoStore for WebVideoStore {
             return Err(e);
         }
         // Listed, so a delete that cannot start is retried by the next claim.
-        if let Err(e) = start_clearing(user) {
+        if let Err(e) = start_clearing(user, true) {
             warn(&format!(
                 "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
             ));
