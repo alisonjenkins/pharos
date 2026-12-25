@@ -453,7 +453,7 @@ pub fn PlaylistScreen(id: String) -> Element {
             music.map(|QueueCtx(q)| q)
         };
         if let Some(mut queue) = queue {
-            let playing = stage.and_then(|super::stage::StageCtx(s)| s.peek().item);
+            let playing = stage.and_then(|super::stage::StageCtx(s)| s.peek().started_item());
             queue_list(&mut queue.write(), tracks, playing);
         }
         if let Some(nav) = nav {
@@ -649,11 +649,11 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
 }
 
 /// Queues Play's `tracks` next. When the first is the item on the stage
-/// (`playing`, its player mounted) that player goes on and never starts it
-/// again, so it would stay at the queue's head and play twice: it is left
-/// out (CR #1618). Both must agree: the queue's last started song outlives a
-/// closed player, and a player whose start the queue has not heard yet (its
-/// neighbours still loading) takes the first entry itself when it does.
+/// whose start the queue has heard (`playing`, `Stage::started_item`), that
+/// player goes on and never starts it again, so it would stay at the
+/// queue's head and play twice: it is left out (CR #1618). A closed player
+/// gives none, and so does a play still loading (its neighbours pending),
+/// whose start takes the first entry itself when it lands.
 pub fn queue_list(
     queue: &mut super::queue::Queue,
     mut tracks: Vec<Track>,
