@@ -303,6 +303,18 @@ pub trait VideoStore: Send + Sync {
     fn owners(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Why the store cannot tell whose downloads it holds (its index
+    /// could not be read), or None. A claim then removes nothing and
+    /// records nobody. None by default.
+    fn inventory_error(&self) -> Option<String> {
+        None
+    }
+    /// A claim's removal of another account's download (051 FR-803), after
+    /// [`Self::forget_account`]: a store that clears the account's storage
+    /// whole drops only the record here. [`Self::remove`] by default.
+    fn forget_record(&self, user: &str, item: &str) {
+        self.remove(user, item);
+    }
     /// Before a claim removes the downloads of `user` (051 FR-803): drop
     /// whatever storage the store keeps for that account, recording the
     /// cleanup durably first, so one that does not finish is listed by
@@ -620,6 +632,31 @@ pub fn request_line(key: &str, verdict: Verdict, bytes: u64) -> String {
         verdict.label(),
         url_path(key)
     )
+}
+
+/// Drops `user`'s finished downloads among `items` from the list `edit`
+/// opens, then `save`s it (051 FR-803, a cleared cache's records). When the
+/// save fails they are put back, so a retry without a reload finds and
+/// removes them again instead of passing over a removal never persisted.
+/// Err with the save's error.
+pub fn drop_finished_records(
+    user: &str,
+    items: &[String],
+    edit: impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut removed = Vec::new();
+    edit(&mut |list| {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(list)
+            .into_iter()
+            .partition(|v| v.user == user && v.ready() && items.contains(&v.item));
+        *list = kept;
+        removed = gone;
+    });
+    if removed.is_empty() {
+        return Ok(());
+    }
+    save().inspect_err(|_| edit(&mut |list| list.append(&mut removed.clone())))
 }
 
 /// Where the record of downloaded videos is kept on a device (a JSON array
@@ -2149,6 +2186,37 @@ mod tests {
             labels,
             ["Small (1 Mbps)", "Medium (2 Mbps)", "Large (4 Mbps)"]
         );
+    }
+
+    /// A failed save puts the records back: the retry, without a reload,
+    /// removes and persists them, and the reload finds none (CR on batch
+    /// #1618). Disarm check: without the restore the retry finds nothing,
+    /// saves nothing, and the reload brings the record back.
+    #[test]
+    fn a_failed_record_drop_is_retried_until_it_is_saved() {
+        use std::cell::{Cell, RefCell};
+        let list = RefCell::new(vec![
+            video("alice", "a1", KeptState::Ready),
+            video("bob", "b1", KeptState::Ready),
+        ]);
+        let stored = RefCell::new(list.borrow().clone());
+        let fail = Cell::new(true);
+        let edit = |f: &mut dyn FnMut(&mut Vec<KeptVideo>)| f(&mut list.borrow_mut());
+        let save = || {
+            if fail.get() {
+                return Err("quota".to_owned());
+            }
+            *stored.borrow_mut() = list.borrow().clone();
+            Ok(())
+        };
+        let items = ["a1".to_owned()];
+        assert!(drop_finished_records("alice", &items, edit, save).is_err());
+        assert_eq!(list.borrow().len(), 2, "put back");
+        fail.set(false);
+        assert!(drop_finished_records("alice", &items, edit, save).is_ok());
+        // The reload: what storage holds.
+        let reloaded: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
+        assert_eq!(reloaded, ["b1"]);
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {
