@@ -1041,6 +1041,7 @@ pub(crate) fn claim_downloads_from(
     user: &str,
     on_device: impl FnOnce() -> Vec<String>,
     items_of: impl Fn(&str) -> Vec<String>,
+    mut prepare: impl FnMut(&str) -> bool,
     mut remove: impl FnMut(&str, &str),
 ) -> OwnerVerdict {
     let mut previous = on_device();
@@ -1054,6 +1055,11 @@ pub(crate) fn claim_downloads_from(
     let mut count = 0;
     for p in &previous {
         let items = items_of(p);
+        // `prepare` refused (a cleanup that could not be recorded): this
+        // account's downloads stay, and count as left.
+        if items.is_empty() || !prepare(p) {
+            continue;
+        }
         for item in &items {
             remove(p, item);
         }
@@ -1195,6 +1201,9 @@ fn claim_while_current(user: &str) -> bool {
             );
             items
         },
+        // Recorded before anything of the account is removed: a cleanup
+        // that does not finish stays listed for the next claim.
+        |u| store.forget_account(u).is_ok(),
         |u, item| {
             store.remove(u, item);
             forget_queued(u, item);
@@ -1209,19 +1218,9 @@ fn claim_while_current(user: &str) -> bool {
                 "no_previous_owner"
             }
         )),
-        OwnerVerdict::Removed { previous, count } => {
-            // A store whose removal leaves bytes behind (the web's cache,
-            // cleared after the record) drops the whole account's storage;
-            // one still pending from an earlier claim was retried above.
-            if *count > 0 {
-                for p in previous.split(',') {
-                    store.forget_account(p);
-                }
-            }
-            super::platform::info(&format!(
-                "pharos: downloads owner verdict=removed reason=another_account previous={previous} user={user} removed={count}"
-            ))
-        }
+        OwnerVerdict::Removed { previous, count } => super::platform::info(&format!(
+            "pharos: downloads owner verdict=removed reason=another_account previous={previous} user={user} removed={count}"
+        )),
         OwnerVerdict::Incomplete { previous, left } => super::platform::warn(&format!(
             "pharos: downloads owner verdict=incomplete reason=removal_failed previous={previous} user={user} left={left}"
         )),
@@ -1229,11 +1228,15 @@ fn claim_while_current(user: &str) -> bool {
     // Complete only once no other account's storage is left to clear: a
     // store that clears it later (the web's cache) keeps it listed until
     // then, and the next claim tries again.
-    let pending: Vec<String> = store
-        .pending_cleanup()
-        .into_iter()
-        .filter(|u| u != user)
-        .collect();
+    let pending: Vec<String> = match store.pending_cleanup() {
+        Ok(pending) => pending.into_iter().filter(|u| u != user).collect(),
+        Err(e) => {
+            super::platform::warn(&format!(
+                "pharos: downloads owner verdict=cleanup_unknown user={user} error={e}"
+            ));
+            return false;
+        }
+    };
     if !pending.is_empty() {
         super::platform::info(&format!(
             "pharos: downloads owner verdict=cleanup_pending user={user} pending={}",
@@ -1800,10 +1803,17 @@ pub(crate) mod tests {
         };
         let mut removed = Vec::new();
         assert_eq!(
-            claim_downloads_from(Some("alice"), "bob", Vec::new, listed, |u, i| {
-                removed.push(format!("{u}/{i}"));
-                alice.borrow_mut().retain(|x| x != i);
-            }),
+            claim_downloads_from(
+                Some("alice"),
+                "bob",
+                Vec::new,
+                listed,
+                |_| true,
+                |u, i| {
+                    removed.push(format!("{u}/{i}"));
+                    alice.borrow_mut().retain(|x| x != i);
+                }
+            ),
             OwnerVerdict::Removed {
                 previous: "alice".into(),
                 count: 2
@@ -1816,7 +1826,7 @@ pub(crate) mod tests {
         };
         // A removal the store could not make is not counted as made.
         assert_eq!(
-            claim_downloads_from(Some("alice"), "bob", Vec::new, held, |_, _| {}),
+            claim_downloads_from(Some("alice"), "bob", Vec::new, held, |_| true, |_, _| {}),
             OwnerVerdict::Incomplete {
                 previous: "alice".into(),
                 left: 2
@@ -1830,6 +1840,7 @@ pub(crate) mod tests {
                     "alice",
                     || vec!["alice".to_owned()],
                     held,
+                    |_| true,
                     |_, _| none += 1
                 ),
                 OwnerVerdict::Kept,
@@ -1857,6 +1868,7 @@ pub(crate) mod tests {
                     .map(|(_, i)| i.clone())
                     .collect()
             },
+            |_| true,
             |u, i| held.borrow_mut().retain(|(o, x)| !(o == u && x == i)),
         );
         assert_eq!(
@@ -1873,6 +1885,7 @@ pub(crate) mod tests {
                 "bob",
                 || vec!["bob".to_owned()],
                 |_| Vec::new(),
+                |_| true,
                 |_, _| {}
             ),
             OwnerVerdict::Kept,
@@ -2063,11 +2076,54 @@ pub(crate) mod tests {
         OWNER.with(|o| *o.borrow_mut() = None);
     }
 
+    /// A cleanup list that can be neither written nor read (with the cache
+    /// delete never finishing): the claim removes nothing of the account,
+    /// whose downloads stay discoverable, and stays incomplete (CR on batch
+    /// #1618). Disarm check: with `prepare` ignored, alice's record goes
+    /// with no cleanup recorded.
+    #[test]
+    fn a_claim_whose_cleanup_cannot_be_recorded_removes_nothing() {
+        OWNER.with(|o| *o.borrow_mut() = Some(Some("alice".to_owned())));
+        QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+        let store = std::sync::Arc::new(Lagging::default());
+        store
+            .held
+            .lock()
+            .unwrap()
+            .push(("alice".to_owned(), "m1".to_owned()));
+        store
+            .list_broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        STORE.with(|s| *s.borrow_mut() = Some(store.clone()));
+        let at = set_identity(Identity::User("bob".to_owned()));
+        claim_downloads("bob", at);
+        assert_eq!(store.held.lock().unwrap().len(), 1, "alice's record stays");
+        assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
+        // The list reads again: the next claim finishes the job.
+        store
+            .list_broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        claim_downloads("bob", at);
+        assert!(store.held.lock().unwrap().is_empty());
+        assert_eq!(*store.pending.lock().unwrap(), ["alice"], "recorded first");
+        assert_eq!(
+            read_owner().unwrap().as_deref(),
+            Some("alice"),
+            "cache still pending"
+        );
+        STORE.with(|s| *s.borrow_mut() = None);
+        set_identity(Identity::Unknown);
+        QUEUED.with(|q| *q.borrow_mut() = None);
+        OWNER.with(|o| *o.borrow_mut() = None);
+    }
+
     /// A store whose `forget_account` finishes only when retried.
     #[derive(Default)]
     struct Lagging {
         held: std::sync::Mutex<Vec<(String, String)>>,
         pending: std::sync::Mutex<Vec<String>>,
+        /// The cleanup list can be neither written nor read.
+        list_broken: std::sync::atomic::AtomicBool,
     }
 
     impl VideoStore for Lagging {
@@ -2097,11 +2153,18 @@ pub(crate) mod tests {
                 .unwrap()
                 .retain(|(u, i)| !(u == user && i == item));
         }
-        fn forget_account(&self, user: &str) {
+        fn forget_account(&self, user: &str) -> Result<(), String> {
+            if self.list_broken.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("cleanup list not saved".to_owned());
+            }
             self.pending.lock().unwrap().push(user.to_owned());
+            Ok(())
         }
-        fn pending_cleanup(&self) -> Vec<String> {
-            self.pending.lock().unwrap().clone()
+        fn pending_cleanup(&self) -> Result<Vec<String>, String> {
+            if self.list_broken.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("cleanup list unreadable".to_owned());
+            }
+            Ok(self.pending.lock().unwrap().clone())
         }
         fn retry_cleanup(&self, _except: &str) {
             self.pending.lock().unwrap().clear();
