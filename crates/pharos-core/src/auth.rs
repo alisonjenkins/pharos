@@ -528,6 +528,20 @@ pub trait TokenStore: Send + Sync {
         device_id: &str,
     ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
+    /// [`TokenStore::revoke_tokens_by_device`] on behalf of the session
+    /// `caller` (any token of it) belongs to, checked in the same
+    /// statement: nothing goes unless that session is still live, is
+    /// `user`'s, and runs on another device than `device_id`. A user's own
+    /// "sign out this device" (051 FR-802), which neither a revocation of
+    /// the caller nor a sign-in landing meanwhile can turn on the caller's
+    /// own device.
+    fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
+
     /// Revoke every session token `user` holds except `keep` (all of them
     /// when `keep` is `None`). API keys (`device_id` starting with
     /// [`API_KEY_DEVICE_PREFIX`]) are not sessions and are never touched.

@@ -194,20 +194,20 @@ pub async fn sign_out_device(
             SignOutError::NotFound(device_id.to_owned()),
         );
     }
-    let revoked = crate::services::auth::revoke_device_sessions(
-        state,
-        user,
-        device_id,
-        crate::services::auth::RevokeCause::SignedOutByOwner,
-    )
-    .await
-    .map_err(|e| SignOutError::Store(e.to_string()))?;
+    // The checks above stand again inside the delete: the caller still
+    // signed in, on another device.
+    let revoked = crate::services::auth::revoke_device_sessions_for(state, user, device_id, token)
+        .await
+        .map_err(|e| SignOutError::Store(e.to_string()))?;
     if revoked.sessions.is_empty() {
-        // Gone between the list and the revoke: someone else got there.
-        return refuse(
-            "not_signed_in",
-            SignOutError::NotFound(device_id.to_owned()),
-        );
+        // Gone between the list and the revoke: someone else got there, or
+        // the caller itself was signed out meanwhile.
+        let reason = match device_of_token(state, token).await {
+            Ok(None) => "caller_signed_out",
+            Ok(Some(own)) if own == device_id => "this_device",
+            _ => "not_signed_in",
+        };
+        return refuse(reason, SignOutError::NotFound(device_id.to_owned()));
     }
     Ok(())
 }

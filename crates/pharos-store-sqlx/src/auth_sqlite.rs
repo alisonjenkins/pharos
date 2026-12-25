@@ -540,6 +540,40 @@ impl TokenStore for SqliteStore {
         Ok(crate::auth_token::fold_revoked(rows))
     }
 
+    #[tracing::instrument(skip(self, caller), fields(user.id = %user.0.simple()))]
+    async fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
+        let user_bytes = user.0.as_bytes().to_vec();
+        // The caller's session: up the chain from its token, which must be
+        // live, to the parentless ancestor, whose device must differ.
+        let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
+            "WITH RECURSIVE up(h, parent, dev) AS ( \
+               SELECT token_hash, parent_hash, device_id FROM auth_tokens \
+                 WHERE token_hash = CAST(?5 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?3) \
+               UNION SELECT t.token_hash, t.parent_hash, t.device_id FROM auth_tokens t JOIN up ON t.token_hash = up.parent) \
+             DELETE FROM auth_tokens WHERE user_id = ?1 AND device_id = ?2 AND parent_hash IS NULL \
+             AND EXISTS (SELECT 1 FROM up WHERE parent IS NULL AND dev <> ?2) \
+             RETURNING device_id, client, created_at, last_used_at, \
+            CASE WHEN scope IS NULL AND parent_hash IS NULL \
+            AND (expires_at IS NULL OR expires_at > ?3) \
+            AND substr(device_id, 1, length(?4)) <> ?4 \
+            THEN 1 ELSE 0 END",
+        )
+            .bind(user_bytes)
+            .bind(device_id)
+            .bind(now_unix_secs())
+            .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+            .bind(crate::auth_token::hash(caller))
+            .fetch_all(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        Ok(crate::auth_token::fold_revoked(rows))
+    }
+
     /// Revoke all of `user`'s session tokens but `keep` (a password change
     /// keeps the caller's own session) and `keep`'s children (its media
     /// and manage tokens). API keys are left alone.

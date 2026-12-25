@@ -996,6 +996,18 @@ async fn delete_device(
     if device_ids.is_empty() {
         return Err(error::ErrorBadRequest("missing id"));
     }
+    // A child token's label (a session's media or manage token) is not a
+    // device: deletion takes sessions only, so it would match nothing and
+    // still answer success. Refused instead (CR on batch #1618).
+    if let Some(label) = device_ids
+        .iter()
+        .find(|id| crate::api::pharos::rpc::is_child_token_device(&id.to_ascii_lowercase()))
+    {
+        tracing::warn!(device.id = %label, reason = "child_token_label", "device delete refused");
+        return Err(error::ErrorBadRequest(
+            "id names a token label, not a device",
+        ));
+    }
     let users = state
         .stores
         .list()
