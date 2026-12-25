@@ -311,13 +311,24 @@ pub async fn report(state: &AppState, user: &User, r: Report<'_>) -> Result<(), 
     let key = ProgressKey::new(user.id, item_id, r.play_session_id);
     // Only the database write is deferred: the session registry and the
     // socket fan-out above already ran for this report.
+    let admitted = Instant::now();
     let decision = state
         .progress_writes
-        .admit(&key, Instant::now(), r.is_paused, progress);
+        .admit(&key, admitted, r.is_paused, progress);
     let Decision::Persist(reason) = decision else {
         progress_writes::count_held();
         return Ok(());
     };
+    // A Remove from Continue watching that came after this report was
+    // admitted fences it: written now, it would put the title back
+    // (B1569). The gate keeps a Remove from landing between the check and
+    // the write.
+    let _gate = state.progress_writes.gate(user.id, item_id).await;
+    if state.progress_writes.fenced_after(&key, admitted) {
+        progress_writes::count_fenced(reason.label());
+        tracing::info!(item = item_id, reason = reason.label(), "playback progress dropped, the item was removed from Continue watching after it was reported");
+        return Ok(());
+    }
     match progress_writes::persist(&state.stores, &key, progress, reason.label(), false).await {
         Ok(data) => {
             state
@@ -334,8 +345,11 @@ pub async fn report(state: &AppState, user: &User, r: Report<'_>) -> Result<(), 
         }
         Err(e) => {
             tracing::warn!(error = %e, item = item_id, "playback progress not persisted");
-            // Keep it for the background tick to retry.
-            state.progress_writes.hold(&key, progress);
+            // Keep it for the background tick to retry, unless a Remove
+            // came after it.
+            state
+                .progress_writes
+                .hold_admitted(&key, progress, admitted);
         }
     }
     Ok(())
