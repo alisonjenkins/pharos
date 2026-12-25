@@ -2214,7 +2214,10 @@ pub(crate) mod tests {
         claim_downloads("bob", at, &seam_token());
         *p.token_user.borrow_mut() = Some("carol".to_owned());
         set_identity(Identity::User("bob".to_owned()));
-        held.0.lock().unwrap().push(("alice".to_owned(), "m2".to_owned()));
+        held.0
+            .lock()
+            .unwrap()
+            .push(("alice".to_owned(), "m2".to_owned()));
         STORE.with(|s| *s.borrow_mut() = Some(held.clone()));
         settle_owed_claim();
         assert_eq!(held.0.lock().unwrap().len(), 1, "unpaired: kept");
@@ -2275,7 +2278,7 @@ pub(crate) mod tests {
             }
             Ok(self.pending.lock().unwrap().clone())
         }
-        fn retry_cleanup(&self, _except: &str) {
+        fn retry_cleanup(&self, _signing_in: &str) {
             self.pending.lock().unwrap().clear();
         }
         fn save_position(&self, _: &str, _: &str, _: u64) {}
