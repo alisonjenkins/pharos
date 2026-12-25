@@ -303,6 +303,12 @@ pub trait VideoStore: Send + Sync {
     fn owners(&self) -> Vec<String> {
         Vec::new()
     }
+    /// After a claim removed every download of `user` (051 FR-803): drop
+    /// whatever storage the store still keeps for that account. Nothing by
+    /// default: a store whose `remove` deletes the files leaves none.
+    fn forget_account(&self, user: &str) {
+        let _ = user;
+    }
     /// Note where the viewer stopped, for the next offline start.
     fn save_position(&self, user: &str, item: &str, position_ms: u64);
     fn cap_bytes(&self) -> u64;

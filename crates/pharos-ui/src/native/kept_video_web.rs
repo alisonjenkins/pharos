@@ -960,6 +960,26 @@ impl VideoStore for WebVideoStore {
         with_list(|l| l.iter().filter(|v| v.user == user).cloned().collect())
     }
 
+    fn forget_account(&self, user: &str) {
+        // `remove` clears each file after its record, and its failures are
+        // not seen: the account's whole cache goes, so nothing it held is
+        // left behind once another account has claimed the device.
+        let user = user.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = match caches() {
+                Ok(storage) => match JsFuture::from(storage.delete(&cache_name(&user))).await {
+                    Ok(_) => "removed".to_owned(),
+                    Err(e) => format!("failed error={e:?}"),
+                },
+                Err(e) => format!("failed error={e}"),
+            };
+            info(&format!(
+                "pharos: video keep account cache verdict={outcome} reason=another_account owner={user}"
+            ));
+            notify_worker();
+        });
+    }
+
     fn owners(&self) -> Vec<String> {
         with_list(|l| {
             let mut users: Vec<String> = l.iter().map(|v| v.user.clone()).collect();
