@@ -635,14 +635,19 @@ pub fn request_line(key: &str, verdict: Verdict, bytes: u64) -> String {
 }
 
 /// Whether a claim's clearing of `user`'s cache may take the account off
-/// the cleanup list: not while a download of theirs still runs, which could
-/// finish Ready over files the delete took. Err names it; the account stays
-/// listed and the next claim clears again.
-pub fn clearing_may_finish(list: &[KeptVideo], user: &str) -> Result<(), String> {
-    match list
-        .iter()
-        .find(|v| v.user == user && matches!(v.state, KeptState::Downloading { .. }))
-    {
+/// the cleanup list: not while a download of theirs that is `writing` (has
+/// the cache open) still runs, which could finish Ready over files the
+/// delete took. One still waiting to open it writes only after the
+/// clearing, so it holds nothing. Err names it; the account stays listed
+/// and the next claim clears again.
+pub fn clearing_may_finish(
+    list: &[KeptVideo],
+    user: &str,
+    writing: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    match list.iter().find(|v| {
+        v.user == user && matches!(v.state, KeptState::Downloading { .. }) && writing(&v.item)
+    }) {
         Some(v) => Err(format!("download still running item={}", v.item)),
         None => Ok(()),
     }
@@ -658,6 +663,7 @@ pub fn settle_cleared_records(
     claim: bool,
     edit: impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
     save: impl FnOnce() -> Result<(), String>,
+    writing: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let mut finished = Vec::new();
     edit(&mut |list| {
@@ -670,7 +676,7 @@ pub fn settle_cleared_records(
     drop_finished_records(user, &finished, &edit, save)?;
     if claim {
         let mut verdict = Ok(());
-        edit(&mut |list| verdict = clearing_may_finish(list, user));
+        edit(&mut |list| verdict = clearing_may_finish(list, user, writing));
         verdict
     } else {
         Ok(())
@@ -2229,11 +2235,17 @@ mod tests {
             video("alice", "a2", KeptState::Failed { reason: "x".into() }),
             video("bob", "b1", running.clone()),
         ];
-        assert!(clearing_may_finish(&list, "alice").is_ok());
+        let writing = |_: &str| true;
+        assert!(clearing_may_finish(&list, "alice", &writing).is_ok());
         let mut list = list;
         list.push(video("alice", "a3", running));
-        let e = clearing_may_finish(&list, "alice").unwrap_err();
+        let e = clearing_may_finish(&list, "alice", &writing).unwrap_err();
         assert!(e.contains("item=a3"), "{e}");
+        // Waiting to open the cache (a returning account's new download):
+        // it writes only after the clearing, so it holds nothing (CR on
+        // batch #1618). Disarm check: counting every Downloading record,
+        // this is Err.
+        assert!(clearing_may_finish(&list, "alice", &|_| false).is_ok());
     }
 
     /// A download that turns Ready while the cache delete runs lost files
@@ -2263,7 +2275,8 @@ mod tests {
         };
         // The delete runs; a1 finishes meanwhile.
         list.borrow_mut()[0].state = KeptState::Ready;
-        assert!(settle_cleared_records("alice", true, edit, save).is_ok());
+        let writing = |_: &str| true;
+        assert!(settle_cleared_records("alice", true, edit, save, &writing).is_ok());
         let kept: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
         assert_eq!(kept, ["b1"]);
         // Still running when the delete settles: a claim's clearing waits.
@@ -2276,8 +2289,12 @@ mod tests {
                 bytes: 0,
             },
         ));
-        assert!(settle_cleared_records("alice", true, edit, || Ok(())).is_err());
-        assert!(settle_cleared_records("alice", false, edit, || Ok(())).is_ok());
+        assert!(settle_cleared_records("alice", true, edit, || Ok(()), &writing).is_err());
+        assert!(settle_cleared_records("alice", false, edit, || Ok(()), &writing).is_ok());
+        assert!(
+            settle_cleared_records("alice", true, edit, || Ok(()), &|_| false).is_ok(),
+            "a2 only waits for the cache"
+        );
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {

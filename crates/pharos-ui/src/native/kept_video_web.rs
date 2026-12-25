@@ -57,6 +57,10 @@ thread_local! {
     /// Why the records index read as empty when it could not be read or
     /// parsed: a claim over it cannot tell whose downloads are here.
     static INDEX_UNREADABLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Downloads with their account's cache open, writing: the ones a
+    /// claim's clearing waits for. One still waiting in `open_cache` is not
+    /// here (051 FR-803).
+    static WRITERS: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
 }
 
 /// The URL a stored key is fetched from: the key itself, or the key under
@@ -231,6 +235,7 @@ fn start_clearing(user: &str, claim: bool) -> Result<js_sys::Promise, String> {
                 claim,
                 |f| with_list(|l| f(l)),
                 save,
+                &|item| WRITERS.with(|w| w.borrow().contains(&(owner.clone(), item.to_owned()))),
             )
             .map_err(|e| format!("records not settled: {e}"))
             .and_then(|()| {
@@ -618,11 +623,30 @@ async fn delete_files(user: &str, files: &[String]) {
     }
 }
 
+/// A download's place in [`WRITERS`], from the cache's opening to the
+/// download's end, however it ends.
+struct Writing((String, String));
+
+impl Writing {
+    fn new(user: &str, item: &str) -> Self {
+        let key = (user.to_owned(), item.to_owned());
+        WRITERS.with(|w| w.borrow_mut().insert(key.clone()));
+        Self(key)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITERS.with(|w| w.borrow_mut().remove(&self.0));
+    }
+}
+
 /// The download, from planning to Ready. `resume` is a restart after the
 /// page closed: the size check is not repeated against bytes already kept.
 async fn download(user: &str, item: &str, run: u64, resume: bool) -> Result<u64, Stop> {
     let record = with_list(|l| find(l, user, item).cloned()).ok_or(Stop::Gone)?;
     let cache = open_cache(user).await.map_err(Stop::Failed)?;
+    let _writing = Writing::new(user, item);
     notify_worker();
     let origin = origin();
     let master = absolute_url(&origin, &record.master_url);
