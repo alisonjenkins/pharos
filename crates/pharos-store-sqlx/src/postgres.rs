@@ -20,16 +20,16 @@ use crate::StoreError;
 use pharos_core::{
     AdminCensus, AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore,
     DomainError, DomainResult, EntityCounts, ExternalRatings, FailedLogins, Fingerprint, Genre,
-    GenreCount, GenreStore, IssuedToken, ItemPerson, Library, LibraryKind, LibraryStore, MediaId,
-    MediaItem, MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore, OverrideSource,
-    PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonKind,
-    PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore,
-    PreferenceStore, ReadPosition, ReadPositionStore, ResolvedToken, ScanState, SecretString,
-    SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore, SeriesInfo, SeriesKeyUpdate,
-    SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride, Studio, StudioCount,
-    StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenScope, TokenSelector,
-    TokenStore, TranscodeSessionStore, UserDataStore, UserId, UserItemData, UserPolicy, UserRecord,
-    UserStore,
+    GenreCount, GenreStore, IssuedToken, ItemPerson, Keep, Library, LibraryKind, LibraryStore,
+    MediaId, MediaItem, MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore,
+    OverrideSource, PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount,
+    PersonDetails, PersonKind, PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry,
+    PlaylistStore, PreferenceStore, ReadPosition, ReadPositionStore, ResolvedToken, ScanState,
+    SecretString, SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore, SeriesInfo,
+    SeriesKeyUpdate, SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride,
+    Studio, StudioCount, StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenScope,
+    TokenSelector, TokenStore, TranscodeSessionStore, UserDataStore, UserId, UserItemData,
+    UserPolicy, UserRecord, UserStore,
 };
 
 const MEDIA_COLUMNS: &str = "id, path, title, kind, size_bytes, duration_ms, container, \
@@ -3899,37 +3899,10 @@ impl PostgresStore {
         })
     }
 
-    /// The hash of the session `token` belongs to: its parentless
-    /// ancestor's for a child (a media or manage token, however nested),
-    /// else its own, also for a token not on
-    /// file (which then spares nothing). What a "keep" spares, with its
-    /// children.
-    async fn session_root_hash(&self, token: &str) -> AuthResult<String> {
-        let hash = crate::auth_token::hash(token);
-        // Up the parent chain (a manage token can mint another): the
-        // ancestor with no parent is the session.
-        let row: Option<(String,)> = sqlx::query_as(
-            "WITH RECURSIVE chain(h, parent) AS ( \
-               SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = $1 \
-               UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t \
-                 JOIN chain ON t.token_hash = chain.parent \
-             ) SELECT h FROM chain WHERE parent IS NULL",
-        )
-        .bind(&hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        Ok(row.map_or(hash, |(root,)| root))
-    }
-
     /// Live (unexpired) children of the tokens `selector` names, for the
     /// revoke metric. The removal is the `parent_hash` cascade, not this.
     async fn count_children(&self, user: UserId, selector: TokenSelector<'_>) -> AuthResult<u64> {
         let user_bytes = user.0.as_bytes().to_vec();
-        let keep_root = match selector {
-            TokenSelector::AllExcept(Some(keep)) => Some(self.session_root_hash(keep).await?),
-            _ => None,
-        };
         let now = now_unix_secs();
         let query = match selector {
             TokenSelector::Token(token) => sqlx::query_as::<_, (i64,)>(
@@ -3944,14 +3917,22 @@ impl PostgresStore {
             .bind(user_bytes)
             .bind(now)
             .bind(device_id.to_owned()),
-            TokenSelector::AllExcept(_) => sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = $1 AND (c.expires_at IS NULL OR c.expires_at > $2) AND substr(p.device_id, 1, length($3)) <> $3 \
-                 AND (CAST($4 AS TEXT) IS NULL OR p.token_hash <> $4)",
+            // The kept session's whole family (however nested) is left out,
+            // as the delete leaves it.
+            TokenSelector::AllExcept(keep) => sqlx::query_as::<_, (i64,)>(
+                "WITH RECURSIVE up(h, parent) AS ( \
+                   SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST($4 AS TEXT) AND user_id = $1 \
+                   UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent), \
+                 root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
+                 fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                 SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = $1 AND (c.expires_at IS NULL OR c.expires_at > $2) AND substr(p.device_id, 1, length($3)) <> $3 \
+                 AND c.token_hash NOT IN (SELECT h FROM fam) AND ($5 = FALSE OR EXISTS (SELECT 1 FROM root))",
             )
             .bind(user_bytes)
             .bind(now)
             .bind(pharos_core::API_KEY_DEVICE_PREFIX)
-            .bind(keep_root),
+            .bind(keep.map(|k| crate::auth_token::hash(k.token())))
+            .bind(keep.is_some_and(Keep::revokes_nothing_if_gone)),
         };
         let (n,) = query.fetch_one(&self.pool).await.map_err(map_sqlx)?;
         Ok(u64::try_from(n).unwrap_or(0))
@@ -4142,29 +4123,38 @@ impl TokenStore for PostgresStore {
     async fn revoke_sessions_except(
         &self,
         user: UserId,
-        keep: Option<&str>,
+        keep: Option<Keep<'_>>,
     ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
         // An exact, case-sensitive prefix match: SQLite's LIKE ignores ASCII
         // case and Postgres's does not, so LIKE would split the backends.
         let api_key_prefix = pharos_core::API_KEY_DEVICE_PREFIX;
         let rows: Vec<crate::auth_token::RevokedRow> = match keep {
-            Some(token) => {
+            Some(keep) => {
+                // The kept session is found up the chain from `keep`, and
+                // its family down from there, in this one statement.
                 sqlx::query_as(
-                    "DELETE FROM auth_tokens WHERE user_id = $1 \
+                    "WITH RECURSIVE up(h, parent) AS ( \
+                       SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST($3 AS TEXT) AND user_id = $1 \
+                       UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent), \
+                     root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
+                     fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                     DELETE FROM auth_tokens WHERE user_id = $1 \
                      AND substr(device_id, 1, length($2)) <> $2 \
-                     AND token_hash NOT IN (WITH RECURSIVE fam(h) AS ( \
-                       SELECT CAST($3 AS TEXT) UNION SELECT t.token_hash FROM auth_tokens t \
-                         JOIN fam ON t.parent_hash = fam.h) SELECT h FROM fam) RETURNING device_id, client, created_at, last_used_at, \
+                     AND token_hash NOT IN (SELECT h FROM fam) \
+                     AND ($5 = FALSE OR EXISTS (SELECT 1 FROM root)) \
+                     RETURNING device_id, client, created_at, last_used_at, \
                     CASE WHEN scope IS NULL AND parent_hash IS NULL \
                     AND (expires_at IS NULL OR expires_at > $4) \
                     AND substr(device_id, 1, length($2)) <> $2 \
+                    AND device_id IS DISTINCT FROM (SELECT k.device_id FROM auth_tokens k WHERE k.token_hash IN (SELECT h FROM root)) \
                     THEN 1 ELSE 0 END",
                 )
                     .bind(user_bytes)
                     .bind(api_key_prefix)
-                    .bind(self.session_root_hash(token).await?)
+                    .bind(crate::auth_token::hash(keep.token()))
                     .bind(now_unix_secs())
+                    .bind(keep.revokes_nothing_if_gone())
                     .fetch_all(&self.pool)
                     .await
             }
