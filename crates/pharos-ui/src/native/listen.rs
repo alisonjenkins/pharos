@@ -792,6 +792,10 @@ pub(super) fn QueuePanel(
                     items: playing.into_iter().chain(queue.iter().map(|e| e.id)).collect::<Vec<_>>(),
                 }
             }
+            // An audiobook has its own timer, under its controls.
+            if !videos && !audiobook {
+                super::unattended::QueueSleep { playing }
+            }
             if asking {
                 div {
                     class: "pharos-queue-confirm",
