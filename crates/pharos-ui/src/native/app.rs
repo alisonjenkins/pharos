@@ -2099,7 +2099,9 @@ fn remove_resume_handler(
             return;
         };
         let session = machine.peek().session();
-        spawn(async move {
+        // The menu or title page that asked may be gone before the answer
+        // (the rail reloads around it); a scoped task would die with it.
+        spawn_forever(async move {
             let result = sent.await;
             match settle_session(machine, session, result) {
                 Ok(_) => {
@@ -2144,7 +2146,9 @@ fn undo_resume_handler(
             return;
         };
         let session = machine.peek().session();
-        spawn(async move {
+        // The flash line that held the Undo is cleared above, so a task
+        // scoped to it would never run.
+        spawn_forever(async move {
             let result = sent.await;
             match settle_session(machine, session, result) {
                 Ok(_) => platform::info(&format!(
@@ -3062,7 +3066,10 @@ fn NativeApp(route: Route) -> Element {
                         error: line.error,
                         undo: flash.undo.read().is_some(),
                         on_undo: move |_| {
-                            if let Some(u) = flash.undo.peek().clone() {
+                            // Taken out first: an `if let` on the peek would
+                            // hold its borrow while the handler clears it.
+                            let undo = flash.undo.peek().clone();
+                            if let Some(u) = undo {
                                 undo_resume.call(u);
                             }
                         },
