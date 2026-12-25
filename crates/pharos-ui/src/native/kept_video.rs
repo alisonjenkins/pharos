@@ -303,16 +303,21 @@ pub trait VideoStore: Send + Sync {
     fn owners(&self) -> Vec<String> {
         Vec::new()
     }
-    /// After a claim removed every download of `user` (051 FR-803): drop
-    /// whatever storage the store still keeps for that account. Nothing by
-    /// default: a store whose `remove` deletes the files leaves none.
-    fn forget_account(&self, user: &str) {
+    /// Before a claim removes the downloads of `user` (051 FR-803): drop
+    /// whatever storage the store keeps for that account, recording the
+    /// cleanup durably first, so one that does not finish is listed by
+    /// [`Self::pending_cleanup`]. Err when it could not be recorded: the
+    /// claim then removes nothing of that account. Nothing by default: a
+    /// store whose `remove` deletes the files leaves none.
+    fn forget_account(&self, user: &str) -> Result<(), String> {
         let _ = user;
+        Ok(())
     }
     /// The accounts whose [`Self::forget_account`] has not finished: a claim
-    /// over any of them is not complete. None by default.
-    fn pending_cleanup(&self) -> Vec<String> {
-        Vec::new()
+    /// over any of them is not complete. Err when the list cannot be read,
+    /// which leaves the claim incomplete too. None by default.
+    fn pending_cleanup(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
     }
     /// Tries each pending [`Self::forget_account`] again, except for
     /// `except`, the account signing in, whose pending cleanup is dropped.
