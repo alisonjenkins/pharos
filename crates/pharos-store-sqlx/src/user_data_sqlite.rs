@@ -89,6 +89,35 @@ impl UserDataStore for SqliteStore {
         }
     }
 
+    #[tracing::instrument(skip(self), fields(user.id = %user.0, media.id = %item))]
+    async fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: MediaId,
+        position_ticks: u64,
+        expect: pharos_core::ResumeMark,
+    ) -> DomainResult<Option<UserItemData>> {
+        let ticks = |t: u64| {
+            i64::try_from(t).map_err(|e| DomainError::Backend(format!("position overflow: {e}")))
+        };
+        let row: Option<UserDataRow> = sqlx::query_as(
+            "UPDATE user_data SET last_played_position_ticks = ?
+             WHERE user_id = ? AND item_id = ?
+               AND last_played_position_ticks = ? AND last_played_at = ?
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(ticks(position_ticks)?)
+        .bind(user.0.as_bytes().to_vec())
+        .bind(media_id_i64(item)?)
+        .bind(ticks(expect.position_ticks)?)
+        .bind(expect.last_played_at)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(row_to_data))
+    }
+
     #[tracing::instrument(skip(self, data), fields(user.id = %user.0, media.id = %item))]
     async fn set_user_data(
         &self,

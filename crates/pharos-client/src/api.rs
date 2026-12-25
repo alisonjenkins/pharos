@@ -11,11 +11,11 @@ use pharos_api::pharos_capnp::{
     done, home_result, index_result, item_id, item_query, item_summary, items_result, library,
     lyrics, lyrics_result, me_result, media_token_result, my_devices_result, negotiate_result,
     opt_u16, opt_u32, playback, playback_grant, pref_result, prefs, reader_passwords_result,
-    report_document_result, report_list_result, report_result, session, start_tracks_result,
-    stream_choice, telemetry, track, user_data, user_state_result, BookFormat as WireBookFormat,
-    CreditKind as WireCreditKind, Kind, LibraryKind as WireLibraryKind,
-    SegmentKind as WireSegmentKind, Stereo3d as WireStereo, StereoFilter, SubtitleDelivery,
-    UnreadableFilter,
+    report_document_result, report_list_result, report_result, resume_set_result, session,
+    start_tracks_result, stream_choice, telemetry, track, user_data, user_state_result,
+    BookFormat as WireBookFormat, CreditKind as WireCreditKind, Kind,
+    LibraryKind as WireLibraryKind, SegmentKind as WireSegmentKind, Stereo3d as WireStereo,
+    StereoFilter, SubtitleDelivery, UnreadableFilter,
 };
 pub use pharos_api::pharos_capnp::{EventKind as ClientEventKind, Level as ClientLevel};
 pub use pharos_api::PASSWORD_CHANGED_REVOKE_FAILED;
@@ -39,6 +39,23 @@ impl fmt::Display for ItemRef {
             ItemRef::Synth(n) => write!(f, "s{n}"),
         }
     }
+}
+
+/// What a Remove from Continue watching cleared (051 FR-401), as its Undo
+/// names it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeRemoval {
+    pub position_ms: u64,
+    /// The title's last played time, unix seconds; 0 = never.
+    pub last_played_at: i64,
+}
+
+/// What [`NativeApi::set_resume_position`] answers: the stored position and
+/// the row it replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeSet {
+    pub position_ms: u64,
+    pub removal: ResumeRemoval,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1015,21 +1032,29 @@ impl NativeApi {
     }
 
     /// Sets where `id`, a film, episode or song, resumes for the signed-in
-    /// user (051 FR-401): 0 takes it off Continue watching or Continue
-    /// listening, and the old position puts it back (Undo). Nothing else of
-    /// the user's state changes. Answers the stored position in milliseconds.
+    /// user (051 FR-401), the position alone. 0 takes it off Continue
+    /// watching or Continue listening, and the answer's `removal` names what
+    /// that cleared. An Undo sends `removal.position_ms` with `undo` set to
+    /// that removal; the server refuses it (`NotPermitted "moved_on"`) once
+    /// the title was played or removed again since.
     pub async fn set_resume_position(
         &self,
         call: &CallInfo,
         id: ItemRef,
         position_ms: u64,
-    ) -> Result<u64, ClientError> {
+        undo: Option<ResumeRemoval>,
+    ) -> Result<ResumeSet, ClientError> {
         let mut req = self.user_data.set_resume_position_request();
         {
             let mut p = req.get();
             call.write(p.reborrow().init_ctx());
             set_item_ref(p.reborrow().init_id(), id);
             p.set_position_ms(position_ms);
+            if let Some(u) = undo {
+                let mut w = p.init_undo();
+                w.set_position_ms(u.position_ms);
+                w.set_last_played_at(u.last_played_at);
+            }
         }
         let reply = req.send().promise.await?;
         match reply
@@ -1038,8 +1063,18 @@ impl NativeApi {
             .which()
             .map_err(capnp::Error::from)?
         {
-            user_state_result::State(s) => Ok(s?.get_position_ms()),
-            user_state_result::Error(e) => Err(ClientError::from_api(e?)),
+            resume_set_result::Set(s) => {
+                let s = s?;
+                let removal = s.get_removal()?;
+                Ok(ResumeSet {
+                    position_ms: s.get_state()?.get_position_ms(),
+                    removal: ResumeRemoval {
+                        position_ms: removal.get_position_ms(),
+                        last_played_at: removal.get_last_played_at(),
+                    },
+                })
+            }
+            resume_set_result::Error(e) => Err(ClientError::from_api(e?)),
         }
     }
 

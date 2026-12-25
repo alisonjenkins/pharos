@@ -461,9 +461,13 @@ interface UserData {
   # Refused with Error for a non-book, an unreadable book, a locator over 256 bytes or a fraction outside 0..1. Since schemaVersion 32.
   # `readAt` is when the page was read, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now. The server keeps the newest reading: an older one is not stored and the state answers with the stored position. Since schemaVersion 36.
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
-  # Sets where a film, episode or song resumes. 0 takes it off Continue watching or Continue listening and touches nothing else: played, favourite, play count and last played stay, so an Undo that sends the old position back puts it where it was (051 FR-401). Refused with Error for a series, season or album, and for a position past the item's length. Since schemaVersion 52.
-  setResumePosition @3 (ctx :CallContext, id :ItemId, positionMs :UInt64) -> (result :UserStateResult);
+  # Sets where a film, episode or song resumes, the position alone: played, favourite, play count, chosen tracks and last played stay as stored (051 FR-401). 0 takes it off Continue watching or Continue listening, and the answer's `removal` names what that cleared. An Undo sends `removal.positionMs` back with `undo` set to that removal: it is stored only while the removal is still the latest thing to happen to the title (its position still 0, its last played unchanged), and refused with `notPermitted "moved_on"` once it has been played or removed again since. Refused with Error for a series, season or album, and for a position past the longest version's length. Since schemaVersion 52.
+  setResumePosition @3 (ctx :CallContext, id :ItemId, positionMs :UInt64, undo :ResumeRemoval) -> (result :ResumeSetResult);
 }
+# What a Remove from Continue watching cleared: the position, and the title's last played time (unix seconds, 0 = never) that an Undo checks has not moved on. Since schemaVersion 52.
+struct ResumeRemoval { positionMs @0 :UInt64; lastPlayedAt @1 :Int64; }
+struct ResumeSet { state @0 :UserState; removal @1 :ResumeRemoval; }
+struct ResumeSetResult { union { set @0 :ResumeSet; error @1 :Error; } }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
 
 # ---- playback -------------------------------------------------------------

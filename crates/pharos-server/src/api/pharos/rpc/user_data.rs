@@ -132,17 +132,30 @@ impl server::user_data::Handler for UserData {
         let params = params.get()?;
         let id = read_item_id(params.get_id()?)?;
         let position_ms = params.get_position_ms();
+        // An Undo names the removal it reverses; it may land only over the
+        // row that removal left: no position, the same last played.
+        let undo = if params.has_undo() {
+            Some(pharos_core::ResumeMark {
+                position_ticks: 0,
+                last_played_at: params.get_undo()?.get_last_played_at(),
+            })
+        } else {
+            None
+        };
         let written = match (self.session.current_user().await, id) {
             (Err(denial), _) => Err(denial),
             (Ok(user), WireId::Real(id)) => {
-                user_data::set_resume_position(&self.session.state, &user, id, position_ms)
+                user_data::set_resume_position(&self.session.state, &user, id, position_ms, undo)
                     .await
-                    .map(|(_, data)| data)
+                    .map(|(_, data, replaced)| (data, replaced))
                     .map_err(|e| match e {
+                        ResumeError::Refused(user_data::ResumeRefusal::MovedOn) => {
+                            Denial::NotPermitted { what: "moved_on" }
+                        }
                         ResumeError::Refused(refusal) => {
                             let field = match refusal {
                                 user_data::ResumeRefusal::Book => "id",
-                                user_data::ResumeRefusal::PastEnd => "positionMs",
+                                _ => "positionMs",
                             };
                             Denial::Invalid { field }
                         }
@@ -157,7 +170,17 @@ impl server::user_data::Handler for UserData {
                 Err(Denial::Invalid { field: "id" })
             }
         };
-        write_result(results.get().init_result(), written);
+        let out = results.get().init_result();
+        match written {
+            Ok((data, replaced)) => {
+                let mut set = out.init_set();
+                write_user_state(set.reborrow().init_state(), data);
+                let mut removal = set.init_removal();
+                removal.set_position_ms(replaced.position_ticks / 10_000);
+                removal.set_last_played_at(replaced.last_played_at);
+            }
+            Err(denial) => denial.write(out.init_error()),
+        }
         Ok(())
     }
 }

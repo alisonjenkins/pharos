@@ -4660,6 +4660,16 @@ pub struct UserItemData {
     pub subtitle_stream_index: Option<i32>,
 }
 
+/// A resume position as stored, with the row's `last_played_at`: what
+/// [`UserDataStore::set_resume_position_if`] expects to find before it
+/// writes (051 FR-401). Remove names the row it read; an Undo names the row
+/// its Remove left (position 0, the same last played).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeMark {
+    pub position_ticks: u64,
+    pub last_played_at: i64,
+}
+
 /// What one in-flight playback report says about the item: where the viewer
 /// is and, when the report names them, which tracks they are playing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4706,6 +4716,20 @@ pub trait UserDataStore: Send + Sync {
         item: MediaId,
         data: UserItemData,
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
+
+    /// Set the resume position alone, in one statement, and only while the
+    /// row still holds `expect` (051 FR-401). `last_played_at`, played, play
+    /// count, favourite and the tracks are left as stored by the statement
+    /// itself, so a playback report landing meanwhile is never written over.
+    /// Answers the row as written, or `None` when it no longer matches
+    /// `expect` (or there is no row) and nothing was written.
+    fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: MediaId,
+        position_ticks: u64,
+        expect: ResumeMark,
+    ) -> impl std::future::Future<Output = DomainResult<Option<UserItemData>>> + Send;
 
     /// Bulk fetch keyed by `(user, item)`. Items not in the store
     /// default to `UserItemData::default()` — callers do not need to
