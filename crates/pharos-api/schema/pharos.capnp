@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 51;
+const schemaVersion :UInt32 = 52;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -469,6 +469,8 @@ interface UserData {
   # Refused with Error for a non-book, an unreadable book, a locator over 256 bytes or a fraction outside 0..1. Since schemaVersion 32.
   # `readAt` is when the page was read, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now. The server keeps the newest reading: an older one is not stored and the state answers with the stored position. Since schemaVersion 36.
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
+  # Sets where a film, episode or song resumes. 0 takes it off Continue watching or Continue listening and touches nothing else: played, favourite, play count and last played stay, so an Undo that sends the old position back puts it where it was (051 FR-401). Refused with Error for a series, season or album, and for a position past the item's length. Since schemaVersion 52.
+  setResumePosition @3 (ctx :CallContext, id :ItemId, positionMs :UInt64) -> (result :UserStateResult);
 }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
 

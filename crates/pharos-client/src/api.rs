@@ -1038,6 +1038,35 @@ impl NativeApi {
         }
     }
 
+    /// Sets where `id`, a film, episode or song, resumes for the signed-in
+    /// user (051 FR-401): 0 takes it off Continue watching or Continue
+    /// listening, and the old position puts it back (Undo). Nothing else of
+    /// the user's state changes. Answers the stored position in milliseconds.
+    pub async fn set_resume_position(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        position_ms: u64,
+    ) -> Result<u64, ClientError> {
+        let mut req = self.user_data.set_resume_position_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+            p.set_position_ms(position_ms);
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            user_state_result::State(s) => Ok(s?.get_position_ms()),
+            user_state_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
     /// Marks `id` one of the signed-in user's favourites (`true`) or not; a
     /// series or season marks every episode in it. Answers whether it is now
     /// a favourite.

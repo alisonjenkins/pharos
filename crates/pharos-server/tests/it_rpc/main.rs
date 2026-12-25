@@ -38,6 +38,7 @@ mod quick_connect;
 mod read_position;
 mod reader_passwords;
 mod report;
+mod resume_position;
 mod revocation;
 mod revocation_sites;
 mod session;

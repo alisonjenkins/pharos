@@ -288,6 +288,111 @@ pub async fn set_read_position(
     Ok((item, data, position, true))
 }
 
+/// Why `set_resume_position` stored nothing (051 FR-401).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    /// A book resumes from its reading place, never from a position.
+    Book,
+    /// The position is past the item's known length.
+    PastEnd,
+}
+
+impl ResumeRefusal {
+    /// The `outcome` label of `pharos_resume_removed_total`.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            Self::Book => "refused_book",
+            Self::PastEnd => "refused_past_end",
+        }
+    }
+}
+
+/// Why `set_resume_position` has no state to answer with.
+#[derive(Debug)]
+pub enum ResumeError {
+    Refused(ResumeRefusal),
+    Item(DetailError),
+}
+
+/// The `outcome` of a resume position change: `removed` takes the item off
+/// Continue watching or listening, `restored` is an Undo putting it back.
+pub fn resume_outcome(position_ms: u64) -> &'static str {
+    if position_ms == 0 {
+        "removed"
+    } else {
+        "restored"
+    }
+}
+
+fn count_resume(outcome: &'static str) {
+    metrics::counter!("pharos_resume_removed_total", "outcome" => outcome).increment(1);
+}
+
+/// Sets where `user` resumes stored item `id`, in milliseconds (051 FR-401).
+/// 0 takes it off Continue watching and Continue listening; anything else is
+/// an Undo putting the old position back. Only the resume position changes:
+/// played, favourite, play count, last played and the chosen tracks stay, so
+/// the item returns to the same place in the rail (V1582). A book, or a
+/// position past the item's known length, stores nothing.
+pub async fn set_resume_position(
+    state: &AppState,
+    user: &User,
+    id: u64,
+    position_ms: u64,
+) -> Result<(MediaItem, UserItemData), ResumeError> {
+    let refuse = |refusal: ResumeRefusal, runtime_ms: u64| {
+        count_resume(refusal.outcome());
+        tracing::info!(
+            media.id = id,
+            user.id = %user.id.0,
+            position_ms,
+            runtime_ms,
+            reason = refusal.outcome(),
+            "resume position refused, nothing stored"
+        );
+        ResumeError::Refused(refusal)
+    };
+    if let Err(hidden) =
+        crate::services::access::check_item(state, user, id, "resume_position").await
+    {
+        count_resume("hidden");
+        tracing::info!(media.id = id, user.id = %user.id.0, position_ms, reason = "hidden", "resume position refused, nothing stored");
+        return Err(ResumeError::Item(DetailError::Hidden(hidden)));
+    }
+    let item = state.stores.get(id).await.map_err(|e| {
+        ResumeError::Item(match e {
+            DomainError::NotFound(_) => DetailError::NotFound,
+            other => DetailError::Store(other),
+        })
+    })?;
+    let runtime_ms = item.probe.run_time_ticks().unwrap_or(0) / 10_000;
+    if item.kind == MediaKind::Book {
+        return Err(refuse(ResumeRefusal::Book, runtime_ms));
+    }
+    if runtime_ms > 0 && position_ms > runtime_ms {
+        return Err(refuse(ResumeRefusal::PastEnd, runtime_ms));
+    }
+    let mut before_ms = 0;
+    let written = update(state, user, id, |d| {
+        before_ms = d.last_played_position_ticks / 10_000;
+        d.last_played_position_ticks = position_ms.saturating_mul(10_000);
+    })
+    .await
+    .map_err(ResumeError::Item)?;
+    let outcome = resume_outcome(position_ms);
+    count_resume(outcome);
+    tracing::info!(
+        media.id = id,
+        user.id = %user.id.0,
+        kind = item.kind.as_str(),
+        before_ms,
+        position_ms,
+        outcome,
+        "resume position set"
+    );
+    Ok(written)
+}
+
 /// Applies `change` to `user`'s state on stored item `id`, if they may see
 /// it, and announces the new state to their connected sockets. Answers the
 /// item and the state as written.
