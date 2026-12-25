@@ -2741,6 +2741,7 @@ fn NativeApp(route: Route) -> Element {
     // 051 FR-404: the Add to playlist dialog, drawn here so an add outlives
     // the menu or row that asked for it.
     let playlist_pick = use_context_provider(|| super::playlists::PlaylistPick(Signal::new(None)));
+    use_context_provider(|| super::playlists::PlaylistRev(Signal::new(0)));
     let search = Search {
         text: use_signal(String::new),
         find: use_signal(Find::default),
