@@ -208,6 +208,11 @@ fn caches() -> Result<web_sys::CacheStorage, String> {
 
 async fn open_cache(user: &str) -> Result<web_sys::Cache, String> {
     cleared_first(user).await?;
+    open_cache_now(user).await
+}
+
+/// The handle to `user`'s cache, with no wait for its clearing.
+async fn open_cache_now(user: &str) -> Result<web_sys::Cache, String> {
     let cache = JsFuture::from(caches()?.open(&cache_name(user)))
         .await
         .map_err(|e| describe(&e))?;
@@ -648,8 +653,15 @@ impl Drop for Writing {
 /// page closed: the size check is not repeated against bytes already kept.
 async fn download(user: &str, item: &str, run: u64, resume: bool) -> Result<u64, Stop> {
     let record = with_list(|l| find(l, user, item).cloned()).ok_or(Stop::Gone)?;
-    let cache = open_cache(user).await.map_err(Stop::Failed)?;
-    let _writing = Writing::new(user, item);
+    // A writer from just before the open is issued: a clearing that starts
+    // while it is in flight keeps the account listed.
+    let (cache, _writing) = super::kept_video::open_as_writer(
+        cleared_first(user),
+        || Writing::new(user, item),
+        || open_cache_now(user),
+    )
+    .await
+    .map_err(Stop::Failed)?;
     notify_worker();
     let origin = origin();
     let master = absolute_url(&origin, &record.master_url);

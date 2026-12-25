@@ -634,6 +634,26 @@ pub fn request_line(key: &str, verdict: Verdict, bytes: u64) -> String {
     )
 }
 
+/// Opens an account's cache to write to (051 FR-803): once `cleared` (its
+/// pending clearing) has settled, the run registers as a writer *before*
+/// the handle is asked for, then opens. The browser may answer an open
+/// and a later delete in either order, so an open already issued counts
+/// for any clearing that starts after it, never for the one it waited on,
+/// which settled first. Returns the handle and the registration.
+pub async fn open_as_writer<T, G, F>(
+    cleared: impl std::future::Future<Output = Result<(), String>>,
+    register: impl FnOnce() -> G,
+    open: impl FnOnce() -> F,
+) -> Result<(T, G), String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    cleared.await?;
+    let writing = register();
+    let handle = open().await?;
+    Ok((handle, writing))
+}
+
 /// One run of a download leaves the writers of its key, counted, so an
 /// overlapping run (a resume before the paused run's future ends) stays
 /// registered until it ends too.
@@ -2324,6 +2344,59 @@ mod tests {
         assert!(writers.contains_key(&key), "the successor still writes");
         leave_writers(&mut writers, &key);
         assert!(writers.is_empty());
+    }
+
+    /// An open already issued, whose answer the browser holds back while a
+    /// clearing that started after it settles: the run is a writer from
+    /// before the open, so that clearing keeps the account listed and no
+    /// Ready can land over files it took (CR on batch #1618). Disarm
+    /// check: registering after the open resolves, the settle is Ok.
+    #[tokio::test]
+    async fn an_open_in_flight_holds_a_later_clearing() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let writers: Rc<RefCell<std::collections::HashMap<(String, String), u32>>> = Rc::default();
+        let key = ("alice".to_owned(), "a1".to_owned());
+        let (answer, held) = tokio::sync::oneshot::channel::<()>();
+        let local = tokio::task::LocalSet::new();
+        let run = {
+            let (writers, key) = (writers.clone(), key.clone());
+            local.spawn_local(async move {
+                open_as_writer(
+                    async { Ok(()) },
+                    || *writers.borrow_mut().entry(key).or_insert(0) += 1,
+                    || async move { held.await.map_err(|e| e.to_string()) },
+                )
+                .await
+            })
+        };
+        local
+            .run_until(async {
+                tokio::task::yield_now().await;
+                let list = RefCell::new(vec![video(
+                    "alice",
+                    "a1",
+                    KeptState::Downloading {
+                        done: 0,
+                        total: 2,
+                        bytes: 0,
+                    },
+                )]);
+                let edit = |f: &mut dyn FnMut(&mut Vec<KeptVideo>)| f(&mut list.borrow_mut());
+                let writing = |item: &str| {
+                    writers
+                        .borrow()
+                        .contains_key(&("alice".to_owned(), item.to_owned()))
+                };
+                assert!(
+                    settle_cleared_records("alice", edit, || Ok(()), &writing).is_err(),
+                    "the open in flight holds the clearing"
+                );
+                answer.send(()).unwrap();
+                assert!(run.await.unwrap().is_ok());
+            })
+            .await;
+        assert_eq!(writers.borrow().get(&key), Some(&1));
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {
