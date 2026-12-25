@@ -3378,6 +3378,27 @@ type OnMedia = Box<dyn FnMut(MediaEvent)>;
 /// the volume goes back to where it was for the next play. A pause is
 /// reported like the viewer's own, so the position is saved. In a group the
 /// group pauses, as the viewer's Pause would.
+/// Puts the level a sleep fade started from back when the fade ends, also
+/// when it is dropped unfinished.
+struct FadeRestore {
+    io: CopyValue<MediaIo>,
+    volume: f64,
+    muted: bool,
+}
+
+impl Drop for FadeRestore {
+    fn drop(&mut self) {
+        // The player's MediaIo may already be gone with it.
+        if let Ok(io) = self.io.try_read() {
+            io.set_volume(VIDEO_ID, self.volume, self.muted);
+        }
+        platform::info(&format!(
+            "pharos: sleep timer volume restored volume={} muted={}",
+            self.volume, self.muted
+        ));
+    }
+}
+
 async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_app::AppSession>>) {
     use super::unattended::{fade_volume, SLEEP_FADE_MS, SLEEP_FADE_STEPS};
     let state = io.read().state(VIDEO_ID);
@@ -3394,6 +3415,14 @@ async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_ap
         }
         return;
     }
+    // The level comes back however the fade ends: paused, or cut off when
+    // the player unmounts mid-fade (the task is cancelled), so the next
+    // song is not left quiet.
+    let _restore = FadeRestore {
+        io,
+        volume: state.volume,
+        muted: state.muted,
+    };
     if !state.muted {
         for step in 1..=SLEEP_FADE_STEPS {
             io.read()
@@ -3410,7 +3439,6 @@ async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_ap
             "local"
         }
     };
-    io.read().set_volume(VIDEO_ID, state.volume, state.muted);
     platform::info(&format!(
         "pharos: sleep timer paused by={by} position_ms={} faded={}",
         io.read().position_ms(VIDEO_ID),
