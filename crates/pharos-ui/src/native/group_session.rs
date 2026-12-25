@@ -1936,69 +1936,87 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         // The membership this pause is for: a group joined while it waits
         // is not left or paused by its failure.
         let epoch = self.inner.borrow().epoch;
+        // Runs the fallback if the queue drops this command unsent (its
+        // membership ended before it was reached) or cuts it off.
+        let guard = SleepPauseGuard {
+            me: self.this.borrow().clone(),
+            epoch,
+            settled: false,
+        };
         self.command("pause(sleep_timer)".to_owned(), async move {
+            // The whole guard moves in (not only its `settled` field), so it
+            // lives as long as this command does.
+            let mut guard = guard;
             let Some(me) = me else {
+                guard.settled = true;
                 return client.pause().await;
             };
             let answer = select(Box::pin(client.pause()), me.env.sleep(SLEEP_PAUSE_WAIT_MS)).await;
+            guard.settled = true;
             let failed = match answer {
                 Either::Left((Ok(()), _)) => return Ok(()),
                 Either::Left((Err(e), _)) => e,
                 Either::Right(_) => GroupError(format!("no answer after {SLEEP_PAUSE_WAIT_MS} ms")),
             };
-            let (now, active, joining) = {
-                let inner = me.inner.borrow();
-                (inner.epoch, inner.active, inner.joining)
-            };
-            // The membership ended (the group ended, or it was left) and
-            // none followed or is being joined: no group to leave, but the
-            // stop still holds.
-            if now != epoch && !active && !joining {
-                let player = me.inner.borrow().player.clone();
-                if let Some(player) = player {
-                    player.pause();
-                }
-                me.env.info(&format!(
-                    "pharos: sleep timer paused by=local reason=group_pause_failed membership=ended epoch={epoch} now={now} error={}",
-                    failed.0
-                ));
-                return Err(failed);
-            }
-            // Another group joined meanwhile, or its join is still out: that
-            // membership is not this pause's to leave or pause.
-            if now != epoch {
-                me.env.info(&format!(
-                    "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={}",
-                    failed.0
-                ));
-                return Err(failed);
-            }
-            me.env.warn(&format!(
-                "pharos: sleep timer group pause failed fallback=leave_and_pause error={}",
-                failed.0
-            ));
-            // Out of the group and paused here now; the server hears the
-            // leave when it can, and a hung leave cannot hold the stop.
-            let was = me.leave_here();
-            let player = me.inner.borrow().player.clone();
+            me.sleep_pause_fallback(epoch, &failed.0);
+            Err(failed)
+        });
+        true
+    }
+
+    /// The sleep timer's pause did not reach the group sent in membership
+    /// `epoch` (`why`): the stop is made to hold here, for that membership
+    /// only (051 FR-204).
+    fn sleep_pause_fallback(&self, epoch: u64, why: &str) {
+        let (now, active, joining) = {
+            let inner = self.inner.borrow();
+            (inner.epoch, inner.active, inner.joining)
+        };
+        // The membership ended (the group ended, or it was left) and none
+        // followed or is being joined: no group to leave, but the stop
+        // still holds.
+        if now != epoch && !active && !joining {
+            let player = self.inner.borrow().player.clone();
             if let Some(player) = player {
                 player.pause();
             }
-            me.env
-                .info("pharos: sleep timer paused by=local reason=group_pause_failed");
-            if was {
-                let (client, member) = (me.client.clone(), Rc::clone(&me));
-                me.env.spawn(Box::pin(async move {
-                    if let Err(e) = client.leave().await {
+            self.env.info(&format!(
+                "pharos: sleep timer paused by=local reason=group_pause_failed membership=ended epoch={epoch} now={now} error={why}"
+            ));
+            return;
+        }
+        // Another group joined meanwhile, or its join is still out: that
+        // membership is not this pause's to leave or pause.
+        if now != epoch {
+            self.env.info(&format!(
+                "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={why}"
+            ));
+            return;
+        }
+        self.env.warn(&format!(
+            "pharos: sleep timer group pause failed fallback=leave_and_pause error={why}"
+        ));
+        // Out of the group and paused here now; the server hears the leave
+        // when it can, and a hung leave cannot hold the stop.
+        let was = self.leave_here();
+        let player = self.inner.borrow().player.clone();
+        if let Some(player) = player {
+            player.pause();
+        }
+        self.env
+            .info("pharos: sleep timer paused by=local reason=group_pause_failed");
+        if was {
+            let (client, member) = (self.client.clone(), self.me());
+            self.env.spawn(Box::pin(async move {
+                if let Err(e) = client.leave().await {
+                    if let Some(member) = member {
                         member
                             .env
                             .warn(&format!("pharos: leaving the group failed: {}", e.0));
                     }
-                }));
-            }
-            Err(failed)
-        });
-        true
+                }
+            }));
+        }
     }
 
     /// Seek as the viewer asked: a group command. `false` when the group does
@@ -2291,6 +2309,32 @@ fn elapsed(last: &mut i64, now: i64, every_s: u64) -> bool {
     }
     *last = now;
     true
+}
+
+/// The sleep timer's queued pause: if the command queue drops it before
+/// it settles (its membership changed before it was reached, or it was cut
+/// off), the fallback still runs, on a task of its own so no borrow the
+/// queue holds is re-entered.
+struct SleepPauseGuard<C: GroupClient + Clone + 'static, E: Env + 'static> {
+    me: Weak<Session<C, E>>,
+    epoch: u64,
+    settled: bool,
+}
+
+impl<C: GroupClient + Clone + 'static, E: Env + 'static> Drop for SleepPauseGuard<C, E> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let epoch = self.epoch;
+        let task = Rc::clone(&me);
+        me.env.spawn(Box::pin(async move {
+            task.sleep_pause_fallback(epoch, "dropped unsent");
+        }));
+    }
 }
 
 /// The `<video>` the stage plays and the item it shows.
@@ -3239,6 +3283,20 @@ mod tests {
             .borrow()
             .iter()
             .any(|l| l.contains("fallback=skipped reason=membership_changed")));
+    }
+
+    /// The group ends before the queue reaches the sleep pause: the queue
+    /// drops it unsent, and the stop still holds here.
+    #[test]
+    fn a_sleep_pause_dropped_unsent_after_the_group_ended_still_pauses_here() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        // Queued, and the group ends before the queue reaches it.
+        assert!(rig.session.pause_group());
+        rig.session.deliver(GroupUpdate::Ended);
+        rig.env.settle();
+        assert!(calls(&rig).iter().all(|c| c != "pause"), "never sent");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
     }
 
     /// A leave that never answers does not hold the sleep timer's stop:
