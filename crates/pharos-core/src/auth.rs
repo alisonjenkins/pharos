@@ -469,8 +469,8 @@ pub trait TokenStore: Send + Sync {
         token: &str,
     ) -> impl std::future::Future<Output = AuthResult<Option<String>>> + Send;
 
-    /// The device of the session a live `token` belongs to: its parent's
-    /// for a child (a media or manage token carries a reserved id of its
+    /// The device of the session a live `token` belongs to: its parentless
+    /// ancestor's for a child, however nested (a media or manage token carries a reserved id of its
     /// own), else its own. `None` for an unknown or expired token.
     fn session_device_for_token(
         &self,
@@ -526,8 +526,9 @@ pub trait TokenStore: Send + Sync {
         client: &str,
     ) -> impl std::future::Future<Output = AuthResult<()>> + Send;
 
-    /// Stamps `token`, and its parent when it is a child (a media token
-    /// streaming for a session), as used at `at_unix_secs` (051 FR-801);
+    /// Stamps `token` and every ancestor up to its session (a media token
+    /// streaming for a session, a manage token minted from another), as
+    /// used at `at_unix_secs` (051 FR-801);
     /// never moves a stamp back. The caller throttles: this is one write.
     /// Unknown token: `Ok`.
     fn touch_token(
