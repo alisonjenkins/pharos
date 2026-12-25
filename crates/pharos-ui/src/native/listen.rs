@@ -259,6 +259,15 @@ pub fn ListenView(
     };
     let tap = use_hook(Tap::default);
     tap.on_host.set(on_host.then_some(!media.paused));
+    // Lyrics, karaoke and the visualiser are sound with a picture: the
+    // screen stays on while the song plays here, and may sleep once it is
+    // paused or this view goes (051 FR-206).
+    let sounding = !media.paused;
+    use_effect(use_reactive!(|sounding| {
+        let reason = if karaoke_on() { "karaoke" } else { "listen" };
+        platform::keep_screen_on(sounding.then_some(reason));
+    }));
+    use_drop(|| platform::keep_screen_on(None));
     // A choice below that this device could not store (FR-705).
     let not_stored = use_signal(move || not_stored);
     let shortcuts = use_shortcuts(media, previous, next, on_control).for_song();
