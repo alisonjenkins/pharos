@@ -298,6 +298,8 @@ pub enum ResumeRefusal {
     /// An Undo whose Remove is no longer the latest thing to happen to the
     /// title: it was played or removed again since.
     MovedOn,
+    /// A position other than 0 with no removal to reverse.
+    NeedsUndo,
 }
 
 impl ResumeRefusal {
@@ -307,6 +309,7 @@ impl ResumeRefusal {
             Self::Book => "refused_book",
             Self::PastEnd => "refused_past_end",
             Self::MovedOn => "refused_moved_on",
+            Self::NeedsUndo => "refused_needs_undo",
         }
     }
 }
@@ -390,12 +393,15 @@ pub async fn set_resume_position(
     // A Remove fences what playback reported before it, held for a later
     // write or already taken by a flush, so none of it puts the title back
     // (B1569). The fence's gate is held until the write below has landed.
+    // A position other than 0 is only ever an Undo, which names the
+    // removal it reverses: there is no other way to set one (CR).
+    if position_ms != 0 && undo.is_none() {
+        return Err(refuse(ResumeRefusal::NeedsUndo, runtime_ms));
+    }
+    // The fence is provisional: if the write below fails, dropping it puts
+    // back what it set aside.
     let fence = if position_ms == 0 {
-        let (gate, dropped) = state.progress_writes.fence(user.id, id).await;
-        if dropped > 0 {
-            tracing::info!(media.id = id, user.id = %user.id.0, dropped, "resume remove dropped held playback progress");
-        }
-        Some(gate)
+        Some(state.progress_writes.fence(user.id, id).await)
     } else {
         None
     };
@@ -446,7 +452,12 @@ pub async fn set_resume_position(
             }
         }
     };
-    drop(fence);
+    if let Some(fence) = fence {
+        let dropped = fence.commit();
+        if dropped > 0 {
+            tracing::info!(media.id = id, user.id = %user.id.0, dropped, "resume remove dropped held playback progress");
+        }
+    }
     drop(write_guard);
     let dto = UserItemDataDto::from_domain_with_runtime(
         id,
@@ -473,28 +484,37 @@ pub async fn set_resume_position(
 }
 
 /// The longest a resume position on `item` can be, in milliseconds: the
-/// primary file with any further parts, or its longest other version, since
-/// a version plays under the item's own id. 0 when a length is not known.
+/// whole film (its runtime already counts every further part), or its
+/// longest other version, since a version plays under the item's own id. 0
+/// when a length is not known.
 pub fn resume_bound_ms(item: &MediaItem) -> u64 {
-    let primary = item.probe.run_time_ticks().unwrap_or(0) / 10_000;
-    if primary == 0 {
+    let whole = item.probe.run_time_ticks().unwrap_or(0) / 10_000;
+    if whole == 0
+        || item
+            .probe
+            .parts()
+            .iter()
+            .any(|part| !source_ms(part).is_some_and(|ms| ms > 0))
+    {
         return 0;
-    }
-    let mut whole = primary;
-    for part in item.probe.parts() {
-        match part.duration_ms {
-            Some(ms) if ms > 0 => whole = whole.saturating_add(ms),
-            _ => return 0,
-        }
     }
     let mut bound = whole;
     for version in item.probe.versions() {
-        match version.duration_ms {
+        match source_ms(version) {
             Some(ms) if ms > 0 => bound = bound.max(ms),
             _ => return 0,
         }
     }
     bound
+}
+
+/// A part's or version's length, from its own probe when it has one.
+fn source_ms(source: &pharos_core::AlternateMediaSource) -> Option<u64> {
+    source
+        .probe
+        .as_ref()
+        .and_then(|p| p.duration_ms)
+        .or(source.duration_ms)
 }
 
 /// Applies `change` to `user`'s state on stored item `id`, if they may see
@@ -734,6 +754,32 @@ async fn write_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CR: a split film's runtime already counts its parts, so the bound is
+    /// that once, or a longer version; a part or version of unknown length
+    /// leaves no bound. Disarm check: with the parts added again, the
+    /// bound is 120 minutes.
+    #[test]
+    fn the_resume_bound_counts_a_split_film_once() {
+        const MIN: u64 = 60_000;
+        let source =
+            |id: &str, part: Option<u32>, ms: Option<u64>| pharos_core::AlternateMediaSource {
+                id: id.into(),
+                part,
+                duration_ms: ms,
+                ..Default::default()
+            };
+        let mut item = MediaItem::default();
+        item.probe.duration_ms = Some(60 * MIN);
+        item.probe.alternate_sources = vec![source("p2", Some(2), Some(30 * MIN))];
+        assert_eq!(resume_bound_ms(&item), 90 * MIN);
+        item.probe
+            .alternate_sources
+            .push(source("long", None, Some(100 * MIN)));
+        assert_eq!(resume_bound_ms(&item), 100 * MIN);
+        item.probe.alternate_sources.push(source("odd", None, None));
+        assert_eq!(resume_bound_ms(&item), 0);
+    }
 
     /// FR-002: a read time is whole seconds, 0 or less is now, a future one is
     /// now.
