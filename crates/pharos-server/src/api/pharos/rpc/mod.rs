@@ -17,6 +17,7 @@ pub mod limits;
 mod mix;
 pub mod origin;
 mod playback;
+mod playlists;
 mod prefs;
 mod report;
 pub use prefs::MAX_PREF_VALUE_BYTES;
