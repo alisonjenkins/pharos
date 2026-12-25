@@ -1511,7 +1511,7 @@ impl Inner {
                 if durable {
                     #[cfg(test)]
                     tests::sync_step("manifest file".to_owned());
-                    file.sync_all().map_err(|e| {
+                    os_fsync(&file).map_err(|e| {
                         emit(
                             true,
                             format!(
@@ -2454,6 +2454,35 @@ async fn flush_chunk(file: &mut tokio::fs::File, item: &str, part: &Path) -> std
     Ok(())
 }
 
+/// Calls the OS's `fsync` at a sync point. A test build only counts the
+/// call (B1597): its tests prove the order of the sync points through
+/// `tests::sync_step` and their failures through the fault hooks, which run
+/// either way, and a real `fsync` on CI's disk, shared with the builds
+/// beside the tests, can take seconds, longer than the deadlines those
+/// tests wait within. A build always syncs (V1621).
+#[cfg(not(test))]
+fn os_fsync(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(test)]
+fn os_fsync(_file: &std::fs::File) -> std::io::Result<()> {
+    tests::skipped_fsync();
+    Ok(())
+}
+
+/// [`os_fsync`] for a file being written asynchronously.
+#[cfg(not(test))]
+async fn os_fsync_async(file: &tokio::fs::File) -> std::io::Result<()> {
+    file.sync_all().await
+}
+
+#[cfg(test)]
+async fn os_fsync_async(_file: &tokio::fs::File) -> std::io::Result<()> {
+    tests::skipped_fsync();
+    Ok(())
+}
+
 /// Makes `dir`'s entries (a rename into it) durable. A rename is atomic,
 /// not durable: until its folder is synced a power loss can undo it.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -2467,7 +2496,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     tests::dir_sync_fault(dir)?;
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        os_fsync(&std::fs::File::open(dir)?)
     }
     #[cfg(not(unix))]
     {
@@ -2978,7 +3007,7 @@ async fn fetch_once(
     // bytes in the page cache.
     #[cfg(test)]
     tests::sync_step(format!("file {}", shown_name(path)));
-    if let Err(e) = file.sync_all().await {
+    if let Err(e) = os_fsync_async(&file).await {
         drop(file);
         staged.abandon("sync_failed");
         emit(
@@ -6425,6 +6454,13 @@ pub(crate) mod tests {
         /// While set, every open's run ids start here: the clock repeating
         /// across two opens.
         pub(super) static RUN_BASE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Sync points whose `fsync` a test build skipped, across the process.
+    static SKIPPED_FSYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    pub(super) fn skipped_fsync() {
+        SKIPPED_FSYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn sync_step(step: String) {
@@ -14965,6 +15001,36 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// V1621: a test store does not wait on the OS's `fsync`. Every sync
+    /// point a Ready download passes goes through `os_fsync`, which a test
+    /// build only counts, so a CI disk busy with builds cannot spend a test's
+    /// deadline (B1597). Goes red if a sync point calls `sync_all` itself.
+    #[tokio::test]
+    async fn a_test_store_skips_the_os_fsync_at_every_sync_point() {
+        let rig = Rig::new("no-fsync");
+        let store = rig.open();
+        SYNC_STEPS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+        let before = SKIPPED_FSYNCS.load(std::sync::atomic::Ordering::SeqCst);
+        store.start(request("1")).unwrap();
+        store.settled().await;
+        let steps = SYNC_STEPS
+            .with(|s| s.borrow_mut().take())
+            .unwrap_or_default();
+        let skipped = SKIPPED_FSYNCS.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(only(&store).state, KeptState::Ready);
+        // A file's contents, a folder's entries and the manifest are sync
+        // points; the "rename" and "ready" steps only mark the order.
+        let syncs = steps
+            .iter()
+            .filter(|s| s.starts_with("file ") || s.starts_with("dir ") || *s == "manifest file")
+            .count();
+        assert!(syncs > 0, "a Ready download passed no sync point");
+        assert!(
+            skipped >= syncs,
+            "{syncs} sync points but only {skipped} went through os_fsync: {steps:?}"
+        );
     }
 
     /// A download is durable before it is Ready: each file's contents are
