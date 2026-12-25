@@ -946,6 +946,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             // the seat this join takes back, and publish the viewer out.
             self.inner.borrow_mut().active = false;
             let epoch = self.prepare(None).await;
+            self.carry_sleep_stop(epoch);
             let made = self.client.join(&id, self.sink(epoch)).await;
             let error = match self.began(epoch, made).await {
                 Ok(_) => break Ok(()),
@@ -1987,6 +1988,27 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             answer
         });
         true
+    }
+
+    /// An automatic rejoin of the same group began membership `epoch`: a
+    /// sleep stop owed in the lost one is this one's now, with a deadline
+    /// of its own, however the rejoin ends (a group the viewer picks is
+    /// not carried over).
+    fn carry_sleep_stop(&self, epoch: u64) {
+        let carried = {
+            let mut inner = self.inner.borrow_mut();
+            let was = inner.sleep_stop.filter(|e| *e != epoch);
+            if was.is_some() {
+                inner.sleep_stop = Some(epoch);
+            }
+            was
+        };
+        if let Some(was) = carried {
+            self.env.info(&format!(
+                "pharos: sleep timer stop kept reason=rejoining epoch={was} now={epoch}"
+            ));
+            self.arm_sleep_deadline(epoch);
+        }
     }
 
     /// The sleep stop owed in membership `epoch` comes due in
@@ -3437,6 +3459,33 @@ mod tests {
             Some(epoch),
             "still owed"
         );
+    }
+
+    /// The rejoin completes before the stop comes due: the stop was carried
+    /// over when the rejoin began, so the old pause's late discard finds
+    /// nothing and the carried deadline stops playback.
+    #[test]
+    fn a_sleep_stop_survives_a_rejoin_that_completes_first() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        let old = rig.session.inner.borrow().epoch;
+        rig.session.inner.borrow_mut().active = true;
+        assert!(Box::pin(rig.session.rejoin("reconnect"))
+            .now_or_never()
+            .is_some());
+        rig.env.settle();
+        let now = rig.session.inner.borrow().epoch;
+        assert_ne!(now, old);
+        assert!(rig.session.view().active, "back in the group");
+        assert!(!rig.session.rejoining.get(), "the rejoin finished");
+        assert_eq!(rig.session.inner.borrow().sleep_stop, Some(now), "carried");
+        // The old membership's pause comes due late: nothing of it is left.
+        rig.session.sleep_stop_due(old, "dropped unsent");
+        assert_eq!(rig.session.inner.borrow().sleep_stop, Some(now));
+        // The carried deadline makes the stop hold.
+        rig.session.sleep_stop_due(now, "deadline");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
     }
 
     /// The same group taken back after a lost connection keeps the stop
