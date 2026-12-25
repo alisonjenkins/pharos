@@ -113,7 +113,9 @@ pub fn MyDevicesView(
     let others = devices.iter().filter(|d| !d.current).count();
     rsx! {
         section { class: "pharos-settings-page pharos-my-devices",
-            h2 { "Your devices" }
+            // Where focus goes once a confirmed sign-out takes the pressed
+            // button (and then its row) away.
+            h2 { id: HEADING_ID, tabindex: "-1", "Your devices" }
             p { class: "pharos-settings-lede",
                 "These are the devices signed in to your account. Sign out any you don't recognise or no longer use. "
                 "If a device plays a sound format out of sync or not at all, turn it off here. "
@@ -164,6 +166,7 @@ pub fn MyDevicesView(
                                                         let id = d.id.clone();
                                                         move |_| {
                                                             confirming.set(None);
+                                                            crate::native::focus_after_render(HEADING_ID.to_owned());
                                                             on_sign_out.call(id.clone());
                                                         }
                                                     },
@@ -220,6 +223,7 @@ pub fn MyDevicesView(
                                     disabled: signing_out,
                                     onclick: move |_| {
                                         confirming.set(None);
+                                        crate::native::focus_after_render(HEADING_ID.to_owned());
                                         on_sign_out_others.call(());
                                     },
                                     "Sign out {others} devices"
@@ -250,6 +254,9 @@ pub fn MyDevicesView(
         }
     }
 }
+
+/// The Devices heading's id: focus lands there after a confirmed sign-out.
+pub const HEADING_ID: &str = "my-devices-heading";
 
 /// `devices` without `device_id`, as a successful Sign out leaves the list.
 pub fn without(devices: Vec<MyDevice>, device_id: &str) -> Vec<MyDevice> {
