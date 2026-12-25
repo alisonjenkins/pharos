@@ -372,13 +372,45 @@ pub async fn set_resume_position(
     if runtime_ms > 0 && position_ms > runtime_ms {
         return Err(refuse(ResumeRefusal::PastEnd, runtime_ms));
     }
-    let mut before_ms = 0;
-    let written = update(state, user, id, |d| {
-        before_ms = d.last_played_position_ticks / 10_000;
-        d.last_played_position_ticks = position_ms.saturating_mul(10_000);
-    })
-    .await
-    .map_err(ResumeError::Item)?;
+    // One statement that writes the position alone: played, favourite,
+    // play count and the chosen tracks are left as stored, so a live
+    // progress report or a watched mark landing meanwhile is never undone by
+    // a stale read-modify-write. `last_played_at` is written back as read,
+    // so an Undo returns the title to its old place on the rail.
+    let store = |e| ResumeError::Item(DetailError::Store(e));
+    let write_guard = state.user_data_writes.lock(user.id, id).await;
+    let before = state
+        .stores
+        .get_user_data(user.id, id)
+        .await
+        .map_err(store)?;
+    let before_ms = before.last_played_position_ticks / 10_000;
+    let data = state
+        .stores
+        .record_playback_progress(
+            user.id,
+            id,
+            pharos_core::PlaybackProgress {
+                position_ticks: position_ms.saturating_mul(10_000),
+                at: before.last_played_at,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+                only_if_newer: false,
+            },
+        )
+        .await
+        .map_err(store)?;
+    drop(write_guard);
+    let dto = UserItemDataDto::from_domain_with_runtime(
+        id,
+        data,
+        item.probe.run_time_ticks().unwrap_or(0),
+    );
+    match serde_json::to_value(&dto) {
+        Ok(entry) => state.notify_user_data_changed(&user.id.0.simple().to_string(), vec![entry]),
+        Err(e) => tracing::warn!(media.id = id, error = %e, "user data: change not announced"),
+    }
+    let written = (item.clone(), data);
     let outcome = resume_outcome(position_ms);
     count_resume(outcome);
     tracing::info!(
