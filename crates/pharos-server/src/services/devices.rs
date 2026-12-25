@@ -126,10 +126,12 @@ pub enum SignOutError {
 }
 
 /// The device the session holding `token` runs on, if the token is live.
+/// The device of the session `token` belongs to: a manage or media token
+/// answers its parent's device, never its own reserved id.
 async fn device_of_token(state: &AppState, token: &str) -> Result<Option<String>, SignOutError> {
     state
         .stores
-        .device_for_token(token)
+        .session_device_for_token(token)
         .await
         .map_err(|e| SignOutError::Store(e.to_string()))
 }
@@ -208,7 +210,6 @@ pub async fn sign_out_other_devices(
     user: UserId,
     token: &str,
 ) -> Result<usize, SignOutError> {
-    let here = device_of_token(state, token).await?;
     let revoked = crate::services::auth::revoke_other_sessions(
         state,
         user,
@@ -217,12 +218,8 @@ pub async fn sign_out_other_devices(
     )
     .await
     .map_err(|e| SignOutError::Store(e.to_string()))?;
-    // An older token of this device went too, but this device stays.
-    Ok(revoked
-        .sessions
-        .iter()
-        .filter(|d| here.as_deref() != Some(d.device_id.as_str()))
-        .count())
+    // The sessions of other devices only: the revoke leaves out this one.
+    Ok(revoked.sessions.len())
 }
 
 /// Sets the sound formats `device_id` is sent converted, for `user`, who must
