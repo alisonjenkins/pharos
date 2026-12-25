@@ -7240,8 +7240,10 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let Some(VideoQueueCtx(mut q, _)) = video_queue else {
             return;
         };
-        // Past here this play takes nothing more from the video queue.
-        if let Some(play) = slot.play() {
+        // Past here this play takes nothing more from the video queue. A
+        // song mounted ahead is not that play yet: its number may go to
+        // another item if it is dropped (CR #1618).
+        if let Slot::Current { play, .. } = slot {
             ctx_stage.write().video_queue_heard(play);
         }
         if group_view.peek().drives(id) {
