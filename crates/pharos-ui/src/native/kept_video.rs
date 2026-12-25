@@ -648,6 +648,35 @@ pub fn clearing_may_finish(list: &[KeptVideo], user: &str) -> Result<(), String>
     }
 }
 
+/// Once `user`'s whole cache is deleted (051 FR-803): every finished
+/// download of theirs listed *now* lost its files, one that turned Ready
+/// while the delete ran included, so all of them go, saved; then, for a
+/// `claim`'s clearing, one still running holds the account on the cleanup
+/// list ([`clearing_may_finish`]). Err leaves it listed.
+pub fn settle_cleared_records(
+    user: &str,
+    claim: bool,
+    edit: impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut finished = Vec::new();
+    edit(&mut |list| {
+        finished = list
+            .iter()
+            .filter(|v| v.user == user && v.ready())
+            .map(|v| v.item.clone())
+            .collect();
+    });
+    drop_finished_records(user, &finished, &edit, save)?;
+    if claim {
+        let mut verdict = Ok(());
+        edit(&mut |list| verdict = clearing_may_finish(list, user));
+        verdict
+    } else {
+        Ok(())
+    }
+}
+
 /// Drops `user`'s finished downloads among `items` from the list `edit`
 /// opens, then `save`s it (051 FR-803, a cleared cache's records). When the
 /// save fails they are put back, so a retry without a reload finds and
@@ -656,7 +685,7 @@ pub fn clearing_may_finish(list: &[KeptVideo], user: &str) -> Result<(), String>
 pub fn drop_finished_records(
     user: &str,
     items: &[String],
-    edit: impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
+    edit: &impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
     save: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let mut removed = Vec::new();
@@ -2176,10 +2205,10 @@ mod tests {
             Ok(())
         };
         let items = ["a1".to_owned()];
-        assert!(drop_finished_records("alice", &items, edit, save).is_err());
+        assert!(drop_finished_records("alice", &items, &edit, save).is_err());
         assert_eq!(list.borrow().len(), 2, "put back");
         fail.set(false);
-        assert!(drop_finished_records("alice", &items, edit, save).is_ok());
+        assert!(drop_finished_records("alice", &items, &edit, save).is_ok());
         // The reload: what storage holds.
         let reloaded: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
         assert_eq!(reloaded, ["b1"]);
@@ -2205,6 +2234,50 @@ mod tests {
         list.push(video("alice", "a3", running));
         let e = clearing_may_finish(&list, "alice").unwrap_err();
         assert!(e.contains("item=a3"), "{e}");
+    }
+
+    /// A download that turns Ready while the cache delete runs lost files
+    /// to it: read after the delete, it goes and the clearing finishes; one
+    /// still running holds a claim's clearing (CR on batch #1618: the
+    /// Ready records were read before the delete, so a1 stayed).
+    #[test]
+    fn a_download_finished_during_the_delete_is_cleared_with_it() {
+        use std::cell::RefCell;
+        let list = RefCell::new(vec![
+            video(
+                "alice",
+                "a1",
+                KeptState::Downloading {
+                    done: 1,
+                    total: 2,
+                    bytes: 5,
+                },
+            ),
+            video("bob", "b1", KeptState::Ready),
+        ]);
+        let stored = RefCell::new(list.borrow().clone());
+        let edit = |f: &mut dyn FnMut(&mut Vec<KeptVideo>)| f(&mut list.borrow_mut());
+        let save = || {
+            *stored.borrow_mut() = list.borrow().clone();
+            Ok(())
+        };
+        // The delete runs; a1 finishes meanwhile.
+        list.borrow_mut()[0].state = KeptState::Ready;
+        assert!(settle_cleared_records("alice", true, edit, save).is_ok());
+        let kept: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
+        assert_eq!(kept, ["b1"]);
+        // Still running when the delete settles: a claim's clearing waits.
+        list.borrow_mut().push(video(
+            "alice",
+            "a2",
+            KeptState::Downloading {
+                done: 0,
+                total: 2,
+                bytes: 0,
+            },
+        ));
+        assert!(settle_cleared_records("alice", true, edit, || Ok(())).is_err());
+        assert!(settle_cleared_records("alice", false, edit, || Ok(())).is_ok());
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {

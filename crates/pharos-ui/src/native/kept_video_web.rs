@@ -222,32 +222,20 @@ fn start_clearing(user: &str, claim: bool) -> Result<js_sys::Promise, String> {
     }
     let delete = caches()?.delete(&cache_name(user));
     let owner = user.to_owned();
-    // The account's finished downloads as the clearing starts: their bytes
-    // go with the cache, so their records must too before the marker does
-    // (a record kept over a removal whose save failed would come back
-    // Ready with no files). One still running rewrites its files after.
-    let finished: Vec<String> = with_list(|l| {
-        l.iter()
-            .filter(|v| v.user == owner && v.ready())
-            .map(|v| v.item.clone())
-            .collect()
-    });
     let promise = wasm_bindgen_futures::future_to_promise(async move {
         let cleared = match JsFuture::from(delete).await {
-            Ok(_) => drop_records(&owner, &finished)
-                // A claim's: a download of the account still running could
-                // finish Ready over what the delete took. A returning
-                // account's own new download is what waits here instead.
-                .and_then(|()| {
-                    if claim {
-                        with_list(|l| super::kept_video::clearing_may_finish(l, &owner))
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|()| {
-                    mark_cleanup(&owner, false).map_err(|e| format!("cleanup list not saved: {e}"))
-                }),
+            // Read once the delete is done: a download that turned Ready
+            // meanwhile lost files to it and goes too.
+            Ok(_) => super::kept_video::settle_cleared_records(
+                &owner,
+                claim,
+                |f| with_list(|l| f(l)),
+                save,
+            )
+            .map_err(|e| format!("records not settled: {e}"))
+            .and_then(|()| {
+                mark_cleanup(&owner, false).map_err(|e| format!("cleanup list not saved: {e}"))
+            }),
             Err(e) => Err(describe(&e)),
         };
         CLEARING.with(|c| c.borrow_mut().remove(&owner));
@@ -266,13 +254,6 @@ fn start_clearing(user: &str, claim: bool) -> Result<js_sys::Promise, String> {
     });
     CLEARING.with(|c| c.borrow_mut().insert(user.to_owned(), promise.clone()));
     Ok(promise)
-}
-
-/// Drops `items` of `user` still listed, saved: Err when the save fails,
-/// which puts them back, so the cleanup stays on file and runs again.
-fn drop_records(user: &str, items: &[String]) -> Result<(), String> {
-    super::kept_video::drop_finished_records(user, items, |f| with_list(|l| f(l)), save)
-        .map_err(|e| format!("records not saved: {e}"))
 }
 
 /// Before anything is written to `user`'s cache: a delete of it still in
