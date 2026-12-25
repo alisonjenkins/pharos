@@ -256,18 +256,11 @@ fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
     Ok(promise)
 }
 
-/// Drops `items` of `user` still listed, saved: Err when the save fails, so
-/// the cleanup stays on file and runs again.
+/// Drops `items` of `user` still listed, saved: Err when the save fails,
+/// which puts them back, so the cleanup stays on file and runs again.
 fn drop_records(user: &str, items: &[String]) -> Result<(), String> {
-    let dropped = with_list(|l| {
-        let before = l.len();
-        l.retain(|v| !(v.user == user && v.ready() && items.contains(&v.item)));
-        before - l.len()
-    });
-    if dropped == 0 {
-        return Ok(());
-    }
-    save().map_err(|e| format!("records not saved: {e}"))
+    super::kept_video::drop_finished_records(user, items, |f| with_list(|l| f(l)), save)
+        .map_err(|e| format!("records not saved: {e}"))
 }
 
 /// Before anything is written to `user`'s cache: a delete of it still in
