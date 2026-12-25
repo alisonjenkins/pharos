@@ -589,14 +589,31 @@ pub trait TokenStore: Send + Sync {
         user: UserId,
     ) -> impl std::future::Future<Output = AuthResult<Vec<TokenRecord>>> + Send;
 
-    /// Revoke every token belonging to `user` whose `device_id` matches
-    /// the supplied value. Returns what the delete itself removed (rows,
+    /// Revoke every session (parentless token) belonging to `user` whose
+    /// `device_id` matches the supplied value; their children go with them
+    /// by the `parent_hash` cascade. A child's own device id is a reserved
+    /// label, not a device, so a session that happens to carry that id
+    /// never takes another session's children. Returns what the delete itself removed (rows,
     /// so the caller can 404 on a stale id, and the live sessions among
     /// them, for the audit).
     fn revoke_tokens_by_device(
         &self,
         user: UserId,
         device_id: &str,
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
+
+    /// [`TokenStore::revoke_tokens_by_device`] on behalf of the session
+    /// `caller` (any token of it) belongs to, checked in the same
+    /// statement: nothing goes unless that session is still live, is
+    /// `user`'s, and runs on another device than `device_id`. A user's own
+    /// "sign out this device" (051 FR-802), which neither a revocation of
+    /// the caller nor a sign-in landing meanwhile can turn on the caller's
+    /// own device.
+    fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
     ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// Revoke every session token `user` holds except `keep` (all of them

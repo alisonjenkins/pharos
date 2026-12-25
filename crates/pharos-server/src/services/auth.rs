@@ -517,6 +517,30 @@ pub async fn revoke_device_sessions(
     Ok(revoked)
 }
 
+/// [`revoke_device_sessions`] for a user signing out one of their own
+/// devices from the session `caller` belongs to: the store removes nothing
+/// unless that session is still live and on another device (checked in the
+/// delete itself).
+pub async fn revoke_device_sessions_for(
+    state: &AppState,
+    user: UserId,
+    device_id: &str,
+    caller: &str,
+) -> Result<pharos_core::Revoked, AuthError> {
+    let cause = RevokeCause::SignedOutByOwner;
+    let children = count_children(state, user, TokenSelector::Device(device_id), cause).await;
+    let revoked = state
+        .stores
+        .revoke_device_for(user, device_id, caller)
+        .await?;
+    if revoked.rows > 0 {
+        record_children_revoked(user, cause, children);
+        state.revocations.announce(user, cause);
+        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
+    }
+    Ok(revoked)
+}
+
 /// [`record_sessions_revoked`] for a revoke with `cause`, naming the account.
 async fn record_revoked_sessions(
     state: &AppState,

@@ -188,3 +188,19 @@ async fn delete_device_counts_only_the_sessions_it_removed() {
         "the admin's own device"
     );
 }
+
+/// A child token's label names no device: deletion takes sessions only, so
+/// it is refused rather than answered as a success that removed nothing
+/// (CR on batch #1618). Without the refusal the answer would be 204.
+#[actix_web::test]
+async fn delete_device_refuses_a_child_token_label() {
+    let f = seed_rich().await;
+    for id in ["pharos-native:media", "Pharos-Native:Manage"] {
+        let uri = format!("/Devices?id={id}");
+        assert_eq!(
+            send(&f, "DELETE", &uri, f.admin_token.as_str()).await,
+            400,
+            "{id}"
+        );
+    }
+}
