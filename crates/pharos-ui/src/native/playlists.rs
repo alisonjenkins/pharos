@@ -401,21 +401,10 @@ pub fn PlaylistScreen(id: String) -> Element {
         let Some(first) = items.first().cloned() else {
             return;
         };
-        let video = video_kind(first.kind);
-        let rest: Vec<Track> = items[1..]
-            .iter()
-            .filter(|i| video_kind(i.kind) == video)
-            .map(|i| {
-                if video {
-                    Track::video(i)
-                } else {
-                    Track::from(i)
-                }
-            })
-            .collect();
+        let (video, tracks) = play_tracks(&items, first.kind);
         platform::info(&format!(
             "pharos: ui_action=playlist.play video={video} queued={}",
-            rest.len()
+            tracks.len()
         ));
         let queue = if video {
             videos.map(|VideoQueueCtx(q, _)| q)
@@ -423,7 +412,7 @@ pub fn PlaylistScreen(id: String) -> Element {
             music.map(|QueueCtx(q)| q)
         };
         if let Some(mut queue) = queue {
-            queue.write().play_next(rest);
+            queue.write().play_next(tracks);
         }
         if let Some(nav) = nav {
             nav.0.call(Route::Watch(first.id));
@@ -592,6 +581,21 @@ pub fn queue_items(items: &[ItemRef]) -> Vec<ItemRef> {
         out.push(*id);
     }
     out
+}
+
+/// What Play on a playlist queues (051 FR-404): every entry of the first
+/// one's sort (songs, or films and episodes), the first one too. The
+/// player takes a song that starts at the queue's head out of the queue;
+/// one started from outside it would bring the rest of its album along
+/// after the list.
+pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
+    let video = video_kind(first);
+    let tracks = items
+        .iter()
+        .filter(|i| video_kind(i.kind) == video)
+        .map(|i| if video { Track::video(i) } else { Track::from(i) })
+        .collect();
+    (video, tracks)
 }
 
 /// Save as playlist, in the queue panel (051 FR-404): a name, then the
@@ -849,5 +853,26 @@ mod tests {
             added_line("Song A", "Road trip"),
             "Added Song A to Road trip."
         );
+    }
+
+    /// Play plays the list and only the list: the first song starts at the
+    /// queue's head, so no album tail joins after the list's songs.
+    #[test]
+    fn play_queues_the_list_without_an_album_tail() {
+        let list = [
+            item(2, "Song B", ItemKind::Audio),
+            item(3, "Song C", ItemKind::Audio),
+            item(9, "Clip", ItemKind::Movie),
+            item(1, "Song A", ItemKind::Audio),
+        ];
+        let (video, tracks) = play_tracks(&list, ItemKind::Audio);
+        assert!(!video);
+        let mut q = super::super::queue::Queue::default();
+        q.play_next(tracks);
+        // Song B's album goes on with Song C, which would follow the list.
+        let album_after = [item(3, "Song C", ItemKind::Audio)];
+        q.started(ItemRef::Real(2), Some(&album_after), 0);
+        let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![ItemRef::Real(3), ItemRef::Real(1)]);
     }
 }

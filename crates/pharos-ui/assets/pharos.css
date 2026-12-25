@@ -188,9 +188,21 @@ body {
 .pharos-queue-save-form .pharos-input {
   flex: 1 1 10rem;
   min-width: 0;
+  box-sizing: border-box;
+  padding: 0.5rem 0.7rem;
+  border: var(--px-border) solid var(--px-color-border);
+  border-radius: var(--px-radius);
+  background: var(--px-color-bg);
+  color: var(--px-color-fg);
+  font: inherit;
 }
 .pharos-queue-save-form {
   padding: 0.25rem 0;
+}
+/* A chip beside Mix, not a full-width bar across the panel. */
+.pharos-queue-save {
+  align-self: flex-start;
+  margin: 0 0 0.5rem;
 }
 .pharos-mix-tile-kind {
   text-transform: uppercase;
