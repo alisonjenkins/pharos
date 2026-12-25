@@ -79,7 +79,12 @@ impl Known {
                         self.0.clear();
                     }
                     let state = (*played, *favorite, *play_count, *position_ms > 0);
-                    if self.0.insert(*id, state) != Some(state) {
+                    // A place taken away from an unwatched item (a Remove
+                    // from Continue watching) always reloads: a background
+                    // flush can have given it a place again unannounced, so
+                    // the remembered "no place" may be stale (CR).
+                    let removed = !*played && *position_ms == 0;
+                    if self.0.insert(*id, state) != Some(state) || removed {
                         refresh.user_data = true;
                     }
                 }
@@ -336,7 +341,11 @@ mod tests {
         let mut known = Known::default();
         known.plan(&[user_data(1, false, 1_200_000)]);
         assert!(known.plan(&[user_data(1, false, 0)]).user_data, "removed");
-        assert!(!known.plan(&[user_data(1, false, 0)]).any());
+        // Removed again after a place came back unannounced: reloads.
+        assert!(
+            known.plan(&[user_data(1, false, 0)]).user_data,
+            "removed again"
+        );
         assert!(
             known.plan(&[user_data(1, false, 1_200_000)]).user_data,
             "undone"

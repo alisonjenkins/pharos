@@ -134,7 +134,7 @@ body {
    (CR): the effect ends at once while its menu is open. Where :has() is not
    supported the menu sits off for the effect's last moments only. */
 .pharos-arrive:has(.pharos-tile-menu) {
-  animation: none;
+  animation: none !important;
 }
 .pharos-tile-menu {
   position: fixed;
