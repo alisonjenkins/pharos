@@ -303,6 +303,18 @@ pub trait VideoStore: Send + Sync {
     fn owners(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Why the store cannot tell whose downloads it holds (its index
+    /// could not be read), or None. A claim then removes nothing and
+    /// records nobody. None by default.
+    fn inventory_error(&self) -> Option<String> {
+        None
+    }
+    /// A claim's removal of another account's download (051 FR-803), after
+    /// [`Self::forget_account`]: a store that clears the account's storage
+    /// whole drops only the record here. [`Self::remove`] by default.
+    fn forget_record(&self, user: &str, item: &str) {
+        self.remove(user, item);
+    }
     /// Before a claim removes the downloads of `user` (051 FR-803): drop
     /// whatever storage the store keeps for that account, recording the
     /// cleanup durably first, so one that does not finish is listed by
