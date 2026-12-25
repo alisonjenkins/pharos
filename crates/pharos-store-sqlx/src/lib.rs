@@ -238,8 +238,15 @@ pub(crate) mod auth_token {
                 last_used_unix_secs: last_used,
             });
         }
-        out.sort_by_key(|d| {
-            std::cmp::Reverse(d.last_used_unix_secs.unwrap_or(d.signed_in_at_unix_secs))
+        // Ties (one second's resolution) break by device id, so the order
+        // never rests on the rows' own.
+        out.sort_by(|a, b| {
+            let at = |d: &pharos_core::SessionRecord| {
+                d.last_used_unix_secs.unwrap_or(d.signed_in_at_unix_secs)
+            };
+            at(b)
+                .cmp(&at(a))
+                .then_with(|| a.device_id.cmp(&b.device_id))
         });
         out
     }
