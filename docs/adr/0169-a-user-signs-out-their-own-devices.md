@@ -74,7 +74,12 @@ them, from Settings → Devices, over the native API:
   1. Stop every replica of the new version and keep it from restarting
      (scale the Deployment to zero, or suspend what reconciles it). A
      replica left running fails its device-list queries once the columns
-     are gone, and one that restarts applies 0085 again.
+     are gone, and one that restarts applies 0085 again. The scan CronJob
+     runs the same startup migrations on the same store, so suspend it
+     too and move its image with the server's: an old-image scan job
+     refuses a database with 0085 applied, and a new-image one applies it
+     again after the rollback. This holds for every migration, not this
+     one alone.
   2. Run the three statements in one transaction, so an interrupted
      session leaves the schema and the migration record as they were.
      Both backends run `DROP COLUMN` inside a transaction:
