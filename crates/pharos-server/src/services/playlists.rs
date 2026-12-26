@@ -7,8 +7,8 @@
 //! refusal logs the offending value.
 
 use pharos_core::{
-    MediaId, MediaItem, MediaKind, MediaStore, Playlist, PlaylistStore, User, UserDataStore,
-    UserItemData,
+    DomainError, MediaId, MediaItem, MediaKind, MediaStore, Playlist, PlaylistStore, User,
+    UserDataStore, UserItemData,
 };
 use pharos_jellyfin_api::dto::WireId;
 
@@ -229,11 +229,14 @@ async fn resolve_items(
                 if check_item(state, user, id, "playlist").await.is_err() {
                     return Err(invalid(format!("item={id} reason=hidden")));
                 }
-                let item = state
-                    .stores
-                    .get(id)
-                    .await
-                    .map_err(|_| invalid(format!("item={id} reason=not_found")))?;
+                let item = state.stores.get(id).await.map_err(|e| match e {
+                    // A store that fails is not a bad item (CR #1618).
+                    DomainError::NotFound(_) => invalid(format!("item={id} reason=not_found")),
+                    e => (
+                        PlaylistError::Store(e),
+                        format!("item={id} reason=store_failed"),
+                    ),
+                })?;
                 if item.kind == MediaKind::Book {
                     return Err(invalid(format!("item={id} reason=book")));
                 }
