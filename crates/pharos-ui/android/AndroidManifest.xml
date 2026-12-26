@@ -4,6 +4,8 @@
      its app_name is the bin name in Pascal case, "PharosTv". -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 051 FR-206: keep the screen on under lyrics, karaoke and the visualiser. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
