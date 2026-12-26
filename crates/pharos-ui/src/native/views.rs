@@ -1564,10 +1564,14 @@ pub fn PosterTile(
         && !read
         && !super::tile_menu::actions(&item, rail, queues).is_empty();
     let mut menu = use_signal(|| None::<MenuAt>);
+    // Once its menu has been open the tile's arrival effect stays off: put
+    // back on close, it would start again and the tile blink (CR #1618).
+    let mut menu_seen = use_signal(|| false);
     let tile_id = super::tile_menu::tile_id(item.id, rail);
     let close_to = tile_id.clone();
     let close_menu = move |_| {
         menu.set(None);
+        menu_seen.set(true);
         super::focus_after_render(close_to.clone());
     };
     let to = if read {
@@ -1686,6 +1690,9 @@ pub fn PosterTile(
         }
         if let Some(at) = menu() {
             super::tile_menu::TileMenu { item: item.clone(), rail, at, on_close: close_menu }
+        }
+        if menu_seen() {
+            span { class: "pharos-arrive-done", hidden: true }
         }
     }
 }
