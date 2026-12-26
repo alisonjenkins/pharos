@@ -175,7 +175,9 @@ async fn the_newer_play_wins() {
         text.contains("offline progress")
             && text.contains(&format!("media.id={FILM}"))
             && text.contains("verdict=\"older\"")
-            && text.contains("held_at="),
+            && text.contains("held_at=")
+            && text.contains(&format!("sent_at_ms={two_hours_ago}"))
+            && text.contains(&format!("sent_at={}", two_hours_ago / 1000)),
         "{text}"
     );
 }

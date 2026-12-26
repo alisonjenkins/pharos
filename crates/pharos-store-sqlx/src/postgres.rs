@@ -4295,6 +4295,53 @@ impl UserDataStore for PostgresStore {
         }
     }
 
+    #[tracing::instrument(skip(self, play), fields(user.id = %user.0, media.id = %item))]
+    async fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: pharos_core::OfflinePlay,
+    ) -> DomainResult<Option<UserItemData>> {
+        let id_bytes = user.0.as_bytes().to_vec();
+        let item_i64 = media_id_i64(item)?;
+        let pos = if play.finished {
+            0
+        } else {
+            play.position_ticks
+        };
+        let pos_i64 = i64::try_from(pos)
+            .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
+        let finished = i32::from(play.finished);
+        // The inserted row is the play on its own: played and a count of 1
+        // when finished. On conflict those columns carry the increment.
+        let row: Option<PgUserDataRow> = sqlx::query_as(
+            "INSERT INTO user_data
+               (user_id, item_id, played, play_count, last_played_position_ticks,
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
+             VALUES ($1, $2, $3, $3, $4, 0, $5, NULL, NULL)
+             ON CONFLICT (user_id, item_id) DO UPDATE SET
+               played = GREATEST(user_data.played, EXCLUDED.played),
+               play_count = user_data.play_count + EXCLUDED.play_count,
+               last_played_position_ticks = EXCLUDED.last_played_position_ticks,
+               last_played_at = EXCLUDED.last_played_at
+             WHERE user_data.last_played_at < EXCLUDED.last_played_at
+               AND NOT ($6 AND user_data.played = 1
+                        AND user_data.last_played_position_ticks = 0)
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(id_bytes)
+        .bind(item_i64)
+        .bind(finished)
+        .bind(pos_i64)
+        .bind(play.at)
+        .bind(play.finished && play.at_moved)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(row.map(row_to_user_data))
+    }
+
     #[tracing::instrument(skip(self, data), fields(user.id = %user.0, media.id = %item))]
     async fn set_user_data(
         &self,
