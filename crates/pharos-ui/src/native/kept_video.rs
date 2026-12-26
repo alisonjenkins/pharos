@@ -309,6 +309,17 @@ pub trait VideoStore: Send + Sync {
     fn forget_account(&self, user: &str) {
         let _ = user;
     }
+    /// The accounts whose [`Self::forget_account`] has not finished: a claim
+    /// over any of them is not complete. None by default.
+    fn pending_cleanup(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Tries each pending [`Self::forget_account`] again, except for
+    /// `except`, the account signing in, whose pending cleanup is dropped.
+    /// Nothing by default.
+    fn retry_cleanup(&self, except: &str) {
+        let _ = except;
+    }
     /// Note where the viewer stopped, for the next offline start.
     fn save_position(&self, user: &str, item: &str, position_ms: u64);
     fn cap_bytes(&self) -> u64;
