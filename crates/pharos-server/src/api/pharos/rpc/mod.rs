@@ -140,6 +140,9 @@ pub struct ConnectionCtx {
     max_per_user: u32,
     /// `[server.native_api].media_token_ttl_secs`, for `Session.mediaToken`.
     media_token_ttl_secs: std::cell::Cell<u32>,
+    /// The app the upgrade came from, as a sign-in on this connection
+    /// records it for Settings → Devices (051 FR-801).
+    client: RefCell<String>,
     slot: RefCell<limits::Slot>,
     /// Every token a `resume` succeeded with, and its user, re-checked while
     /// the connection lives so revoking one ends it (T025a, T025).
@@ -162,6 +165,9 @@ pub struct ConnectionCtx {
     pub(crate) subscriptions: events::Subscriptions,
 }
 
+/// The app a native sign-in names when its upgrade said nothing readable.
+pub const DEFAULT_CLIENT: &str = "Pharos app";
+
 /// The media token lifetime of a connection nobody configured: the config
 /// default (six hours).
 const DEFAULT_MEDIA_TOKEN_TTL_SECS: u32 = 21_600;
@@ -182,6 +188,7 @@ impl ConnectionCtx {
             limits: limits.clone(),
             max_per_user,
             media_token_ttl_secs: std::cell::Cell::new(DEFAULT_MEDIA_TOKEN_TTL_SECS),
+            client: RefCell::new(DEFAULT_CLIENT.to_owned()),
             slot: RefCell::new(slot),
             resumed: RefCell::new(Vec::new()),
             ended: RefCell::new(Vec::new()),
@@ -190,6 +197,16 @@ impl ConnectionCtx {
             on_close: RefCell::new(Vec::new()),
             subscriptions: events::Subscriptions::default(),
         }))
+    }
+
+    /// Sets the app a sign-in on this connection records, from the
+    /// upgrade's `User-Agent` (051 FR-801).
+    pub fn set_client(&self, client: String) {
+        *self.client.borrow_mut() = client;
+    }
+
+    pub(crate) fn client(&self) -> String {
+        self.client.borrow().clone()
     }
 
     /// Sets the lifetime `Session.mediaToken` gives its tokens, from

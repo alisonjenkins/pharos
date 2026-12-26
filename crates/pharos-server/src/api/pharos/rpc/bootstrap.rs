@@ -243,7 +243,10 @@ impl server::bootstrap::Handler for Bootstrap {
             &name,
             &password,
             self.ctx.client_ip,
-            &device_id,
+            crate::services::auth::NewDevice {
+                id: &device_id,
+                client: &self.ctx.client(),
+            },
             |user| self.admit_user(user),
         )
         .await;
@@ -323,9 +326,13 @@ impl server::bootstrap::Handler for Bootstrap {
         results: &mut wire::QuickConnectPollResults,
     ) -> Result<(), capnp::Error> {
         let secret = params.get()?.get_secret()?.to_string().unwrap_or_default();
-        let login = quick_connect_login(&self.state, LoginTransport::Rpc, &secret, |user| {
-            self.admit_user(user)
-        })
+        let login = quick_connect_login(
+            &self.state,
+            LoginTransport::Rpc,
+            &secret,
+            &self.ctx.client(),
+            |user| self.admit_user(user),
+        )
         .await;
         let result = results.get().init_result();
         match login {
