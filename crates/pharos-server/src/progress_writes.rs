@@ -448,7 +448,7 @@ impl ProgressCoalescer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_mut(&(key.user, key.item))
             {
-                parked.push((key.clone(), progress));
+                parked.push((key.clone(), progress, taken));
             }
             return;
         }
@@ -468,7 +468,9 @@ impl ProgressCoalescer {
 }
 
 /// Per provisional fence, the reports parked with it.
-type ParkedReports = HashMap<(UserId, MediaId), Vec<(ProgressKey, PlaybackProgress)>>;
+/// Each keeps when it was taken, so a rollback can check it against the
+/// fence it restores.
+type ParkedReports = HashMap<(UserId, MediaId), Vec<(ProgressKey, PlaybackProgress, Instant)>>;
 
 /// A Remove's hold on one item's progress: see [`ProgressCoalescer::fence`].
 #[must_use = "dropped uncommitted, a fence lifts itself"]
@@ -534,6 +536,14 @@ impl Drop for Fence<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(self.user, self.item))
             .unwrap_or_default();
+        // A parked report taken before an earlier fence that landed stays
+        // out: put back, the next flush would take it afresh and write a
+        // place that earlier Remove cleared (CR #1618).
+        let parked: Vec<_> = parked
+            .into_iter()
+            .filter(|(key, _, taken)| !self.coalescer.fenced_locked(key, *taken))
+            .map(|(key, progress, _)| (key, progress))
+            .collect();
         // What was set aside was held at the fence, newer than what a flush
         // had already taken, so it goes back first and wins.
         for (key, progress) in self.set_aside.drain(..).chain(parked) {
@@ -1105,6 +1115,26 @@ mod tests {
         assert!(c.take_all().is_empty());
         c.hold_taken(&k, report(120, 120), mark);
         assert!(c.take_all().is_empty(), "a committed fence parks nothing");
+    }
+
+    /// A report taken before Remove A landed, parked behind Remove B that
+    /// then failed (CR #1618): B's rollback puts back A's fence and the
+    /// report stays out, as A cleared what it would write. Disarm check:
+    /// with the rollback restoring every parked report, it comes back.
+    #[tokio::test]
+    async fn a_failed_remove_does_not_bring_back_what_an_earlier_one_fenced() {
+        let (c, t0) = coalescer();
+        let k = key("a");
+        tick(&c, &k, t0, 100, false);
+        tick(&c, &k, at(t0, 10), 110, false);
+        let (taken, mark) = c.take_due_marked(at(t0, 30));
+        assert_eq!(taken.len(), 1);
+        c.fence(k.user, k.item).await.commit();
+        let b = c.fence(k.user, k.item).await;
+        c.hold_taken(&k, taken[0].1, mark);
+        drop(b);
+        assert!(c.take_all().is_empty(), "Remove A's fence still holds it");
+        assert!(c.fenced_after(&k, mark));
     }
 
     #[test]
