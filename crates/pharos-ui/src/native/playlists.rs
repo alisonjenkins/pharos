@@ -593,7 +593,13 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
     let tracks = items
         .iter()
         .filter(|i| video_kind(i.kind) == video)
-        .map(|i| if video { Track::video(i) } else { Track::from(i) })
+        .map(|i| {
+            if video {
+                Track::video(i)
+            } else {
+                Track::from(i)
+            }
+        })
         .collect();
     (video, tracks)
 }
