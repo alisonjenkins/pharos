@@ -293,6 +293,11 @@ impl Queue {
         &self.upcoming
     }
 
+    /// The song the queue was last told started, if any.
+    pub fn current(&self) -> Option<ItemRef> {
+        self.current
+    }
+
     /// How many songs have been started through [`Queue::started`].
     pub fn starts(&self) -> u64 {
         self.starts
