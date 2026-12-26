@@ -309,3 +309,37 @@ async fn each_device_signed_out_is_counted_and_audited() {
         "this device was not revoked: {text}"
     );
 }
+
+/// A caller whose own session was revoked after it was let in has no
+/// device to tell apart from the one named, so nothing goes: the other
+/// sign-in on its device stays (CR on batch #1618). Disarm check: with a
+/// missing device passing the self check, "phone" is signed out.
+#[actix_web::test]
+async fn a_caller_signed_out_meanwhile_signs_out_nothing() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let fx = seed_rich().await;
+    let phone = fx.state.stores.issue(fx.user_id, "phone").await.unwrap();
+    let refused = pharos_server::services::devices::sign_out_device(
+        &fx.state,
+        fx.user_id,
+        "user",
+        "a-token-revoked-meanwhile",
+        "phone",
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(pharos_server::services::devices::SignOutError::NotFound(_))
+    ));
+    assert!(fx.state.stores.resolve(phone.0.expose()).await.is_ok());
+    assert_eq!(
+        counter(
+            &snapshotter,
+            "pharos_device_sign_out_refused_total",
+            &[("reason", "caller_signed_out")],
+        ),
+        1
+    );
+}

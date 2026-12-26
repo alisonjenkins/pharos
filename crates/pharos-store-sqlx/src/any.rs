@@ -2293,6 +2293,18 @@ impl TokenStore for AnyStore {
         }
     }
 
+    async fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
+        match self {
+            AnyStore::Sqlite(s) => s.revoke_device_for(user, device_id, caller).await,
+            AnyStore::Postgres(p) => p.revoke_device_for(user, device_id, caller).await,
+        }
+    }
+
     async fn revoke_sessions_except(
         &self,
         user: UserId,

@@ -188,3 +188,97 @@ async fn delete_device_counts_only_the_sessions_it_removed() {
         "the admin's own device"
     );
 }
+
+/// A parentless session under a child token's label (an older client's) is
+/// deleted like any device, in the same request as a normal one, while
+/// another session's child carrying that label stays: deletion takes
+/// sessions, never children (CR on batch #1618).
+#[actix_web::test]
+async fn delete_device_takes_a_legacy_session_under_a_child_label_only() {
+    use pharos_core::{TokenScope, TokenStore, UserStore};
+    let f = seed_rich().await;
+    let uid = f.state.stores.list().await.unwrap()[0].id;
+    let legacy = f
+        .state
+        .stores
+        .issue(uid, "pharos-native:manage")
+        .await
+        .unwrap();
+    let dev = f.state.stores.issue(uid, "dev-a").await.unwrap();
+    let parent = f
+        .state
+        .stores
+        .issue_with_ttl(uid, "phone", 3600, TokenScope::Full)
+        .await
+        .unwrap();
+    let child = f
+        .state
+        .stores
+        .issue_child_with_ttl(
+            uid,
+            "pharos-native:manage",
+            3600,
+            TokenScope::Full,
+            &parent.id,
+        )
+        .await
+        .unwrap();
+    let uri = "/Devices?id=pharos-native:manage&id=dev-a";
+    assert_eq!(send(&f, "DELETE", uri, f.admin_token.as_str()).await, 204);
+    assert!(f.state.stores.resolve(legacy.0.expose()).await.is_err());
+    assert!(f.state.stores.resolve(dev.0.expose()).await.is_err());
+    assert!(f
+        .state
+        .stores
+        .resolve(child.secret.0.expose())
+        .await
+        .is_ok());
+}
+
+/// An admin deleting their own device with a manage token (a child under a
+/// label) is the admin signing themself out: the label resolves to its
+/// session's device (CR on batch #1618). With `device_for_token` the
+/// label never matched and it counted by=admin.
+#[actix_web::test]
+async fn delete_device_with_a_manage_token_counts_the_admins_own_device() {
+    use metrics_util::debugging::DebuggingRecorder;
+    use pharos_core::{TokenScope, TokenStore};
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let f = seed_rich().await;
+    let resolved = f
+        .state
+        .stores
+        .resolve(f.admin_token.as_str())
+        .await
+        .unwrap();
+    let admin_session = f
+        .state
+        .stores
+        .issue_with_ttl(resolved, "admin-laptop", 3600, TokenScope::Full)
+        .await
+        .unwrap();
+    let manage = f
+        .state
+        .stores
+        .issue_child_with_ttl(
+            resolved,
+            "pharos-native:manage",
+            3600,
+            TokenScope::Full,
+            &admin_session.id,
+        )
+        .await
+        .unwrap();
+    let status = send(
+        &f,
+        "DELETE",
+        "/Devices?id=admin-laptop",
+        manage.secret.0.expose(),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert_eq!(revoked_by(&snapshotter, "user"), 1);
+    assert_eq!(revoked_by(&snapshotter, "admin"), 0);
+}
