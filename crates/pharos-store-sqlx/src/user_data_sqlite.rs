@@ -89,6 +89,50 @@ impl UserDataStore for SqliteStore {
         }
     }
 
+    #[tracing::instrument(skip(self, play), fields(user.id = %user.0, media.id = %item))]
+    async fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: pharos_core::OfflinePlay,
+    ) -> DomainResult<Option<UserItemData>> {
+        let id_bytes = user.0.as_bytes().to_vec();
+        let item_i64 = media_id_i64(item)?;
+        let pos = if play.finished {
+            0
+        } else {
+            play.position_ticks
+        };
+        let pos_i64 = i64::try_from(pos)
+            .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
+        // The inserted row is the play on its own: played and a count of 1
+        // when finished. On conflict those columns carry the increment.
+        let row: Option<UserDataRow> = sqlx::query_as(
+            "INSERT INTO user_data
+               (user_id, item_id, played, play_count, last_played_position_ticks,
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
+             VALUES (?, ?, ?, ?, ?, 0, ?, NULL, NULL)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+               played = MAX(user_data.played, excluded.played),
+               play_count = user_data.play_count + excluded.play_count,
+               last_played_position_ticks = excluded.last_played_position_ticks,
+               last_played_at = excluded.last_played_at
+             WHERE user_data.last_played_at < excluded.last_played_at
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(id_bytes)
+        .bind(item_i64)
+        .bind(i64::from(play.finished))
+        .bind(i64::from(play.finished))
+        .bind(pos_i64)
+        .bind(play.at)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(row_to_data))
+    }
+
     #[tracing::instrument(skip(self, data), fields(user.id = %user.0, media.id = %item))]
     async fn set_user_data(
         &self,
