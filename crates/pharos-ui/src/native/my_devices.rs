@@ -256,10 +256,26 @@ pub fn without(devices: Vec<MyDevice>, device_id: &str) -> Vec<MyDevice> {
     devices.into_iter().filter(|d| d.id != device_id).collect()
 }
 
+/// `devices` with only this one left, as a successful "Sign out everywhere
+/// else" leaves the list.
+pub fn only_current(devices: Vec<MyDevice>) -> Vec<MyDevice> {
+    devices.into_iter().filter(|d| d.current).collect()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn everywhere_else_leaves_only_this_device() {
+        let left = only_current(vec![
+            device("a", false, &[]),
+            device("b", true, &[]),
+            device("c", false, &[]),
+        ]);
+        assert_eq!(left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
 
     fn device(id: &str, current: bool, converted: &[&str]) -> MyDevice {
         MyDevice {
