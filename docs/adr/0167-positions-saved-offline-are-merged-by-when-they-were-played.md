@@ -37,6 +37,12 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   and then written, so a play another replica stores meanwhile is never
   overwritten. Otherwise nothing is stored and the answer is `older` with
   the state held (V1569).
+- The comparison is with the stored row, not with a live report the server
+  holds back and has not written yet (`progress_writes`). That report is
+  written later only when it is newer than the row it finds
+  (`only_if_newer`), so whichever play is newer wins in the end: a newer
+  held report replaces an offline record stored before it, and an offline
+  record newer than the held report keeps it out.
 - A finished record put at now (no time, or one ahead of the server's
   clock) over a row already finished counts no second play: it cannot be
   told from its own retry after a lost answer, whose time moves to a later
