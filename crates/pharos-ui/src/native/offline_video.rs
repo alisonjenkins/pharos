@@ -1017,9 +1017,10 @@ pub const DOWNLOADS_OWNER_KEY: &str = "pharos.video_owner";
 /// What a sign-in did to the downloads already on the device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OwnerVerdict {
-    /// The same account, or nobody's before: everything stays.
+    /// The same account, or nobody else's on the device: everything stays.
     Kept,
-    /// Another account's, all removed: `count` were.
+    /// Another account's, all removed: `count` were (`previous` names the
+    /// accounts, comma-separated).
     Removed { previous: String, count: usize },
     /// Another account's, but `left` of them were still listed after the
     /// removals: the previous owner stays on file, so the next sign-in
@@ -1027,34 +1028,47 @@ pub(crate) enum OwnerVerdict {
     Incomplete { previous: String, left: usize },
 }
 
-/// The downloads `user`'s sign-in leaves, given the account that held them
-/// (`owner`): another account's are removed with `remove`, one by one, and
-/// listed again to confirm they went (a store's `remove` can keep a record
-/// it could not delete).
+/// The downloads `user`'s sign-in leaves, given the account on file as
+/// their owner (`owner`). Another account's are removed with `remove`, one
+/// by one, and listed again to confirm they went (a store's `remove` can
+/// keep a record it could not delete). With no owner on file (a device
+/// upgraded from before the marker), the accounts that hold anything on the
+/// device (`on_device`) are the previous owners: an unrecorded owner is not
+/// the same as no downloads.
 pub(crate) fn claim_downloads_from(
     owner: Option<&str>,
     user: &str,
+    on_device: impl FnOnce() -> Vec<String>,
     items_of: impl Fn(&str) -> Vec<String>,
     mut remove: impl FnMut(&str, &str),
 ) -> OwnerVerdict {
-    match owner.filter(|o| !o.is_empty() && *o != user) {
-        None => OwnerVerdict::Kept,
-        Some(previous) => {
-            let items = items_of(previous);
-            for item in &items {
-                remove(previous, item);
-            }
-            match items_of(previous).len() {
-                0 => OwnerVerdict::Removed {
-                    previous: previous.to_owned(),
-                    count: items.len(),
-                },
-                left => OwnerVerdict::Incomplete {
-                    previous: previous.to_owned(),
-                    left,
-                },
-            }
+    let previous: Vec<String> = match owner.filter(|o| !o.is_empty()) {
+        Some(o) if o == user => return OwnerVerdict::Kept,
+        Some(o) => vec![o.to_owned()],
+        None => {
+            let mut all = on_device();
+            all.retain(|u| !u.is_empty() && u != user);
+            all.sort();
+            all.dedup();
+            all
         }
+    };
+    if previous.is_empty() {
+        return OwnerVerdict::Kept;
+    }
+    let mut count = 0;
+    for p in &previous {
+        let items = items_of(p);
+        for item in &items {
+            remove(p, item);
+        }
+        count += items.len();
+    }
+    let left: usize = previous.iter().map(|p| items_of(p).len()).sum();
+    let previous = previous.join(",");
+    match left {
+        0 => OwnerVerdict::Removed { previous, count },
+        left => OwnerVerdict::Incomplete { previous, left },
     }
 }
 
@@ -1077,13 +1091,35 @@ fn write_owner(user: &str) -> Result<(), String> {
 
 thread_local! {
     /// Set by a sign-in this page or app made itself (the form or Quick
-    /// Connect answered yes), and taken by the next account it learns.
-    /// Only such a sign-in may remove another account's downloads: a
-    /// resume, a reconnect, or another tab's late answer never does.
+    /// Connect answered yes), and taken by the next account it learns, on
+    /// the UI thread. Only such a sign-in may remove another account's
+    /// downloads: a resume, a reconnect, or another tab's late answer never
+    /// does.
     static FRESH_SIGN_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// An account that signed in before the download store was published:
-    /// its claim runs at publication, before anything resumes.
+}
+
+/// An account that signed in before the download store was published: its
+/// claim runs at publication, before anything resumes. Process-wide, like
+/// [`RESUME_OWED`]: a native host may publish the store from another thread.
+#[cfg(not(test))]
+static CLAIM_OWED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
     static CLAIM_OWED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_claim_owed<R>(f: impl FnOnce(&mut Option<String>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        f(&mut CLAIM_OWED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+    #[cfg(test)]
+    {
+        CLAIM_OWED.with(|o| f(&mut o.borrow_mut()))
+    }
 }
 
 /// A sign-in made here just succeeded (051 FR-803): the account it names
@@ -1093,11 +1129,11 @@ pub fn note_fresh_sign_in() {
 }
 
 /// On a sign-in made here: when the downloads on this device are another
-/// account's, they go (051 FR-803, V1598); the same account's stay. The
-/// owner on file moves to `user` only once the previous owner's are gone,
-/// so a removal that fails, or a store not published yet, leaves the claim
-/// owed. Logged with its verdict either way. An owner that cannot be read
-/// removes nothing.
+/// account's, they go (051 FR-803, V1598), with that account's queued
+/// downloads; the same account's stay. The owner on file moves to `user`
+/// only once the previous owner's are gone, so a removal that fails, or a
+/// store not published yet, leaves the claim owed. Logged with its verdict
+/// either way. An owner that cannot be read removes nothing.
 fn claim_downloads(user: &str) {
     let owner = match read_owner() {
         Ok(owner) => owner,
@@ -1109,23 +1145,46 @@ fn claim_downloads(user: &str) {
         }
     };
     let Some(store) = store() else {
-        if owner.as_deref().is_some_and(|o| !o.is_empty() && o != user) {
-            CLAIM_OWED.with(|c| *c.borrow_mut() = Some(user.to_owned()));
-            super::platform::info(&format!(
-                "pharos: downloads owner verdict=owed reason=store_not_published user={user}"
-            ));
+        if owner.as_deref() == Some(user) {
             return;
         }
-        if owner.as_deref() != Some(user) {
-            record_owner(user);
+        // No store to read, so nothing can be told kept or removed: the
+        // claim waits for publication, whoever was on file.
+        with_claim_owed(|c| *c = Some(user.to_owned()));
+        super::platform::info(&format!(
+            "pharos: downloads owner verdict=owed reason=store_not_published user={user}"
+        ));
+        // Published meanwhile, on another thread, after its settle looked:
+        // settle here (whichever takes the claim runs it, once).
+        if store().is_some() {
+            settle_owed_claim();
         }
         return;
     };
     let verdict = claim_downloads_from(
         owner.as_deref(),
         user,
-        |u| store.videos(u).into_iter().map(|v| v.item).collect(),
-        |u, item| store.remove(u, item),
+        || {
+            let mut all = store.owners();
+            all.extend(queued_downloads().into_iter().map(|(u, _)| u));
+            all
+        },
+        // Read afresh each time: the second read confirms the removals.
+        |u| {
+            let mut items: Vec<String> = store.videos(u).into_iter().map(|v| v.item).collect();
+            items.extend(
+                queued_downloads()
+                    .iter()
+                    .filter(|(q, i)| q == u && !items.contains(i))
+                    .map(|(_, i)| i.clone())
+                    .collect::<Vec<_>>(),
+            );
+            items
+        },
+        |u, item| {
+            store.remove(u, item);
+            forget_queued(u, item);
+        },
     );
     match &verdict {
         OwnerVerdict::Kept => super::platform::info(&format!(
@@ -1148,6 +1207,30 @@ fn claim_downloads(user: &str) {
     }
 }
 
+/// Every queued download, as `(account, item)`: the claim removes another
+/// account's entries too, records or not, so none restarts when that
+/// account signs in again.
+fn queued_downloads() -> Vec<(String, String)> {
+    #[cfg(test)]
+    if let Some(q) = tests::QUEUED.with(|q| q.borrow().clone()) {
+        return q;
+    }
+    super::download_driver::queued_downloads()
+}
+
+fn forget_queued(user: &str, item: &str) {
+    #[cfg(test)]
+    if tests::QUEUED.with(|q| q.borrow().is_some()) {
+        tests::QUEUED.with(|q| {
+            if let Some(q) = q.borrow_mut().as_mut() {
+                q.retain(|(u, i)| !(u == user && i == item));
+            }
+        });
+        return;
+    }
+    super::download_driver::forget_for_another_account(user, item);
+}
+
 fn record_owner(user: &str) {
     if let Err(e) = write_owner(user) {
         super::platform::warn(&format!(
@@ -1159,7 +1242,7 @@ fn record_owner(user: &str) {
 /// The claim a sign-in left owed for want of a store, run once the store
 /// is published, while that account is still the one signed in.
 fn settle_owed_claim() {
-    let Some(user) = CLAIM_OWED.with(|c| c.borrow_mut().take()) else {
+    let Some(user) = with_claim_owed(Option::take) else {
         return;
     };
     if with_id(|st| st.identity == Identity::User(user.clone())) {
@@ -1663,6 +1746,9 @@ pub(crate) mod tests {
         /// The downloads' owner on file, in place of the platform's: `None`
         /// leaves the seam off, `Some(owner)` is what is stored.
         pub(super) static OWNER: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+        /// The saved download queue as `(account, item)`, in place of the
+        /// platform's: `None` leaves the seam off.
+        pub(super) static QUEUED: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
     }
 
     /// 051 FR-803 (V1598): a sign-in by another account removes the
@@ -1679,7 +1765,7 @@ pub(crate) mod tests {
         };
         let mut removed = Vec::new();
         assert_eq!(
-            claim_downloads_from(Some("alice"), "bob", listed, |u, i| {
+            claim_downloads_from(Some("alice"), "bob", Vec::new, listed, |u, i| {
                 removed.push(format!("{u}/{i}"));
                 alice.borrow_mut().retain(|x| x != i);
             }),
@@ -1695,7 +1781,7 @@ pub(crate) mod tests {
         };
         // A removal the store could not make is not counted as made.
         assert_eq!(
-            claim_downloads_from(Some("alice"), "bob", held, |_, _| {}),
+            claim_downloads_from(Some("alice"), "bob", Vec::new, held, |_, _| {}),
             OwnerVerdict::Incomplete {
                 previous: "alice".into(),
                 left: 2
@@ -1704,12 +1790,90 @@ pub(crate) mod tests {
         let mut none = 0;
         for owner in [Some("alice"), None, Some("")] {
             assert_eq!(
-                claim_downloads_from(owner, "alice", held, |_, _| none += 1),
+                claim_downloads_from(
+                    owner,
+                    "alice",
+                    || vec!["alice".to_owned()],
+                    held,
+                    |_, _| none += 1
+                ),
                 OwnerVerdict::Kept,
                 "{owner:?}"
             );
         }
         assert_eq!(none, 0, "the same account's downloads stay");
+    }
+
+    /// A device upgraded from before the owner marker: no owner on file is
+    /// not "no downloads". Whoever holds anything else on the device is the
+    /// previous owner. Disarm check: with `on_device` ignored, the verdict
+    /// is `Kept` and carol's download stays.
+    #[test]
+    fn an_unrecorded_owner_is_whoever_holds_downloads() {
+        let held = RefCell::new(vec![("carol".to_owned(), "m1".to_owned())]);
+        let verdict = claim_downloads_from(
+            None,
+            "bob",
+            || vec!["carol".to_owned(), "bob".to_owned()],
+            |u| {
+                held.borrow()
+                    .iter()
+                    .filter(|(o, _)| o == u)
+                    .map(|(_, i)| i.clone())
+                    .collect()
+            },
+            |u, i| held.borrow_mut().retain(|(o, x)| !(o == u && x == i)),
+        );
+        assert_eq!(
+            verdict,
+            OwnerVerdict::Removed {
+                previous: "carol".into(),
+                count: 1
+            }
+        );
+        assert!(held.borrow().is_empty());
+        assert_eq!(
+            claim_downloads_from(
+                None,
+                "bob",
+                || vec!["bob".to_owned()],
+                |_| Vec::new(),
+                |_, _| {}
+            ),
+            OwnerVerdict::Kept,
+            "only bob's own: nothing to remove"
+        );
+    }
+
+    /// The claim takes the previous account's queued downloads too, even
+    /// one with no record yet, so none restarts when that account signs in
+    /// again. Disarm check: without `forget_queued` in the claim, alice's
+    /// queue entries stay.
+    #[test]
+    fn a_claim_drops_the_previous_accounts_queue() {
+        OWNER.with(|o| *o.borrow_mut() = Some(Some("alice".to_owned())));
+        QUEUED.with(|q| {
+            *q.borrow_mut() = Some(vec![
+                ("alice".to_owned(), "m1".to_owned()),
+                ("alice".to_owned(), "q2".to_owned()),
+                ("bob".to_owned(), "b1".to_owned()),
+            ])
+        });
+        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![(
+            "alice".to_owned(),
+            "m1".to_owned(),
+        )])));
+        STORE.with(|s| *s.borrow_mut() = Some(held.clone()));
+        claim_downloads("bob");
+        assert!(held.0.lock().unwrap().is_empty());
+        assert_eq!(
+            QUEUED.with(|q| q.borrow().clone()).unwrap(),
+            [("bob".to_owned(), "b1".to_owned())]
+        );
+        assert_eq!(read_owner().unwrap().as_deref(), Some("bob"));
+        STORE.with(|s| *s.borrow_mut() = None);
+        QUEUED.with(|q| *q.borrow_mut() = None);
+        OWNER.with(|o| *o.borrow_mut() = None);
     }
 
     /// The owner survives a sign-out: the next sign-in, not the sign-out,
@@ -1721,17 +1885,20 @@ pub(crate) mod tests {
     #[test]
     fn the_owner_is_recorded_at_sign_in_and_kept_through_a_sign_out() {
         OWNER.with(|o| *o.borrow_mut() = Some(None));
+        QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![(
+            "alice".to_owned(),
+            "m1".to_owned(),
+        )])));
+        STORE.with(|s| *s.borrow_mut() = Some(held.clone()));
         claim_downloads("alice");
         assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
         forget_user();
         assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
         // No store yet: nothing can be removed, so alice stays on file.
+        STORE.with(|s| *s.borrow_mut() = None);
         claim_downloads("bob");
         assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
-        let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![(
-            "alice".to_owned(),
-            "m1".to_owned(),
-        )])));
         STORE.with(|s| *s.borrow_mut() = Some(held.clone()));
         set_identity(Identity::User("bob".to_owned()));
         store_published();
@@ -1739,6 +1906,7 @@ pub(crate) mod tests {
         assert_eq!(read_owner().unwrap().as_deref(), Some("bob"));
         STORE.with(|s| *s.borrow_mut() = None);
         set_identity(Identity::Unknown);
+        QUEUED.with(|q| *q.borrow_mut() = None);
         OWNER.with(|o| *o.borrow_mut() = None);
     }
 
@@ -1749,6 +1917,7 @@ pub(crate) mod tests {
     #[test]
     fn only_a_sign_in_made_here_claims_the_downloads() {
         OWNER.with(|o| *o.borrow_mut() = Some(Some("alice".to_owned())));
+        QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
         let held = std::sync::Arc::new(Held(std::sync::Mutex::new(vec![(
             "alice".to_owned(),
             "m1".to_owned(),
@@ -1763,6 +1932,7 @@ pub(crate) mod tests {
         assert!(held.0.lock().unwrap().is_empty(), "a sign-in here claims");
         assert_eq!(read_owner().unwrap().as_deref(), Some("bob"));
         STORE.with(|s| *s.borrow_mut() = None);
+        QUEUED.with(|q| *q.borrow_mut() = None);
         OWNER.with(|o| *o.borrow_mut() = None);
     }
 
@@ -1770,6 +1940,14 @@ pub(crate) mod tests {
     struct Held(std::sync::Mutex<Vec<(String, String)>>);
 
     impl VideoStore for Held {
+        fn owners(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(u, _)| u.clone())
+                .collect()
+        }
         fn videos(&self, user: &str) -> Vec<KeptVideo> {
             self.0
                 .lock()
