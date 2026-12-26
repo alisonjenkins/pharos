@@ -113,9 +113,12 @@ async fn visible_entries(
     let entries = store(state.stores.playlist_entries(&playlist.wire_id).await)?;
     let mut resolved = Vec::with_capacity(entries.len());
     for e in entries {
-        // A dangling entry (its file was removed) is left out.
-        if let Ok(item) = state.stores.get(e.item_id).await {
-            resolved.push((e.entry_id, item));
+        // A dangling entry (its file was removed) is left out; a store
+        // that fails is an error, not a shorter playlist.
+        match state.stores.get(e.item_id).await {
+            Ok(item) => resolved.push((e.entry_id, item)),
+            Err(pharos_core::DomainError::NotFound(_)) => {}
+            Err(other) => return Err(PlaylistError::Store(other)),
         }
     }
     retain_visible(state, user, &mut resolved, |r| r.1.id, "playlist")
@@ -143,6 +146,57 @@ async fn listed(
         count,
         art,
     })
+}
+
+/// The summary after a write that has committed. A failure to read it back
+/// must not report the write as failed (a retry would add the songs again),
+/// so it falls back to what the write itself knows, with no art, and says so
+/// in the log.
+async fn listed_after_write(
+    state: &AppState,
+    user: &User,
+    action: &'static str,
+    playlist: Playlist,
+    count_if_unread: u32,
+) -> Listed {
+    match listed(state, user, playlist.clone()).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(
+                action,
+                user.id = %user.id.0,
+                playlist = %playlist.wire_id,
+                error = ?e,
+                "playlist changed, summary unavailable"
+            );
+            metrics::counter!("pharos_playlist_summary_unavailable_total", "action" => action)
+                .increment(1);
+            Listed {
+                playlist,
+                count: count_if_unread,
+                art: None,
+            }
+        }
+    }
+}
+
+/// One writer at a time per playlist in this process, so a count and the
+/// write that relies on it are not interleaved with another add.
+fn playlist_lock(wire_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|_, held| held.strong_count() > 0);
+    if let Some(lock) = map.get(wire_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(wire_id.to_owned(), Arc::downgrade(&lock));
+    lock
 }
 
 /// The user's own playlists, by name.
@@ -199,12 +253,19 @@ async fn resolve_items(
                     crate::services::user_data::folder_items(state, user, &synth.to_string())
                         .await
                         .map_err(|_| invalid(format!("item={synth} reason=folder")))?;
-                out.extend(
-                    songs
-                        .iter()
-                        .filter(|i| i.kind == MediaKind::Audio)
-                        .map(|i| i.id),
-                );
+                // Disc, then track: the cached list is in id order, which
+                // can put disc 2 ahead of disc 1.
+                let mut songs: Vec<&MediaItem> = songs
+                    .iter()
+                    .filter(|i| i.kind == MediaKind::Audio)
+                    .collect();
+                songs.sort_by_key(|i| {
+                    (
+                        i.probe.disc_number.unwrap_or(1),
+                        i.probe.track_number.unwrap_or(u32::MAX),
+                    )
+                });
+                out.extend(songs.iter().map(|i| i.id));
             }
         }
         if out.len() > room {
@@ -239,6 +300,7 @@ pub async fn create(
         Err((e, why)) => return record("create", user, &why, Err(e)),
     };
     let media_type = media_type_of(state, &ids).await;
+    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
     let result = async {
         let p = store(
             state
@@ -246,7 +308,7 @@ pub async fn create(
                 .create_playlist(name, Some(&owner(user)), media_type, &ids)
                 .await,
         )?;
-        listed(state, user, p).await
+        Ok(listed_after_write(state, user, "create", p, count).await)
     }
     .await;
     record("create", user, &format!("entries={}", ids.len()), result)
@@ -296,6 +358,10 @@ pub async fn add(
         Ok(p) => p,
         Err(e) => return record("add", user, &format!("playlist={id}"), Err(e)),
     };
+    // The count and the append run under one lock, so two adds in this
+    // process cannot both see room for the last slot.
+    let lock = playlist_lock(&p.wire_id);
+    let _held_lock = lock.lock().await;
     let held = match store(state.stores.playlist_entries(&p.wire_id).await) {
         Ok(e) => e.len(),
         Err(e) => return record("add", user, &format!("playlist={id}"), Err(e)),
@@ -314,9 +380,31 @@ pub async fn add(
     };
     let result = async {
         match store(state.stores.add_playlist_items(&p.wire_id, &ids).await)? {
-            Some(_) => listed(state, user, p).await,
-            None => Err(PlaylistError::NotFound("playlist")),
+            Some(_) => {}
+            None => return Err(PlaylistError::NotFound("playlist")),
         }
+        // Another server sharing the store may have appended meanwhile, past
+        // the lock above: past the cap, this add takes the newest entries
+        // back out (as many as it added) and is refused, so the playlist
+        // never stays over the cap.
+        let after = store(state.stores.playlist_entries(&p.wire_id).await)?;
+        if after.len() > MAX_PLAYLIST_ENTRIES {
+            let mine: Vec<String> = after
+                .iter()
+                .rev()
+                .take(ids.len())
+                .map(|e| e.entry_id.clone())
+                .collect();
+            store(
+                state
+                    .stores
+                    .remove_playlist_entries(&p.wire_id, &mine)
+                    .await,
+            )?;
+            return Err(PlaylistError::Invalid("items"));
+        }
+        let count = u32::try_from(after.len()).unwrap_or(u32::MAX);
+        Ok(listed_after_write(state, user, "add", p, count).await)
     }
     .await;
     record(
@@ -342,7 +430,7 @@ pub async fn remove(
                 .remove_playlist_entries(&p.wire_id, entry_ids)
                 .await,
         )? {
-            Some(_) => listed(state, user, p).await,
+            Some(_) => Ok(listed_after_write(state, user, "remove", p, 0).await),
             None => Err(PlaylistError::NotFound("playlist")),
         }
     }
@@ -366,15 +454,30 @@ pub async fn move_entry(
     let result = async {
         let p = playlist_for(state, user, id, PlaylistAccess::Write).await?;
         let index = usize::try_from(index).unwrap_or(usize::MAX);
+        // `index` counts the entries the user sees; the store counts every
+        // stored row, hidden and dangling ones too.
+        let stored: Vec<String> = store(state.stores.playlist_entries(&p.wire_id).await)?
+            .into_iter()
+            .map(|e| e.entry_id)
+            .collect();
+        let visible: Vec<String> = visible_entries(state, user, &p)
+            .await?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect();
+        if !visible.iter().any(|e| e == entry_id) {
+            return Err(PlaylistError::NotFound("entry"));
+        }
+        let to = stored_index(&stored, &visible, entry_id, index);
         match store(
             state
                 .stores
-                .move_playlist_entry(&p.wire_id, entry_id, index)
+                .move_playlist_entry(&p.wire_id, entry_id, to)
                 .await,
         )? {
             None => Err(PlaylistError::NotFound("playlist")),
             Some(false) => Err(PlaylistError::NotFound("entry")),
-            Some(true) => listed(state, user, p).await,
+            Some(true) => Ok(listed_after_write(state, user, "move", p, 0).await),
         }
     }
     .await;
@@ -384,6 +487,23 @@ pub async fn move_entry(
         &format!("playlist={id} entry={entry_id} index={index}"),
         result,
     )
+}
+
+/// Where in the stored rows (after `moving` is taken out) the entry goes so
+/// that it lands at `index` among the `visible` ones: just before the
+/// visible entry it should precede, or just after the last visible one.
+/// Hidden rows keep their places.
+pub fn stored_index(stored: &[String], visible: &[String], moving: &str, index: usize) -> usize {
+    let rest: Vec<&String> = stored.iter().filter(|e| *e != moving).collect();
+    let others: Vec<&String> = visible.iter().filter(|e| *e != moving).collect();
+    let at = |anchor: &String| rest.iter().position(|e| *e == anchor);
+    match others.get(index) {
+        Some(before) => at(before).unwrap_or(rest.len()),
+        None => others
+            .last()
+            .and_then(|last| at(last))
+            .map_or(rest.len(), |i| i + 1),
+    }
 }
 
 /// Deletes playlist `id`.
@@ -397,4 +517,30 @@ pub async fn delete(state: &AppState, user: &User, id: &str) -> Result<(), Playl
     }
     .await;
     record("delete", user, &format!("playlist={id}"), result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stored_index;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Stored [H, A, B] with H hidden shows [A, B]: Move A down (to 1)
+    /// lands after B, and Move B up (to 0) lands before A, H untouched.
+    #[test]
+    fn a_visible_index_skips_hidden_rows() {
+        let stored = ids(&["H", "A", "B"]);
+        let visible = ids(&["A", "B"]);
+        // Without A: [H, B]; after B is stored index 2.
+        assert_eq!(stored_index(&stored, &visible, "A", 1), 2);
+        // Without B: [H, A]; before A is stored index 1, H stays first.
+        assert_eq!(stored_index(&stored, &visible, "B", 0), 1);
+        // A hidden row between keeps its place: [A, H, B, C].
+        let stored = ids(&["A", "H", "B", "C"]);
+        let visible = ids(&["A", "B", "C"]);
+        assert_eq!(stored_index(&stored, &visible, "C", 1), 2);
+        assert_eq!(stored_index(&stored, &visible, "A", 9), 3);
+    }
 }
