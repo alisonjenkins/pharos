@@ -63,8 +63,11 @@ async fn a_user_lists_and_sets_their_own_devices() {
     let session = crate::revocation::signed_in(&client, &fx.user_token).await;
 
     let devices = my_devices(&session).await;
-    let ids: Vec<(&str, bool)> = devices.iter().map(|d| (d.0.as_str(), d.2)).collect();
-    assert_eq!(ids, [("test", true), ("phone", false)], "{devices:?}");
+    // Served most recently used first, which within one second (and with
+    // the last-use stamp written off the request) is either way.
+    let mut ids: Vec<(&str, bool)> = devices.iter().map(|d| (d.0.as_str(), d.2)).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [("phone", false), ("test", true)], "{devices:?}");
 
     assert_eq!(set(&session, "phone", &["EAC3", "ac3"]).await, Ok(()));
     let phone = my_devices(&session)
