@@ -304,13 +304,19 @@ pub fn forget(user: &str, item: &str) {
     platform::info(&format!("pharos: video queue removed item={item}"));
 }
 
-/// Every queued download, as `(account, item)`.
-pub fn queued_downloads() -> Vec<(String, String)> {
-    load()
+/// Every queued download, as `(account, item)`. Err when the saved queue
+/// cannot be read or is damaged, which [`load`] reads as empty.
+pub fn queued_downloads() -> Result<Vec<(String, String)>, String> {
+    let text = platform::stored_theme(QUEUE_KEY)?;
+    let queue = match text.as_deref() {
+        None => Queue::default(),
+        Some(t) => serde_json::from_str::<Queue>(t).map_err(|e| format!("queue damaged: {e}"))?,
+    };
+    Ok(queue
         .entries
         .into_iter()
         .map(|e| (e.user, e.item))
-        .collect()
+        .collect())
 }
 
 /// Drops `user`'s queued `item` when another account claimed the device
