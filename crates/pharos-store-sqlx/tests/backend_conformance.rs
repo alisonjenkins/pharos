@@ -1295,6 +1295,96 @@ where
         after_progress
     );
 
+    // An offline play (ADR-0167) is written only when strictly newer than
+    // the stored play, in the write itself (V1569); a finished one marks
+    // played and counts one more; favourite and tracks stay as stored.
+    let offline_id: MediaId = 9_002;
+    MediaStore::put(&store, media_item(offline_id, "Offline Item"))
+        .await
+        .unwrap();
+    let offline = |position_ticks, finished, at| pharos_core::OfflinePlay {
+        position_ticks,
+        finished,
+        at,
+    };
+    let first = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        offline(5_000, false, 1_700_000_200),
+    )
+    .await
+    .unwrap();
+    let first_row = UserItemData {
+        last_played_position_ticks: 5_000,
+        last_played_at: 1_700_000_200,
+        ..Default::default()
+    };
+    assert_eq!(first, Some(first_row), "no row yet: the play is the row");
+    let held = UserItemData {
+        play_count: 2,
+        last_played_position_ticks: 8_000,
+        is_favorite: true,
+        last_played_at: 1_700_000_600,
+        audio_stream_index: Some(3),
+        ..Default::default()
+    };
+    UserDataStore::set_user_data(&store, uid, offline_id, held)
+        .await
+        .unwrap();
+    for at in [1_700_000_500, 1_700_000_600] {
+        let older =
+            UserDataStore::record_offline_play(&store, uid, offline_id, offline(1, true, at))
+                .await
+                .unwrap();
+        assert_eq!(
+            older, None,
+            "a play at {at} is not newer than the stored one"
+        );
+    }
+    assert_eq!(
+        UserDataStore::get_user_data(&store, uid, offline_id)
+            .await
+            .unwrap(),
+        held
+    );
+    let kept = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        offline(9_000, false, 1_700_000_700),
+    )
+    .await
+    .unwrap();
+    let kept_row = UserItemData {
+        last_played_position_ticks: 9_000,
+        last_played_at: 1_700_000_700,
+        ..held
+    };
+    assert_eq!(kept, Some(kept_row));
+    let done = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        offline(9_500, true, 1_700_000_800),
+    )
+    .await
+    .unwrap();
+    let done_row = UserItemData {
+        played: true,
+        play_count: 3,
+        last_played_position_ticks: 0,
+        last_played_at: 1_700_000_800,
+        ..held
+    };
+    assert_eq!(done, Some(done_row));
+    assert_eq!(
+        UserDataStore::get_user_data(&store, uid, offline_id)
+            .await
+            .unwrap(),
+        done_row
+    );
+
     // Folding a copy's row into its item keeps the furthest state of the
     // two: played and favourite stay set, resume follows the later play.
     let copy_id: MediaId = 9_001;
