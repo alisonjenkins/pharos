@@ -303,7 +303,15 @@ impl ProgressCoalescer {
     /// nothing held. A caller whose write fails hands the report back with
     /// [`ProgressCoalescer::hold`].
     pub fn take_due(&self, now: Instant) -> Vec<(ProgressKey, PlaybackProgress)> {
+        self.take_due_marked(now).0
+    }
+
+    /// [`Self::take_due`], with when the take happened, read under the same
+    /// lock a [`Self::fence`] reads its time under: a fence after the take
+    /// is then always later than this mark. `now` stays the due-time cutoff.
+    fn take_due_marked(&self, now: Instant) -> (Vec<(ProgressKey, PlaybackProgress)>, Instant) {
         let mut entries = self.lock();
+        let mark = Instant::now();
         let mut due = Vec::new();
         for (key, entry) in entries.iter_mut() {
             if entry.pending.is_some()
@@ -315,15 +323,23 @@ impl ProgressCoalescer {
             }
         }
         self.sweep(&mut entries, now, false);
-        due
+        (due, mark)
     }
 
     /// Every held report, for shutdown.
     pub fn take_all(&self) -> Vec<(ProgressKey, PlaybackProgress)> {
-        self.lock()
+        self.take_all_marked().0
+    }
+
+    /// [`Self::take_all`] with its mark, as [`Self::take_due_marked`].
+    fn take_all_marked(&self) -> (Vec<(ProgressKey, PlaybackProgress)>, Instant) {
+        let mut entries = self.lock();
+        let mark = Instant::now();
+        let all = entries
             .iter_mut()
             .filter_map(|(key, entry)| entry.pending.take().map(|p| (key.clone(), p)))
-            .collect()
+            .collect();
+        (all, mark)
     }
 
     /// Put a report back after a failed write, unless a newer one arrived.
@@ -335,36 +351,61 @@ impl ProgressCoalescer {
 
     /// Stops what was reported for `user`'s `item` up to now from reaching
     /// the database (051 FR-401, B1569): the held reports of every session
-    /// on it are dropped, and a flush that took one before this call skips
-    /// it. Answers the item's gate; hold it until the write that the fence is
-    /// for has landed. Reports admitted after it are newer playback and go
-    /// through as usual. Answers how many held reports it dropped, too.
-    pub async fn fence(
-        &self,
-        user: UserId,
-        item: MediaId,
-    ) -> (tokio::sync::OwnedMutexGuard<()>, usize) {
+    /// on it are set aside, and a write of one taken or admitted before this
+    /// call skips it. Reports admitted after it are newer playback and go
+    /// through as usual. The fence holds the item's gate until it is
+    /// dropped: [`Fence::commit`] it once the Remove it is for has landed;
+    /// dropped uncommitted (the Remove failed), it puts back what it set
+    /// aside and lifts itself.
+    pub async fn fence(&self, user: UserId, item: MediaId) -> Fence<'_> {
         let gate = self.gates.lock(user, item).await;
-        let now = Instant::now();
         let mut entries = self.lock();
-        let mut dropped = 0;
+        // Read under `entries`, as a take's mark is, so the two order.
+        let now = Instant::now();
+        let mut set_aside = Vec::new();
         for (key, entry) in entries.iter_mut() {
-            if key.user == user && key.item == item && entry.pending.take().is_some() {
-                dropped += 1;
+            if key.user == user && key.item == item {
+                if let Some(p) = entry.pending.take() {
+                    set_aside.push((key.clone(), p));
+                }
             }
         }
         let mut fences = self.fences.lock().unwrap_or_else(PoisonError::into_inner);
         if fences.len() >= self.max_entries {
             fences.retain(|_, at| now.saturating_duration_since(*at) < self.idle_ttl);
         }
-        fences.insert((user, item), now);
+        let previous = fences.insert((user, item), now);
         drop(fences);
         drop(entries);
-        if dropped > 0 {
-            metrics::counter!("pharos_progress_writes_total", "outcome" => "dropped_fenced", "reason" => "held")
-                .increment(dropped as u64);
+        Fence {
+            coalescer: self,
+            user,
+            item,
+            at: now,
+            previous,
+            set_aside,
+            committed: false,
+            _gate: gate,
         }
-        (gate, dropped)
+    }
+
+    /// The item's gate, held by a live report's write (and by a fence and a
+    /// flush), so a Remove never lands between a report's check against the
+    /// fence and its write.
+    pub async fn gate(&self, user: UserId, item: MediaId) -> tokio::sync::OwnedMutexGuard<()> {
+        self.gates.lock(user, item).await
+    }
+
+    /// Whether a report of `key` admitted at `admitted` was fenced since: a
+    /// live report whose write had not begun when the Remove came.
+    pub fn fenced_after(&self, key: &ProgressKey, admitted: Instant) -> bool {
+        self.fenced_since(key, admitted)
+    }
+
+    /// [`Self::hold`] for a live report admitted at `admitted` whose write
+    /// failed, unless its item was fenced since.
+    pub fn hold_admitted(&self, key: &ProgressKey, progress: PlaybackProgress, admitted: Instant) {
+        self.hold_taken(key, progress, admitted);
     }
 
     /// Whether a report of `key` taken out of the hold at `taken` was fenced
@@ -406,6 +447,62 @@ impl ProgressCoalescer {
     }
 }
 
+/// A Remove's hold on one item's progress: see [`ProgressCoalescer::fence`].
+#[must_use = "dropped uncommitted, a fence lifts itself"]
+pub struct Fence<'a> {
+    coalescer: &'a ProgressCoalescer,
+    user: UserId,
+    item: MediaId,
+    at: Instant,
+    previous: Option<Instant>,
+    set_aside: Vec<(ProgressKey, PlaybackProgress)>,
+    committed: bool,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Fence<'_> {
+    /// The Remove landed: what was set aside is dropped for good. Answers
+    /// how many reports that was.
+    pub fn commit(mut self) -> usize {
+        self.committed = true;
+        let dropped = self.set_aside.len();
+        if dropped > 0 {
+            metrics::counter!("pharos_progress_writes_total", "outcome" => "dropped_fenced", "reason" => "held")
+                .increment(dropped as u64);
+        }
+        dropped
+    }
+}
+
+impl Drop for Fence<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // The Remove did not land: nothing it fenced may be lost.
+        let mut entries = self.coalescer.lock();
+        {
+            let mut fences = self
+                .coalescer
+                .fences
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let key = (self.user, self.item);
+            if fences.get(&key) == Some(&self.at) {
+                match self.previous {
+                    Some(at) => fences.insert(key, at),
+                    None => fences.remove(&key),
+                };
+            }
+        }
+        for (key, progress) in self.set_aside.drain(..) {
+            if let Some(entry) = entries.get_mut(&key) {
+                entry.pending.get_or_insert(progress);
+            }
+        }
+    }
+}
+
 /// Write the held reports that are an interval old. A session that went
 /// silent without a Stopped (a crashed player, a closed tab) would otherwise
 /// keep its last held position out of the database. A failed write is handed
@@ -416,15 +513,8 @@ pub async fn flush_due<S: UserDataStore>(
     now: Instant,
 ) -> usize {
     let written = AtomicUsize::new(0);
-    write_held(
-        coalescer,
-        store,
-        coalescer.take_due(now),
-        now,
-        "tick",
-        &written,
-    )
-    .await;
+    let (due, taken_at) = coalescer.take_due_marked(now);
+    write_held(coalescer, store, due, now, taken_at, "tick", &written).await;
     written.into_inner()
 }
 
@@ -454,10 +544,9 @@ pub async fn flush_all_within<S: UserDataStore>(
     deadline: Duration,
 ) -> FlushOutcome {
     let written = AtomicUsize::new(0);
-    // Read before the take, so a fence after it is seen as after it.
-    let taken_at = Instant::now();
-    let held = coalescer.take_all();
-    let flush = write_held(coalescer, store, held, taken_at, "shutdown", &written);
+    let (held, taken_at) = coalescer.take_all_marked();
+    let now = Instant::now();
+    let flush = write_held(coalescer, store, held, now, taken_at, "shutdown", &written);
     if tokio::time::timeout(deadline, flush).await.is_err() {
         tracing::warn!(
             ?deadline,
@@ -474,6 +563,12 @@ pub async fn flush_all_within<S: UserDataStore>(
 /// A report that was not written now, for `pharos_progress_writes_total`.
 pub fn count_held() {
     metrics::counter!("pharos_progress_writes_total", "outcome" => "coalesced", "reason" => "held")
+        .increment(1);
+}
+
+/// A report a Remove from Continue watching fenced (B1569), never written.
+pub fn count_fenced(reason: &'static str) {
+    metrics::counter!("pharos_progress_writes_total", "outcome" => "dropped_fenced", "reason" => reason)
         .increment(1);
 }
 
@@ -557,6 +652,7 @@ async fn write_held<S: UserDataStore>(
     store: &S,
     held: Vec<(ProgressKey, PlaybackProgress)>,
     now: Instant,
+    taken_at: Instant,
     reason: &'static str,
     written: &AtomicUsize,
 ) {
@@ -569,23 +665,18 @@ async fn write_held<S: UserDataStore>(
             coalescer,
             key,
             progress,
-            taken_at: now,
+            taken_at,
             done: false,
         })
         .collect();
     futures_util::stream::iter(batch)
         .for_each_concurrent(FLUSH_CONCURRENCY, |mut taken| async move {
             let _gate = coalescer.gates.lock(taken.key.user, taken.key.item).await;
-            if coalescer.fenced_since(&taken.key, now) {
+            if coalescer.fenced_since(&taken.key, taken.taken_at) {
                 // Taken before a Remove cleared the item: written now it
                 // would put the title back on Continue watching.
                 taken.mark_written();
-                metrics::counter!(
-                    "pharos_progress_writes_total",
-                    "outcome" => "dropped_fenced",
-                    "reason" => reason
-                )
-                .increment(1);
+                count_fenced(reason);
                 tracing::info!(item = taken.key.item, reason, "held playback progress dropped, the item was removed from Continue watching after it was taken");
                 return;
             }
@@ -890,6 +981,53 @@ mod tests {
             tick(&c, &k, at(t0, 20), 120, false),
             Decision::Persist(PersistReason::First)
         );
+    }
+
+    /// B1569 (CR): a fence whose Remove failed loses nothing. Dropped
+    /// uncommitted it puts back what it set aside and lifts itself; a
+    /// committed one keeps both.
+    /// Disarm check: with `Fence`'s drop not putting reports back, the
+    /// held report is gone after the failed Remove.
+    #[tokio::test]
+    async fn a_fence_whose_remove_failed_puts_everything_back() {
+        let (c, t0) = coalescer();
+        let k = key("a");
+        tick(&c, &k, t0, 100, false);
+        tick(&c, &k, at(t0, 10), 110, false);
+        let before = Instant::now();
+        drop(c.fence(k.user, k.item).await);
+        assert!(!c.fenced_after(&k, before), "the fence is lifted");
+        assert_eq!(c.take_all(), vec![(k.clone(), report(110, 110))]);
+
+        tick(&c, &k, at(t0, 12), 112, false);
+        let before = Instant::now();
+        assert_eq!(c.fence(k.user, k.item).await.commit(), 1);
+        assert!(c.fenced_after(&k, before));
+        assert!(c.take_all().is_empty());
+    }
+
+    /// B1569 (CR): a live report admitted before a Remove whose write then
+    /// fails is not put back for the tick, and a take's mark orders before a
+    /// later fence; a report admitted after the fence is held as usual.
+    /// Disarm check: with `hold_admitted` ignoring the fence, the failed
+    /// pre-Remove report is held again.
+    #[tokio::test]
+    async fn a_report_from_before_a_remove_is_not_held_again() {
+        let (c, t0) = coalescer();
+        let k = key("a");
+        tick(&c, &k, t0, 100, false);
+        let admitted = Instant::now();
+        let (_, mark) = c.take_due_marked(at(t0, 30));
+        c.fence(k.user, k.item).await.commit();
+        assert!(
+            c.fenced_after(&k, mark),
+            "a take before the fence is fenced"
+        );
+        c.hold_admitted(&k, report(105, 105), admitted);
+        assert!(c.take_all().is_empty());
+        let later = Instant::now();
+        c.hold_admitted(&k, report(106, 106), later);
+        assert_eq!(c.take_all().len(), 1);
     }
 
     #[test]
