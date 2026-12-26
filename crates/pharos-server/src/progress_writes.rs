@@ -671,23 +671,31 @@ async fn write_held<S: UserDataStore>(
         .collect();
     futures_util::stream::iter(batch)
         .for_each_concurrent(FLUSH_CONCURRENCY, |mut taken| async move {
-            let _gate = coalescer.gates.lock(taken.key.user, taken.key.item).await;
-            if coalescer.fenced_since(&taken.key, taken.taken_at) {
-                // Taken before a Remove cleared the item: written now it
-                // would put the title back on Continue watching.
-                taken.mark_written();
-                count_fenced(reason);
-                tracing::info!(item = taken.key.item, reason, "held playback progress dropped, the item was removed from Continue watching after it was taken");
-                return;
-            }
-            let write = persist(store, &taken.key, taken.progress, reason, true);
-            match tokio::time::timeout(WRITE_TIMEOUT, write).await {
-                Ok(Ok(_)) => {
+            // The wait for the item's gate counts against the write's time
+            // too: a live write stalled on one item must not hold up the
+            // flush of everyone else's (CR).
+            let (key, progress, taken_at) = (taken.key.clone(), taken.progress, taken.taken_at);
+            let gated = async {
+                let _gate = coalescer.gates.lock(key.user, key.item).await;
+                if coalescer.fenced_since(&key, taken_at) {
+                    return None;
+                }
+                Some(persist(store, &key, progress, reason, true).await)
+            };
+            match tokio::time::timeout(WRITE_TIMEOUT, gated).await {
+                Ok(None) => {
+                    // Taken before a Remove cleared the item: written now
+                    // it would put the title back on Continue watching.
+                    taken.mark_written();
+                    count_fenced(reason);
+                    tracing::info!(item = taken.key.item, reason, "held playback progress dropped, the item was removed from Continue watching after it was taken");
+                }
+                Ok(Some(Ok(_))) => {
                     coalescer.persisted(&taken.key, now, &taken.progress);
                     taken.mark_written();
                     written.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(Err(e)) => {
+                Ok(Some(Err(e))) => {
                     tracing::warn!(error = %e, item = taken.key.item, "held playback progress not written");
                 }
                 Err(_) => {
