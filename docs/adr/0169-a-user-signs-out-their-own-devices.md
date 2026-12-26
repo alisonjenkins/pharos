@@ -78,15 +78,18 @@ them, from Settings → Devices, over the native API:
      runs the same startup migrations on the same store, so suspend it
      too and move its image with the server's: an old-image scan job
      refuses a database with 0085 applied, and a new-image one applies it
-     again after the rollback. This holds for every migration, not this
-     one alone.
+     again after the rollback. Suspending stops new runs only, so also
+     wait for every scan Job it already started to finish, or delete it,
+     a retrying or pending one included. This holds for every migration,
+     not this one alone.
   2. Run the three statements in one transaction, so an interrupted
      session leaves the schema and the migration record as they were.
      Both backends run `DROP COLUMN` inside a transaction:
      `BEGIN; ALTER TABLE auth_tokens DROP COLUMN last_used_at;
      ALTER TABLE auth_tokens DROP COLUMN client;
      DELETE FROM _sqlx_migrations WHERE version = 85; COMMIT;`
-  3. Only then start the old version.
+  3. Only then start the old version, and resume the scan CronJob on
+     the old image.
   The next upgrade runs 0085 again. Last-use times and app labels recorded
   since are lost.
   Letting a binary start over unknown applied migrations is a decision for
