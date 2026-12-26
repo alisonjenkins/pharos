@@ -1896,6 +1896,27 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         true
     }
 
+    /// Pause the group, never unpause it: the sleep timer's stop (051
+    /// FR-204). `false` when the group does not drive the stage. A group
+    /// already paused (someone paused during the fade) sends nothing.
+    pub fn pause_group(&self) -> bool {
+        let (active, paused) = {
+            let inner = self.inner.borrow();
+            (
+                inner.active && inner.state.drives_stage(),
+                inner.player.as_ref().is_none_or(|p| p.paused()),
+            )
+        };
+        if !active {
+            return false;
+        }
+        if !paused {
+            let client = self.client.clone();
+            self.command("pause".to_owned(), async move { client.pause().await });
+        }
+        true
+    }
+
     /// Seek as the viewer asked: a group command. `false` when the group does
     /// not drive the stage.
     pub fn seek(&self, position_ms: u64) -> bool {
