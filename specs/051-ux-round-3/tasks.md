@@ -33,13 +33,13 @@ Schema and migration numbers come from the merge queue when a task needs one.
 
 ## G2 — Playback with nobody watching
 
-- [ ] T051-200 Reproduce: Up Next advances with the old pref off; nothing asks after three episodes. Name the existing Up Next signal.
-- [ ] T051-201 Extend `pharos_up_next_total{outcome}` with `waited`, `asked`, `answered`, `timed_out`; test and disarm.
-- [ ] T051-202 "Play the next episode by itself" in Settings → Playback, read by the native player (FR-201). Retire or wire the old pane's switch so only one exists.
-- [ ] T051-203 Still watching: count, ask, stop (FR-202, FR-203), with ADR 0168 for the rule.
-- [ ] T051-204 Sleep timer for video in the settings sheet (FR-204, FR-205).
-- [ ] T051-205 Sleep timer for music in the queue panel (FR-204, FR-205). No change to the listen view.
-- [ ] T051-206 Keep the screen on for lyrics, karaoke and the visualiser on web, phone and TV (FR-206). On-TV check on Alison's go.
+- [x] T051-200 Reproduce: Up Next advances with the old pref off; nothing asks after three episodes. Name the existing Up Next signal.
+- [x] T051-201 Extend `pharos_up_next_total{outcome}` with `waited`, `asked`, `answered`, `timed_out`; test and disarm.
+- [x] T051-202 "Play the next episode by itself" in Settings → Playback, read by the native player (FR-201). Retire or wire the old pane's switch so only one exists.
+- [x] T051-203 Still watching: count, ask, stop (FR-202, FR-203), with ADR 0168 for the rule.
+- [x] T051-204 Sleep timer for video in the settings sheet (FR-204, FR-205).
+- [x] T051-205 Sleep timer for music in the queue panel (FR-204, FR-205). No change to the listen view.
+- [x] T051-206 Keep the screen on for lyrics, karaoke and the visualiser on web, phone and TV (FR-206). On-TV check on Alison's go (not done yet).
 
 ## G3 — Player extras
 
