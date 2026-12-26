@@ -2232,14 +2232,22 @@ impl TokenStore for AnyStore {
         }
     }
 
-    async fn revoke_tokens_by_device(&self, user: UserId, device_id: &str) -> AuthResult<u64> {
+    async fn revoke_tokens_by_device(
+        &self,
+        user: UserId,
+        device_id: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_tokens_by_device(user, device_id).await,
             AnyStore::Postgres(p) => p.revoke_tokens_by_device(user, device_id).await,
         }
     }
 
-    async fn revoke_sessions_except(&self, user: UserId, keep: Option<&str>) -> AuthResult<u64> {
+    async fn revoke_sessions_except(
+        &self,
+        user: UserId,
+        keep: Option<&str>,
+    ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_sessions_except(user, keep).await,
             AnyStore::Postgres(p) => p.revoke_sessions_except(user, keep).await,
