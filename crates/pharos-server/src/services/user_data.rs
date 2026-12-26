@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use pharos_core::{
-    DomainError, MediaItem, MediaKind, MediaStore, ReadPosition, ReadPositionStore, User,
-    UserDataStore, UserId, UserItemData,
+    DomainError, MediaItem, MediaKind, MediaStore, ReadPosition, ReadPositionStore, ResumeMark,
+    User, UserDataStore, UserId, UserItemData,
 };
 
 use crate::api::jellyfin::dto::UserItemDataDto;
@@ -18,7 +18,7 @@ use crate::state::AppState;
 /// user's state on one item never interleaves with another, while writes to
 /// anything else run freely. An entry lives only while someone holds or waits
 /// for its lock.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct WriteLocks(Arc<Mutex<LockMap>>);
 
 type LockMap = HashMap<(UserId, u64), Weak<tokio::sync::Mutex<()>>>;
@@ -293,8 +293,11 @@ pub async fn set_read_position(
 pub enum ResumeRefusal {
     /// A book resumes from its reading place, never from a position.
     Book,
-    /// The position is past the item's known length.
+    /// The position is past the longest version's known length.
     PastEnd,
+    /// An Undo whose Remove is no longer the latest thing to happen to the
+    /// title: it was played or removed again since.
+    MovedOn,
 }
 
 impl ResumeRefusal {
@@ -303,6 +306,7 @@ impl ResumeRefusal {
         match self {
             Self::Book => "refused_book",
             Self::PastEnd => "refused_past_end",
+            Self::MovedOn => "refused_moved_on",
         }
     }
 }
@@ -333,13 +337,21 @@ fn count_resume(outcome: &'static str) {
 /// an Undo putting the old position back. Only the resume position changes:
 /// played, favourite, play count, last played and the chosen tracks stay, so
 /// the item returns to the same place in the rail (V1582). A book, or a
-/// position past the item's known length, stores nothing.
+/// position past the longest version's known length, stores nothing.
+///
+/// `undo` is the row the Remove an Undo reverses left behind (no position,
+/// the last played its answer named): the position is stored only while the
+/// row is still that,
+/// and refused with [`ResumeRefusal::MovedOn`] once the title was played or
+/// removed again. Answers the item, the state as written and the row the
+/// write replaced, which for a Remove is what an Undo names.
 pub async fn set_resume_position(
     state: &AppState,
     user: &User,
     id: u64,
     position_ms: u64,
-) -> Result<(MediaItem, UserItemData), ResumeError> {
+    undo: Option<ResumeMark>,
+) -> Result<(MediaItem, UserItemData, ResumeMark), ResumeError> {
     let refuse = |refusal: ResumeRefusal, runtime_ms: u64| {
         count_resume(refusal.outcome());
         tracing::info!(
@@ -365,41 +377,80 @@ pub async fn set_resume_position(
             other => DetailError::Store(other),
         })
     })?;
-    let runtime_ms = item.probe.run_time_ticks().unwrap_or(0) / 10_000;
+    let runtime_ms = resume_bound_ms(&item);
     if item.kind == MediaKind::Book {
         return Err(refuse(ResumeRefusal::Book, runtime_ms));
     }
     if runtime_ms > 0 && position_ms > runtime_ms {
         return Err(refuse(ResumeRefusal::PastEnd, runtime_ms));
     }
-    // One statement that writes the position alone: played, favourite,
-    // play count and the chosen tracks are left as stored, so a live
-    // progress report or a watched mark landing meanwhile is never undone by
-    // a stale read-modify-write. `last_played_at` is written back as read,
-    // so an Undo returns the title to its old place on the rail.
     let store = |e| ResumeError::Item(DetailError::Store(e));
+    let ticks = position_ms.saturating_mul(10_000);
     let write_guard = state.user_data_writes.lock(user.id, id).await;
-    let before = state
-        .stores
-        .get_user_data(user.id, id)
-        .await
-        .map_err(store)?;
-    let before_ms = before.last_played_position_ticks / 10_000;
-    let data = state
-        .stores
-        .record_playback_progress(
-            user.id,
-            id,
-            pharos_core::PlaybackProgress {
-                position_ticks: position_ms.saturating_mul(10_000),
-                at: before.last_played_at,
-                audio_stream_index: None,
-                subtitle_stream_index: None,
-                only_if_newer: false,
-            },
-        )
-        .await
-        .map_err(store)?;
+    // A Remove fences what playback reported before it, held for a later
+    // write or already taken by a flush, so none of it puts the title back
+    // (B1569). The fence's gate is held until the write below has landed.
+    let fence = if position_ms == 0 {
+        let (gate, dropped) = state.progress_writes.fence(user.id, id).await;
+        if dropped > 0 {
+            tracing::info!(media.id = id, user.id = %user.id.0, dropped, "resume remove dropped held playback progress");
+        }
+        Some(gate)
+    } else {
+        None
+    };
+    // One statement writes the position alone, and only over the row it
+    // expects: what an Undo's Remove left, or for a Remove the row just
+    // read. Played, favourite, play count, the tracks and last played stay
+    // as the database holds them, so a playback report landing meanwhile is
+    // never written over. A Remove that a live report overtook between the
+    // read and the write reads again.
+    let mut attempt = 0;
+    let (replaced, data) = loop {
+        let expect = match undo {
+            Some(mark) => mark,
+            None => {
+                let now = state
+                    .stores
+                    .get_user_data(user.id, id)
+                    .await
+                    .map_err(store)?;
+                if now.last_played_position_ticks == ticks {
+                    // Nothing to change (a title with no place, removed).
+                    break (
+                        ResumeMark {
+                            position_ticks: now.last_played_position_ticks,
+                            last_played_at: now.last_played_at,
+                            played: now.played,
+                            play_count: now.play_count,
+                        },
+                        now,
+                    );
+                }
+                ResumeMark {
+                    position_ticks: now.last_played_position_ticks,
+                    last_played_at: now.last_played_at,
+                    played: now.played,
+                    play_count: now.play_count,
+                }
+            }
+        };
+        match state
+            .stores
+            .set_resume_position_if(user.id, id, ticks, expect)
+            .await
+            .map_err(store)?
+        {
+            Some(data) => break (expect, data),
+            None if undo.is_none() && attempt < 2 => attempt += 1,
+            None => {
+                drop(fence);
+                drop(write_guard);
+                return Err(refuse(ResumeRefusal::MovedOn, runtime_ms));
+            }
+        }
+    };
+    drop(fence);
     drop(write_guard);
     let dto = UserItemDataDto::from_domain_with_runtime(
         id,
@@ -410,19 +461,44 @@ pub async fn set_resume_position(
         Ok(entry) => state.notify_user_data_changed(&user.id.0.simple().to_string(), vec![entry]),
         Err(e) => tracing::warn!(media.id = id, error = %e, "user data: change not announced"),
     }
-    let written = (item.clone(), data);
     let outcome = resume_outcome(position_ms);
     count_resume(outcome);
     tracing::info!(
         media.id = id,
         user.id = %user.id.0,
         kind = item.kind.as_str(),
-        before_ms,
+        before_ms = replaced.position_ticks / 10_000,
         position_ms,
+        undo = undo.is_some(),
         outcome,
         "resume position set"
     );
-    Ok(written)
+    Ok((item, data, replaced))
+}
+
+/// The longest a resume position on `item` can be, in milliseconds: the
+/// primary file with any further parts, or its longest other version, since
+/// a version plays under the item's own id. 0 when a length is not known.
+pub fn resume_bound_ms(item: &MediaItem) -> u64 {
+    let primary = item.probe.run_time_ticks().unwrap_or(0) / 10_000;
+    if primary == 0 {
+        return 0;
+    }
+    let mut whole = primary;
+    for part in item.probe.parts() {
+        match part.duration_ms {
+            Some(ms) if ms > 0 => whole = whole.saturating_add(ms),
+            _ => return 0,
+        }
+    }
+    let mut bound = whole;
+    for version in item.probe.versions() {
+        match version.duration_ms {
+            Some(ms) if ms > 0 => bound = bound.max(ms),
+            _ => return 0,
+        }
+    }
+    bound
 }
 
 /// Applies `change` to `user`'s state on stored item `id`, if they may see
