@@ -125,14 +125,18 @@ test("the Menu key opens a tile's menu and Escape hands focus back", async ({
   await expect(menu).toBeVisible();
   const first = menu.getByRole("button", { name: "Remove from Continue watching" });
   await expect(first).toBeFocused();
-  // Focus stays in the menu: Home and Tab do not reach the page behind it,
-  // so Escape still closes it.
+  // Home stays in the menu rather than reaching the page behind it.
   await page.keyboard.press("End");
   await page.keyboard.press("Home");
   await expect(first).toBeFocused();
-  for (let i = 0; i < 8; i++) await page.keyboard.press("Tab");
-  await expect(menu.locator(":focus")).toHaveCount(1);
   await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(tile).toBeFocused();
+  // Tab closes the menu too, handing focus back to the tile: it never
+  // leaves an open menu that Escape cannot reach.
+  await page.keyboard.press("ContextMenu");
+  await expect(first).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(menu).toHaveCount(0);
   await expect(tile).toBeFocused();
 });
