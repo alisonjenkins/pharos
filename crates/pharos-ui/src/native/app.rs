@@ -158,6 +158,12 @@ pub fn Root() -> Element {
     use_context_provider(|| StageCtx(stage));
     // An audiobook's minute sleep timer outlives the per-part player.
     use_context_provider(|| super::audiobook::SleepTimer(Signal::new(None)));
+    // Playback with nobody watching (051 G2): the sleep timer and the count
+    // of episodes played by themselves outlive each item's player, and the
+    // account's next-episode switch is read once for all of them.
+    use_context_provider(|| super::unattended::Sleep(Signal::new(None)));
+    use_context_provider(|| super::unattended::Unattended(Signal::new(0)));
+    use_context_provider(|| super::unattended::NextEpisodeAuto(Signal::new(None)));
     // The TV remote's Back at the first page closes the player still
     // floating there before it leaves the app.
     use_hook(move || {
@@ -3636,6 +3642,63 @@ impl Slot {
 
 type OnMedia = Box<dyn FnMut(MediaEvent)>;
 
+/// The sleep timer's end (051 FR-204): the sound fades out over
+/// [`SLEEP_FADE_MS`](super::unattended::SLEEP_FADE_MS), playback pauses, and
+/// the volume goes back to where it was for the next play. A pause is
+/// reported like the viewer's own, so the position is saved. In a group the
+/// group pauses, as the viewer's Pause would.
+async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_app::AppSession>>) {
+    use super::unattended::{fade_volume, SLEEP_FADE_MS, SLEEP_FADE_STEPS};
+    let state = io.read().state(VIDEO_ID);
+    if state.paused {
+        platform::info("pharos: sleep timer pause skipped reason=already_paused");
+        return;
+    }
+    if !state.muted {
+        for step in 1..=SLEEP_FADE_STEPS {
+            io.read()
+                .set_volume(VIDEO_ID, fade_volume(state.volume, step), false);
+            platform::sleep_ms(SLEEP_FADE_MS / SLEEP_FADE_STEPS).await;
+        }
+    }
+    let by = match group {
+        Some(g) if g.toggle_play() => "group",
+        _ => {
+            io.read().pause(VIDEO_ID);
+            "local"
+        }
+    };
+    io.read().set_volume(VIDEO_ID, state.volume, state.muted);
+    platform::info(&format!(
+        "pharos: sleep timer paused by={by} position_ms={} faded={}",
+        io.read().position_ms(VIDEO_ID),
+        !state.muted
+    ));
+}
+
+/// "Still watching?" answered Stop, or not answered at all (051 FR-203):
+/// the player stops as the Stop key does. It pauses, reports where it
+/// stopped (`stop`), leaves the full player and closes the stage, so the
+/// server's playback and its transcode end.
+fn stop_unwatched(
+    io: CopyValue<MediaIo>,
+    mut stage: Signal<Stage>,
+    nav: Nav,
+    stop: impl FnOnce(),
+    item: ItemRef,
+    reason: &'static str,
+) {
+    io.read().pause(VIDEO_ID);
+    stop();
+    if stage.peek().view == View::Full {
+        leave_player(nav);
+    }
+    stage.write().close();
+    platform::info(&format!(
+        "pharos: stage view=closed item={item} reason={reason}"
+    ));
+}
+
 /// The `reason` a queue move held for an audiobook's sleep timer logs.
 const SLEEP_TIMER_HOLD: &str = "sleep_timer";
 
@@ -5225,6 +5288,28 @@ fn PlaybackScreen() -> Element {
         playback_settings::SUBTITLE_MODE_PREF,
         "subtitle mode",
     );
+    let next_episode = use_account_pref(
+        ctx,
+        notice,
+        super::unattended::NEXT_EPISODE_PREF,
+        "next episode",
+    );
+    // The players read the switch from the app's copy: keep it in step with
+    // what this page shows (051 FR-201).
+    let next_auto = try_use_context::<super::unattended::NextEpisodeAuto>();
+    use_effect(move || {
+        let stored = next_episode.value.read().clone();
+        // Empty until read (or unset, which is on): the app's copy stands.
+        if stored.is_empty() {
+            return;
+        }
+        if let Some(mut auto) = next_auto.map(|n| n.0) {
+            let on = super::unattended::plays_next_by_itself(&stored);
+            if *auto.peek() != Some(on) {
+                auto.set(Some(on));
+            }
+        }
+    });
     let mut max_quality = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let mut subtitle_size = use_signal(stored_subtitle_size);
     let mut crossfade = use_signal(crossfade_seconds);
@@ -5243,6 +5328,10 @@ fn PlaybackScreen() -> Element {
             subtitle_mode: subtitle_mode.value.read().clone(),
             on_subtitle_mode: move |value: String| {
                 subtitle_mode.pick(ctx, notice, playback_settings::SUBTITLE_MODE_PREF, "subtitle mode", value)
+            },
+            next_episode: next_episode.value.read().clone(),
+            on_next_episode: move |value: String| {
+                next_episode.pick(ctx, notice, super::unattended::NEXT_EPISODE_PREF, "next episode", value)
             },
             episode_turn: episode_turn(),
             on_episode_turn: move |choice: EpisodeTurn| {
@@ -8244,6 +8333,48 @@ fn Player(
     });
     let mut up_next = use_signal(UpNext::default);
     let mut up_next_step = use_signal(|| UpNextStep::Hidden);
+    // Playback with nobody watching (051 G2, ADR 0168). Read when present:
+    // the root provides them, a test harness may not.
+    let unattended = try_use_context::<super::unattended::Unattended>();
+    let sleep_timer = try_use_context::<super::unattended::Sleep>();
+    let next_auto = try_use_context::<super::unattended::NextEpisodeAuto>();
+    // The card stays up past where it would have played on: waiting for a
+    // press (the switch is off) or asking "Still watching?".
+    let mut up_next_hold = use_signal(|| None::<super::unattended::UpNextMode>);
+    // "Still watching?" was asked on this episode, so it is counted once.
+    let still_asked = use_hook(|| Rc::new(Cell::new(false)));
+    // The account's switch, read once for the app.
+    use_hook(move || {
+        let Some(mut auto) = next_auto.map(|n| n.0) else {
+            return;
+        };
+        if auto.peek().is_some() {
+            return;
+        }
+        let Some(api) = ctx.api.peek().clone() else {
+            return;
+        };
+        spawn(async move {
+            match api
+                .pref(
+                    &call("playback", "next_episode_read"),
+                    super::unattended::NEXT_EPISODE_PREF,
+                )
+                .await
+            {
+                Ok(value) => {
+                    let stored = value
+                        .map(|v| String::from_utf8_lossy(&v).into_owned())
+                        .unwrap_or_default();
+                    let on = super::unattended::plays_next_by_itself(&stored);
+                    platform::info(&format!("pharos: up next: switch read on={on}"));
+                    auto.set(Some(on));
+                }
+                // Unknown stays on, the default; the next player asks again.
+                Err(e) => platform::warn(&format!("pharos: up next: switch not read error={e}")),
+            }
+        });
+    });
     // The group's queue entry the countdown belongs to: a group moving to
     // another entry of the same item keeps this player, not its Cancel.
     let up_next_entry = use_hook(|| Rc::new(RefCell::new(String::new())));
@@ -8559,6 +8690,8 @@ fn Player(
         let stop = stop.clone();
         move || Rc::new(platform::on_page_hide(stop))
     });
+    // "Still watching?" stops as the Stop key does (051 FR-203).
+    let (stop_answered, stop_waited) = (stop.clone(), stop.clone());
     // A tab that goes hidden reports where it is, since closing it often
     // fires no pagehide; a page restored from the back/forward cache reports
     // again (B809).
@@ -9539,6 +9672,13 @@ fn Player(
                 platform::info(&format!(
                     "pharos: queue advance skipped item={playing_id} reason={reason}"
                 ));
+                if reason == SLEEP_TIMER_HOLD {
+                    if let Some(timer) = sleep_timer {
+                        if let Some(set) = timer.0.peek().filter(|set| set.ends_with(playing_id)) {
+                            timer.fired(set, playing_id, io.read().position_ms(VIDEO_ID));
+                        }
+                    }
+                }
                 // Nothing moves on: a song mounted ahead goes.
                 let mut stage = stage;
                 let mounted = stage.peek().next.is_some();
@@ -9603,6 +9743,13 @@ fn Player(
             {
                 platform::set_speed(VIDEO_ID, want);
             }
+            if event == MediaEvent::Ended && up_next_to.get().is_none() && !music {
+                if let Some(timer) = sleep_timer {
+                    if let Some(set) = timer.0.peek().filter(|set| set.ends_with(playing_id)) {
+                        timer.fired(set, playing_id, state.position_ms);
+                    }
+                }
+            }
             if let Some(next) = up_next_to.get() {
                 let total = total_ms(&state, p.detail.item.runtime_ms);
                 let from = up_next_at(&p.detail.segments, total);
@@ -9645,14 +9792,88 @@ fn Player(
                 // Still at the old entry's end: the group has already moved
                 // on, so no countdown or end from there may move it again.
                 if up_next_reset.get().is_none() {
+                    use super::unattended::{asks, report, Outcome, UpNextMode};
                     let step = up_next.write().step(state.position_ms, from, total);
-                    if let Some(why) = up_next.peek().moves_on(step, event) {
-                        platform::info(&format!(
-                            "pharos: up next: playing {next} ({why}) at={}ms of={total}ms from={from:?}",
-                            state.position_ms
-                        ));
-                        advance(next);
-                        return;
+                    // A group moves on as it always has; the switch and the
+                    // question are one viewer's (051 FR-201, FR-202).
+                    let in_group = session().is_some_and(|s| s.drives());
+                    let count = unattended.map_or(0, |u| u.count());
+                    let asking = asks(count, in_group);
+                    let auto = in_group || next_auto.is_none_or(|n| n.on());
+                    let mode = UpNextMode::of(auto, asking);
+                    let held = *up_next_hold.peek();
+                    if step == UpNextStep::Hidden && held.is_some() {
+                        up_next_hold.set(None);
+                    }
+                    // Someone pressed something while it asked: that is the
+                    // answer. The card then waits for their choice rather
+                    // than play on (ADR 0168).
+                    if held == Some(UpNextMode::Asking) && !asking {
+                        report(Outcome::Answered, playing_id, count, "answer=input");
+                        up_next_hold.set(Some(UpNextMode::Waiting));
+                    }
+                    if asking
+                        && matches!(step, UpNextStep::Counting { .. })
+                        && !still_asked.replace(true)
+                    {
+                        report(
+                            Outcome::Asked,
+                            playing_id,
+                            count,
+                            &format!("at_ms={}", state.position_ms),
+                        );
+                    }
+                    let sleeps_here = sleep_timer
+                        .and_then(|t| *t.0.peek())
+                        .filter(|set| set.ends_with(playing_id));
+                    let moves = up_next.peek().moves_on(step, event);
+                    if let Some(why) = moves {
+                        if let (Some(set), Some(timer)) = (sleeps_here, sleep_timer) {
+                            // "End of this episode": it stops here and
+                            // nothing plays on (051 FR-204).
+                            timer.fired(set, playing_id, state.position_ms);
+                            up_next.write().cancel();
+                            up_next_step.set(UpNextStep::Hidden);
+                            spawn(fade_and_pause(io, session().filter(|s| s.drives())));
+                            return;
+                        }
+                        let hold_now = *up_next_hold.peek();
+                        match hold_now {
+                            Some(_) => {}
+                            None if mode == UpNextMode::Counting => {
+                                let count = unattended.map_or(0, |u| u.advanced());
+                                report(
+                                    Outcome::Played,
+                                    playing_id,
+                                    count,
+                                    &format!("reason={why}"),
+                                );
+                                platform::info(&format!(
+                                    "pharos: up next: playing {next} ({why}) at={}ms of={total}ms from={from:?}",
+                                    state.position_ms
+                                ));
+                                advance(next);
+                                return;
+                            }
+                            None => {
+                                let outcome = if mode == UpNextMode::Asking {
+                                    Outcome::Asked
+                                } else {
+                                    Outcome::Waited
+                                };
+                                platform::info(&format!(
+                                    "pharos: up next: held mode={} reason={why} at={}ms of={total}ms",
+                                    mode.label(),
+                                    state.position_ms
+                                ));
+                                // A question is counted once, when it first
+                                // shows: usually over the credits, before this.
+                                if outcome == Outcome::Waited || !still_asked.replace(true) {
+                                    report(outcome, playing_id, count, &format!("reason={why}"));
+                                }
+                                up_next_hold.set(Some(mode));
+                            }
+                        }
                     }
                     if *up_next_step.peek() != step {
                         up_next_step.set(step);
@@ -9845,6 +10066,23 @@ fn Player(
             if retiring.get() {
                 return;
             }
+            // Every control is the viewer's: someone is there (051 FR-202).
+            let unattended_before = unattended.map_or(0, |u| u.count());
+            if let Some(u) = unattended {
+                u.input("control");
+            }
+            // Any other control while it asks answers it (ADR 0168).
+            if *up_next_hold.peek() == Some(super::unattended::UpNextMode::Asking)
+                && !matches!(control, Control::KeepWatching | Control::StopWatching)
+            {
+                super::unattended::report(
+                    super::unattended::Outcome::Answered,
+                    playing_id,
+                    unattended_before,
+                    "answer=input",
+                );
+                up_next_hold.set(Some(super::unattended::UpNextMode::Waiting));
+            }
             // A menu pick as the primary's stream, which the group names
             // (ADR-0089); one the primary lacks stays on this player.
             let to_group = |kind: activity::TrackKind, own: u32| {
@@ -10004,6 +10242,43 @@ fn Player(
                     seek_wait.set(None);
                     watch.0.borrow_mut().seeking(now_ms_u64());
                     io.read().seek_ms(VIDEO_ID, ms);
+                }
+                Control::KeepWatching => {
+                    use super::unattended::{report, Outcome};
+                    report(
+                        Outcome::Answered,
+                        playing_id,
+                        unattended_before,
+                        "answer=keep",
+                    );
+                    up_next_hold.set(None);
+                    if let Some(next) = up_next_to.get() {
+                        platform::info(&format!("pharos: up next: playing {next} (keep watching)"));
+                        advance(next);
+                    }
+                }
+                Control::StopWatching => {
+                    use super::unattended::{report, Outcome};
+                    report(
+                        Outcome::Answered,
+                        playing_id,
+                        unattended_before,
+                        "answer=stop",
+                    );
+                    up_next_hold.set(None);
+                    stop_unwatched(
+                        io,
+                        stage,
+                        nav,
+                        stop_answered.clone(),
+                        playing_id,
+                        "still_watching_stop",
+                    );
+                }
+                Control::Sleep(choice) => {
+                    if let Some(timer) = sleep_timer {
+                        timer.choose(choice, playing_id, "player");
+                    }
                 }
                 Control::CancelNext => {
                     let shared = session().is_some_and(|s| s.hold_next());
@@ -10216,6 +10491,102 @@ fn Player(
         }
     };
 
+    // "Still watching?" unanswered for STILL_WATCHING_WAIT_MS from where Up
+    // next would have played on: stop (051 FR-203). Each hold is its own
+    // wait, so an answer and a new question do not share one.
+    let still_wait = use_hook(|| Rc::new(Cell::new(0_u32)));
+    use_effect({
+        let (still_wait, stop) = (Rc::clone(&still_wait), stop_waited);
+        move || {
+            use super::unattended::{report, Outcome, UpNextMode, STILL_WATCHING_WAIT_MS};
+            let run = still_wait.get().wrapping_add(1);
+            still_wait.set(run);
+            if up_next_hold() != Some(UpNextMode::Asking) {
+                return;
+            }
+            let (still_wait, stop) = (Rc::clone(&still_wait), stop.clone());
+            spawn(async move {
+                platform::sleep_ms(STILL_WATCHING_WAIT_MS).await;
+                let count = unattended.map_or(0, |u| u.count());
+                // A key or press on the player since (it resets the count
+                // without a media event) is an answer too.
+                if still_wait.get() != run
+                    || *up_next_hold.peek() != Some(UpNextMode::Asking)
+                    || !super::unattended::asks(count, false)
+                {
+                    return;
+                }
+                report(
+                    Outcome::TimedOut,
+                    playing_id,
+                    count,
+                    &format!("waited_ms={STILL_WATCHING_WAIT_MS}"),
+                );
+                up_next_hold.set(None);
+                stop_unwatched(io, stage, nav, stop, playing_id, "still_watching_timeout");
+            });
+        }
+    });
+    // A minute sleep timer, waited out by the player on show; the next
+    // episode's or song's player takes the rest of the wait over (051
+    // FR-204). One that ran out with nothing playing is dropped, not fired.
+    use_effect({
+        let together = together.clone();
+        move || {
+            let Some(timer) = sleep_timer else {
+                return;
+            };
+            let Some(set) = timer.0() else {
+                return;
+            };
+            if !current {
+                return;
+            }
+            let Some(left) = set.left_ms(platform::wall_clock_ms()) else {
+                return;
+            };
+            if left == 0 {
+                platform::info(&format!(
+                    "pharos: ui_action sleep_timer lapsed={} item={playing_id}",
+                    set.token()
+                ));
+                let mut slot = timer.0;
+                slot.set(None);
+                return;
+            }
+            let together = together.clone();
+            spawn(async move {
+                platform::sleep_ms(u32::try_from(left).unwrap_or(u32::MAX)).await;
+                if *timer.0.peek() != Some(set) {
+                    return;
+                }
+                timer.fired(set, playing_id, io.read().position_ms(VIDEO_ID));
+                let group = together.current().filter(|s| s.drives());
+                fade_and_pause(io, group).await;
+            });
+        }
+    });
+    // "End of this song" holds the queue at this song's end as an
+    // audiobook's timer does; armed here only while it is this song's.
+    let sleep_armed = use_hook(|| Rc::new(Cell::new(false)));
+    use_effect({
+        let (book_stop, sleep_armed) = (book_stop.clone(), Rc::clone(&sleep_armed));
+        move || {
+            let ends = sleep_timer
+                .and_then(|t| t.0())
+                .is_some_and(|set| set.ends_with(playing_id));
+            if !audio || !current {
+                return;
+            }
+            if ends {
+                book_stop.arm(true);
+            } else if sleep_armed.get() {
+                book_stop.arm(false);
+            }
+            sleep_armed.set(ends);
+        }
+    });
+
     // The player on show answers track skips from anywhere in the page
     // (B562): a song's previous goes through `Control::Previous` like its
     // button, an episode's to the one before, and next is what the button
@@ -10334,7 +10705,19 @@ fn Player(
                     .is_some_and(|d| d.verdict == "unindexed");
                 w.card(seek_tick(), unindexed)
             }),
-        up_next: match (up_next_step(), upcoming.as_ref()) {
+        up_next: match (
+            match (up_next_step(), up_next_hold()) {
+                // Held past where it would have played on: the card stays,
+                // with nothing left to count.
+                (UpNextStep::Go, Some(_)) => UpNextStep::Counting {
+                    left_ms: 0,
+                    of_ms: 1,
+                    due_ms: 0,
+                },
+                (step, _) => step,
+            },
+            upcoming.as_ref(),
+        ) {
             (
                 UpNextStep::Counting {
                     left_ms,
@@ -10357,6 +10740,20 @@ fn Player(
                 )
                 .is_some_and(|from| from.credits);
                 card.pill = up_next_pill(credits, left_ms);
+                // Read, not peeked: an input that resets the count turns a
+                // question back into a countdown at once (051 FR-202).
+                let count = unattended.map_or(0, |u| (u.0)());
+                let in_group = session().is_some_and(|s| s.drives());
+                let auto = in_group || next_auto.is_none_or(|n| (n.0)().unwrap_or(true));
+                let asks_now = super::unattended::asks(count, in_group);
+                card.mode = match up_next_hold() {
+                    // Answered by a press on the player: it waits for them.
+                    Some(super::unattended::UpNextMode::Asking) if !asks_now => {
+                        super::unattended::UpNextMode::Waiting
+                    }
+                    Some(held) => held,
+                    None => super::unattended::UpNextMode::of(auto, asks_now),
+                };
                 // The decision line, once per way it is shown (038 FR-405/406).
                 let mode = match (view, card.pill) {
                     (View::Full, true) => "pill",
@@ -10418,6 +10815,8 @@ fn Player(
         version: p.version.clone(),
         speed: speed(),
         subtitle_delay_ms: subtitle_delay(),
+        sleep: sleep_timer.and_then(|t| t.0()),
+        sleep_word: super::unattended::item_word(p.kind == ItemKind::Episode, audio),
         quality: QualityView {
             manual: manual_cap,
             auto: auto_cap,
@@ -10624,7 +11023,13 @@ fn Player(
                     count: queue.read().upcoming().len(),
                     open: dock(),
                 }),
-                up_next_in: controls.up_next.as_ref().map(|card| card.seconds),
+                // Only a countdown has seconds to show; a card that waits or
+                // asks stays on the full player.
+                up_next_in: controls
+                    .up_next
+                    .as_ref()
+                    .filter(|card| card.mode == super::unattended::UpNextMode::Counting)
+                    .map(|card| card.seconds),
             }
             // Only the slot in sight: a song handing over shows one queue.
             if audio && dock() && in_sight {

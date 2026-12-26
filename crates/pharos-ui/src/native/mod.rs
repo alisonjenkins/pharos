@@ -169,8 +169,10 @@ pub(crate) mod test_dir;
 pub mod track_follow;
 pub mod trail;
 pub mod turn;
+// 051 G2: Up next by itself, Still watching?, the sleep timer.
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod turn_web;
+pub mod unattended;
 pub mod wait;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod xr_web;
