@@ -121,16 +121,15 @@ thread_local! {
 /// replaced, as Up next playing on mid-fade does): the next player to play
 /// stops instead (051 FR-204).
 pub fn owe_stop() {
-    STOP_OWED.with(|o| o.set(Some(platform::wall_clock_ms())));
+    STOP_OWED.with(|o| o.set(Some(platform::now_ms())));
     platform::info("pharos: sleep timer stop owed reason=fade_cut_off");
 }
 
 /// Whether a stop is owed, clearing it: the player that takes it stops.
+/// Timed on the monotonic clock, so a wall-clock jump neither drops nor
+/// stretches it.
 pub fn take_owed_stop() -> bool {
-    owed_at(
-        STOP_OWED.with(std::cell::Cell::take),
-        platform::wall_clock_ms(),
-    )
+    owed_at(STOP_OWED.with(std::cell::Cell::take), platform::now_ms())
 }
 
 /// Whether a stop owed since `since` still holds at `now_ms`.
