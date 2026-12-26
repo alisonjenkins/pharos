@@ -63,7 +63,7 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
   server's; it is only ever compared and sorted, never shown as "now".
-- A server older than schema 60 answers unimplemented: the record waits on
+- A server older than schema 54 answers unimplemented: the record waits on
   the device (bounded by the queue's cap) until the server is upgraded.
 
 ## Alternatives considered
