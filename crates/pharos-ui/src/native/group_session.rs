@@ -1151,6 +1151,17 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
 
     /// Leave the group. The player keeps what it is playing.
     pub async fn leave(&self) {
+        if self.leave_here() {
+            if let Err(e) = self.client.leave().await {
+                self.env
+                    .warn(&format!("pharos: leaving the group failed: {}", e.0));
+            }
+        }
+    }
+
+    /// The part of [`Self::leave`] that needs no answer: this member stops
+    /// following the group at once. True when it was in one.
+    fn leave_here(&self) -> bool {
         let was = {
             let mut inner = self.inner.borrow_mut();
             inner.epoch += 1;
@@ -1159,12 +1170,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         };
         self.reset_rate();
         self.publish();
-        if was {
-            if let Err(e) = self.client.leave().await {
-                self.env
-                    .warn(&format!("pharos: leaving the group failed: {}", e.0));
-            }
-        }
+        was
     }
 
     fn reset_rate(&self) {
@@ -1931,16 +1937,25 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
                 "pharos: sleep timer group pause failed fallback=leave_and_pause error={}",
                 failed.0
             ));
+            // Out of the group and paused here now; the server hears the
+            // leave when it can, and a hung leave cannot hold the stop.
+            let was = me.leave_here();
             let player = me.inner.borrow().player.clone();
-            let left = Rc::clone(&me);
-            me.env.spawn(Box::pin(async move {
-                left.leave().await;
-                if let Some(player) = player {
-                    player.pause();
-                }
-                left.env
-                    .info("pharos: sleep timer paused by=local reason=group_pause_failed");
-            }));
+            if let Some(player) = player {
+                player.pause();
+            }
+            me.env
+                .info("pharos: sleep timer paused by=local reason=group_pause_failed");
+            if was {
+                let (client, member) = (me.client.clone(), Rc::clone(&me));
+                me.env.spawn(Box::pin(async move {
+                    if let Err(e) = client.leave().await {
+                        member
+                            .env
+                            .warn(&format!("pharos: leaving the group failed: {}", e.0));
+                    }
+                }));
+            }
             Err(failed)
         });
         true
@@ -3108,6 +3123,21 @@ mod tests {
         rig.env.settle();
         assert!(!rig.session.view().active, "left the group");
         assert!(calls(&rig).iter().any(|c| c == "leave"));
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// A leave that never answers does not hold the sleep timer's stop:
+    /// the member is out of the group and paused before the leave returns.
+    #[test]
+    fn a_hung_leave_does_not_hold_the_sleep_stop() {
+        let rig = rig();
+        rig.groups.refuse_pause();
+        rig.groups.hang_leave();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert!(calls(&rig).iter().any(|c| c == "leave"), "leave sent");
+        assert!(!rig.session.view().active, "out of the group");
         assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
     }
 
