@@ -7453,6 +7453,41 @@ body::before {
   color: var(--px-color-fg-muted);
   font-weight: 400;
 }
+/* 051 FR-801/802: name, app and last use beside Sign out; the row wraps so
+   a phone held upright keeps the button on screen. */
+.pharos-my-device-head {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+}
+.pharos-my-device-text {
+  display: grid;
+  flex: 1 1 14rem;
+  gap: 0.2rem;
+  min-width: 0;
+}
+.pharos-my-device-name,
+.pharos-my-device-detail {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.pharos-my-device-actions,
+.pharos-my-devices-all {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.pharos-my-devices-all {
+  margin-top: 1rem;
+}
+.pharos-my-devices-all > p {
+  flex: 1 1 100%;
+  margin: 0;
+}
 
 /* Settings → Account, "E-readers" (045). Every row wraps, so a phone held
    upright keeps the copy and revoke buttons on screen. */
