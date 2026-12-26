@@ -157,6 +157,11 @@ pub struct ProgressCoalescer {
     /// When each (user, item) was last fenced. Only touched while `entries`
     /// is locked.
     fences: Mutex<HashMap<(UserId, MediaId), Instant>>,
+    /// Reports taken before a fence whose write did not land while that
+    /// fence is still provisional (its Remove has not answered): its commit
+    /// drops them, its rollback puts them back. Only touched while `entries`
+    /// is locked.
+    parked: Mutex<ParkedReports>,
     /// Held while a taken report of one (user, item) is checked against its
     /// fence and written, and while a fence and its write run, so neither
     /// lands between the other's check and write.
@@ -177,6 +182,7 @@ impl ProgressCoalescer {
             entries: Mutex::new(HashMap::new()),
             last_sweep: Mutex::new(None),
             fences: Mutex::new(HashMap::new()),
+            parked: Mutex::new(HashMap::new()),
             gates: Default::default(),
         }
     }
@@ -376,6 +382,10 @@ impl ProgressCoalescer {
         }
         let previous = fences.insert((user, item), now);
         drop(fences);
+        self.parked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((user, item), Vec::new());
         drop(entries);
         Fence {
             coalescer: self,
@@ -426,10 +436,20 @@ impl ProgressCoalescer {
 
     /// [`Self::hold`] for a report taken at `taken` whose write did not
     /// land, unless its item was fenced since: put back then, the next flush
-    /// would write a report from before the Remove.
+    /// would write a report from before the Remove. While that fence's Remove
+    /// has not answered it is parked with the fence instead, so a Remove
+    /// that then fails gives it back (CR #1618).
     fn hold_taken(&self, key: &ProgressKey, progress: PlaybackProgress, taken: Instant) {
         let mut entries = self.lock();
         if self.fenced_locked(key, taken) {
+            if let Some(parked) = self
+                .parked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&(key.user, key.item))
+            {
+                parked.push((key.clone(), progress));
+            }
             return;
         }
         if let Some(entry) = entries.get_mut(key) {
@@ -446,6 +466,9 @@ impl ProgressCoalescer {
         self.len() == 0
     }
 }
+
+/// Per provisional fence, the reports parked with it.
+type ParkedReports = HashMap<(UserId, MediaId), Vec<(ProgressKey, PlaybackProgress)>>;
 
 /// A Remove's hold on one item's progress: see [`ProgressCoalescer::fence`].
 #[must_use = "dropped uncommitted, a fence lifts itself"]
@@ -465,7 +488,16 @@ impl Fence<'_> {
     /// how many reports that was.
     pub fn commit(mut self) -> usize {
         self.committed = true;
-        let dropped = self.set_aside.len();
+        let parked = {
+            let _entries = self.coalescer.lock();
+            self.coalescer
+                .parked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(self.user, self.item))
+                .map_or(0, |p| p.len())
+        };
+        let dropped = self.set_aside.len() + parked;
         if dropped > 0 {
             metrics::counter!("pharos_progress_writes_total", "outcome" => "dropped_fenced", "reason" => "held")
                 .increment(dropped as u64);
@@ -495,7 +527,16 @@ impl Drop for Fence<'_> {
                 };
             }
         }
-        for (key, progress) in self.set_aside.drain(..) {
+        let parked = self
+            .coalescer
+            .parked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(self.user, self.item))
+            .unwrap_or_default();
+        // What was set aside was held at the fence, newer than what a flush
+        // had already taken, so it goes back first and wins.
+        for (key, progress) in self.set_aside.drain(..).chain(parked) {
             if let Some(entry) = entries.get_mut(&key) {
                 entry.pending.get_or_insert(progress);
             }
@@ -1036,6 +1077,34 @@ mod tests {
         let later = Instant::now();
         c.hold_admitted(&k, report(106, 106), later);
         assert_eq!(c.take_all().len(), 1);
+    }
+
+    /// A flush took a report, then a Remove fenced the item, and the
+    /// flush's write gave up on the gate (CR #1618): the report waits with
+    /// the fence. The Remove failing puts it back; one landing drops it.
+    /// Disarm check: with `hold_taken` discarding a fenced report as before,
+    /// the failed Remove loses it.
+    #[tokio::test]
+    async fn a_report_a_flush_gave_up_on_waits_for_the_fence() {
+        let (c, t0) = coalescer();
+        let k = key("a");
+        tick(&c, &k, t0, 100, false);
+        tick(&c, &k, at(t0, 10), 110, false);
+        let (taken, mark) = c.take_due_marked(at(t0, 30));
+        assert_eq!(taken.len(), 1);
+        let fence = c.fence(k.user, k.item).await;
+        c.hold_taken(&k, taken[0].1, mark);
+        drop(fence);
+        assert_eq!(c.take_all(), taken, "the failed Remove gave it back");
+
+        c.hold(&k, taken[0].1);
+        let (taken, mark) = c.take_due_marked(at(t0, 60));
+        let fence = c.fence(k.user, k.item).await;
+        c.hold_taken(&k, taken[0].1, mark);
+        assert_eq!(fence.commit(), 1, "the landed Remove dropped it");
+        assert!(c.take_all().is_empty());
+        c.hold_taken(&k, report(120, 120), mark);
+        assert!(c.take_all().is_empty(), "a committed fence parks nothing");
     }
 
     #[test]
