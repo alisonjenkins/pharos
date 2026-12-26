@@ -33,6 +33,10 @@ use super::kept_video::{
 use super::platform::{self, info, warn};
 
 const SW_KIND: &str = "pharos-sw";
+/// The accounts whose whole cache a claim asked to drop and that are not
+/// known dropped yet (051 FR-803): kept until the delete succeeds, so a
+/// failed one is tried again at the next claim.
+const CLEANUP_KEY: &str = "pharos.video_cleanup_pending";
 const CONCURRENCY: usize = 2;
 
 thread_local! {
@@ -101,6 +105,36 @@ fn current_cap() -> u64 {
             None
         });
     cap_from_stored(stored.as_deref())
+}
+
+fn pending_cleanups() -> Vec<String> {
+    match local_storage().and_then(|s| s.get_item(CLEANUP_KEY).map_err(|e| describe(&e))) {
+        Ok(Some(text)) => serde_json::from_str(&text).unwrap_or_else(|e| {
+            warn(&format!(
+                "pharos: video keep cleanup list damaged error={e}"
+            ));
+            Vec::new()
+        }),
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            warn(&format!(
+                "pharos: video keep cleanup list unreadable error={e}"
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// Adds (`pending`) or drops `user` on the cleanup list. Err when the list
+/// could not be written.
+fn mark_cleanup(user: &str, pending: bool) -> Result<(), String> {
+    let mut list = pending_cleanups();
+    list.retain(|u| u != user);
+    if pending {
+        list.push(user.to_owned());
+    }
+    let text = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+    local_storage().and_then(|s| s.set_item(CLEANUP_KEY, &text).map_err(|e| describe(&e)))
 }
 
 fn load() -> Vec<KeptVideo> {
@@ -945,21 +979,59 @@ impl VideoStore for WebVideoStore {
     fn forget_account(&self, user: &str) {
         // `remove` clears each file after its record, and its failures are
         // not seen: the account's whole cache goes, so nothing it held is
-        // left behind once another account has claimed the device.
+        // left behind once another account has claimed the device. The
+        // account stays on the cleanup list until the delete succeeds.
+        if let Err(e) = mark_cleanup(user, true) {
+            warn(&format!(
+                "pharos: video keep cleanup list not saved owner={user} error={e}"
+            ));
+        }
         let user = user.to_owned();
         wasm_bindgen_futures::spawn_local(async move {
-            let outcome = match caches() {
-                Ok(storage) => match JsFuture::from(storage.delete(&cache_name(&user))).await {
-                    Ok(_) => "removed".to_owned(),
-                    Err(e) => format!("failed error={e:?}"),
-                },
-                Err(e) => format!("failed error={e}"),
+            let deleted = match caches() {
+                Ok(storage) => JsFuture::from(storage.delete(&cache_name(&user)))
+                    .await
+                    .map_err(|e| describe(&e)),
+                Err(e) => Err(e),
             };
-            info(&format!(
-                "pharos: video keep account cache verdict={outcome} reason=another_account owner={user}"
-            ));
+            match deleted {
+                Ok(_) => {
+                    let listed = mark_cleanup(&user, false)
+                        .err()
+                        .map(|e| format!(" list_error={e}"))
+                        .unwrap_or_default();
+                    info(&format!(
+                        "pharos: video keep account cache verdict=removed reason=another_account owner={user}{listed}"
+                    ));
+                }
+                Err(e) => warn(&format!(
+                    "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
+                )),
+            }
             notify_worker();
         });
+    }
+
+    fn pending_cleanup(&self) -> Vec<String> {
+        pending_cleanups()
+    }
+
+    fn retry_cleanup(&self, except: &str) {
+        for user in pending_cleanups() {
+            if user == except {
+                // Signed in again: their new downloads use the cache now.
+                if let Err(e) = mark_cleanup(&user, false) {
+                    warn(&format!(
+                        "pharos: video keep cleanup list not saved owner={user} error={e}"
+                    ));
+                }
+                continue;
+            }
+            info(&format!(
+                "pharos: video keep account cache verdict=retried reason=cleanup_pending owner={user}"
+            ));
+            self.forget_account(&user);
+        }
     }
 
     fn owners(&self) -> Vec<String> {
