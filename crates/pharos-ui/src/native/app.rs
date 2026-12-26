@@ -4883,6 +4883,9 @@ fn MyDevicesScreen() -> Element {
     use_effect(move || {
         let api = ctx.api.read().clone();
         *connection.write() += 1;
+        // A sign-out asked on the old connection may never answer; its
+        // answer is ignored anyway, so the buttons come back.
+        signing_out.set(false);
         let dropped = std::mem::take(&mut *saving.write());
         if !dropped.is_empty() {
             platform::warn(&format!(
@@ -4970,11 +4973,13 @@ fn MyDevicesScreen() -> Element {
                     let result = api
                         .sign_out_device(&call("my_devices", "sign_out_device"), &device_id)
                         .await;
-                    signing_out.set(false);
+                    // A new connection cleared the flag already, and may
+                    // have a sign-out of its own in flight.
                     if *connection.peek() != started_on {
-                        platform::warn("my_devices: sign-out answered after the connection changed; reloading");
+                        platform::warn("my_devices: sign-out answered after the connection changed; ignored");
                         return;
                     }
+                    signing_out.set(false);
                     match result {
                         // Already gone is what was asked for.
                         Ok(()) | Err(ClientError::Api { kind: "notFound", .. }) => {
@@ -5009,10 +5014,11 @@ fn MyDevicesScreen() -> Element {
                     let result = api
                         .sign_out_other_devices(&call("my_devices", "sign_out_other_devices"))
                         .await;
-                    signing_out.set(false);
                     if *connection.peek() != started_on {
+                        platform::warn("my_devices: sign-out of the others answered after the connection changed; ignored");
                         return;
                     }
+                    signing_out.set(false);
                     match result {
                         Ok(n) => {
                             platform::info(&format!("my_devices: signed out other devices count={n}"));
