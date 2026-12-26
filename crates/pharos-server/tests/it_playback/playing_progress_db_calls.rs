@@ -81,13 +81,19 @@ async fn a_progress_report_store_call_count() {
     assert_eq!(report(100_000_000).await.status().as_u16(), 204);
     assert_eq!(
         log.take(),
-        ["resolve_scoped", "get", "get", "record_playback_progress"],
-        "first report: token, user, item (kind and runtime), one user-data upsert"
+        [
+            "resolve_scoped",
+            "get",
+            "touch_token",
+            "get",
+            "record_playback_progress"
+        ],
+        "first report: token, user, the token's last-use stamp (051 FR-801), item (kind and runtime), one user-data upsert"
     );
     assert_eq!(report(110_000_000).await.status().as_u16(), 204);
     assert_eq!(
         log.take(),
         ["resolve_scoped", "get", "get"],
-        "a held report costs no user-data call"
+        "a held report costs no user-data call, and the token was stamped within five minutes"
     );
 }
