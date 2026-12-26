@@ -1191,6 +1191,14 @@ fn claim_while_current(user: &str) -> bool {
         ));
         return false;
     }
+    // An index that cannot be read hides whose downloads are here: the
+    // claim waits for one that can.
+    if let Some(e) = store.inventory_error() {
+        super::platform::warn(&format!(
+            "pharos: downloads owner verdict=incomplete reason=index_unreadable user={user} error={e}"
+        ));
+        return false;
+    }
     // A cleanup an earlier claim could not finish goes again first.
     store.retry_cleanup(user);
     // A later read that fails leaves the claim incomplete too: an empty
@@ -1230,7 +1238,7 @@ fn claim_while_current(user: &str) -> bool {
         // that does not finish stays listed for the next claim.
         |u| store.forget_account(u).is_ok(),
         |u, item| {
-            store.remove(u, item);
+            store.forget_record(u, item);
             forget_queued(u, item);
         },
     );
@@ -2232,6 +2240,40 @@ pub(crate) mod tests {
         OWNER.with(|o| *o.borrow_mut() = None);
     }
 
+    /// An index that cannot be read hides whose downloads are here: the
+    /// claim removes nothing and records nobody until it reads again (CR
+    /// on batch #1618). Disarm check: without the inventory check, bob goes
+    /// on file over alice's unlisted download.
+    #[test]
+    fn an_unreadable_index_leaves_the_claim_incomplete() {
+        OWNER.with(|o| *o.borrow_mut() = Some(Some("alice".to_owned())));
+        QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+        let store = std::sync::Arc::new(Lagging::default());
+        store
+            .index_broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        STORE.with(|s| *s.borrow_mut() = Some(store.clone()));
+        let at = set_identity(Identity::User("bob".to_owned()));
+        claim_downloads("bob", at, &seam_token());
+        assert_eq!(read_owner().unwrap().as_deref(), Some("alice"));
+        assert!(store.pending.lock().unwrap().is_empty());
+        store
+            .index_broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store
+            .held
+            .lock()
+            .unwrap()
+            .push(("alice".to_owned(), "m1".to_owned()));
+        claim_downloads("bob", at, &seam_token());
+        assert!(store.held.lock().unwrap().is_empty());
+        assert_eq!(*store.pending.lock().unwrap(), ["alice"]);
+        STORE.with(|s| *s.borrow_mut() = None);
+        set_identity(Identity::Unknown);
+        QUEUED.with(|q| *q.borrow_mut() = None);
+        OWNER.with(|o| *o.borrow_mut() = None);
+    }
+
     /// A store whose `forget_account` finishes only when retried.
     #[derive(Default)]
     struct Lagging {
@@ -2239,9 +2281,16 @@ pub(crate) mod tests {
         pending: std::sync::Mutex<Vec<String>>,
         /// The cleanup list can be neither written nor read.
         list_broken: std::sync::atomic::AtomicBool,
+        /// The records index cannot be read.
+        index_broken: std::sync::atomic::AtomicBool,
     }
 
     impl VideoStore for Lagging {
+        fn inventory_error(&self) -> Option<String> {
+            self.index_broken
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| "index unreadable".to_owned())
+        }
         fn owners(&self) -> Vec<String> {
             self.held
                 .lock()
