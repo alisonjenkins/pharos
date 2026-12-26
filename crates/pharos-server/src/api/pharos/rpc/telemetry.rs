@@ -244,6 +244,62 @@ impl SpanOutcome {
     }
 }
 
+/// How an "Up next" card resolved: the `outcome` label of
+/// `pharos_up_next_total`. The client's string is mapped through this closed
+/// set, so a stray value never becomes a label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpNextOutcome {
+    Played,
+    Waited,
+    Asked,
+    Answered,
+    TimedOut,
+    Unknown,
+}
+
+impl UpNextOutcome {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "played" => UpNextOutcome::Played,
+            "waited" => UpNextOutcome::Waited,
+            "asked" => UpNextOutcome::Asked,
+            "answered" => UpNextOutcome::Answered,
+            "timed_out" => UpNextOutcome::TimedOut,
+            _ => UpNextOutcome::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            UpNextOutcome::Played => "played",
+            UpNextOutcome::Waited => "waited",
+            UpNextOutcome::Asked => "asked",
+            UpNextOutcome::Answered => "answered",
+            UpNextOutcome::TimedOut => "timed_out",
+            UpNextOutcome::Unknown => "unknown",
+        }
+    }
+}
+
+/// Counts one resolved "Up next" card under the outcome the event's
+/// `outcome` field names; a missing or unrecognised one counts as `unknown`.
+fn count_up_next(
+    fields: capnp::struct_list::Reader<'_, telemetry_event::field::Owned>,
+) -> Result<(), capnp::Error> {
+    let mut outcome = UpNextOutcome::Unknown;
+    for field in fields.iter() {
+        if field.get_key()?.to_str() == Ok("outcome") {
+            outcome = field
+                .get_value()?
+                .to_str()
+                .map_or(UpNextOutcome::Unknown, UpNextOutcome::parse);
+            break;
+        }
+    }
+    metrics::counter!("pharos_up_next_total", "outcome" => outcome.label()).increment(1);
+    Ok(())
+}
+
 fn count_span(outcome: SpanOutcome) {
     metrics::counter!("pharos_client_spans_total", "outcome" => outcome.label()).increment(1);
 }
@@ -351,6 +407,9 @@ fn log_event(event: telemetry_event::Reader<'_>) -> Result<(), capnp::Error> {
         "level" => level_label
     )
     .increment(1);
+    if kind == pharos_capnp::EventKind::UpNext {
+        count_up_next(event.get_fields()?)?;
+    }
     let route = redact::bounded_text(event.get_route()?, MAX_FIELD_BYTES);
     let trace_id = redact::bounded_text(event.get_trace_id()?, MAX_FIELD_BYTES);
     let item = if event.has_item() {
@@ -475,6 +534,7 @@ fn kind_label(kind: pharos_capnp::EventKind) -> &'static str {
         K::PlaybackStart => "playbackStart",
         K::PlaybackSummary => "playbackSummary",
         K::AutoplayRefused => "autoplayRefused",
+        K::UpNext => "upNext",
     }
 }
 
@@ -496,7 +556,7 @@ mod tests {
 
     use super::*;
 
-    const ALL_KINDS: [K; 26] = [
+    const ALL_KINDS: [K; 27] = [
         K::Panic,
         K::JsError,
         K::RpcFailed,
@@ -523,6 +583,7 @@ mod tests {
         K::PlaybackStart,
         K::PlaybackSummary,
         K::AutoplayRefused,
+        K::UpNext,
     ];
 
     /// Disarm check: a repeated label would merge two kinds' counts under
@@ -556,6 +617,89 @@ mod tests {
         ]
         .map(SpanOutcome::label);
         assert_eq!(labels.iter().collect::<HashSet<_>>().len(), labels.len());
+    }
+
+    const ALL_UP_NEXT: [UpNextOutcome; 6] = [
+        UpNextOutcome::Played,
+        UpNextOutcome::Waited,
+        UpNextOutcome::Asked,
+        UpNextOutcome::Answered,
+        UpNextOutcome::TimedOut,
+        UpNextOutcome::Unknown,
+    ];
+
+    #[test]
+    fn up_next_outcome_labels_are_distinct() {
+        let labels = ALL_UP_NEXT.map(UpNextOutcome::label);
+        assert_eq!(
+            labels.iter().collect::<HashSet<_>>().len(),
+            ALL_UP_NEXT.len()
+        );
+    }
+
+    #[test]
+    fn up_next_outcome_parses_known_strings_and_folds_the_rest() {
+        for outcome in ALL_UP_NEXT {
+            if outcome != UpNextOutcome::Unknown {
+                assert_eq!(UpNextOutcome::parse(outcome.label()), outcome);
+            }
+        }
+        assert_eq!(UpNextOutcome::parse("Played"), UpNextOutcome::Unknown);
+        assert_eq!(UpNextOutcome::parse("whatever-x"), UpNextOutcome::Unknown);
+        assert_eq!(UpNextOutcome::parse(""), UpNextOutcome::Unknown);
+    }
+
+    /// Disarm check: remove the `count_up_next` call in `log_event` and the
+    /// counter is absent.
+    #[test]
+    fn an_up_next_event_is_counted_under_its_outcome() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        fn send(outcome: Option<&str>) {
+            let mut message = capnp::message::Builder::new_default();
+            let mut event = message.init_root::<telemetry_event::Builder>();
+            event.set_kind(K::UpNext);
+            event.set_level(Level::Info);
+            if let Some(outcome) = outcome {
+                let mut fields = event.reborrow().init_fields(1);
+                let mut field = fields.reborrow().get(0);
+                field.set_key("outcome");
+                field.set_value(outcome);
+            }
+            log_event(event.into_reader()).unwrap();
+        }
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+        metrics::with_local_recorder(&recorder, || {
+            send(Some("timed_out"));
+            send(Some("timed_out"));
+            send(Some("played"));
+            send(Some("raw client string"));
+            send(None);
+        });
+        let count = |outcome: &str| -> u64 {
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(k, ..)| {
+                    k.key().name() == "pharos_up_next_total"
+                        && k.key()
+                            .labels()
+                            .any(|l| l.key() == "outcome" && l.value() == outcome)
+                })
+                .map(|(.., v)| match v {
+                    DebugValue::Counter(n) => n,
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(count("timed_out"), 2);
+        assert_eq!(count("played"), 1);
+        assert_eq!(count("unknown"), 2);
+        assert_eq!(count("asked"), 0);
+        assert_eq!(count("raw client string"), 0);
     }
 
     const ALL_DROP_REASONS: [DropReason; 4] = [
