@@ -65,6 +65,7 @@ mod offline_art_web;
 pub mod offline_device;
 pub mod offline_library;
 pub mod offline_names;
+pub mod offline_progress;
 pub mod offline_start;
 pub mod offline_ui;
 pub mod offline_video;
