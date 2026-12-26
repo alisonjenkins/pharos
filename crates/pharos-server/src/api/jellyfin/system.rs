@@ -996,6 +996,20 @@ async fn delete_device(
                 .revoke_tokens_by_device(u.id, device_id)
                 .await
                 .map_err(|e| error::ErrorInternalServerError(e.to_string()))?;
+            // An API key is not a signed-in device (V1597).
+            if dropped > 0 && !device_id.starts_with(pharos_core::API_KEY_DEVICE_PREFIX) {
+                crate::services::auth::record_sessions_revoked(
+                    &u.name,
+                    u.id,
+                    crate::services::auth::RevokedBy::Admin,
+                    &[pharos_core::SessionRecord {
+                        device_id: (*device_id).to_owned(),
+                        client: None,
+                        signed_in_at_unix_secs: 0,
+                        last_used_unix_secs: None,
+                    }],
+                );
+            }
             if dropped > 0 && !affected.contains(&u.id) {
                 affected.push(u.id);
             }

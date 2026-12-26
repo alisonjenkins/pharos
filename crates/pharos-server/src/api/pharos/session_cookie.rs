@@ -122,7 +122,15 @@ pub async fn sign_in(
             &name,
             &password,
             client_ip,
-            &device_id,
+            crate::services::auth::NewDevice {
+                id: &device_id,
+                client: &crate::services::auth::client_from_user_agent(
+                    req.headers()
+                        .get(actix_web::http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok()),
+                    "Web browser",
+                ),
+            },
             // The cookie opens no connection; the upgrade's resume is capped.
             |_| Ok(()),
         )

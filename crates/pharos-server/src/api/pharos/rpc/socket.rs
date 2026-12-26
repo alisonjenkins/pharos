@@ -462,6 +462,12 @@ pub(super) async fn upgrade(
         }
     };
     ctx.set_media_token_ttl_secs(cfg.media_token_ttl_secs.get());
+    ctx.set_client(crate::services::auth::client_from_user_agent(
+        req.headers()
+            .get(actix_web::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+        super::DEFAULT_CLIENT,
+    ));
     let (response, session, stream) = actix_ws::handle(&req, body)?;
     let stream = stream
         .max_frame_size(MAX_FRAME)
