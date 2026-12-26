@@ -3723,6 +3723,14 @@ enum Slot {
 }
 
 impl Slot {
+    /// The [`Stage::play`] this slot's player is, or will be once it starts.
+    fn play(self) -> Option<u32> {
+        match self {
+            Slot::Current { play, .. } | Slot::Next { play } => Some(play),
+            Slot::Outgoing(_) => None,
+        }
+    }
+
     fn class(self) -> &'static str {
         match self {
             Slot::Current { waiting: false, .. } => "pharos-stage-slot",
@@ -7274,6 +7282,12 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let Some(VideoQueueCtx(mut q, _)) = video_queue else {
             return;
         };
+        // Past here this play takes nothing more from the video queue. A
+        // song mounted ahead is not that play yet: its number may go to
+        // another item if it is dropped (CR #1618).
+        if let Slot::Current { play, .. } = slot {
+            ctx_stage.write().video_queue_heard(play);
+        }
         if group_view.peek().drives(id) {
             return;
         }
@@ -7337,6 +7351,9 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let mixing = mix_ctx.is_some_and(|m| m.0.peek().is_some());
         let rest = mixes::album_rest(mixing, rest);
         queue.write().started(id, rest, seed());
+        if let Some(play) = slot.play() {
+            ctx_stage.write().queue_heard(play);
+        }
         let q = queue.peek();
         platform::info(&format!(
             "pharos: queue started item={id} album_rest={} upcoming={} shuffled={}",
