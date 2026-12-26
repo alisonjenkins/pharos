@@ -991,7 +991,13 @@ async fn delete_device(
     // The admin's own device, deleted from its own dashboard, is the
     // admin signing themself out, not an admin revoke of someone.
     let own_device = match crate::api::jellyfin::auth_extractor::extract_token(&req) {
-        Some(token) => state.stores.device_for_token(&token).await.ok().flatten(),
+        // The session's device: a manage token's own id is a label.
+        Some(token) => state
+            .stores
+            .session_device_for_token(&token)
+            .await
+            .ok()
+            .flatten(),
         None => None,
     };
     let mut revoked = 0u64;
