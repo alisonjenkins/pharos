@@ -130,6 +130,7 @@ pub fn kind_label(kind: ClientEventKind) -> &'static str {
         ClientEventKind::PlaybackStart => "playback_start",
         ClientEventKind::PlaybackSummary => "playback_summary",
         ClientEventKind::AutoplayRefused => "autoplay_refused",
+        ClientEventKind::UpNext => "up_next",
     }
 }
 
@@ -785,6 +786,7 @@ mod tests {
             ClientEventKind::PlaybackStart,
             ClientEventKind::PlaybackSummary,
             ClientEventKind::AutoplayRefused,
+            ClientEventKind::UpNext,
         ];
         let mut labels: Vec<_> = kinds.iter().map(|k| kind_label(*k)).collect();
         labels.sort_unstable();
