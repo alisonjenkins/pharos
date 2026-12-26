@@ -240,6 +240,7 @@ fn store_error(record: Record, user: &User, step: &'static str, e: DomainError) 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
 
     const S: u64 = pharos_core::time::TICKS_PER_SECOND;
