@@ -442,7 +442,14 @@ impl SqliteStore {
             .bind(now)
             .bind(crate::auth_token::hash(token)),
             TokenSelector::Device(device_id) => sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = ?1 AND (c.expires_at IS NULL OR c.expires_at > ?2) AND p.device_id = ?3",
+                // The descendants of the device's sessions (parentless), however
+                // nested, as the delete's cascade takes them: never the
+                // children of a child that carries the label.
+                "WITH RECURSIVE fam(h) AS ( \
+                   SELECT token_hash FROM auth_tokens WHERE user_id = ?1 AND device_id = ?3 AND parent_hash IS NULL \
+                   UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                 SELECT COUNT(*) FROM auth_tokens c WHERE c.parent_hash IS NOT NULL \
+                 AND c.token_hash IN (SELECT h FROM fam) AND (c.expires_at IS NULL OR c.expires_at > ?2)",
             )
             .bind(user_bytes)
             .bind(now)
@@ -451,8 +458,8 @@ impl SqliteStore {
             // as the delete leaves it.
             TokenSelector::AllExcept(keep) => sqlx::query_as::<_, (i64,)>(
                 "WITH RECURSIVE up(h, parent) AS ( \
-                   SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?4 AS TEXT) AND user_id = ?1 \
-                   UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent), \
+                   SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?4 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?2) \
+                   UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > ?2), \
                  root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
                  fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
                  SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = ?1 AND (c.expires_at IS NULL OR c.expires_at > ?2) AND substr(p.device_id, 1, length(?3)) <> ?3 \
@@ -632,7 +639,7 @@ impl TokenStore for SqliteStore {
     ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
         let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
-            "DELETE FROM auth_tokens WHERE user_id = ?1 AND device_id = ?2 RETURNING device_id, client, created_at, last_used_at, \
+            "DELETE FROM auth_tokens WHERE user_id = ?1 AND device_id = ?2 AND parent_hash IS NULL RETURNING device_id, client, created_at, last_used_at, \
             CASE WHEN scope IS NULL AND parent_hash IS NULL \
             AND (expires_at IS NULL OR expires_at > ?3) \
             AND substr(device_id, 1, length(?4)) <> ?4 \
@@ -642,6 +649,40 @@ impl TokenStore for SqliteStore {
             .bind(device_id)
             .bind(now_unix_secs())
             .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+            .fetch_all(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        Ok(crate::auth_token::fold_revoked(rows))
+    }
+
+    #[tracing::instrument(skip(self, caller), fields(user.id = %user.0.simple()))]
+    async fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
+        let user_bytes = user.0.as_bytes().to_vec();
+        // The caller's session: up the chain from its token, which must be
+        // live, to the parentless ancestor, whose device must differ.
+        let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
+            "WITH RECURSIVE up(h, parent, dev) AS ( \
+               SELECT token_hash, parent_hash, device_id FROM auth_tokens \
+                 WHERE token_hash = CAST(?5 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?3) \
+               UNION SELECT t.token_hash, t.parent_hash, t.device_id FROM auth_tokens t JOIN up ON t.token_hash = up.parent) \
+             DELETE FROM auth_tokens WHERE user_id = ?1 AND device_id = ?2 AND parent_hash IS NULL \
+             AND EXISTS (SELECT 1 FROM up WHERE parent IS NULL AND dev <> ?2) \
+             RETURNING device_id, client, created_at, last_used_at, \
+            CASE WHEN scope IS NULL AND parent_hash IS NULL \
+            AND (expires_at IS NULL OR expires_at > ?3) \
+            AND substr(device_id, 1, length(?4)) <> ?4 \
+            THEN 1 ELSE 0 END",
+        )
+            .bind(user_bytes)
+            .bind(device_id)
+            .bind(now_unix_secs())
+            .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+            .bind(crate::auth_token::hash(caller))
             .fetch_all(self.pool())
             .await
             .map_err(map_sqlx)?;
@@ -667,8 +708,8 @@ impl TokenStore for SqliteStore {
                 // its family down from there, in this one statement.
                 sqlx::query_as(
                     "WITH RECURSIVE up(h, parent) AS ( \
-                       SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?3 AS TEXT) AND user_id = ?1 \
-                       UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent), \
+                       SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?3 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?4) \
+                       UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > ?4), \
                      root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
                      fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
                      DELETE FROM auth_tokens WHERE user_id = ?1 \

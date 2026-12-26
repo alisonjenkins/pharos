@@ -572,6 +572,97 @@ where
             "revoke_tokens_by_device takes the child"
         );
 
+        // A session whose device id is a child's reserved one (an older
+        // client's) takes only its own family, never another session's
+        // children (CR on batch #1618). Disarm check: without the
+        // parentless clause the delete takes the other session's child.
+        let owner = TokenStore::issue_with_ttl(&store, uid, "p-owner", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let theirs = child_of(owner.id.clone()).await;
+        let lookalike =
+            TokenStore::issue_with_ttl(&store, uid, "child-device", 3600, TokenScope::Full)
+                .await
+                .unwrap();
+        let gone = TokenStore::revoke_tokens_by_device(&store, uid, "child-device")
+            .await
+            .unwrap();
+        assert_eq!(gone.rows, 1);
+        assert!(!live(&lookalike.secret).await);
+        assert!(live(&theirs.secret).await, "another session's child stays");
+        TokenStore::revoke(&store, owner.secret.0.expose())
+            .await
+            .unwrap();
+
+        // The device count takes the device's sessions' descendants only:
+        // a child carrying the label is not a session, and its own child
+        // is not counted (CR on batch #1618). Disarm check: joining on any
+        // parent with the label counts 2.
+        let host = TokenStore::issue_with_ttl(&store, uid, "p-host", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let labelled = TokenStore::issue_child_with_ttl(
+            &store,
+            uid,
+            "p-label",
+            3600,
+            TokenScope::Full,
+            &host.id,
+        )
+        .await
+        .unwrap();
+        let _grand = child_of(labelled.id.clone()).await;
+        let session = TokenStore::issue_with_ttl(&store, uid, "p-label", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let _own = child_of(session.id.clone()).await;
+        assert_eq!(
+            TokenStore::count_live_children(&store, uid, TokenSelector::Device("p-label"))
+                .await
+                .unwrap(),
+            1
+        );
+        TokenStore::revoke(&store, host.secret.0.expose())
+            .await
+            .unwrap();
+        TokenStore::revoke(&store, session.secret.0.expose())
+            .await
+            .unwrap();
+
+        // On a caller's behalf: only while the caller's session is live and
+        // on another device, checked in the delete itself (CR on batch
+        // #1618). A child token speaks for its session.
+        let target = TokenStore::issue_with_ttl(&store, uid, "p-target", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let caller = TokenStore::issue_with_ttl(&store, uid, "p-caller", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let callers_child = child_of(caller.id.clone()).await;
+        let on_own =
+            TokenStore::revoke_device_for(&store, uid, "p-caller", callers_child.secret.0.expose())
+                .await
+                .unwrap();
+        assert_eq!(on_own.rows, 0, "the caller's own device is refused");
+        let gone = TokenStore::revoke_device_for(&store, uid, "p-target", "not-a-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            gone.rows, 0,
+            "a caller signed out meanwhile removes nothing"
+        );
+        assert!(live(&target.secret).await);
+        let done =
+            TokenStore::revoke_device_for(&store, uid, "p-target", callers_child.secret.0.expose())
+                .await
+                .unwrap();
+        assert_eq!(done.rows, 1);
+        assert!(!live(&target.secret).await);
+        assert!(live(&caller.secret).await);
+        TokenStore::revoke(&store, caller.secret.0.expose())
+            .await
+            .unwrap();
+
         // By session sweep; the kept token's own children are not counted.
         let parent = TokenStore::issue_with_ttl(&store, uid, "p-sweep", 3600, TokenScope::Full)
             .await
@@ -759,6 +850,25 @@ where
         .await
         .unwrap();
         assert_eq!(none.rows, 0, "a gone kept session revokes nothing");
+        // An expired kept session is gone too (CR on batch #1618). Disarm
+        // check: without the expiry in the chain, it revokes the rest.
+        let expired_keep =
+            TokenStore::issue_with_ttl(&store, uid, "p-expired-keep", -10, TokenScope::Full)
+                .await
+                .unwrap();
+        let none = TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrRevokeNothing(
+                expired_keep.secret.0.expose(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.rows, 0, "an expired kept session revokes nothing");
+        TokenStore::revoke(&store, expired_keep.secret.0.expose())
+            .await
+            .unwrap();
         assert!(live(&leaving.secret).await && live(&keep).await);
         let swept = TokenStore::revoke_sessions_except(
             &store,
