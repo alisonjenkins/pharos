@@ -25,7 +25,7 @@ pub use segment_grid::{
 
 pub use auth::{
     AccessSchedule, AdminCensus, AuthBackend, AuthError, AuthResult, AuthToken, FailedLogins,
-    IssuedToken, ResolvedToken, Revoked, SessionRecord, TokenId, TokenRecord, TokenScope,
+    IssuedToken, Keep, ResolvedToken, Revoked, SessionRecord, TokenId, TokenRecord, TokenScope,
     TokenSelector, TokenStore, User, UserId, UserPolicy, UserRecord, UserStore,
     API_KEY_DEVICE_PREFIX,
 };

@@ -457,9 +457,13 @@ where
     let stranger = TokenStore::issue(&store, stranger_id, "stranger-device")
         .await
         .unwrap();
-    let dropped = TokenStore::revoke_sessions_except(&store, uid, Some(keep.0.expose()))
-        .await
-        .unwrap();
+    let dropped = TokenStore::revoke_sessions_except(
+        &store,
+        uid,
+        Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         dropped.rows, 2,
         "revoke_sessions_except must drop only the others"
@@ -582,7 +586,7 @@ where
             TokenStore::count_live_children(
                 &store,
                 uid,
-                TokenSelector::AllExcept(Some(keep.0.expose()))
+                TokenSelector::AllExcept(Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())))
             )
             .await
             .unwrap(),
@@ -592,7 +596,9 @@ where
             TokenStore::count_live_children(
                 &store,
                 uid,
-                TokenSelector::AllExcept(Some(parent.secret.0.expose()))
+                TokenSelector::AllExcept(Some(pharos_core::Keep::OrSpareNothing(
+                    parent.secret.0.expose()
+                )))
             )
             .await
             .unwrap(),
@@ -600,9 +606,13 @@ where
             "the kept parent's child is not counted"
         );
         let kept_child = child_of(keep_id.clone()).await;
-        let swept = TokenStore::revoke_sessions_except(&store, uid, Some(keep.0.expose()))
-            .await
-            .unwrap();
+        let swept = TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())),
+        )
+        .await
+        .unwrap();
         assert!(!live(&child.secret).await, "the sweep takes the child");
         assert!(live(&keep).await);
         // The kept session goes on streaming: its own child stays (CR on
@@ -642,9 +652,15 @@ where
             Some("child-device"),
             "device_for_token still answers the token's own"
         );
-        TokenStore::revoke_sessions_except(&store, uid, Some(kept_child.secret.0.expose()))
-            .await
-            .unwrap();
+        TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrSpareNothing(
+                kept_child.secret.0.expose(),
+            )),
+        )
+        .await
+        .unwrap();
         assert!(live(&keep).await, "the child's parent stays");
         assert!(live(&kept_child.secret).await, "the keeping child stays");
         assert!(live(&sibling.secret).await, "its sibling stays");
@@ -680,9 +696,15 @@ where
             Some(2_000_000_000),
             "the grandchild's use reaches the session"
         );
-        TokenStore::revoke_sessions_except(&store, uid, Some(grandchild.secret.0.expose()))
-            .await
-            .unwrap();
+        TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrSpareNothing(
+                grandchild.secret.0.expose(),
+            )),
+        )
+        .await
+        .unwrap();
         for (t, what) in [
             (&keep, "the session"),
             (&kept_child.secret, "the middle child"),
@@ -692,6 +714,70 @@ where
             assert!(live(t).await, "{what} stays");
         }
         assert!(!live(&stranger.secret).await, "another session goes");
+
+        // The count leaves out the kept session's whole family, the
+        // grandchild too, and the kept device is not named as signed out
+        // when an older token of it goes (CR on batch #1618). Disarm check:
+        // with the parent-only exclusion the count reads 2.
+        let leaving = TokenStore::issue_with_ttl(&store, uid, "p-leaving", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        let leaving_child = child_of(leaving.id.clone()).await;
+        let older_here = TokenStore::issue_with_ttl(&store, uid, "p-keep", 3600, TokenScope::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            TokenStore::count_live_children(
+                &store,
+                uid,
+                TokenSelector::AllExcept(Some(pharos_core::Keep::OrSpareNothing(
+                    grandchild.secret.0.expose()
+                )))
+            )
+            .await
+            .unwrap(),
+            1,
+            "only the leaving session's child is counted"
+        );
+        // A kept session that is gone, asked to revoke nothing then, does.
+        let gone = "a-token-not-on-file";
+        assert_eq!(
+            TokenStore::count_live_children(
+                &store,
+                uid,
+                TokenSelector::AllExcept(Some(pharos_core::Keep::OrRevokeNothing(gone)))
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let none = TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrRevokeNothing(gone)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none.rows, 0, "a gone kept session revokes nothing");
+        assert!(live(&leaving.secret).await && live(&keep).await);
+        let swept = TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::OrRevokeNothing(
+                grandchild.secret.0.expose(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert!(!live(&older_here.secret).await, "the older token goes");
+        assert!(!live(&leaving_child.secret).await);
+        assert!(live(&grandchild.secret).await && live(&keep).await);
+        let named: Vec<&str> = swept
+            .sessions
+            .iter()
+            .map(|d| d.device_id.as_str())
+            .collect();
+        assert_eq!(named, ["p-leaving"], "the kept device is not named");
 
         // An expired child is not counted; a missing parent is refused; a
         // child of one parent survives another parent's revoke.

@@ -761,52 +761,28 @@ pub async fn revoke_other_tokens(
     keep_token: Option<&str>,
     cause: RevokeCause,
 ) -> Result<u64, AuthError> {
-    Ok(revoke_other_sessions(state, user, keep_token, cause)
-        .await?
-        .rows)
+    let keep = keep_token.map(pharos_core::Keep::OrSpareNothing);
+    Ok(revoke_other_sessions(state, user, keep, cause).await?.rows)
 }
 
 /// [`revoke_other_tokens`], answering what the delete itself removed. The
-/// kept session (a child `keep_token` keeps its parent) and its own media
-/// and manage tokens stay. `sessions` names other devices only: an older
-/// token of the kept device goes too, but that device stays signed in, so
-/// it is neither counted nor audited as revoked.
+/// kept session (a child token keeps its parent) and its own media and
+/// manage tokens stay; `keep` also says what happens when that session is
+/// gone by then. `sessions` names other devices only, as the delete reads
+/// them: an older token of the kept device goes too, but that device stays
+/// signed in, so it is neither counted nor audited as revoked.
 pub async fn revoke_other_sessions(
     state: &AppState,
     user: UserId,
-    keep_token: Option<&str>,
+    keep: Option<pharos_core::Keep<'_>>,
     cause: RevokeCause,
 ) -> Result<pharos_core::Revoked, AuthError> {
-    let children = count_children(state, user, TokenSelector::AllExcept(keep_token), cause).await;
-    let mut revoked = state
-        .stores
-        .revoke_sessions_except(user, keep_token)
-        .await?;
+    let children = count_children(state, user, TokenSelector::AllExcept(keep), cause).await;
+    let revoked = state.stores.revoke_sessions_except(user, keep).await?;
     record_children_revoked(user, cause, children);
     if revoked.rows > 0 {
-        // Connections close first; the kept device and the audit line's
-        // account are read after.
+        // Connections close first; the audit line's account is read after.
         state.revocations.announce(user, cause);
-    }
-    // Read after the delete: a kept token revoked meanwhile spared nothing,
-    // so its device was signed out too and is counted.
-    let kept_device = match keep_token {
-        Some(token) => match state.stores.session_device_for_token(token).await {
-            Ok(device) => device,
-            Err(e) => {
-                tracing::warn!(
-                    user_id = %user.0,
-                    cause = cause.label(),
-                    error = %e,
-                    "auth: could not read the kept session's device; every device revoked is counted"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    if let Some(kept) = kept_device.as_deref() {
-        revoked.sessions.retain(|d| d.device_id != kept);
     }
     if revoked.rows > 0 {
         record_revoked_sessions(state, user, cause, &revoked.sessions).await;
@@ -816,6 +792,11 @@ pub async fn revoke_other_sessions(
         cause = cause.label(),
         revoked = revoked.rows,
         sessions = revoked.sessions.len(),
+        keep = keep.map_or("none", |k| if k.revokes_nothing_if_gone() {
+            "or_revoke_nothing"
+        } else {
+            "or_spare_nothing"
+        }),
         "auth: user tokens revoked"
     );
     Ok(revoked)
