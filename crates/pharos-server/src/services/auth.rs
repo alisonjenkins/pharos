@@ -510,8 +510,9 @@ pub async fn revoke_device_sessions(
         .await?;
     record_children_revoked(user, cause, children);
     if revoked.rows > 0 {
-        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
+        // Connections close first; the audit line's account lookup after.
         state.revocations.announce(user, cause);
+        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
     }
     Ok(revoked)
 }
@@ -777,6 +778,18 @@ pub async fn revoke_other_sessions(
     cause: RevokeCause,
 ) -> Result<pharos_core::Revoked, AuthError> {
     let children = count_children(state, user, TokenSelector::AllExcept(keep_token), cause).await;
+    let mut revoked = state
+        .stores
+        .revoke_sessions_except(user, keep_token)
+        .await?;
+    record_children_revoked(user, cause, children);
+    if revoked.rows > 0 {
+        // Connections close first; the kept device and the audit line's
+        // account are read after.
+        state.revocations.announce(user, cause);
+    }
+    // Read after the delete: a kept token revoked meanwhile spared nothing,
+    // so its device was signed out too and is counted.
     let kept_device = match keep_token {
         Some(token) => match state.stores.session_device_for_token(token).await {
             Ok(device) => device,
@@ -792,14 +805,9 @@ pub async fn revoke_other_sessions(
         },
         None => None,
     };
-    let mut revoked = state
-        .stores
-        .revoke_sessions_except(user, keep_token)
-        .await?;
     if let Some(kept) = kept_device.as_deref() {
         revoked.sessions.retain(|d| d.device_id != kept);
     }
-    record_children_revoked(user, cause, children);
     if revoked.rows > 0 {
         record_revoked_sessions(state, user, cause, &revoked.sessions).await;
     }
@@ -810,9 +818,6 @@ pub async fn revoke_other_sessions(
         sessions = revoked.sessions.len(),
         "auth: user tokens revoked"
     );
-    if revoked.rows > 0 {
-        state.revocations.announce(user, cause);
-    }
     Ok(revoked)
 }
 
