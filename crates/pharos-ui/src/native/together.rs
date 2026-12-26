@@ -444,6 +444,7 @@ pub struct FakeGroups {
     seen: Rc<RefCell<Vec<MemberSeen>>>,
     refuse_follow: Rc<Cell<bool>>,
     refuse_seek: Rc<Cell<bool>>,
+    refuse_pause: Rc<Cell<bool>>,
     refuse_tracks: Rc<Cell<bool>>,
     refuse_set_item: Rc<Cell<bool>>,
     refuse_hold_next: Rc<Cell<bool>>,
@@ -507,6 +508,11 @@ impl FakeGroups {
     /// Makes every `set_item` fail, as a server before schemaVersion 23 would.
     pub fn refuse_set_item(&self) {
         self.refuse_set_item.set(true);
+    }
+
+    /// Makes every `pause` fail, as a dropped connection would.
+    pub fn refuse_pause(&self) {
+        self.refuse_pause.set(true);
     }
 
     /// Makes every `seek` fail, as a dropped connection would.
@@ -665,6 +671,9 @@ impl GroupClient for FakeGroups {
 
     async fn pause(&self) -> Result<(), GroupError> {
         self.log("pause".into());
+        if self.refuse_pause.get() {
+            return Err(GroupError("connection lost".into()));
+        }
         Ok(())
     }
 
