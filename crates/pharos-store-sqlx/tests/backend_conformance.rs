@@ -650,6 +650,49 @@ where
         assert!(live(&sibling.secret).await, "its sibling stays");
         assert!(!live(&other.secret).await, "another session goes");
 
+        // Nested: a manage token minted from another (session -> child ->
+        // grandchild). The grandchild keeps the whole family, answers the
+        // session's device, and its use reaches the session (CR on batch
+        // #1618).
+        let grandchild = child_of(kept_child.id.clone()).await;
+        let stranger =
+            TokenStore::issue_with_ttl(&store, uid, "p-nested-other", 3600, TokenScope::Full)
+                .await
+                .unwrap();
+        assert_eq!(
+            TokenStore::session_device_for_token(&store, grandchild.secret.0.expose())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("p-keep")
+        );
+        TokenStore::touch_token(&store, grandchild.secret.0.expose(), 2_000_000_000)
+            .await
+            .unwrap();
+        let used = TokenStore::sessions_for(&store, uid)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.device_id == "p-keep")
+            .and_then(|d| d.last_used_unix_secs);
+        assert_eq!(
+            used,
+            Some(2_000_000_000),
+            "the grandchild's use reaches the session"
+        );
+        TokenStore::revoke_sessions_except(&store, uid, Some(grandchild.secret.0.expose()))
+            .await
+            .unwrap();
+        for (t, what) in [
+            (&keep, "the session"),
+            (&kept_child.secret, "the middle child"),
+            (&grandchild.secret, "the keeping grandchild"),
+            (&sibling.secret, "a sibling"),
+        ] {
+            assert!(live(t).await, "{what} stays");
+        }
+        assert!(!live(&stranger.secret).await, "another session goes");
+
         // An expired child is not counted; a missing parent is refused; a
         // child of one parent survives another parent's revoke.
         let parent = TokenStore::issue_with_ttl(&store, uid, "p-exp", 3600, TokenScope::Full)
