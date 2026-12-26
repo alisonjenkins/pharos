@@ -361,6 +361,7 @@ pub fn PlaylistScreen(id: String) -> Element {
     let nav = try_use_context::<Nav>();
     let music = try_use_context::<QueueCtx>();
     let videos = try_use_context::<VideoQueueCtx>();
+    let stage = try_use_context::<super::stage::StageCtx>();
     let changes = try_use_context::<PlaylistRev>();
     let mut rev = use_signal(|| 0u32);
     let shown = id.clone();
@@ -452,7 +453,8 @@ pub fn PlaylistScreen(id: String) -> Element {
             music.map(|QueueCtx(q)| q)
         };
         if let Some(mut queue) = queue {
-            queue_list(&mut queue.write(), tracks);
+            let playing = stage.and_then(|super::stage::StageCtx(s)| s.peek().item);
+            queue_list(&mut queue.write(), tracks, playing);
         }
         if let Some(nav) = nav {
             nav.0.call(Route::Watch(first.id));
@@ -646,14 +648,17 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
     (video, tracks)
 }
 
-/// Queues Play's `tracks` next. When the first is the song already
-/// playing it goes on playing and never starts again, so it would stay at
-/// the queue's head and play twice: it is left out (CR #1618).
-pub fn queue_list(queue: &mut super::queue::Queue, mut tracks: Vec<Track>) {
-    if tracks
-        .first()
-        .is_some_and(|t| queue.current() == Some(t.id))
-    {
+/// Queues Play's `tracks` next. When the first is the item on the stage
+/// (`playing`, its player mounted) that player goes on and never starts it
+/// again, so it would stay at the queue's head and play twice: it is left
+/// out (CR #1618). The queue's last started song is not enough: it outlives
+/// a closed player, and a new player takes the first entry itself.
+pub fn queue_list(
+    queue: &mut super::queue::Queue,
+    mut tracks: Vec<Track>,
+    playing: Option<ItemRef>,
+) {
+    if tracks.first().is_some_and(|t| playing == Some(t.id)) {
         tracks.remove(0);
     }
     queue.play_next(tracks);
@@ -965,13 +970,18 @@ mod tests {
         let mut q = super::super::queue::Queue::default();
         q.started(ItemRef::Real(2), None, 0);
         let (_, tracks) = play_tracks(&list, ItemKind::Audio);
-        queue_list(&mut q, tracks);
+        queue_list(&mut q, tracks, Some(ItemRef::Real(2)));
         let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![ItemRef::Real(1)]);
-        // Not playing yet: the whole list queues.
+        // Started once, but its player since closed: a new player takes the
+        // list's first entry itself, so the whole list queues (CR #1618).
         let mut q = super::super::queue::Queue::default();
+        q.started(ItemRef::Real(2), None, 0);
         let (_, tracks) = play_tracks(&list, ItemKind::Audio);
-        queue_list(&mut q, tracks);
+        queue_list(&mut q, tracks, None);
         assert_eq!(q.upcoming().len(), 2);
+        q.started(ItemRef::Real(2), None, 0);
+        let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![ItemRef::Real(1)], "the new player took it");
     }
 }
