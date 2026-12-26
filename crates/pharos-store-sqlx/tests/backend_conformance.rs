@@ -459,7 +459,7 @@ where
     let dropped = TokenStore::revoke_sessions_except(
         &store,
         uid,
-        Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())),
+        Some(pharos_core::Keep::Token(keep.0.expose())),
     )
     .await
     .unwrap();
@@ -676,7 +676,7 @@ where
             TokenStore::count_live_children(
                 &store,
                 uid,
-                TokenSelector::AllExcept(Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())))
+                TokenSelector::AllExcept(Some(pharos_core::Keep::Session(keep.0.expose())))
             )
             .await
             .unwrap(),
@@ -686,7 +686,7 @@ where
             TokenStore::count_live_children(
                 &store,
                 uid,
-                TokenSelector::AllExcept(Some(pharos_core::Keep::OrSpareNothing(
+                TokenSelector::AllExcept(Some(pharos_core::Keep::Session(
                     parent.secret.0.expose()
                 )))
             )
@@ -699,7 +699,7 @@ where
         let swept = TokenStore::revoke_sessions_except(
             &store,
             uid,
-            Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())),
+            Some(pharos_core::Keep::Session(keep.0.expose())),
         )
         .await
         .unwrap();
@@ -745,9 +745,7 @@ where
         TokenStore::revoke_sessions_except(
             &store,
             uid,
-            Some(pharos_core::Keep::OrSpareNothing(
-                kept_child.secret.0.expose(),
-            )),
+            Some(pharos_core::Keep::Session(kept_child.secret.0.expose())),
         )
         .await
         .unwrap();
@@ -789,9 +787,7 @@ where
         TokenStore::revoke_sessions_except(
             &store,
             uid,
-            Some(pharos_core::Keep::OrSpareNothing(
-                grandchild.secret.0.expose(),
-            )),
+            Some(pharos_core::Keep::Session(grandchild.secret.0.expose())),
         )
         .await
         .unwrap();
@@ -804,6 +800,42 @@ where
             assert!(live(t).await, "{what} stays");
         }
         assert!(!live(&stranger.secret).await, "another session goes");
+
+        // A password change keeps the request's own token and the parents
+        // it hangs from, nothing more: the session's other children go
+        // (CR on batch #1618). Disarm check: keeping the whole family, the
+        // count reads 0 and the sibling stays.
+        assert_eq!(
+            TokenStore::count_live_children(
+                &store,
+                uid,
+                TokenSelector::AllExcept(Some(pharos_core::Keep::Token(
+                    grandchild.secret.0.expose()
+                )))
+            )
+            .await
+            .unwrap(),
+            1,
+            "the sibling is counted"
+        );
+        TokenStore::revoke_sessions_except(
+            &store,
+            uid,
+            Some(pharos_core::Keep::Token(grandchild.secret.0.expose())),
+        )
+        .await
+        .unwrap();
+        for (t, what) in [
+            (&keep, "the session"),
+            (&kept_child.secret, "the middle child"),
+            (&grandchild.secret, "the request's token"),
+        ] {
+            assert!(live(t).await, "{what} stays");
+        }
+        assert!(
+            !live(&sibling.secret).await,
+            "the session's other child goes"
+        );
 
         // The count leaves out the kept session's whole family, the
         // grandchild too, and the kept device is not named as signed out
@@ -820,7 +852,7 @@ where
             TokenStore::count_live_children(
                 &store,
                 uid,
-                TokenSelector::AllExcept(Some(pharos_core::Keep::OrSpareNothing(
+                TokenSelector::AllExcept(Some(pharos_core::Keep::Session(
                     grandchild.secret.0.expose()
                 )))
             )
@@ -835,19 +867,16 @@ where
             TokenStore::count_live_children(
                 &store,
                 uid,
-                TokenSelector::AllExcept(Some(pharos_core::Keep::OrRevokeNothing(gone)))
+                TokenSelector::AllExcept(Some(pharos_core::Keep::Session(gone)))
             )
             .await
             .unwrap(),
             0
         );
-        let none = TokenStore::revoke_sessions_except(
-            &store,
-            uid,
-            Some(pharos_core::Keep::OrRevokeNothing(gone)),
-        )
-        .await
-        .unwrap();
+        let none =
+            TokenStore::revoke_sessions_except(&store, uid, Some(pharos_core::Keep::Session(gone)))
+                .await
+                .unwrap();
         assert_eq!(none.rows, 0, "a gone kept session revokes nothing");
         // An expired kept session is gone too (CR on batch #1618). Disarm
         // check: without the expiry in the chain, it revokes the rest.
@@ -858,9 +887,7 @@ where
         let none = TokenStore::revoke_sessions_except(
             &store,
             uid,
-            Some(pharos_core::Keep::OrRevokeNothing(
-                expired_keep.secret.0.expose(),
-            )),
+            Some(pharos_core::Keep::Session(expired_keep.secret.0.expose())),
         )
         .await
         .unwrap();
@@ -872,9 +899,7 @@ where
         let swept = TokenStore::revoke_sessions_except(
             &store,
             uid,
-            Some(pharos_core::Keep::OrRevokeNothing(
-                grandchild.secret.0.expose(),
-            )),
+            Some(pharos_core::Keep::Session(grandchild.secret.0.expose())),
         )
         .await
         .unwrap();

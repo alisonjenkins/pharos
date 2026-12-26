@@ -227,7 +227,7 @@ pub async fn sign_out_other_devices(
         user,
         // Gone by now: this session was signed out meanwhile, so nothing is
         // revoked on its behalf.
-        Some(pharos_core::Keep::OrRevokeNothing(token)),
+        Some(pharos_core::Keep::Session(token)),
         crate::services::auth::RevokeCause::SignedOutByOwner,
     )
     .await

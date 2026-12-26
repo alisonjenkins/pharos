@@ -353,9 +353,10 @@ impl SqliteStore {
                    SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?4 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?2) \
                    UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > ?2), \
                  root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
-                 fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                 fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h), \
+                 kept(h) AS (SELECT h FROM fam WHERE ?5 = 1 UNION SELECT h FROM up WHERE ?5 = 0) \
                  SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = ?1 AND (c.expires_at IS NULL OR c.expires_at > ?2) AND substr(p.device_id, 1, length(?3)) <> ?3 \
-                 AND c.token_hash NOT IN (SELECT h FROM fam) AND (?5 = 0 OR EXISTS (SELECT 1 FROM root))",
+                 AND c.token_hash NOT IN (SELECT h FROM kept) AND (?5 = 0 OR EXISTS (SELECT 1 FROM root))",
             )
             .bind(user_bytes)
             .bind(now)
@@ -603,10 +604,11 @@ impl TokenStore for SqliteStore {
                        SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST(?3 AS TEXT) AND user_id = ?1 AND (expires_at IS NULL OR expires_at > ?4) \
                        UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > ?4), \
                      root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
-                     fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                     fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h), \
+                 kept(h) AS (SELECT h FROM fam WHERE ?5 = 1 UNION SELECT h FROM up WHERE ?5 = 0) \
                      DELETE FROM auth_tokens WHERE user_id = ?1 \
                      AND substr(device_id, 1, length(?2)) <> ?2 \
-                     AND token_hash NOT IN (SELECT h FROM fam) \
+                     AND token_hash NOT IN (SELECT h FROM kept) \
                      AND (?5 = 0 OR EXISTS (SELECT 1 FROM root)) \
                      RETURNING device_id, client, created_at, last_used_at, \
                     CASE WHEN scope IS NULL AND parent_hash IS NULL \

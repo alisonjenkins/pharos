@@ -785,7 +785,7 @@ pub async fn revoke_other_tokens(
     keep_token: Option<&str>,
     cause: RevokeCause,
 ) -> Result<u64, AuthError> {
-    let keep = keep_token.map(pharos_core::Keep::OrSpareNothing);
+    let keep = keep_token.map(pharos_core::Keep::Token);
     Ok(revoke_other_sessions(state, user, keep, cause).await?.rows)
 }
 
@@ -817,9 +817,9 @@ pub async fn revoke_other_sessions(
         revoked = revoked.rows,
         sessions = revoked.sessions.len(),
         keep = keep.map_or("none", |k| if k.revokes_nothing_if_gone() {
-            "or_revoke_nothing"
+            "session"
         } else {
-            "or_spare_nothing"
+            "token"
         }),
         "auth: user tokens revoked"
     );
