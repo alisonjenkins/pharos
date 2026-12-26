@@ -235,6 +235,11 @@ async fn a_refused_position_stores_nothing() {
                 set(&session, WireId::Real(BOOK), 0).await,
                 Err("invalid: id".to_owned())
             );
+            // A place other than 0 is only ever an Undo naming its removal.
+            assert_eq!(
+                set(&session, WireId::Real(FILM), 1_000).await,
+                Err("invalid: undo".to_owned())
+            );
             assert_eq!(
                 set(&session, WireId::Synth(9), 0).await,
                 Err("invalid: id".to_owned())
@@ -257,6 +262,7 @@ async fn a_refused_position_stores_nothing() {
     };
     assert_eq!(outcome("refused_past_end"), 1);
     assert_eq!(outcome("refused_book"), 1);
+    assert_eq!(outcome("refused_needs_undo"), 1);
     assert_eq!(outcome("refused_folder"), 1);
     assert_eq!(outcome("removed"), 0);
     let text = logs.text();
