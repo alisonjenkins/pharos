@@ -456,9 +456,14 @@ impl Library {
 
     /// Keeps a place reported while offline. Every tick is kept (the queue
     /// holds the newest per item); only a pause or a stop is logged as a
-    /// record, so a long listen does not fill the log. The outcome names why
-    /// nothing was kept when nothing was.
+    /// record, so a long listen does not fill the log. A place of 0 (a part
+    /// starting over) is not a place to send and would replace a real one,
+    /// as in the app's own queue. The outcome names why nothing was kept when
+    /// nothing was.
     fn queue_offline(&self, id: ItemRef, at_ms: u64, p: tree::Progress) -> &'static str {
+        if at_ms == 0 {
+            return "skipped_offline_start";
+        }
         let Some(user) = self.shared.pending.user() else {
             return "skipped_offline_no_user";
         };
@@ -2290,6 +2295,19 @@ mod tests {
         let held = Store::in_dir(&root).read().for_user("u1");
         assert_eq!(held.len(), 1, "the newest per item");
         assert_eq!(held[0].position_ms, 70_000);
+        // CR 5055264521: a part starting over reports 0 first; that must not
+        // replace the place waiting to be sent.
+        crate::testlog::start();
+        lib.progress("track/2", 0, tree::Progress::Playing).unwrap();
+        assert!(
+            crate::testlog::lines()
+                .iter()
+                .any(|l| l.ends_with("playing 2 at_ms=0: outcome=skipped_offline_start")),
+            "{:?}",
+            crate::testlog::lines()
+        );
+        let held = Store::in_dir(&root).read().for_user("u1");
+        assert_eq!(held[0].position_ms, 70_000, "the place waiting stays");
         assert!(
             lib.progress("album/7", 1, tree::Progress::Playing).is_err(),
             "only a track has a position"
