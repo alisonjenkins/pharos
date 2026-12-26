@@ -445,6 +445,7 @@ pub struct FakeGroups {
     refuse_follow: Rc<Cell<bool>>,
     refuse_seek: Rc<Cell<bool>>,
     refuse_pause: Rc<Cell<bool>>,
+    hang_leave: Rc<Cell<bool>>,
     refuse_tracks: Rc<Cell<bool>>,
     refuse_set_item: Rc<Cell<bool>>,
     refuse_hold_next: Rc<Cell<bool>>,
@@ -508,6 +509,12 @@ impl FakeGroups {
     /// Makes every `set_item` fail, as a server before schemaVersion 23 would.
     pub fn refuse_set_item(&self) {
         self.refuse_set_item.set(true);
+    }
+
+    /// Makes every `leave` log and then never answer, as a hung connection
+    /// would.
+    pub fn hang_leave(&self) {
+        self.hang_leave.set(true);
     }
 
     /// Makes every `pause` fail, as a dropped connection would.
@@ -814,6 +821,9 @@ impl GroupClient for FakeGroups {
 
     async fn leave(&self) -> Result<(), GroupError> {
         self.log("leave".into());
+        if self.hang_leave.get() {
+            std::future::pending::<()>().await;
+        }
         let Some(id) = self.joined.borrow_mut().take() else {
             return Ok(());
         };
