@@ -4752,6 +4752,102 @@ where
     );
 }
 
+/// 051 FR-401: `set_resume_position_if` writes the position alone, and only
+/// over the row it expects.
+async fn run_resume_position_conformance<S>(store: S)
+where
+    S: pharos_core::MediaStore + pharos_core::UserStore + pharos_core::UserDataStore + Send + Sync,
+{
+    use pharos_core::{ResumeMark, UserItemData};
+    let rec = user_record("resumer");
+    let uid = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let film: MediaId = 8_201;
+    MediaStore::put(&store, media_item(film, "Film A"))
+        .await
+        .unwrap();
+    let mark = |position_ticks, last_played_at| ResumeMark {
+        position_ticks,
+        last_played_at,
+    };
+    // No row: nothing to match, nothing written.
+    assert_eq!(
+        store
+            .set_resume_position_if(uid, film, 0, mark(0, 0))
+            .await
+            .unwrap(),
+        None
+    );
+    let row = UserItemData {
+        played: false,
+        play_count: 3,
+        last_played_position_ticks: 500,
+        is_favorite: true,
+        last_played_at: 1_000,
+        audio_stream_index: Some(2),
+        subtitle_stream_index: Some(-1),
+    };
+    store.set_user_data(uid, film, row).await.unwrap();
+    // A stale expectation writes nothing.
+    assert_eq!(
+        store
+            .set_resume_position_if(uid, film, 0, mark(400, 1_000))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .set_resume_position_if(uid, film, 0, mark(500, 999))
+            .await
+            .unwrap(),
+        None
+    );
+    // The matching one writes the position and leaves the rest.
+    let cleared = UserItemData {
+        last_played_position_ticks: 0,
+        ..row
+    };
+    assert_eq!(
+        store
+            .set_resume_position_if(uid, film, 0, mark(500, 1_000))
+            .await
+            .unwrap(),
+        Some(cleared)
+    );
+    assert_eq!(store.get_user_data(uid, film).await.unwrap(), cleared);
+    assert_eq!(
+        store
+            .set_resume_position_if(uid, film, 500, mark(0, 1_000))
+            .await
+            .unwrap(),
+        Some(row)
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_resume_position_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_resume_position_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_resume_position_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_resume_position_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "resume_position").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_resume_position_conformance(p).await;
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_item_genre_lock_conformance() {
