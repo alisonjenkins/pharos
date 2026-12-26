@@ -2022,12 +2022,14 @@ pub(super) struct Flash {
 /// How long a line with an Undo stays up (051 FR-401).
 const UNDO_MS: u32 = 5000;
 
-/// A title taken off Continue watching or listening, and where it resumed:
-/// what the flash line's Undo sends back.
+/// A title taken off Continue watching or listening, and what the server
+/// says the Remove cleared: what the flash line's Undo sends back. The
+/// server takes it only while that Remove is still the latest thing to
+/// happen to the title, so an Undo never writes over newer progress.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct UndoResume {
     pub(super) id: ItemRef,
-    pub(super) position_ms: u64,
+    pub(super) removal: pharos_client::api::ResumeRemoval,
     pub(super) name: String,
     pub(super) rail: &'static str,
     /// The signed-in session that removed it ([`Machine::session`]): an
@@ -2054,7 +2056,7 @@ impl Flash {
     pub(super) fn offer_undo(self, text: String, undo: UndoResume) {
         platform::info(&format!(
             "pharos: flash undo offered item={} rail={} position_ms={}",
-            undo.id, undo.rail, undo.position_ms
+            undo.id, undo.rail, undo.removal.position_ms
         ));
         self.show(Notice { text, error: false }, Some(undo), UNDO_MS);
     }
@@ -2085,22 +2087,30 @@ impl Flash {
 }
 
 /// Sets where `id` resumes for the signed-in user: what Remove from
-/// Continue watching (0) and its Undo (the old position) send.
+/// Continue watching (0, no removal) and its Undo (the cleared position and
+/// the removal it reverses) send.
 type SendResume = Rc<
     dyn Fn(
         ItemRef,
         u64,
+        Option<pharos_client::api::ResumeRemoval>,
         CallInfo,
     ) -> Option<
-        std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, ClientError>>>>,
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                    Output = Result<pharos_client::api::ResumeSet, ClientError>,
+                >,
+            >,
+        >,
     >,
 >;
 
 fn send_resume(api: Signal<Option<NativeApi>>) -> SendResume {
-    Rc::new(move |id, position_ms, call| {
+    Rc::new(move |id, position_ms, undo, call| {
         let api = api.peek().clone()?;
         Some(Box::pin(async move {
-            api.set_resume_position(&call, id, position_ms).await
+            api.set_resume_position(&call, id, position_ms, undo).await
         }))
     })
 }
@@ -2115,7 +2125,7 @@ fn remove_resume_handler(
     mut marks: Signal<u32>,
 ) -> EventHandler<super::views::ResumeRemoval> {
     EventHandler::new(move |r: super::views::ResumeRemoval| {
-        let Some(sent) = send(r.id, 0, call("tile_menu", "remove_resume")) else {
+        let Some(sent) = send(r.id, 0, None, call("tile_menu", "remove_resume")) else {
             return;
         };
         let session = machine.peek().session();
@@ -2123,17 +2133,37 @@ fn remove_resume_handler(
         // (the rail reloads around it); a scoped task would die with it.
         spawn_forever(async move {
             let result = sent.await;
-            match settle_session(machine, session, result) {
-                Ok(_) => {
+            let settled = settle_session(machine, session, result);
+            marks += 1;
+            // The line names the title: one answered after the account that
+            // asked was signed out is not shown to whoever is signed in now.
+            let now = machine.peek().session();
+            if now != session {
+                platform::info(&format!(
+                    "pharos: resume remove verdict=notice_dropped reason=other_session item={} removed_in={session} current={now} ok={}",
+                    r.id,
+                    settled.is_ok()
+                ));
+                return;
+            }
+            match settled {
+                Ok(set) => {
                     platform::info(&format!(
-                        "pharos: resume remove verdict=removed item={} kind={:?} rail={} before_ms={}",
-                        r.id, r.kind, r.rail, r.position_ms
+                        "pharos: resume remove verdict=removed item={} kind={:?} rail={} shown_ms={} before_ms={}",
+                        r.id, r.kind, r.rail, r.position_ms, set.removal.position_ms
                     ));
+                    let line = removed_line(&r.name, r.rail);
+                    // Already off the rail (another device removed it, or
+                    // it finished): nothing to put back.
+                    if set.removal.position_ms == 0 {
+                        flash.say(line, false);
+                        return;
+                    }
                     flash.offer_undo(
-                        removed_line(&r.name, r.rail),
+                        line,
                         UndoResume {
                             id: r.id,
-                            position_ms: r.position_ms,
+                            removal: set.removal,
                             name: r.name,
                             rail: r.rail,
                             session,
@@ -2148,7 +2178,6 @@ fn remove_resume_handler(
                     flash.say(format!("Couldn't remove {}: {e}", r.name), true);
                 }
             }
-            marks += 1;
         });
     })
 }
@@ -2171,27 +2200,58 @@ fn undo_resume_handler(
             ));
             return;
         }
-        let Some(sent) = send(u.id, u.position_ms, call("flash", "undo_remove_resume")) else {
+        let Some(sent) = send(
+            u.id,
+            u.removal.position_ms,
+            Some(u.removal),
+            call("flash", "undo_remove_resume"),
+        ) else {
             return;
         };
         // The flash line that held the Undo is cleared above, so a task
         // scoped to it would never run.
         spawn_forever(async move {
             let result = sent.await;
-            match settle_session(machine, session, result) {
+            // Played or removed again since: the newer place stands.
+            let moved_on = matches!(
+                &result,
+                Err(ClientError::Api {
+                    kind: "notPermitted",
+                    ..
+                })
+            );
+            let settled = settle_session(machine, session, result);
+            marks += 1;
+            match settled {
                 Ok(_) => platform::info(&format!(
                     "pharos: resume remove verdict=undone item={} rail={} position_ms={}",
-                    u.id, u.rail, u.position_ms
+                    u.id, u.rail, u.removal.position_ms
                 )),
+                Err(_) if moved_on => {
+                    platform::info(&format!(
+                        "pharos: resume remove verdict=undo_refused reason=moved_on item={} rail={}",
+                        u.id, u.rail
+                    ));
+                    if machine.peek().session() == session {
+                        flash.say(
+                            format!(
+                                "{} was played or removed again since, so it stays as it is.",
+                                u.name
+                            ),
+                            true,
+                        );
+                    }
+                }
                 Err(e) => {
                     platform::warn(&format!(
                         "pharos: resume remove verdict=undo_failed item={} rail={} error={e}",
                         u.id, u.rail
                     ));
-                    flash.say(format!("Couldn't put back {}: {e}", u.name), true);
+                    if machine.peek().session() == session {
+                        flash.say(format!("Couldn't put back {}: {e}", u.name), true);
+                    }
                 }
             }
-            marks += 1;
         });
     })
 }
@@ -2867,6 +2927,11 @@ fn NativeApp(route: Route) -> Element {
             // Nor may Back draw them the last user's Home or titles.
             if let Some(revisit) = revisit.as_mut() {
                 revisit.forget();
+            }
+            // Nor the flash line, which can name the last user's title
+            // (Removed … from Continue watching) and hold its Undo.
+            if flash.line.peek().is_some() || flash.undo.peek().is_some() {
+                flash.clear();
             }
             if !names.peek().is_empty() {
                 names.write().clear();
@@ -12512,6 +12577,12 @@ mod tests {
     /// `say`, no Undo is held and the second half fails.
     #[test]
     fn remove_from_continue_watching_offers_an_undo_that_sends_the_old_place() {
+        use pharos_client::api::ResumeRemoval;
+        #[allow(non_upper_case_globals)]
+        const ServerCleared: ResumeRemoval = ResumeRemoval {
+            position_ms: 1_500_000,
+            last_played_at: 77,
+        };
         type Parts = (
             EventHandler<super::super::views::ResumeRemoval>,
             EventHandler<UndoResume>,
@@ -12519,8 +12590,9 @@ mod tests {
             Signal<u32>,
             Signal<Machine>,
         );
+        type Sent = Vec<(ItemRef, u64, Option<ResumeRemoval>, String)>;
         thread_local! {
-            static SENT: RefCell<Vec<(ItemRef, u64, String)>> = const { RefCell::new(Vec::new()) };
+            static SENT: RefCell<Sent> = const { RefCell::new(Vec::new()) };
             static PARTS: RefCell<Option<Parts>> = const { RefCell::new(None) };
         }
         fn root() -> Element {
@@ -12532,12 +12604,26 @@ mod tests {
             let marks = use_signal(|| 0u32);
             let flash = use_hook(Flash::new);
             let send: SendResume = use_hook(|| {
-                Rc::new(|id, position_ms, call: CallInfo| {
+                Rc::new(|id, position_ms, undo, call: CallInfo| {
                     SENT.with(|s| {
                         s.borrow_mut()
-                            .push((id, position_ms, call.ui_action.clone()))
+                            .push((id, position_ms, undo, call.ui_action.clone()))
                     });
-                    Some(Box::pin(async move { Ok(position_ms) }) as _)
+                    // The server had moved on from what the rail showed:
+                    // the Undo puts back what it cleared, not the tile's.
+                    let removal = match undo {
+                        None => ServerCleared,
+                        Some(_) => ResumeRemoval {
+                            position_ms: 0,
+                            last_played_at: 77,
+                        },
+                    };
+                    Some(Box::pin(async move {
+                        Ok(pharos_client::api::ResumeSet {
+                            position_ms,
+                            removal,
+                        })
+                    }) as _)
                 })
             });
             let remove = use_hook(|| remove_resume_handler(send.clone(), machine, flash, marks));
@@ -12585,7 +12671,7 @@ mod tests {
         let lines = platform::take_info_lines();
         assert!(
             lines.iter().any(|l| l
-                == "pharos: flash undo offered item=7 rail=continue_watching position_ms=1200000"),
+                == "pharos: flash undo offered item=7 rail=continue_watching position_ms=1500000"),
             "{lines:?}"
         );
         assert!(
@@ -12598,7 +12684,7 @@ mod tests {
         dom.in_runtime(|| {
             undo.call(UndoResume {
                 id,
-                position_ms: 1_200_000,
+                removal: ServerCleared,
                 name: "Film A".into(),
                 rail: "continue_watching",
                 session: session + 1,
@@ -12617,7 +12703,7 @@ mod tests {
         dom.in_runtime(|| {
             undo.call(UndoResume {
                 id,
-                position_ms: 1_200_000,
+                removal: ServerCleared,
                 name: "Film A".into(),
                 rail: "continue_watching",
                 session,
@@ -12632,8 +12718,13 @@ mod tests {
         assert_eq!(
             SENT.with(|s| s.borrow().clone()),
             vec![
-                (id, 0, "remove_resume".to_owned()),
-                (id, 1_200_000, "undo_remove_resume".to_owned()),
+                (id, 0, None, "remove_resume".to_owned()),
+                (
+                    id,
+                    1_500_000,
+                    Some(ServerCleared),
+                    "undo_remove_resume".to_owned()
+                ),
             ]
         );
     }
