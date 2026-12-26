@@ -559,6 +559,14 @@ impl UserDataStore for Wrapped {
             Mode::Stall => std::future::pending().await,
         }
     }
+    async fn record_offline_play(
+        &self,
+        user: UserId,
+        item: pharos_core::MediaId,
+        play: pharos_core::OfflinePlay,
+    ) -> pharos_core::DomainResult<Option<pharos_core::UserItemData>> {
+        self.inner.record_offline_play(user, item, play).await
+    }
     async fn set_user_data(
         &self,
         user: UserId,
