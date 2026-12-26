@@ -121,6 +121,11 @@ impl PendingPlays {
         }
     }
 
+    /// Every record, oldest first.
+    pub fn all(&self) -> &[PendingPlay] {
+        &self.0
+    }
+
     /// `user`'s records, oldest first: the order they are sent in (FR-102).
     pub fn for_user(&self, user: &str) -> Vec<PendingPlay> {
         self.0.iter().filter(|p| p.user == user).cloned().collect()
