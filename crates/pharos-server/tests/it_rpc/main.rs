@@ -30,6 +30,7 @@ mod manage_token;
 mod media_token;
 mod mix;
 mod my_devices;
+mod offline_progress;
 mod password;
 mod person;
 mod playback;

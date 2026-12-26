@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 53;
+const schemaVersion :UInt32 = 54;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -500,8 +500,18 @@ interface UserData {
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
   # Sets where a film, episode or song resumes. 0 takes it off Continue watching or Continue listening and touches nothing else: played, favourite, play count and last played stay, so an Undo that sends the old position back puts it where it was (051 FR-401). Refused with Error for a series, season or album, and for a position past the item's length. Since schemaVersion 52.
   setResumePosition @3 (ctx :CallContext, id :ItemId, positionMs :UInt64) -> (result :UserStateResult);
+  # A place played from a download while the server could not be told, sent once it can (spec 051 FR-101–FR-103, ADR-0167).
+  # `at` is when it was played, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now.
+  # `finished`: the device saw the end. The server also applies its own played threshold to `positionMs`, and keeps the record only
+  # when `at` is newer than the item's last play it holds; otherwise the verdict is `older` and the state is the one it holds.
+  # An item the user cannot see, or that is gone, is refused with Error (notFound): the client drops that record. Since schemaVersion 54.
+  recordProgress @4 (ctx :CallContext, id :ItemId, positionMs :UInt64, finished :Bool, at :Int64) -> (result :RecordedProgressResult);
 }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
+# What the server did with a recordProgress record; mirrors pharos_offline_progress_total's outcome. Since schemaVersion 54.
+enum ProgressVerdict { kept @0; finished @1; older @2; belowMinimum @3; }
+struct RecordedProgress { verdict @0 :ProgressVerdict; state @1 :UserState; }
+struct RecordedProgressResult { union { recorded @0 :RecordedProgress; error @1 :Error; } }
 
 # ---- playback -------------------------------------------------------------
 # `copySurface`: the player takes the H.264 copy surface (spec 041), so a transcode's stream URL may ask for it with `copy=1`. Since schemaVersion 45.

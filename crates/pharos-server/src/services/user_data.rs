@@ -24,7 +24,7 @@ pub struct WriteLocks(Arc<Mutex<LockMap>>);
 type LockMap = HashMap<(UserId, u64), Weak<tokio::sync::Mutex<()>>>;
 
 impl WriteLocks {
-    async fn lock(&self, user: UserId, id: u64) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock(&self, user: UserId, id: u64) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut map = self
                 .0
