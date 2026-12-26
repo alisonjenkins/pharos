@@ -1980,6 +1980,31 @@ where
         .await
         .unwrap();
     assert!(owned.iter().any(|p| p.wire_id == playlist.wire_id));
+    // The capped append counts and writes in one transaction: past the cap
+    // it writes nothing and names what the playlist holds (CR #1618).
+    assert_eq!(
+        PlaylistStore::add_playlist_items_within(&store, &playlist.wire_id, &[item_id, item_id], 2)
+            .await
+            .unwrap(),
+        Some(Err(1))
+    );
+    assert_eq!(
+        PlaylistStore::add_playlist_items_within(&store, &playlist.wire_id, &[item_id], 2)
+            .await
+            .unwrap(),
+        Some(Ok(1))
+    );
+    let entries = PlaylistStore::playlist_entries(&store, &playlist.wire_id)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0].entry_id, entries[1].entry_id);
+    assert_eq!(
+        PlaylistStore::add_playlist_items_within(&store, "no-such-playlist", &[item_id], 9)
+            .await
+            .unwrap(),
+        None
+    );
 
     // -----------------------------------------------------------------
     // 10. TranscodeSessionStore (Phase B1 failover breadcrumb)
