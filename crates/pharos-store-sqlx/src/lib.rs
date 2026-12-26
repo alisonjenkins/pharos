@@ -246,6 +246,28 @@ pub(crate) mod auth_token {
         out
     }
 
+    /// One row a revoke's delete returned: a [`SessionRow`] and whether it
+    /// was a live session (1) or not (0: an API key, a child, a restricted
+    /// or expired token), decided in the `RETURNING` clause against the
+    /// same rules as `sessions_for`.
+    pub(crate) type RevokedRow = (String, Option<String>, i64, Option<i64>, i32);
+
+    /// What a revoke removed, from its returned rows (in any order).
+    pub(crate) fn fold_revoked(mut rows: Vec<RevokedRow>) -> pharos_core::Revoked {
+        let total = rows.len() as u64;
+        rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+        let sessions = fold_sessions(
+            rows.into_iter()
+                .filter(|r| r.4 == 1)
+                .map(|(d, c, at, used, _)| (d, c, at, used))
+                .collect(),
+        );
+        pharos_core::Revoked {
+            rows: total,
+            sessions,
+        }
+    }
+
     /// The longest app label stored; the sign-in path already bounds it,
     /// this is the store's own guard.
     pub(crate) const CLIENT_MAX_CHARS: usize = 64;

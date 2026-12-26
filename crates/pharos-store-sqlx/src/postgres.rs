@@ -4054,50 +4054,78 @@ impl TokenStore for PostgresStore {
     /// T58 phase 3 — revoke every token belonging to `user` whose
     /// `device_id` matches the supplied value (mirrors the sqlite twin).
     #[tracing::instrument(skip(self), fields(user.id = %user.0.simple()))]
-    async fn revoke_tokens_by_device(&self, user: UserId, device_id: &str) -> AuthResult<u64> {
+    async fn revoke_tokens_by_device(
+        &self,
+        user: UserId,
+        device_id: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
-        let res = sqlx::query("DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2")
+        let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
+            "DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2 RETURNING device_id, client, created_at, last_used_at, \
+            CASE WHEN scope IS NULL AND parent_hash IS NULL \
+            AND (expires_at IS NULL OR expires_at > $3) \
+            AND substr(device_id, 1, length($4)) <> $4 \
+            THEN 1 ELSE 0 END",
+        )
             .bind(user_bytes)
             .bind(device_id)
-            .execute(&self.pool)
+            .bind(now_unix_secs())
+            .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+            .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx)?;
-        Ok(res.rows_affected())
+        Ok(crate::auth_token::fold_revoked(rows))
     }
 
     /// Revoke all of `user`'s session tokens but `keep` (a password change
-    /// keeps the caller's own session). API keys are left alone.
+    /// keeps the caller's own session) and `keep`'s children (its media
+    /// and manage tokens). API keys are left alone.
     #[tracing::instrument(skip(self, keep), fields(user.id = %user.0.simple()))]
-    async fn revoke_sessions_except(&self, user: UserId, keep: Option<&str>) -> AuthResult<u64> {
+    async fn revoke_sessions_except(
+        &self,
+        user: UserId,
+        keep: Option<&str>,
+    ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
         // An exact, case-sensitive prefix match: SQLite's LIKE ignores ASCII
         // case and Postgres's does not, so LIKE would split the backends.
         let api_key_prefix = pharos_core::API_KEY_DEVICE_PREFIX;
-        let res = match keep {
+        let rows: Vec<crate::auth_token::RevokedRow> = match keep {
             Some(token) => {
-                sqlx::query(
+                sqlx::query_as(
                     "DELETE FROM auth_tokens WHERE user_id = $1 \
-                     AND substr(device_id, 1, length($2)) <> $2 AND token_hash <> $3",
+                     AND substr(device_id, 1, length($2)) <> $2 AND token_hash <> $3 \
+                     AND (parent_hash IS NULL OR parent_hash <> $3) RETURNING device_id, client, created_at, last_used_at, \
+                    CASE WHEN scope IS NULL AND parent_hash IS NULL \
+                    AND (expires_at IS NULL OR expires_at > $4) \
+                    AND substr(device_id, 1, length($2)) <> $2 \
+                    THEN 1 ELSE 0 END",
                 )
-                .bind(user_bytes)
-                .bind(api_key_prefix)
-                .bind(crate::auth_token::hash(token))
-                .execute(&self.pool)
-                .await
+                    .bind(user_bytes)
+                    .bind(api_key_prefix)
+                    .bind(crate::auth_token::hash(token))
+                    .bind(now_unix_secs())
+                    .fetch_all(&self.pool)
+                    .await
             }
             None => {
-                sqlx::query(
+                sqlx::query_as(
                     "DELETE FROM auth_tokens WHERE user_id = $1 \
-                     AND substr(device_id, 1, length($2)) <> $2",
+                     AND substr(device_id, 1, length($2)) <> $2 RETURNING device_id, client, created_at, last_used_at, \
+                    CASE WHEN scope IS NULL AND parent_hash IS NULL \
+                    AND (expires_at IS NULL OR expires_at > $3) \
+                    AND substr(device_id, 1, length($2)) <> $2 \
+                    THEN 1 ELSE 0 END",
                 )
-                .bind(user_bytes)
-                .bind(api_key_prefix)
-                .execute(&self.pool)
-                .await
+                    .bind(user_bytes)
+                    .bind(api_key_prefix)
+                    .bind(now_unix_secs())
+                    .fetch_all(&self.pool)
+                    .await
             }
         }
         .map_err(map_sqlx)?;
-        Ok(res.rows_affected())
+        Ok(crate::auth_token::fold_revoked(rows))
     }
 
     #[tracing::instrument(skip(self), fields(user.id = %user.0.simple()))]
