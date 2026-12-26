@@ -681,6 +681,17 @@ type QueuedCommand = (u64, String, LocalBoxFuture<'static, Result<(), GroupError
 struct Inner {
     state: GroupState,
     active: bool,
+    /// A membership's join or create is out: `prepare` began it and its
+    /// answer has not come back. Not yet `active`, but not ended either.
+    joining: bool,
+    /// The sleep timer's stop is owed, asked for in this membership: kept
+    /// until a group pause actually pauses the player here, or the
+    /// fallback runs (051 FR-204). Outlives a new membership, whose
+    /// fallback then decides.
+    sleep_stop: Option<u64>,
+    /// When that stop comes due (env clock, ms): kept as it is when an
+    /// automatic rejoin carries the stop, so reconnects cannot put it off.
+    sleep_due_ms: i64,
     /// Bumped when a membership starts or stops; loops and delayed actions
     /// of an older one stand down.
     epoch: u64,
@@ -936,8 +947,13 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             attempts = attempts.saturating_add(1);
             // Out of the old membership without a `leave`: that would end
             // the seat this join takes back, and publish the viewer out.
-            self.inner.borrow_mut().active = false;
+            let lost = {
+                let mut inner = self.inner.borrow_mut();
+                inner.active = false;
+                inner.epoch
+            };
             let epoch = self.prepare(None).await;
+            self.carry_sleep_stop(lost, epoch);
             let made = self.client.join(&id, self.sink(epoch)).await;
             let error = match self.began(epoch, made).await {
                 Ok(_) => break Ok(()),
@@ -1039,6 +1055,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         // reached, so none reaches the new group.
         let commands = std::mem::take(&mut inner.commands);
         let (draining, in_flight) = (inner.draining, inner.in_flight);
+        let (sleep_stop, sleep_due_ms) = (inner.sleep_stop, inner.sleep_due_ms);
         *inner = Inner {
             epoch,
             player,
@@ -1046,6 +1063,9 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             commands,
             draining,
             in_flight,
+            joining: true,
+            sleep_stop,
+            sleep_due_ms,
             ..Inner::default()
         };
         inner.state.watching = watching.or(shown);
@@ -1062,6 +1082,12 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         epoch: u64,
         made: Result<GroupSummary, GroupError>,
     ) -> Result<GroupSummary, GroupError> {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.epoch == epoch {
+                inner.joining = false;
+            }
+        }
         let summary = made?;
         let stale = {
             let inner = self.inner.borrow();
@@ -1166,6 +1192,8 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             let mut inner = self.inner.borrow_mut();
             inner.epoch += 1;
             inner.leaving = true;
+            // A join still out is over too: its late answer is stale.
+            inner.joining = false;
             std::mem::replace(&mut inner.active, false)
         };
         self.reset_rate();
@@ -1515,13 +1543,15 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         let ended = update == GroupUpdate::Ended;
         let is_play = matches!(update, GroupUpdate::Play { .. });
         let tracks_changed = matches!(update, GroupUpdate::Joined(_) | GroupUpdate::Tracks { .. });
-        let (actions, wait) = {
+        let (actions, wait, settles_sleep) = {
             let mut inner = self.inner.borrow_mut();
             if inner.leaving || inner.epoch != epoch {
                 return;
             }
             let player = inner.player.clone();
             let label = |kind, index| player.as_ref().and_then(|p| p.track_label(kind, index));
+            let settles =
+                matches!(&update, GroupUpdate::Pause { by, .. } if own_pause(by, &inner.state.me));
             let actions = inner.state.apply_labelled(update, now, &label);
             let wait = if is_play {
                 inner.ready_sent_ms.take().map(|t| now - t)
@@ -1531,8 +1561,9 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             if ended {
                 inner.epoch += 1;
                 inner.active = false;
+                inner.joining = false;
             }
-            (actions, wait)
+            (actions, wait, settles)
         };
         if ended {
             self.reset_rate();
@@ -1550,11 +1581,13 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         }
         let epoch = self.inner.borrow().epoch;
         for action in actions {
-            self.perform(action, epoch);
+            self.perform(action, epoch, settles_sleep);
         }
     }
 
-    fn perform(&self, action: Action, epoch: u64) {
+    /// `settles_sleep`: the action comes from this member's own pause (not
+    /// a buffering freeze), so once it runs a sleep stop owed is done.
+    fn perform(&self, action: Action, epoch: u64, settles_sleep: bool) {
         // A play or an align only re-states where the group is; a seek or a
         // pause is a member's own move, followed exactly.
         let restates = match action {
@@ -1563,6 +1596,7 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             _ => None,
         };
         let owes_on_arrival = matches!(action, Action::Seek { .. } | Action::Align { .. });
+        let pauses = settles_sleep && matches!(action, Action::Pause { .. });
         let (delay_ms, position_ms, then): (u64, u64, fn(&dyn GroupPlayer)) = match action {
             Action::Navigate(item) => {
                 self.env.ui(Ui::Navigate(item));
@@ -1618,6 +1652,15 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
                 me.ready_if_loaded();
             }
             then(&*player);
+            // This member's own pause ran here (a buffering freeze is not
+            // one): a sleep stop it carried is done.
+            if pauses {
+                if let Some(owed) = me.inner.borrow_mut().sleep_stop.take() {
+                    me.env.info(&format!(
+                        "pharos: sleep timer paused by=group asked_in={owed} epoch={epoch}"
+                    ));
+                }
+            }
         }));
     }
 
@@ -1910,10 +1953,11 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
     /// Pause the group, never unpause it: the sleep timer's stop (051
     /// FR-204). `false` when the group does not drive the stage. The pause
     /// is always sent, whatever this player shows: a Play the group has
-    /// already taken may still be scheduled here. If the group does not
-    /// take it (the call fails, or no answer within
-    /// [`SLEEP_PAUSE_WAIT_MS`]), this member leaves the group and pauses
-    /// here: the timer's stop holds, and no drift check restarts it.
+    /// already taken may still be scheduled here. The stop is owed until a
+    /// group pause has paused the player here. If the call fails, the
+    /// queue drops it, or it is still owed [`SLEEP_PAUSE_WAIT_MS`] after
+    /// the ask, this member leaves the group and pauses here (for this
+    /// membership only): the stop holds, and no drift check restarts it.
     pub fn pause_group(&self) -> bool {
         let active = {
             let inner = self.inner.borrow();
@@ -1925,69 +1969,142 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
         let (client, me) = (self.client.clone(), self.me());
         // The membership this pause is for: a group joined while it waits
         // is not left or paused by its failure.
-        let epoch = self.inner.borrow().epoch;
+        let epoch = {
+            let mut inner = self.inner.borrow_mut();
+            inner.sleep_stop = Some(inner.epoch);
+            inner.sleep_due_ms = self.env.now_ms() + i64::from(SLEEP_PAUSE_WAIT_MS);
+            inner.epoch
+        };
+        // The stop's deadline runs from now, not from when the queue reaches
+        // the pause (commands ahead of it may each take their own timeout):
+        // still owed then, the fallback runs, queued or not.
+        self.arm_sleep_deadline(epoch, SLEEP_PAUSE_WAIT_MS);
+        // Runs the fallback at once if the queue drops this command unsent
+        // (its membership ended before it was reached) or cuts it off.
+        let guard = SleepPauseGuard {
+            me: self.this.borrow().clone(),
+            epoch,
+            settled: false,
+        };
         self.command("pause(sleep_timer)".to_owned(), async move {
-            let Some(me) = me else {
-                return client.pause().await;
-            };
-            let answer = select(Box::pin(client.pause()), me.env.sleep(SLEEP_PAUSE_WAIT_MS)).await;
-            let failed = match answer {
-                Either::Left((Ok(()), _)) => return Ok(()),
-                Either::Left((Err(e), _)) => e,
-                Either::Right(_) => GroupError(format!("no answer after {SLEEP_PAUSE_WAIT_MS} ms")),
-            };
-            let (now, active) = {
-                let inner = me.inner.borrow();
-                (inner.epoch, inner.active)
-            };
-            // The membership ended (the group ended, or it was left) and
-            // none followed: no group to leave, but the stop still holds.
-            if now != epoch && !active {
-                let player = me.inner.borrow().player.clone();
-                if let Some(player) = player {
-                    player.pause();
-                }
-                me.env.info(&format!(
-                    "pharos: sleep timer paused by=local reason=group_pause_failed membership=ended epoch={epoch} now={now} error={}",
-                    failed.0
-                ));
-                return Err(failed);
+            // The whole guard moves in (not only its `settled` field), so it
+            // lives as long as this command does.
+            let mut guard = guard;
+            let answer = client.pause().await;
+            guard.settled = true;
+            // A taken pause is not yet a paused player: the group schedules
+            // it, and the stop stays owed until it runs here.
+            if let (Err(e), Some(me)) = (&answer, me) {
+                me.sleep_stop_due(epoch, &e.0);
             }
-            // Another group joined meanwhile: its membership is not this
-            // pause's to leave or pause.
-            if now != epoch {
-                me.env.info(&format!(
-                    "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={}",
-                    failed.0
-                ));
-                return Err(failed);
+            answer
+        });
+        true
+    }
+
+    /// An automatic rejoin of the same group moved from membership `lost`
+    /// to `epoch`: a sleep stop owed in `lost` (and only there: not one of
+    /// another membership kept across a join) is this one's now, due when
+    /// it was due, however the rejoin ends. A group the viewer picks is not
+    /// carried over.
+    fn carry_sleep_stop(&self, lost: u64, epoch: u64) {
+        let wait_ms = {
+            let mut inner = self.inner.borrow_mut();
+            if lost == epoch || inner.sleep_stop != Some(lost) {
+                return;
             }
-            me.env.warn(&format!(
-                "pharos: sleep timer group pause failed fallback=leave_and_pause error={}",
-                failed.0
-            ));
-            // Out of the group and paused here now; the server hears the
-            // leave when it can, and a hung leave cannot hold the stop.
-            let was = me.leave_here();
-            let player = me.inner.borrow().player.clone();
+            inner.sleep_stop = Some(epoch);
+            inner.sleep_due_ms.saturating_sub(self.env.now_ms()).max(0)
+        };
+        self.env.info(&format!(
+            "pharos: sleep timer stop kept reason=rejoining epoch={lost} now={epoch} due_in_ms={wait_ms}"
+        ));
+        self.arm_sleep_deadline(epoch, u32::try_from(wait_ms).unwrap_or(u32::MAX));
+    }
+
+    /// The sleep stop owed in membership `epoch` comes due in `wait_ms`, on
+    /// a task of its own.
+    fn arm_sleep_deadline(&self, epoch: u64, wait_ms: u32) {
+        let Some(me) = self.me() else {
+            return;
+        };
+        self.env.spawn(Box::pin(async move {
+            me.env.sleep(wait_ms).await;
+            me.sleep_stop_due(epoch, &format!("not paused after {SLEEP_PAUSE_WAIT_MS} ms"));
+        }));
+    }
+
+    /// The sleep stop asked for in membership `epoch` is due (`why`): if it
+    /// is still owed, the fallback makes it hold. Once only: whichever of
+    /// the refusal, the deadline or a dropped command comes first.
+    fn sleep_stop_due(&self, epoch: u64, why: &str) {
+        let owed = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.sleep_stop {
+                Some(e) if e == epoch => inner.sleep_stop.take(),
+                _ => None,
+            }
+        };
+        if owed.is_some() {
+            self.sleep_pause_fallback(epoch, why);
+        }
+    }
+
+    /// The sleep timer's pause did not reach the group sent in membership
+    /// `epoch` (`why`): the stop is made to hold here, for that membership
+    /// only (051 FR-204).
+    fn sleep_pause_fallback(&self, epoch: u64, why: &str) {
+        let (now, active, joining) = {
+            let inner = self.inner.borrow();
+            (inner.epoch, inner.active, inner.joining)
+        };
+        // The membership ended (the group ended, or it was left) and none
+        // followed or is being joined: no group to leave, but the stop
+        // still holds.
+        if now != epoch && !active && !joining {
+            let player = self.inner.borrow().player.clone();
             if let Some(player) = player {
                 player.pause();
             }
-            me.env
-                .info("pharos: sleep timer paused by=local reason=group_pause_failed");
-            if was {
-                let (client, member) = (me.client.clone(), Rc::clone(&me));
-                me.env.spawn(Box::pin(async move {
-                    if let Err(e) = client.leave().await {
+            self.env.info(&format!(
+                "pharos: sleep timer paused by=local reason=group_pause_failed membership=ended epoch={epoch} now={now} error={why}"
+            ));
+            return;
+        }
+        // An automatic rejoin carries the stop to its own membership when it
+        // begins it (`carry_sleep_stop`), so a stop owed in another epoch
+        // was not carried: another group joined meanwhile, or its join is
+        // still out. That membership is not this pause's to leave or pause.
+        if now != epoch {
+            self.env.info(&format!(
+                "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={why}"
+            ));
+            return;
+        }
+        self.env.warn(&format!(
+            "pharos: sleep timer group pause failed fallback=leave_and_pause error={why}"
+        ));
+        // Out of the group and paused here now; the server hears the leave
+        // when it can, and a hung leave cannot hold the stop.
+        let was = self.leave_here();
+        let player = self.inner.borrow().player.clone();
+        if let Some(player) = player {
+            player.pause();
+        }
+        self.env
+            .info("pharos: sleep timer paused by=local reason=group_pause_failed");
+        if was {
+            let (client, member) = (self.client.clone(), self.me());
+            self.env.spawn(Box::pin(async move {
+                if let Err(e) = client.leave().await {
+                    if let Some(member) = member {
                         member
                             .env
                             .warn(&format!("pharos: leaving the group failed: {}", e.0));
                     }
-                }));
-            }
-            Err(failed)
-        });
-        true
+                }
+            }));
+        }
     }
 
     /// Seek as the viewer asked: a group command. `false` when the group does
@@ -2282,6 +2399,43 @@ fn elapsed(last: &mut i64, now: i64, every_s: u64) -> bool {
     true
 }
 
+/// Whether a group pause `by` is this member's own (`me`, empty when the
+/// server did not say), not a buffering freeze: only that settles a sleep
+/// stop.
+fn own_pause(by: &Option<String>, me: &str) -> bool {
+    match by.as_deref() {
+        Some(b) if b == pharos_client::group::CATCH_UP_BY => false,
+        Some(b) if !me.is_empty() => b == me,
+        _ => me.is_empty(),
+    }
+}
+
+/// The sleep timer's queued pause: if the command queue drops it before
+/// it settles (its membership changed before it was reached, or it was cut
+/// off), the fallback still runs, on a task of its own so no borrow the
+/// queue holds is re-entered.
+struct SleepPauseGuard<C: GroupClient + Clone + 'static, E: Env + 'static> {
+    me: Weak<Session<C, E>>,
+    epoch: u64,
+    settled: bool,
+}
+
+impl<C: GroupClient + Clone + 'static, E: Env + 'static> Drop for SleepPauseGuard<C, E> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let epoch = self.epoch;
+        let task = Rc::clone(&me);
+        me.env.spawn(Box::pin(async move {
+            task.sleep_stop_due(epoch, "dropped unsent");
+        }));
+    }
+}
+
 /// The `<video>` the stage plays and the item it shows.
 struct Video {
     item: ItemRef,
@@ -2365,8 +2519,15 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Seat<C, E> {
             return Rc::clone(session);
         }
         let session = make();
-        *current = Some(Rc::clone(&session));
+        let old = current.replace(Rc::clone(&session));
         drop(current);
+        // The video is the new session's now: the old one lets go of it,
+        // so nothing it still finishes (a sleep pause failing late) can
+        // reach the successor's player.
+        if let Some(old) = old.filter(|o| !Rc::ptr_eq(o, &session)) {
+            old.set_player(None);
+            (self.log)("pharos: group player released reason=session_replaced");
+        }
         if let Some(video) = self.video.borrow().as_ref() {
             session.set_watching(Some(video.item));
             session.set_player(Some(Rc::clone(&video.player)));
@@ -2407,7 +2568,7 @@ mod tests {
         fn sleep(&self, ms: u32) -> LocalBoxFuture<'static, ()> {
             if ms == 1_000 {
                 std::future::pending().boxed_local()
-            } else if ms == COMMAND_TIMEOUT_MS {
+            } else if ms == COMMAND_TIMEOUT_MS || ms == SLEEP_PAUSE_WAIT_MS {
                 let elapsed = self.timeout_elapsed.clone();
                 std::future::poll_fn(move |_| {
                     if elapsed.get() {
@@ -3196,6 +3357,281 @@ mod tests {
             calls(&rig).iter().all(|c| c != "leave"),
             "no group to leave"
         );
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// A sleep pause that fails while another group's join is still out
+    /// (the epoch moved on, nothing active yet) leaves that join's player
+    /// alone.
+    #[test]
+    fn a_sleep_pause_failure_during_a_successor_join_leaves_its_player_alone() {
+        let rig = rig();
+        rig.groups.refuse_pause();
+        let session = Rc::clone(&rig.session);
+        rig.groups.on_pause(move || {
+            assert!(Box::pin(session.prepare(None)).now_or_never().is_some());
+        });
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert!(rig.session.inner.borrow().joining, "the join is still out");
+        assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
+        assert!(rig
+            .env
+            .logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("fallback=skipped reason=membership_changed")));
+    }
+
+    /// The group ends before the queue reaches the sleep pause: the queue
+    /// drops it unsent, and the stop still holds here.
+    #[test]
+    fn a_sleep_pause_dropped_unsent_after_the_group_ended_still_pauses_here() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        // Queued, and the group ends before the queue reaches it.
+        assert!(rig.session.pause_group());
+        rig.session.deliver(GroupUpdate::Ended);
+        rig.env.settle();
+        assert!(calls(&rig).iter().all(|c| c != "pause"), "never sent");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// The deadline runs from the ask: a pause still queued behind another
+    /// command when it comes due falls back at once.
+    #[test]
+    fn a_sleep_stop_still_owed_at_its_deadline_falls_back_while_queued() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        let epoch = rig.session.inner.borrow().epoch;
+        // The deadline comes due before the queue has sent anything.
+        rig.session.sleep_stop_due(epoch, "deadline");
+        assert!(!rig.session.view().active, "left the group");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+        // The queued pause belongs to the left membership: never sent.
+        rig.env.settle();
+        assert!(calls(&rig).iter().all(|c| c != "pause"));
+    }
+
+    /// A taken pause is owed until the group's pause runs here; then the
+    /// deadline does nothing.
+    #[test]
+    fn a_sleep_stop_is_done_once_the_groups_pause_runs_here() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        let epoch = rig.session.inner.borrow().epoch;
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            Some(epoch),
+            "still owed"
+        );
+        let me = rig.session.inner.borrow().state.me.clone();
+        rig.session.deliver(GroupUpdate::Pause {
+            at_server_ms: 100_000,
+            position_ms: 0,
+            by: Some(me),
+        });
+        rig.env.settle();
+        assert_eq!(rig.session.inner.borrow().sleep_stop, None, "done");
+        rig.session.sleep_stop_due(epoch, "deadline");
+        assert!(rig.session.view().active, "the seat stays");
+    }
+
+    /// A buffering freeze pauses the player but is not the sleep pause: the
+    /// stop stays owed.
+    #[test]
+    fn a_buffering_pause_does_not_settle_the_sleep_stop() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        let epoch = rig.session.inner.borrow().epoch;
+        rig.session.deliver(GroupUpdate::Pause {
+            at_server_ms: 100_000,
+            position_ms: 0,
+            by: Some(pharos_client::group::CATCH_UP_BY.to_owned()),
+        });
+        rig.env.settle();
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            Some(epoch),
+            "still owed"
+        );
+    }
+
+    /// The viewer joins a group on the same session while an automatic
+    /// rejoin is still out: the stop the rejoin carried is not moved onto
+    /// that join, whose player keeps playing.
+    #[test]
+    fn a_carried_sleep_stop_leaves_a_join_the_viewer_started_alone() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        // The rejoin is held at its join's answer.
+        hold_join(&rig.groups);
+        let mut rejoin = Box::pin(rig.session.rejoin("reconnect"));
+        assert!(!poll_once(&mut rejoin));
+        let carried = rig.session.inner.borrow().epoch;
+        assert_eq!(rig.session.inner.borrow().sleep_stop, Some(carried));
+        assert!(rig.session.rejoining.get());
+        // The viewer's own join, on the same session, completes first.
+        assert!(matches!(
+            Box::pin(rig.session.join("g1")).now_or_never(),
+            Some(Ok(_))
+        ));
+        rig.env.settle();
+        assert!(rig.session.rejoining.get(), "the rejoin has not returned");
+        // The carried deadline comes due, and any deadline it could have
+        // moved onto the viewer's join after it.
+        let theirs = rig.session.inner.borrow().epoch;
+        assert_ne!(theirs, carried);
+        rig.session.sleep_stop_due(carried, "deadline");
+        rig.session.sleep_stop_due(theirs, "deadline");
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            None,
+            "not moved onto it"
+        );
+        assert!(rig.session.view().active, "the viewer's join stays");
+        assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
+        let _ = poll_once(&mut rejoin);
+    }
+
+    /// A stop owed by group A, kept across the viewer's join of B, is not
+    /// carried by B's own automatic rejoin.
+    #[test]
+    fn a_rejoin_carries_only_the_stop_of_the_membership_it_takes_back() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        let a = rig.session.inner.borrow().epoch;
+        rig.env.settle();
+        // The viewer's join of B begins a new membership.
+        rig.session.inner.borrow_mut().active = false;
+        assert!(Box::pin(rig.session.prepare(None)).now_or_never().is_some());
+        let b = rig.session.inner.borrow().epoch;
+        assert_ne!(a, b);
+        rig.session.carry_sleep_stop(b, b + 1);
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            Some(a),
+            "not carried"
+        );
+    }
+
+    /// The viewer leaves while an automatic rejoin's join is out: the stop
+    /// it carried still pauses here, the stale join notwithstanding.
+    #[test]
+    fn a_leave_during_a_rejoin_does_not_block_the_sleep_stop() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        hold_join(&rig.groups);
+        let mut rejoin = Box::pin(rig.session.rejoin("reconnect"));
+        assert!(!poll_once(&mut rejoin));
+        let carried = rig.session.inner.borrow().epoch;
+        assert!(rig.session.inner.borrow().joining);
+        assert!(!rig.session.leave_here(), "the rejoin was not active yet");
+        assert!(!rig.session.inner.borrow().joining, "its join is over");
+        rig.session.sleep_stop_due(carried, "deadline");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+        let _ = poll_once(&mut rejoin);
+    }
+
+    /// A carried stop keeps its first deadline: reconnects do not put it
+    /// off.
+    #[test]
+    fn a_carried_sleep_stop_keeps_its_deadline() {
+        let rig = rig();
+        assert!(rig.session.pause_group());
+        let a = rig.session.inner.borrow().epoch;
+        let due = rig.session.inner.borrow().sleep_due_ms;
+        rig.env.now.set(rig.env.now.get() + 3_000);
+        rig.session.carry_sleep_stop(a, a + 1);
+        assert_eq!(rig.session.inner.borrow().sleep_due_ms, due);
+        assert!(rig
+            .env
+            .logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("reason=rejoining") && l.contains("due_in_ms=2000")));
+    }
+
+    /// The rejoin completes before the stop comes due: the stop was carried
+    /// over when the rejoin began, so the old pause's late discard finds
+    /// nothing and the carried deadline stops playback.
+    #[test]
+    fn a_sleep_stop_survives_a_rejoin_that_completes_first() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        let old = rig.session.inner.borrow().epoch;
+        rig.session.inner.borrow_mut().active = true;
+        assert!(Box::pin(rig.session.rejoin("reconnect"))
+            .now_or_never()
+            .is_some());
+        rig.env.settle();
+        let now = rig.session.inner.borrow().epoch;
+        assert_ne!(now, old);
+        assert!(rig.session.view().active, "back in the group");
+        assert!(!rig.session.rejoining.get(), "the rejoin finished");
+        assert_eq!(rig.session.inner.borrow().sleep_stop, Some(now), "carried");
+        // The old membership's pause comes due late: nothing of it is left.
+        rig.session.sleep_stop_due(old, "dropped unsent");
+        assert_eq!(rig.session.inner.borrow().sleep_stop, Some(now));
+        // The carried deadline makes the stop hold.
+        rig.session.sleep_stop_due(now, "deadline");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// The same group taken back after a lost connection keeps the stop
+    /// owed, in the new membership; once back, its deadline stops playback.
+    #[test]
+    fn an_automatic_rejoin_keeps_the_sleep_stop_owed() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        let old = rig.session.inner.borrow().epoch;
+        // As the rejoin begins its membership.
+        rig.session.inner.borrow_mut().active = false;
+        assert!(Box::pin(rig.session.prepare(None)).now_or_never().is_some());
+        let now = rig.session.inner.borrow().epoch;
+        rig.session.carry_sleep_stop(old, now);
+        rig.session.sleep_stop_due(old, "dropped unsent");
+        assert_eq!(
+            rig.session.inner.borrow().sleep_stop,
+            Some(now),
+            "kept, re-keyed"
+        );
+        assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
+        // Back in the same group: the re-armed deadline makes the stop hold.
+        {
+            let mut inner = rig.session.inner.borrow_mut();
+            inner.joining = false;
+            inner.active = true;
+        }
+        rig.session.sleep_stop_due(now, "deadline");
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// The group took the pause, but the member left before its scheduled
+    /// pause ran here: the deadline still stops this player.
+    #[test]
+    fn a_sleep_stop_holds_when_the_member_leaves_before_the_scheduled_pause() {
+        let rig = rig();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        let epoch = rig.session.inner.borrow().epoch;
+        assert!(rig.session.leave_here());
+        rig.session.sleep_stop_due(epoch, "deadline");
         assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
     }
 
@@ -4466,6 +4902,46 @@ mod tests {
 
     fn logged_with(logged: &Rc<RefCell<Vec<String>>>, prefix: &str) -> bool {
         logged.borrow().iter().any(|m| m.starts_with(prefix))
+    }
+
+    /// The group ends while the sleep pause is out and a new session takes
+    /// the stage's video: the old session's late failure must not pause
+    /// the successor's player.
+    #[test]
+    fn a_late_sleep_pause_failure_leaves_a_successor_sessions_player_alone() {
+        let (seat, logged) = seat();
+        let seat = Rc::new(seat);
+        let env = TestEnv::default();
+        env.now.set(100_000);
+        let video = Rc::new(TestPlayer::default());
+        seat.attach(ItemRef::Real(7), video.clone());
+        let groups = FakeGroups::with_groups(vec![summary()]);
+        let first = seat.session(|| Session::new(groups.clone(), env.clone()));
+        assert!(matches!(first.join("g1").now_or_never(), Some(Ok(_))));
+        env.settle();
+        groups.refuse_pause();
+        let (old, stage, env2) = (Rc::clone(&first), Rc::clone(&seat), env.clone());
+        let successor = Rc::new(RefCell::new(None));
+        let made = Rc::clone(&successor);
+        groups.on_pause(move || {
+            old.deliver(GroupUpdate::Ended);
+            let next = stage.session(|| new_session(&env2));
+            *made.borrow_mut() = Some(next);
+        });
+        video.paused.set(false);
+        video.log.borrow_mut().clear();
+        assert!(first.pause_group());
+        env.settle();
+        let next = successor.borrow().clone();
+        assert!(
+            next.is_some_and(|n| !Rc::ptr_eq(&n, &first)),
+            "a new session"
+        );
+        assert!(video.log.borrow().iter().all(|c| c != "pause"));
+        assert!(logged_with(
+            &logged,
+            "pharos: group player released reason=session_replaced"
+        ));
     }
 
     #[test]
