@@ -99,7 +99,16 @@ async fn playlist_for(
 ) -> Result<Playlist, PlaylistError> {
     let id = crate::api::jellyfin::items::canonical_wire_id(id).into_owned();
     match store(state.stores.playlist_by_wire_id(&id).await)? {
-        Some(p) if check_playlist(state, user, &p, access, "playlist").await => Ok(p),
+        // Only the user's own, as `list` shows (CR #1618): Jellyfin's rule
+        // also lets anyone read an unowned or orphaned playlist and an
+        // administrator change one, which the native contract does not
+        // offer.
+        Some(p)
+            if p.owner_user_id.as_deref() == Some(owner(user).as_str())
+                && check_playlist(state, user, &p, access, "playlist").await =>
+        {
+            Ok(p)
+        }
         _ => Err(PlaylistError::NotFound("playlist")),
     }
 }

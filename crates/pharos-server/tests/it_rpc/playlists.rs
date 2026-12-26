@@ -275,6 +275,23 @@ async fn refusals_store_nothing_and_say_why() {
                 delete(&guest, &theirs).await,
                 Err("not found: playlist".to_owned())
             );
+            // An unowned playlist (Jellyfin's shared catalog) is no one's
+            // here: not readable by a user, not changeable by an admin.
+            let shared = fx
+                .state
+                .stores
+                .create_playlist("Shared", None, "Audio", &[SONG_A])
+                .await
+                .unwrap()
+                .wire_id;
+            assert_eq!(
+                entries(&guest, &shared).await,
+                Err("not found: playlist".to_owned())
+            );
+            assert_eq!(
+                add(&admin, &shared, &[SONG_B]).await,
+                Err("not found: playlist".to_owned())
+            );
             assert!(list(&guest).await.is_empty());
         })
         .await;
@@ -296,7 +313,7 @@ async fn refusals_store_nothing_and_say_why() {
     };
     assert_eq!(n("create", "invalid_name"), 1);
     assert_eq!(n("create", "invalid_items"), 2);
-    assert_eq!(n("add", "not_found"), 1);
+    assert_eq!(n("add", "not_found"), 2);
     let text = logs.text();
     assert!(
         text.contains("playlist call refused")
