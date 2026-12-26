@@ -1974,6 +1974,25 @@ impl UserDataStore for AnyStore {
         }
     }
 
+    async fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: MediaId,
+        position_ticks: u64,
+        expect: pharos_core::ResumeMark,
+    ) -> DomainResult<Option<UserItemData>> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                s.set_resume_position_if(user, item, position_ticks, expect)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                p.set_resume_position_if(user, item, position_ticks, expect)
+                    .await
+            }
+        }
+    }
+
     async fn set_user_data(
         &self,
         user: UserId,

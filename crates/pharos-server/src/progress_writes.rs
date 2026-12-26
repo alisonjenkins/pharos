@@ -20,6 +20,11 @@
 //!
 //! Only the database write is deferred. Session registry updates and socket
 //! fan-out stay on the request path.
+//!
+//! Remove from Continue watching (051 FR-401) [`ProgressCoalescer::fence`]s
+//! an item: what is held for it is dropped, and a report a flush took before
+//! the fence is not written after it, so a report from before the Remove
+//! cannot put the title back.
 
 use pharos_core::{MediaId, PlaybackProgress, UserDataStore, UserId};
 use std::collections::HashMap;
@@ -149,6 +154,13 @@ pub struct ProgressCoalescer {
     /// When the table was last swept for idle sessions. Only touched while
     /// `entries` is locked.
     last_sweep: Mutex<Option<Instant>>,
+    /// When each (user, item) was last fenced. Only touched while `entries`
+    /// is locked.
+    fences: Mutex<HashMap<(UserId, MediaId), Instant>>,
+    /// Held while a taken report of one (user, item) is checked against its
+    /// fence and written, and while a fence and its write run, so neither
+    /// lands between the other's check and write.
+    gates: crate::services::user_data::WriteLocks,
 }
 
 impl ProgressCoalescer {
@@ -164,6 +176,8 @@ impl ProgressCoalescer {
             idle_ttl,
             entries: Mutex::new(HashMap::new()),
             last_sweep: Mutex::new(None),
+            fences: Mutex::new(HashMap::new()),
+            gates: Default::default(),
         }
     }
 
@@ -185,6 +199,10 @@ impl ProgressCoalescer {
         }
         *last = Some(now);
         sweep_idle(entries, now, self.idle_ttl);
+        self.fences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, at| now.saturating_duration_since(*at) < self.idle_ttl);
         true
     }
 
@@ -315,6 +333,69 @@ impl ProgressCoalescer {
         }
     }
 
+    /// Stops what was reported for `user`'s `item` up to now from reaching
+    /// the database (051 FR-401, B1569): the held reports of every session
+    /// on it are dropped, and a flush that took one before this call skips
+    /// it. Answers the item's gate; hold it until the write that the fence is
+    /// for has landed. Reports admitted after it are newer playback and go
+    /// through as usual. Answers how many held reports it dropped, too.
+    pub async fn fence(
+        &self,
+        user: UserId,
+        item: MediaId,
+    ) -> (tokio::sync::OwnedMutexGuard<()>, usize) {
+        let gate = self.gates.lock(user, item).await;
+        let now = Instant::now();
+        let mut entries = self.lock();
+        let mut dropped = 0;
+        for (key, entry) in entries.iter_mut() {
+            if key.user == user && key.item == item && entry.pending.take().is_some() {
+                dropped += 1;
+            }
+        }
+        let mut fences = self.fences.lock().unwrap_or_else(PoisonError::into_inner);
+        if fences.len() >= self.max_entries {
+            fences.retain(|_, at| now.saturating_duration_since(*at) < self.idle_ttl);
+        }
+        fences.insert((user, item), now);
+        drop(fences);
+        drop(entries);
+        if dropped > 0 {
+            metrics::counter!("pharos_progress_writes_total", "outcome" => "dropped_fenced", "reason" => "held")
+                .increment(dropped as u64);
+        }
+        (gate, dropped)
+    }
+
+    /// Whether a report of `key` taken out of the hold at `taken` was fenced
+    /// since.
+    fn fenced_since(&self, key: &ProgressKey, taken: Instant) -> bool {
+        let _entries = self.lock();
+        self.fenced_locked(key, taken)
+    }
+
+    /// [`Self::fenced_since`] with `entries` already locked by the caller.
+    fn fenced_locked(&self, key: &ProgressKey, taken: Instant) -> bool {
+        self.fences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(key.user, key.item))
+            .is_some_and(|at| *at >= taken)
+    }
+
+    /// [`Self::hold`] for a report taken at `taken` whose write did not
+    /// land, unless its item was fenced since: put back then, the next flush
+    /// would write a report from before the Remove.
+    fn hold_taken(&self, key: &ProgressKey, progress: PlaybackProgress, taken: Instant) {
+        let mut entries = self.lock();
+        if self.fenced_locked(key, taken) {
+            return;
+        }
+        if let Some(entry) = entries.get_mut(key) {
+            entry.pending.get_or_insert(progress);
+        }
+    }
+
     /// Sessions currently tracked.
     pub fn len(&self) -> usize {
         self.lock().len()
@@ -373,8 +454,10 @@ pub async fn flush_all_within<S: UserDataStore>(
     deadline: Duration,
 ) -> FlushOutcome {
     let written = AtomicUsize::new(0);
+    // Read before the take, so a fence after it is seen as after it.
+    let taken_at = Instant::now();
     let held = coalescer.take_all();
-    let flush = write_held(coalescer, store, held, Instant::now(), "shutdown", &written);
+    let flush = write_held(coalescer, store, held, taken_at, "shutdown", &written);
     if tokio::time::timeout(deadline, flush).await.is_err() {
         tracing::warn!(
             ?deadline,
@@ -449,6 +532,8 @@ struct Taken<'a> {
     coalescer: &'a ProgressCoalescer,
     key: ProgressKey,
     progress: PlaybackProgress,
+    /// When it left the hold, to tell a fence that came after it.
+    taken_at: Instant,
     done: bool,
 }
 
@@ -461,7 +546,8 @@ impl Taken<'_> {
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.coalescer.hold(&self.key, self.progress);
+            self.coalescer
+                .hold_taken(&self.key, self.progress, self.taken_at);
         }
     }
 }
@@ -483,11 +569,26 @@ async fn write_held<S: UserDataStore>(
             coalescer,
             key,
             progress,
+            taken_at: now,
             done: false,
         })
         .collect();
     futures_util::stream::iter(batch)
         .for_each_concurrent(FLUSH_CONCURRENCY, |mut taken| async move {
+            let _gate = coalescer.gates.lock(taken.key.user, taken.key.item).await;
+            if coalescer.fenced_since(&taken.key, now) {
+                // Taken before a Remove cleared the item: written now it
+                // would put the title back on Continue watching.
+                taken.mark_written();
+                metrics::counter!(
+                    "pharos_progress_writes_total",
+                    "outcome" => "dropped_fenced",
+                    "reason" => reason
+                )
+                .increment(1);
+                tracing::info!(item = taken.key.item, reason, "held playback progress dropped, the item was removed from Continue watching after it was taken");
+                return;
+            }
             let write = persist(store, &taken.key, taken.progress, reason, true);
             match tokio::time::timeout(WRITE_TIMEOUT, write).await {
                 Ok(Ok(_)) => {
