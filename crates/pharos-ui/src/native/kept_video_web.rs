@@ -50,6 +50,10 @@ thread_local! {
     /// Which run owns each download: a stale run touches nothing of its
     /// successor's.
     static RUNS: RefCell<RunIds> = RefCell::new(RunIds::default());
+    /// The delete of an account's whole cache still in flight, by account
+    /// (051 FR-803): one at a time per account, and awaited by anything
+    /// about to write to that cache.
+    static CLEARING: RefCell<HashMap<String, js_sys::Promise>> = RefCell::new(HashMap::new());
 }
 
 /// The URL a stored key is fetched from: the key itself, or the key under
@@ -193,10 +197,66 @@ fn caches() -> Result<web_sys::CacheStorage, String> {
 }
 
 async fn open_cache(user: &str) -> Result<web_sys::Cache, String> {
+    cleared_first(user).await?;
     let cache = JsFuture::from(caches()?.open(&cache_name(user)))
         .await
         .map_err(|e| describe(&e))?;
     cache.dyn_into().map_err(|e| describe(&e))
+}
+
+/// Starts the delete of `user`'s whole cache, or returns the one already in
+/// flight. Once it settles the account leaves the cleanup list, or, when it
+/// failed, stays on it for the next claim.
+fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
+    if let Some(running) = CLEARING.with(|c| c.borrow().get(user).cloned()) {
+        return Ok(running);
+    }
+    let promise = caches()?.delete(&cache_name(user));
+    CLEARING.with(|c| c.borrow_mut().insert(user.to_owned(), promise.clone()));
+    let user = user.to_owned();
+    let settled = promise.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let deleted = JsFuture::from(settled).await.map_err(|e| describe(&e));
+        CLEARING.with(|c| c.borrow_mut().remove(&user));
+        match deleted {
+            Ok(_) => {
+                let listed = mark_cleanup(&user, false)
+                    .err()
+                    .map(|e| format!(" list_error={e}"))
+                    .unwrap_or_default();
+                info(&format!(
+                    "pharos: video keep account cache verdict=removed reason=another_account owner={user}{listed}"
+                ));
+            }
+            Err(e) => warn(&format!(
+                "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
+            )),
+        }
+        notify_worker();
+    });
+    Ok(promise)
+}
+
+/// Before anything is written to `user`'s cache: a delete of it still in
+/// flight, or still owed from an earlier claim, finishes first, so it can
+/// neither take the new files with it nor be dropped for them.
+async fn cleared_first(user: &str) -> Result<(), String> {
+    let running = CLEARING.with(|c| c.borrow().get(user).cloned());
+    let owed = running.is_some() || pending_cleanups()?.iter().any(|u| u == user);
+    if !owed {
+        return Ok(());
+    }
+    info(&format!(
+        "pharos: video keep account cache verdict=awaited reason=cleanup_pending owner={user}"
+    ));
+    let promise = match running {
+        Some(running) => running,
+        None => start_clearing(user)?,
+    };
+    JsFuture::from(promise)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("cache cleanup failed: {}", describe(&e)))
 }
 
 /// Tells the service worker the set of video caches changed.
@@ -982,30 +1042,12 @@ impl VideoStore for WebVideoStore {
             ));
             return Err(e);
         }
-        let user = user.to_owned();
-        wasm_bindgen_futures::spawn_local(async move {
-            let deleted = match caches() {
-                Ok(storage) => JsFuture::from(storage.delete(&cache_name(&user)))
-                    .await
-                    .map_err(|e| describe(&e)),
-                Err(e) => Err(e),
-            };
-            match deleted {
-                Ok(_) => {
-                    let listed = mark_cleanup(&user, false)
-                        .err()
-                        .map(|e| format!(" list_error={e}"))
-                        .unwrap_or_default();
-                    info(&format!(
-                        "pharos: video keep account cache verdict=removed reason=another_account owner={user}{listed}"
-                    ));
-                }
-                Err(e) => warn(&format!(
-                    "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
-                )),
-            }
-            notify_worker();
-        });
+        // Listed, so a delete that cannot start is retried by the next claim.
+        if let Err(e) = start_clearing(user) {
+            warn(&format!(
+                "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
+            ));
+        }
         Ok(())
     }
 
@@ -1013,7 +1055,7 @@ impl VideoStore for WebVideoStore {
         pending_cleanups()
     }
 
-    fn retry_cleanup(&self, except: &str) {
+    fn retry_cleanup(&self, signing_in: &str) {
         let pending = match pending_cleanups() {
             Ok(pending) => pending,
             Err(e) => {
@@ -1022,17 +1064,16 @@ impl VideoStore for WebVideoStore {
             }
         };
         for user in pending {
-            if user == except {
-                // Signed in again: their new downloads use the cache now.
-                if let Err(e) = mark_cleanup(&user, false) {
-                    warn(&format!(
-                        "pharos: video keep cleanup list not saved owner={user} error={e}"
-                    ));
-                }
-                continue;
-            }
+            // The account signed in again is retried too: its marker goes
+            // only when its delete settles, and its new downloads wait for
+            // that (`cleared_first`), so neither drops the other.
             info(&format!(
-                "pharos: video keep account cache verdict=retried reason=cleanup_pending owner={user}"
+                "pharos: video keep account cache verdict=retried reason={} owner={user}",
+                if user == signing_in {
+                    "signed_in_again"
+                } else {
+                    "cleanup_pending"
+                }
             ));
             // Already listed: a failed write leaves it listed.
             let _ = self.forget_account(&user);

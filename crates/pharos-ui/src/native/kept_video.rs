@@ -319,11 +319,11 @@ pub trait VideoStore: Send + Sync {
     fn pending_cleanup(&self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
-    /// Tries each pending [`Self::forget_account`] again, except for
-    /// `except`, the account signing in, whose pending cleanup is dropped.
-    /// Nothing by default.
-    fn retry_cleanup(&self, except: &str) {
-        let _ = except;
+    /// Tries each pending [`Self::forget_account`] again, `signing_in`'s
+    /// too: the account signing in keeps its marker until its old storage
+    /// is cleared, and its new downloads wait for that. Nothing by default.
+    fn retry_cleanup(&self, signing_in: &str) {
+        let _ = signing_in;
     }
     /// Note where the viewer stopped, for the next offline start.
     fn save_position(&self, user: &str, item: &str, position_ms: u64);
