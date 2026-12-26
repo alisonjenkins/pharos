@@ -32,6 +32,19 @@ pub struct PickRequest {
 #[derive(Clone, Copy)]
 pub struct PlaylistPick(pub Signal<Option<PickRequest>>);
 
+/// Counts playlist changes this app made, so a shelf on screen beside the
+/// queue panel (or anywhere) lists a playlist saved there without a remount.
+#[derive(Clone, Copy)]
+pub struct PlaylistRev(pub Signal<u32>);
+
+/// Notes one more playlist change.
+fn bump(rev: Option<PlaylistRev>) {
+    if let Some(PlaylistRev(mut n)) = rev {
+        let next = n.peek().wrapping_add(1);
+        n.set(next);
+    }
+}
+
 /// Opens the Add to playlist dialog, where the app root provides it.
 pub fn ask_to_add(pick: Option<PlaylistPick>, request: PickRequest) {
     if let Some(PlaylistPick(mut open)) = pick {
@@ -74,7 +87,11 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
     let pick = try_use_context::<PlaylistPick>();
     let ctx = try_use_context::<Ctx>();
     let flash = try_use_context::<Flash>();
+    let rev = try_use_context::<PlaylistRev>();
     let mut new_name = use_signal(String::new);
+    // The page behind is inert while the picker is up: Tab cannot leave it,
+    // and Escape keeps reaching it (CR #1618).
+    super::views::use_modal_hold(".pharos-playlist-pick-root");
     let lists = use_resource(move || {
         let api = ctx.and_then(|c| c.api.peek().clone());
         async move {
@@ -116,7 +133,10 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
                     result.is_ok()
                 ));
                 match result {
-                    Ok(now) => say(added_line(&request.name, &now.name), false),
+                    Ok(now) => {
+                        bump(rev);
+                        say(added_line(&request.name, &now.name), false);
+                    }
                     Err(e) => say(
                         format!("Couldn't add {} to {}: {e}", request.name, playlist.name),
                         true,
@@ -148,7 +168,10 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
                     result.is_ok()
                 ));
                 match result {
-                    Ok(made) => say(added_line(&request.name, &made.name), false),
+                    Ok(made) => {
+                        bump(rev);
+                        say(added_line(&request.name, &made.name), false);
+                    }
                     Err(e) => say(format!("Couldn't make the playlist {name}: {e}"), true),
                 }
             });
@@ -158,10 +181,12 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
     let create_on_enter = create.clone();
     let listed = lists.read().clone().flatten();
     rsx! {
+        div { class: "pharos-playlist-pick-root",
         div { class: "pharos-tile-menu-scrim", onclick: move |_| close() }
         div {
             class: "pharos-tile-menu pharos-tile-menu--centred pharos-playlist-pick",
             role: "dialog",
+            aria_modal: "true",
             aria_label: "Add {request.name} to a playlist",
             onkeydown: move |evt: KeyboardEvent| {
                 if evt.key() == Key::Named(NamedKey::Escape) {
@@ -208,6 +233,13 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
                     maxlength: "128",
                     value: "{new_name}",
                     oninput: move |evt: FormEvent| new_name.set(evt.value()),
+                    // Typed letters stay in the field; Escape goes on to
+                    // the dialog, which closes.
+                    onkeydown: move |evt: KeyboardEvent| {
+                        if evt.key() != Key::Named(NamedKey::Escape) {
+                            evt.stop_propagation();
+                        }
+                    },
                 }
                 button {
                     class: "pharos-button pharos-button-secondary",
@@ -217,6 +249,7 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
                 }
             }
         }
+        }
     }
 }
 
@@ -224,7 +257,10 @@ pub fn PlaylistPicker(request: PickRequest) -> Element {
 #[component]
 pub fn PlaylistShelf() -> Element {
     let ctx = try_use_context::<Ctx>();
+    let rev = try_use_context::<PlaylistRev>();
     let lists = use_resource(move || {
+        // Read to subscribe: a playlist saved or changed elsewhere reloads it.
+        let _changes = rev.map(|PlaylistRev(n)| n());
         let api = ctx.and_then(|c| c.api.read().clone());
         async move {
             let api = api?;
@@ -325,6 +361,7 @@ pub fn PlaylistScreen(id: String) -> Element {
     let nav = try_use_context::<Nav>();
     let music = try_use_context::<QueueCtx>();
     let videos = try_use_context::<VideoQueueCtx>();
+    let changes = try_use_context::<PlaylistRev>();
     let mut rev = use_signal(|| 0u32);
     let shown = id.clone();
     let loaded = use_resource(use_reactive!(|(shown,)| {
@@ -368,6 +405,8 @@ pub fn PlaylistScreen(id: String) -> Element {
                     RowAction::Move { .. } => format!("Couldn't move that: {e}"),
                 };
                 say(line, true);
+            } else {
+                bump(changes);
             }
             rev += 1;
         });
@@ -387,6 +426,7 @@ pub fn PlaylistScreen(id: String) -> Element {
             ));
             match result {
                 Ok(()) => {
+                    bump(changes);
                     say(format!("Deleted {name}."), false);
                     if let Some(nav) = nav {
                         nav.0.call(Route::Home);
@@ -570,12 +610,14 @@ fn PlaylistRow(
 const SAVE_NAME_ID: &str = "pharos-queue-save-name";
 
 /// What a queue saved as a playlist holds: the song playing first, then the
-/// queue in order, each once where it starts the list (the playing song is
-/// often still the queue's first).
-pub fn queue_items(items: &[ItemRef]) -> Vec<ItemRef> {
+/// queue in order. Until the queue has been told the playing song started
+/// (`started` false), that song is still the queue's first entry too and is
+/// saved once; after, a copy of it in the queue is a repeat the listener
+/// queued, and is kept.
+pub fn queue_items(items: &[ItemRef], started: bool) -> Vec<ItemRef> {
     let mut out: Vec<ItemRef> = Vec::with_capacity(items.len());
     for (i, id) in items.iter().enumerate() {
-        if i == 1 && out.first() == Some(id) {
+        if i == 1 && !started && out.first() == Some(id) {
             continue;
         }
         out.push(*id);
@@ -610,6 +652,8 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
 pub fn SaveQueue(items: Vec<ItemRef>) -> Element {
     let ctx = try_use_context::<Ctx>();
     let flash = try_use_context::<Flash>();
+    let music = try_use_context::<QueueCtx>();
+    let rev = try_use_context::<PlaylistRev>();
     let mut open = use_signal(|| false);
     let mut name = use_signal(String::new);
     if ctx.is_none() || super::views::offline_shown() {
@@ -623,7 +667,14 @@ pub fn SaveQueue(items: Vec<ItemRef>) -> Element {
         if title.is_empty() {
             return;
         }
-        let items = queue_items(&items);
+        // The playing song (first in `items`) has left the queue once the
+        // queue knows it started.
+        let started = music.is_some_and(|QueueCtx(q)| {
+            items
+                .first()
+                .is_some_and(|p| q.peek().current() == Some(*p))
+        });
+        let items = queue_items(&items, started);
         spawn_forever(async move {
             let result = api
                 .create_playlist(&call("queue", "save_playlist"), &title, &items)
@@ -633,6 +684,9 @@ pub fn SaveQueue(items: Vec<ItemRef>) -> Element {
                 items.len(),
                 result.is_ok()
             ));
+            if result.is_ok() {
+                bump(rev);
+            }
             if let Some(flash) = flash {
                 match result {
                     Ok(made) => flash.say(format!("Saved the queue as {}.", made.name), false),
@@ -672,9 +726,11 @@ pub fn SaveQueue(items: Vec<ItemRef>) -> Element {
                 maxlength: "128",
                 value: "{name}",
                 oninput: move |evt: FormEvent| name.set(evt.value()),
+                // Every key stays in the field: the player around the
+                // queue panel reads `m` as mute and digits as seeks.
                 onkeydown: move |evt: KeyboardEvent| {
+                    evt.stop_propagation();
                     if evt.key() == Key::Named(NamedKey::Escape) {
-                        evt.stop_propagation();
                         open.set(false);
                     }
                 },
@@ -733,9 +789,12 @@ mod tests {
     #[test]
     fn a_saved_queue_starts_with_the_song_playing_once() {
         let (a, b) = (ItemRef::Real(1), ItemRef::Real(2));
-        assert_eq!(queue_items(&[a, a, b]), [a, b]);
-        assert_eq!(queue_items(&[a, b, a]), [a, b, a]);
-        assert_eq!(queue_items(&[b]), [b]);
+        assert_eq!(queue_items(&[a, a, b], false), [a, b]);
+        assert_eq!(queue_items(&[a, b, a], false), [a, b, a]);
+        assert_eq!(queue_items(&[b], false), [b]);
+        // Once the playing song has left the queue, a copy still queued is
+        // a repeat the listener asked for (CR #1618).
+        assert_eq!(queue_items(&[a, a, b], true), [a, a, b]);
     }
 
     /// FR-404: a playlist's page lists its entries in order, each with Up,
