@@ -1963,7 +1963,9 @@ pub fn TitleView(
                     }
                     // 051 FR-401/FR-403: the tile menu's Remove, here for
                     // touch, where a hold plays instead.
-                    if item.kind.playable() && resume && !offline {
+                    // The saved position, not a percentage: a title whose
+                    // length is unknown still sits on the rail (CR).
+                    if item.kind.playable() && !item.played && item.position_ms > 0 && !offline {
                         if let Some(RemoveResume(remove)) = remove_resume {
                             {
                                 let removal = ResumeRemoval {
@@ -4189,7 +4191,10 @@ mod tests {
             versions: Vec::new(),
             damage: None,
         };
-        let html = render(move || rsx! { TitleView { detail: detail.clone() } });
+        let html = render({
+            let detail = detail.clone();
+            move || rsx! { TitleView { detail: detail.clone() } }
+        });
         assert!(html.contains(">Resume<"), "{html}");
         assert!(html.contains(">Play from start<"), "{html}");
         // 051 FR-401/FR-403: the tile menu's Remove is on the title page.
@@ -4200,6 +4205,12 @@ mod tests {
         );
         assert!(html.contains(">Resume together<"), "{html}");
         assert!(html.contains(">Watch together from start<"), "{html}");
+        // A title whose length is unknown still offers Remove: it sits on
+        // the rail by its saved position alone.
+        let mut unknown_length = detail.clone();
+        unknown_length.item.runtime_ms = 0;
+        let html = render(move || rsx! { TitleView { detail: unknown_length.clone() } });
+        assert!(html.contains(">Remove from Continue watching<"), "{html}");
 
         let mut watched = item(ItemKind::Episode);
         watched.played = true;
