@@ -2136,9 +2136,11 @@ fn remove_resume_handler(
             let settled = settle_session(machine, session, result);
             marks += 1;
             // The line names the title: one answered after the account that
-            // asked was signed out is not shown to whoever is signed in now.
-            let now = machine.peek().session();
-            if now != session {
+            // asked was signed out is not shown to whoever is signed in now,
+            // nor written while signed out (the session id stays the same
+            // until the next sign-in resumes).
+            if !still_signed_in(&machine.peek(), session) {
+                let now = machine.peek().session();
                 platform::info(&format!(
                     "pharos: resume remove verdict=notice_dropped reason=other_session item={} removed_in={session} current={now} ok={}",
                     r.id,
@@ -2232,7 +2234,7 @@ fn undo_resume_handler(
                         "pharos: resume remove verdict=undo_refused reason=moved_on item={} rail={}",
                         u.id, u.rail
                     ));
-                    if machine.peek().session() == session {
+                    if still_signed_in(&machine.peek(), session) {
                         flash.say(
                             format!(
                                 "{} was played or removed again since, so it stays as it is.",
@@ -2247,13 +2249,19 @@ fn undo_resume_handler(
                         "pharos: resume remove verdict=undo_failed item={} rail={} error={e}",
                         u.id, u.rail
                     ));
-                    if machine.peek().session() == session {
+                    if still_signed_in(&machine.peek(), session) {
                         flash.say(format!("Couldn't put back {}: {e}", u.name), true);
                     }
                 }
             }
         });
     })
+}
+
+/// Whether the session a call was sent in is still the one signed in: the
+/// same session, and not signed out since. A reconnect keeps both.
+fn still_signed_in(machine: &Machine, session: u32) -> bool {
+    machine.session() == session && machine.had_session()
 }
 
 /// What the flash line says once a title is off its rail.
@@ -12727,6 +12735,23 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// CR (#1600 review 3): a Remove or Undo answered while signed out, or
+    /// in a later session, writes no flash line: the session id alone stays
+    /// the same from a sign-out until the next sign-in resumes.
+    /// Disarm check: with `still_signed_in` comparing the ids alone, the
+    /// signed-out case answers true.
+    #[test]
+    fn a_reply_counts_only_in_the_session_still_signed_in() {
+        let mut m = app_machine();
+        m.apply(Event::Resumed { epoch: 0 });
+        let session = m.session();
+        assert!(still_signed_in(&m, session));
+        assert!(!still_signed_in(&m, session + 1));
+        m.apply(Event::SessionNeedsSignIn { session });
+        assert_eq!(m.session(), session, "the id has not moved");
+        assert!(!still_signed_in(&m, session), "signed out");
     }
 
     /// CR 4638660942: only an accepted resume notes a newer server's
