@@ -457,7 +457,40 @@ pub enum TokenSelector<'a> {
     /// Every token of this device ([`TokenStore::revoke_tokens_by_device`]).
     Device(&'a str),
     /// Every session token but this one ([`TokenStore::revoke_sessions_except`]).
-    AllExcept(Option<&'a str>),
+    AllExcept(Option<Keep<'a>>),
+}
+
+/// What a bulk revoke ([`TokenStore::revoke_sessions_except`]) keeps, named
+/// by a presented token, and what it does when that token is gone by the
+/// time it runs. Resolved inside the delete itself, so a concurrent
+/// removal cannot change what it spares halfway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep<'a> {
+    /// The presented token alone, with the parents it hangs from (which a
+    /// cascade would otherwise take with them); the session's other
+    /// children (its media and manage tokens) go. A password change: only
+    /// the request's own credential stands after it. Gone: nothing is
+    /// spared.
+    Token(&'a str),
+    /// The presented token's whole session, every child of it included. A
+    /// sign-out of the other devices, which leaves this device as it was.
+    /// Gone: nothing is revoked (the session asking is signed out by then).
+    Session(&'a str),
+}
+impl<'a> Keep<'a> {
+    /// The token naming the kept session.
+    #[must_use]
+    pub fn token(self) -> &'a str {
+        match self {
+            Self::Token(t) | Self::Session(t) => t,
+        }
+    }
+
+    /// Whether a revoke whose kept session is gone removes nothing.
+    #[must_use]
+    pub fn revokes_nothing_if_gone(self) -> bool {
+        matches!(self, Self::Session(_))
+    }
 }
 
 /// Persistence of session tokens.
@@ -543,6 +576,14 @@ pub trait TokenStore: Send + Sync {
         token: &str,
     ) -> impl std::future::Future<Output = AuthResult<Option<String>>> + Send;
 
+    /// The device of the session a live `token` belongs to: its parentless
+    /// ancestor's for a child, however nested (a media or manage token carries a reserved id of its
+    /// own), else its own. `None` for an unknown or expired token.
+    fn session_device_for_token(
+        &self,
+        token: &str,
+    ) -> impl std::future::Future<Output = AuthResult<Option<String>>> + Send;
+
     /// Tokens issued to `user`. Drives admin "active devices" list. Each
     /// entry carries the device_id (Emby-Authorization header) + issued_at
     /// unix-seconds. Token strings deliberately not exposed.
@@ -551,25 +592,49 @@ pub trait TokenStore: Send + Sync {
         user: UserId,
     ) -> impl std::future::Future<Output = AuthResult<Vec<TokenRecord>>> + Send;
 
-    /// Revoke every token belonging to `user` whose `device_id` matches
-    /// the supplied value. Returns the number of rows dropped so the
-    /// caller can 404 on a stale id.
+    /// Revoke every session (parentless token) belonging to `user` whose
+    /// `device_id` matches the supplied value; their children go with them
+    /// by the `parent_hash` cascade. A child's own device id is a reserved
+    /// label, not a device, so a session that happens to carry that id
+    /// never takes another session's children. Returns what the delete itself removed (rows,
+    /// so the caller can 404 on a stale id, and the live sessions among
+    /// them, for the audit).
     fn revoke_tokens_by_device(
         &self,
         user: UserId,
         device_id: &str,
-    ) -> impl std::future::Future<Output = AuthResult<u64>> + Send;
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
+
+    /// [`TokenStore::revoke_tokens_by_device`] on behalf of the session
+    /// `caller` (any token of it) belongs to, checked in the same
+    /// statement: nothing goes unless that session is still live, is
+    /// `user`'s, and runs on another device than `device_id`. A user's own
+    /// "sign out this device" (051 FR-802), which neither a revocation of
+    /// the caller nor a sign-in landing meanwhile can turn on the caller's
+    /// own device.
+    fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// Revoke every session token `user` holds except `keep` (all of them
     /// when `keep` is `None`). API keys (`device_id` starting with
     /// [`API_KEY_DEVICE_PREFIX`]) are not sessions and are never touched.
-    /// Returns the number of rows dropped. A `keep` that is not one of the
-    /// user's tokens spares nothing.
+    /// `keep` is resolved in the same statement: a child keeps the parents
+    /// it hangs from, and [`Keep::Session`] also the session's other child
+    /// tokens (its media and manage tokens), which [`Keep::Token`] revokes.
+    /// Returns what the delete itself
+    /// removed; its `sessions` leave out the kept session's device, which
+    /// stays signed in even when an older token of it goes. A `keep` that
+    /// is not one of the user's tokens spares nothing, or, as
+    /// [`Keep::Session`], revokes nothing.
     fn revoke_sessions_except(
         &self,
         user: UserId,
-        keep: Option<&str>,
-    ) -> impl std::future::Future<Output = AuthResult<u64>> + Send;
+        keep: Option<Keep<'_>>,
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
     /// How many sessions `user` holds besides the one on `device_id`: the
     /// distinct devices with a live full-scope login token, API keys and
@@ -580,6 +645,60 @@ pub trait TokenStore: Send + Sync {
         user: UserId,
         device_id: &str,
     ) -> impl std::future::Future<Output = AuthResult<u32>> + Send;
+
+    /// Records which app `token` signed in from (051 FR-801): a short,
+    /// bounded label the sign-in path computed. Unknown token: `Ok`.
+    fn set_token_client(
+        &self,
+        token: &str,
+        client: &str,
+    ) -> impl std::future::Future<Output = AuthResult<()>> + Send;
+
+    /// Stamps `token` and every ancestor up to its session (a media token
+    /// streaming for a session, a manage token minted from another), as
+    /// used at `at_unix_secs` (051 FR-801);
+    /// never moves a stamp back. The caller throttles: this is one write.
+    /// Unknown token: `Ok`.
+    fn touch_token(
+        &self,
+        token: &str,
+        at_unix_secs: i64,
+    ) -> impl std::future::Future<Output = AuthResult<()>> + Send;
+
+    /// The devices `user` is signed in on (051 FR-801): one entry per
+    /// `device_id` holding a live, full-scope, parentless token that is not
+    /// an API key. Most recently used first.
+    fn sessions_for(
+        &self,
+        user: UserId,
+    ) -> impl std::future::Future<Output = AuthResult<Vec<SessionRecord>>> + Send;
+}
+
+/// One device a user is signed in on, as [`TokenStore::sessions_for`]
+/// answers it. Never carries a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub device_id: String,
+    /// The app its newest token signed in from; `None` before 051.
+    pub client: Option<String>,
+    /// When its newest token was issued, unix seconds.
+    pub signed_in_at_unix_secs: i64,
+    /// When any of its tokens was last used, unix seconds; `None` when
+    /// none has been since 051 began recording it.
+    pub last_used_unix_secs: Option<i64>,
+}
+
+/// What a revoke removed, read from the delete itself (`RETURNING`), so a
+/// count or audit line never names a token a concurrent request took first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Revoked {
+    /// Rows the delete removed (children cascading with a parent not
+    /// counted).
+    pub rows: u64,
+    /// The live sessions among them, one per device, as
+    /// [`TokenStore::sessions_for`] would have listed them: full-scope,
+    /// parentless, unexpired, not API keys.
+    pub sessions: Vec<SessionRecord>,
 }
 
 /// Per-token metadata exposed to admin endpoints. The actual token

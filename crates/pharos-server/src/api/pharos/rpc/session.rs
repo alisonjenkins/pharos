@@ -17,6 +17,7 @@ use super::events::{Events, Subscriptions};
 use super::group::Group;
 use super::library::Library;
 use super::playback::Playback;
+use super::playlists::Playlists;
 use super::prefs::{Prefs, DIAGNOSTICS_OPT_IN};
 use super::socket::MessageBucket;
 use super::telemetry::{Telemetry, TELEMETRY_BATCHES_PER_SECOND, TELEMETRY_BATCH_BURST};
@@ -226,6 +227,19 @@ impl server::session::Handler for Session {
         results
             .get()
             .set_user_data(server::user_data::client(UserData::new(self), &conn));
+        Ok(())
+    }
+
+    /// Never refused, like `library`; each call checks the session itself.
+    async fn playlists(
+        self: Rc<Self>,
+        _params: wire::PlaylistsParams,
+        results: &mut wire::PlaylistsResults,
+    ) -> Result<(), capnp::Error> {
+        let conn = Rc::clone(&self.conn);
+        results
+            .get()
+            .set_playlists(server::playlists::client(Playlists::new(self), &conn));
         Ok(())
     }
 
@@ -736,6 +750,8 @@ impl server::session::Handler for Session {
             b.set_id(d.id.as_str());
             b.set_name(d.name.as_str());
             b.set_current(current.as_deref() == Some(d.id.as_str()));
+            b.set_app(d.app.as_str());
+            b.set_last_used_at_ms(d.last_used_unix_secs.saturating_mul(1000));
             let codecs_len = u32::try_from(d.denied_audio_codecs.len()).unwrap_or(u32::MAX);
             let mut codecs = b.init_converted_audio(codecs_len);
             for (j, c) in d
@@ -940,6 +956,89 @@ impl server::session::Handler for Session {
                 dependency: "reader password store",
             }
             .write(done.init_error()),
+        }
+        Ok(())
+    }
+
+    /// Signs the user out of another of their devices (051 FR-802).
+    async fn sign_out_device(
+        self: Rc<Self>,
+        params: wire::SignOutDeviceParams,
+        results: &mut wire::SignOutDeviceResults,
+    ) -> Result<(), capnp::Error> {
+        use crate::services::devices::SignOutError;
+        let user = match self.current_user().await {
+            Ok(user) => user,
+            Err(denial) => {
+                denial.write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let device_id = params
+            .get()?
+            .get_device_id()
+            .ok()
+            .and_then(|r| r.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let mut done = results.get().init_result();
+        if device_id.trim().is_empty() {
+            Denial::Invalid { field: "deviceId" }.write(done.init_error());
+            return Ok(());
+        }
+        match crate::services::devices::sign_out_device(
+            &self.state,
+            user.id,
+            &user.name,
+            &self.token,
+            &device_id,
+        )
+        .await
+        {
+            Ok(()) => done.set_ok(()),
+            Err(SignOutError::NotFound(_)) => {
+                Denial::NotFound { what: "device" }.write(done.init_error())
+            }
+            Err(SignOutError::ThisDevice(_)) => Denial::NotPermitted {
+                what: "signing out this device here; use logout",
+            }
+            .write(done.init_error()),
+            Err(SignOutError::Store(e)) => {
+                tracing::warn!(user = %user.name, device.id = %device_id, error = %e, "native device sign-out failed");
+                Denial::Unavailable {
+                    dependency: "token store",
+                }
+                .write(done.init_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Signs the user out of every device but this one (051 FR-802).
+    async fn sign_out_other_devices(
+        self: Rc<Self>,
+        _params: wire::SignOutOtherDevicesParams,
+        results: &mut wire::SignOutOtherDevicesResults,
+    ) -> Result<(), capnp::Error> {
+        let user = match self.current_user().await {
+            Ok(user) => user,
+            Err(denial) => {
+                denial.write(results.get().init_result().init_error());
+                return Ok(());
+            }
+        };
+        let mut result = results.get().init_result();
+        match crate::services::devices::sign_out_other_devices(&self.state, user.id, &self.token)
+            .await
+        {
+            Ok(n) => result.set_count(u32::try_from(n).unwrap_or(u32::MAX)),
+            Err(e) => {
+                tracing::warn!(user = %user.name, error = %e, "native sign-out of other devices failed");
+                Denial::Unavailable {
+                    dependency: "token store",
+                }
+                .write(result.init_error());
+            }
         }
         Ok(())
     }

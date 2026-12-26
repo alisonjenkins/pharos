@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use pharos_core::{
-    DomainError, MediaItem, MediaKind, MediaStore, ReadPosition, ReadPositionStore, User,
-    UserDataStore, UserId, UserItemData,
+    DomainError, MediaItem, MediaKind, MediaStore, ReadPosition, ReadPositionStore, ResumeMark,
+    User, UserDataStore, UserId, UserItemData,
 };
 
 use crate::api::jellyfin::dto::UserItemDataDto;
@@ -18,13 +18,13 @@ use crate::state::AppState;
 /// user's state on one item never interleaves with another, while writes to
 /// anything else run freely. An entry lives only while someone holds or waits
 /// for its lock.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct WriteLocks(Arc<Mutex<LockMap>>);
 
 type LockMap = HashMap<(UserId, u64), Weak<tokio::sync::Mutex<()>>>;
 
 impl WriteLocks {
-    async fn lock(&self, user: UserId, id: u64) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock(&self, user: UserId, id: u64) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut map = self
                 .0
@@ -288,6 +288,239 @@ pub async fn set_read_position(
     Ok((item, data, position, true))
 }
 
+/// Why `set_resume_position` stored nothing (051 FR-401).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeRefusal {
+    /// A book resumes from its reading place, never from a position.
+    Book,
+    /// The position is past the longest version's known length.
+    PastEnd,
+    /// An Undo whose Remove is no longer the latest thing to happen to the
+    /// title: it was played or removed again since.
+    MovedOn,
+    /// A position other than 0 with no removal to reverse.
+    NeedsUndo,
+}
+
+impl ResumeRefusal {
+    /// The `outcome` label of `pharos_resume_removed_total`.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            Self::Book => "refused_book",
+            Self::PastEnd => "refused_past_end",
+            Self::MovedOn => "refused_moved_on",
+            Self::NeedsUndo => "refused_needs_undo",
+        }
+    }
+}
+
+/// Why `set_resume_position` has no state to answer with.
+#[derive(Debug)]
+pub enum ResumeError {
+    Refused(ResumeRefusal),
+    Item(DetailError),
+}
+
+/// The `outcome` of a resume position change: `removed` takes the item off
+/// Continue watching or listening, `restored` is an Undo putting it back.
+pub fn resume_outcome(position_ms: u64) -> &'static str {
+    if position_ms == 0 {
+        "removed"
+    } else {
+        "restored"
+    }
+}
+
+fn count_resume(outcome: &'static str) {
+    metrics::counter!("pharos_resume_removed_total", "outcome" => outcome).increment(1);
+}
+
+/// Sets where `user` resumes stored item `id`, in milliseconds (051 FR-401).
+/// 0 takes it off Continue watching and Continue listening; anything else is
+/// an Undo putting the old position back. Only the resume position changes:
+/// played, favourite, play count, last played and the chosen tracks stay, so
+/// the item returns to the same place in the rail (V1582). A book, or a
+/// position past the longest version's known length, stores nothing.
+///
+/// `undo` is the row the Remove an Undo reverses left behind (no position,
+/// the last played its answer named): the position is stored only while the
+/// row is still that,
+/// and refused with [`ResumeRefusal::MovedOn`] once the title was played or
+/// removed again. Answers the item, the state as written and the row the
+/// write replaced, which for a Remove is what an Undo names.
+pub async fn set_resume_position(
+    state: &AppState,
+    user: &User,
+    id: u64,
+    position_ms: u64,
+    undo: Option<ResumeMark>,
+) -> Result<(MediaItem, UserItemData, ResumeMark), ResumeError> {
+    let refuse = |refusal: ResumeRefusal, runtime_ms: u64| {
+        count_resume(refusal.outcome());
+        tracing::info!(
+            media.id = id,
+            user.id = %user.id.0,
+            position_ms,
+            runtime_ms,
+            reason = refusal.outcome(),
+            "resume position refused, nothing stored"
+        );
+        ResumeError::Refused(refusal)
+    };
+    if let Err(hidden) =
+        crate::services::access::check_item(state, user, id, "resume_position").await
+    {
+        count_resume("hidden");
+        tracing::info!(media.id = id, user.id = %user.id.0, position_ms, reason = "hidden", "resume position refused, nothing stored");
+        return Err(ResumeError::Item(DetailError::Hidden(hidden)));
+    }
+    let item = state.stores.get(id).await.map_err(|e| {
+        ResumeError::Item(match e {
+            DomainError::NotFound(_) => DetailError::NotFound,
+            other => DetailError::Store(other),
+        })
+    })?;
+    let runtime_ms = resume_bound_ms(&item);
+    if item.kind == MediaKind::Book {
+        return Err(refuse(ResumeRefusal::Book, runtime_ms));
+    }
+    if runtime_ms > 0 && position_ms > runtime_ms {
+        return Err(refuse(ResumeRefusal::PastEnd, runtime_ms));
+    }
+    let store = |e| ResumeError::Item(DetailError::Store(e));
+    let ticks = position_ms.saturating_mul(10_000);
+    let write_guard = state.user_data_writes.lock(user.id, id).await;
+    // A Remove fences what playback reported before it, held for a later
+    // write or already taken by a flush, so none of it puts the title back
+    // (B1569). The fence's gate is held until the write below has landed.
+    // A position other than 0 is only ever an Undo, which names the
+    // removal it reverses: there is no other way to set one (CR).
+    if position_ms != 0 && undo.is_none() {
+        return Err(refuse(ResumeRefusal::NeedsUndo, runtime_ms));
+    }
+    // The fence is provisional: if the write below fails, dropping it puts
+    // back what it set aside.
+    let fence = if position_ms == 0 {
+        Some(state.progress_writes.fence(user.id, id).await)
+    } else {
+        None
+    };
+    // One statement writes the position alone, and only over the row it
+    // expects: what an Undo's Remove left, or for a Remove the row just
+    // read. Played, favourite, play count, the tracks and last played stay
+    // as the database holds them, so a playback report landing meanwhile is
+    // never written over. A Remove that a live report overtook between the
+    // read and the write reads again.
+    let mut attempt = 0;
+    let (replaced, data) = loop {
+        let expect = match undo {
+            Some(mark) => mark,
+            None => {
+                let now = state
+                    .stores
+                    .get_user_data(user.id, id)
+                    .await
+                    .map_err(store)?;
+                if now.last_played_position_ticks == ticks {
+                    // Nothing to change (a title with no place, removed).
+                    break (
+                        ResumeMark {
+                            position_ticks: now.last_played_position_ticks,
+                            last_played_at: now.last_played_at,
+                            played: now.played,
+                            play_count: now.play_count,
+                        },
+                        now,
+                    );
+                }
+                ResumeMark {
+                    position_ticks: now.last_played_position_ticks,
+                    last_played_at: now.last_played_at,
+                    played: now.played,
+                    play_count: now.play_count,
+                }
+            }
+        };
+        match state
+            .stores
+            .set_resume_position_if(user.id, id, ticks, expect)
+            .await
+            .map_err(store)?
+        {
+            Some(data) => break (expect, data),
+            None if undo.is_none() && attempt < 2 => attempt += 1,
+            None => {
+                drop(fence);
+                drop(write_guard);
+                return Err(refuse(ResumeRefusal::MovedOn, runtime_ms));
+            }
+        }
+    };
+    if let Some(fence) = fence {
+        let dropped = fence.commit();
+        if dropped > 0 {
+            tracing::info!(media.id = id, user.id = %user.id.0, dropped, "resume remove dropped held playback progress");
+        }
+    }
+    drop(write_guard);
+    let dto = UserItemDataDto::from_domain_with_runtime(
+        id,
+        data,
+        item.probe.run_time_ticks().unwrap_or(0),
+    );
+    match serde_json::to_value(&dto) {
+        Ok(entry) => state.notify_user_data_changed(&user.id.0.simple().to_string(), vec![entry]),
+        Err(e) => tracing::warn!(media.id = id, error = %e, "user data: change not announced"),
+    }
+    let outcome = resume_outcome(position_ms);
+    count_resume(outcome);
+    tracing::info!(
+        media.id = id,
+        user.id = %user.id.0,
+        kind = item.kind.as_str(),
+        before_ms = replaced.position_ticks / 10_000,
+        position_ms,
+        undo = undo.is_some(),
+        outcome,
+        "resume position set"
+    );
+    Ok((item, data, replaced))
+}
+
+/// The longest a resume position on `item` can be, in milliseconds: the
+/// whole film (its runtime already counts every further part), or its
+/// longest other version, since a version plays under the item's own id. 0
+/// when a length is not known.
+pub fn resume_bound_ms(item: &MediaItem) -> u64 {
+    let whole = item.probe.run_time_ticks().unwrap_or(0) / 10_000;
+    if whole == 0
+        || item
+            .probe
+            .parts()
+            .iter()
+            .any(|part| !source_ms(part).is_some_and(|ms| ms > 0))
+    {
+        return 0;
+    }
+    let mut bound = whole;
+    for version in item.probe.versions() {
+        match source_ms(version) {
+            Some(ms) if ms > 0 => bound = bound.max(ms),
+            _ => return 0,
+        }
+    }
+    bound
+}
+
+/// A part's or version's length, from its own probe when it has one.
+fn source_ms(source: &pharos_core::AlternateMediaSource) -> Option<u64> {
+    source
+        .probe
+        .as_ref()
+        .and_then(|p| p.duration_ms)
+        .or(source.duration_ms)
+}
+
 /// Applies `change` to `user`'s state on stored item `id`, if they may see
 /// it, and announces the new state to their connected sockets. Answers the
 /// item and the state as written.
@@ -365,6 +598,19 @@ pub async fn folder_items(
         .await
         .map_err(DetailError::Hidden)?;
     Ok(items)
+}
+
+/// Whether synthesised `id` (its 32-hex wire id) names an album, not a
+/// series, season or artist, or nothing. What a user may see of it is
+/// filtered by [`folder_items`].
+pub async fn is_album(state: &AppState, id: &str) -> bool {
+    use crate::api::jellyfin::items::{resolve_parent_filter, ParentResolution};
+    matches!(
+        resolve_parent_filter(state, Some(id)).await,
+        Ok(ParentResolution::Filter(
+            pharos_core::ParentFilter::Album { .. }
+        ))
+    )
 }
 
 /// The tracks among `all` under album or artist `id`; none when `id` names
@@ -525,6 +771,32 @@ async fn write_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CR: a split film's runtime already counts its parts, so the bound is
+    /// that once, or a longer version; a part or version of unknown length
+    /// leaves no bound. Disarm check: with the parts added again, the
+    /// bound is 120 minutes.
+    #[test]
+    fn the_resume_bound_counts_a_split_film_once() {
+        const MIN: u64 = 60_000;
+        let source =
+            |id: &str, part: Option<u32>, ms: Option<u64>| pharos_core::AlternateMediaSource {
+                id: id.into(),
+                part,
+                duration_ms: ms,
+                ..Default::default()
+            };
+        let mut item = MediaItem::default();
+        item.probe.duration_ms = Some(60 * MIN);
+        item.probe.alternate_sources = vec![source("p2", Some(2), Some(30 * MIN))];
+        assert_eq!(resume_bound_ms(&item), 90 * MIN);
+        item.probe
+            .alternate_sources
+            .push(source("long", None, Some(100 * MIN)));
+        assert_eq!(resume_bound_ms(&item), 100 * MIN);
+        item.probe.alternate_sources.push(source("odd", None, None));
+        assert_eq!(resume_bound_ms(&item), 0);
+    }
 
     /// FR-002: a read time is whole seconds, 0 or less is now, a future one is
     /// now.

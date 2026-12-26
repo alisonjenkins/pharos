@@ -3,14 +3,15 @@
 
 use std::rc::Rc;
 
-use pharos_api::pharos_capnp::{user_data as wire, user_state_result};
+use pharos_api::pharos_capnp::{user_data as wire, user_state_result, ProgressVerdict};
 use pharos_api::{server, Denial};
 use pharos_core::{ReadPosition, UserItemData};
 use pharos_jellyfin_api::dto::WireId;
 
 use super::library::{item_denial, read_item_id, wire_denial, write_read_state, write_user_state};
 use super::session::Session;
-use crate::services::user_data::{self, Mark, ReadError};
+use crate::services::offline_progress::{self, RecordError, Verdict};
+use crate::services::user_data::{self, Mark, ReadError, ResumeError};
 
 pub(super) struct UserData {
     session: Rc<Session>,
@@ -122,6 +123,135 @@ impl server::user_data::Handler for UserData {
             Err(denial) => denial.write(out.init_error()),
         }
         Ok(())
+    }
+
+    async fn set_resume_position(
+        self: Rc<Self>,
+        params: wire::SetResumePositionParams,
+        results: &mut wire::SetResumePositionResults,
+    ) -> Result<(), capnp::Error> {
+        let params = params.get()?;
+        let id = read_item_id(params.get_id()?)?;
+        let position_ms = params.get_position_ms();
+        // An Undo names the removal it reverses; it may land only over the
+        // row that removal left: no position, the same last played, played
+        // flag and play count.
+        let undo = if params.has_undo() {
+            let undo = params.get_undo()?;
+            Some(pharos_core::ResumeMark {
+                position_ticks: 0,
+                last_played_at: undo.get_last_played_at(),
+                played: undo.get_played(),
+                play_count: undo.get_play_count(),
+            })
+        } else {
+            None
+        };
+        let written = match (self.session.current_user().await, id) {
+            (Err(denial), _) => Err(denial),
+            (Ok(user), WireId::Real(id)) => {
+                user_data::set_resume_position(&self.session.state, &user, id, position_ms, undo)
+                    .await
+                    .map(|(_, data, replaced)| (data, replaced))
+                    .map_err(|e| match e {
+                        ResumeError::Refused(user_data::ResumeRefusal::MovedOn) => {
+                            Denial::NotPermitted { what: "moved_on" }
+                        }
+                        ResumeError::Refused(refusal) => {
+                            let field = match refusal {
+                                user_data::ResumeRefusal::Book => "id",
+                                // A set with no removal names none.
+                                user_data::ResumeRefusal::NeedsUndo => "undo",
+                                _ => "positionMs",
+                            };
+                            Denial::Invalid { field }
+                        }
+                        ResumeError::Item(e) => item_denial(id, &e, "set_resume_position"),
+                    })
+            }
+            // A series, season or album has no position of its own.
+            (Ok(_), synth @ WireId::Synth(_)) => {
+                tracing::info!(item.id = %synth, position_ms, reason = "folder", "resume position refused, nothing stored");
+                metrics::counter!("pharos_resume_removed_total", "outcome" => "refused_folder")
+                    .increment(1);
+                Err(Denial::Invalid { field: "id" })
+            }
+        };
+        let out = results.get().init_result();
+        match written {
+            Ok((data, replaced)) => {
+                let mut set = out.init_set();
+                write_user_state(set.reborrow().init_state(), data);
+                let mut removal = set.init_removal();
+                removal.set_position_ms(replaced.position_ticks / 10_000);
+                removal.set_last_played_at(replaced.last_played_at);
+                removal.set_played(replaced.played);
+                removal.set_play_count(replaced.play_count);
+            }
+            Err(denial) => denial.write(out.init_error()),
+        }
+        Ok(())
+    }
+
+    async fn record_progress(
+        self: Rc<Self>,
+        params: wire::RecordProgressParams,
+        results: &mut wire::RecordProgressResults,
+    ) -> Result<(), capnp::Error> {
+        let params = params.get()?;
+        let id = read_item_id(params.get_id()?)?;
+        let (position_ms, finished, at_ms) = (
+            params.get_position_ms(),
+            params.get_finished(),
+            params.get_at(),
+        );
+        let recorded = match (self.session.current_user().await, id) {
+            (Err(denial), _) => Err(denial),
+            (Ok(user), WireId::Real(item)) => offline_progress::record(
+                &self.session.state,
+                &user,
+                offline_progress::Record {
+                    item,
+                    position_ms,
+                    finished,
+                    at_ms,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                RecordError::Book => Denial::Invalid { field: "id" },
+                RecordError::Item(e) => item_denial(item, &e, "record_progress"),
+            }),
+            // A series, season or album has no place of its own.
+            (Ok(_), synth @ WireId::Synth(_)) => {
+                tracing::info!(item.id = %synth, verdict = "refused", reason = "folder", "offline progress refused, nothing stored");
+                metrics::counter!("pharos_offline_progress_total", "outcome" => Verdict::Refused.label())
+                    .increment(1);
+                Err(Denial::NotFound { what: "item" })
+            }
+        };
+        let out = results.get().init_result();
+        match recorded {
+            Ok((verdict, data)) => {
+                let mut ok = out.init_recorded();
+                ok.set_verdict(wire_verdict(verdict));
+                write_user_state(ok.init_state(), data);
+            }
+            Err(denial) => denial.write(out.init_error()),
+        }
+        Ok(())
+    }
+}
+
+fn wire_verdict(verdict: Verdict) -> ProgressVerdict {
+    use ProgressVerdict as W;
+    match verdict {
+        Verdict::Kept => W::Kept,
+        Verdict::Finished => W::Finished,
+        Verdict::Older => W::Older,
+        Verdict::BelowMinimum => W::BelowMinimum,
+        // Never answered as a verdict: both are errors on the wire.
+        Verdict::Refused | Verdict::StoreError => W::Older,
     }
 }
 

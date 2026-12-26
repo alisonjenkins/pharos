@@ -10,12 +10,14 @@ use pharos_api::pharos_capnp::{
     avatar_result, capabilities, created_reader_password_result, decision_result, detail_result,
     done, home_result, index_result, item_id, item_query, item_summary, items_result, library,
     lyrics, lyrics_result, me_result, media_token_result, my_devices_result, negotiate_result,
-    opt_u16, opt_u32, playback, playback_grant, pref_result, prefs, reader_passwords_result,
-    report_document_result, report_list_result, report_result, session, start_tracks_result,
-    stream_choice, telemetry, track, user_data, user_state_result, BookFormat as WireBookFormat,
-    CreditKind as WireCreditKind, Kind, LibraryKind as WireLibraryKind,
-    LyricsFlagReason as WireFlagReason, SegmentKind as WireSegmentKind, Stereo3d as WireStereo,
-    StereoFilter, SubtitleDelivery, UnreadableFilter,
+    opt_u16, opt_u32, playback, playback_grant, playlist_entries_result, playlist_result,
+    playlists_result, pref_result, prefs, reader_passwords_result, report_document_result,
+    report_list_result, report_result, resume_set_result, session, signed_out_result,
+    start_tracks_result, stream_choice, telemetry, track, user_data, user_state_result,
+    BookFormat as WireBookFormat, CreditKind as WireCreditKind, Kind,
+    LibraryKind as WireLibraryKind, LyricsFlagReason as WireFlagReason,
+    SegmentKind as WireSegmentKind, Stereo3d as WireStereo, StereoFilter, SubtitleDelivery,
+    UnreadableFilter,
 };
 pub use pharos_api::pharos_capnp::{EventKind as ClientEventKind, Level as ClientLevel};
 pub use pharos_api::PASSWORD_CHANGED_REVOKE_FAILED;
@@ -39,6 +41,27 @@ impl fmt::Display for ItemRef {
             ItemRef::Synth(n) => write!(f, "s{n}"),
         }
     }
+}
+
+/// What a Remove from Continue watching cleared (051 FR-401), as its Undo
+/// names it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeRemoval {
+    pub position_ms: u64,
+    /// The title's last played time, unix seconds; 0 = never.
+    pub last_played_at: i64,
+    /// Its played flag and play count then: a play or a Mark played since,
+    /// even in the same second, makes the Undo stale (CR #1618).
+    pub played: bool,
+    pub play_count: u32,
+}
+
+/// What [`NativeApi::set_resume_position`] answers: the stored position and
+/// the row it replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeSet {
+    pub position_ms: u64,
+    pub removal: ResumeRemoval,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -838,6 +861,12 @@ pub struct MyDevice {
     pub current: bool,
     /// The sound formats it is sent converted rather than as they are.
     pub converted_audio: Vec<String>,
+    /// The app it signed in from; empty when the server does not know
+    /// (051 FR-801).
+    pub app: String,
+    /// Unix ms of its latest use, else of its sign-in; 0 from a server
+    /// before schemaVersion 56.
+    pub last_used_at_ms: i64,
 }
 
 /// A token from [`NativeApi::media_token`].
@@ -914,6 +943,25 @@ pub struct NativeApi {
     telemetry: telemetry::Client,
     group: NativeGroup,
     user_data: user_data::Client,
+}
+
+/// A hand-made playlist as listed (051 FR-404).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistInfo {
+    /// Opaque; what every other playlist call names it by.
+    pub id: String,
+    pub name: String,
+    /// How many of its entries the user may open.
+    pub count: u32,
+    /// Its first entry, for its tile's art.
+    pub art: Option<Item>,
+}
+
+/// One place in a playlist; the same item may hold two.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistEntry {
+    pub entry_id: String,
+    pub item: Item,
 }
 
 /// The signed-in user, as `Session.me` reports them.
@@ -1035,6 +1083,254 @@ impl NativeApi {
         {
             user_state_result::State(s) => Ok(s?.get_played()),
             user_state_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// Sets where `id`, a film, episode or song, resumes for the signed-in
+    /// user (051 FR-401), the position alone. 0 takes it off Continue
+    /// watching or Continue listening, and the answer's `removal` names what
+    /// that cleared. An Undo sends `removal.position_ms` with `undo` set to
+    /// that removal; the server refuses it (`NotPermitted "moved_on"`) once
+    /// the title was played or removed again since.
+    pub async fn set_resume_position(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        position_ms: u64,
+        undo: Option<ResumeRemoval>,
+    ) -> Result<ResumeSet, ClientError> {
+        let mut req = self.user_data.set_resume_position_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+            p.set_position_ms(position_ms);
+            if let Some(u) = undo {
+                let mut w = p.init_undo();
+                w.set_position_ms(u.position_ms);
+                w.set_last_played_at(u.last_played_at);
+                w.set_played(u.played);
+                w.set_play_count(u.play_count);
+            }
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            resume_set_result::Set(s) => {
+                let s = s?;
+                let removal = s.get_removal()?;
+                Ok(ResumeSet {
+                    position_ms: s.get_state()?.get_position_ms(),
+                    removal: ResumeRemoval {
+                        position_ms: removal.get_position_ms(),
+                        last_played_at: removal.get_last_played_at(),
+                        played: removal.get_played(),
+                        play_count: removal.get_play_count(),
+                    },
+                })
+            }
+            resume_set_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    fn playlists_cap(&self) -> pharos_api::pharos_capnp::playlists::Client {
+        self.session
+            .playlists_request()
+            .send()
+            .pipeline
+            .get_playlists()
+    }
+
+    /// The signed-in user's own playlists, by name (051 FR-404).
+    pub async fn playlists(&self, call: &CallInfo) -> Result<Vec<PlaylistInfo>, ClientError> {
+        let mut req = self.playlists_cap().list_request();
+        call.write(req.get().init_ctx());
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            playlists_result::Playlists(list) => Ok(list?
+                .iter()
+                .map(read_playlist_info)
+                .collect::<Result<_, capnp::Error>>()?),
+            playlists_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// A new playlist `name` holding `items` in order; an album adds its
+    /// songs.
+    pub async fn create_playlist(
+        &self,
+        call: &CallInfo,
+        name: &str,
+        items: &[ItemRef],
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().create_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_name(name);
+            let mut list = p.init_items(u32::try_from(items.len()).unwrap_or(u32::MAX));
+            for (i, id) in (0..list.len()).zip(items) {
+                set_item_ref(list.reborrow().get(i), *id);
+            }
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Playlist `id`'s entries the user may open, in order.
+    pub async fn playlist_entries(
+        &self,
+        call: &CallInfo,
+        id: &str,
+    ) -> Result<Vec<PlaylistEntry>, ClientError> {
+        let mut req = self.playlists_cap().entries_request();
+        call.write(req.get().init_ctx());
+        req.get().set_id(id);
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            playlist_entries_result::Entries(list) => Ok(list?
+                .iter()
+                .map(|e| {
+                    Ok(PlaylistEntry {
+                        entry_id: text(e.get_entry_id())?,
+                        item: read_item(e.get_item()?)?,
+                    })
+                })
+                .collect::<Result<_, capnp::Error>>()?),
+            playlist_entries_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// Adds `items` to the end of playlist `id`.
+    pub async fn add_to_playlist(
+        &self,
+        call: &CallInfo,
+        id: &str,
+        items: &[ItemRef],
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().add_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_id(id);
+            let mut list = p.init_items(u32::try_from(items.len()).unwrap_or(u32::MAX));
+            for (i, item) in (0..list.len()).zip(items) {
+                set_item_ref(list.reborrow().get(i), *item);
+            }
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Takes entry `entry_id` out of playlist `id`.
+    pub async fn remove_from_playlist(
+        &self,
+        call: &CallInfo,
+        id: &str,
+        entry_id: &str,
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().remove_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_id(id);
+            p.init_entry_ids(1).set(0, entry_id);
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Moves entry `entry_id` of playlist `id` to `index`.
+    pub async fn move_playlist_entry(
+        &self,
+        call: &CallInfo,
+        id: &str,
+        entry_id: &str,
+        index: u32,
+    ) -> Result<PlaylistInfo, ClientError> {
+        let mut req = self.playlists_cap().move_entry_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_id(id);
+            p.set_entry_id(entry_id);
+            p.set_index(index);
+        }
+        let reply = req.send().promise.await?;
+        read_playlist_result(reply.get()?.get_result()?)
+    }
+
+    /// Deletes playlist `id`.
+    pub async fn delete_playlist(&self, call: &CallInfo, id: &str) -> Result<(), ClientError> {
+        let mut req = self.playlists_cap().delete_request();
+        call.write(req.get().init_ctx());
+        req.get().set_id(id);
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            done::Ok(()) => Ok(()),
+            done::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// Sends a place played from a download while the server could not be
+    /// told (spec 051 FR-102, ADR-0167): `at_ms` is when it was played, unix
+    /// milliseconds on this device's clock. The server keeps it only when it
+    /// is newer than the item's last play it holds and answers what it did.
+    /// A server older than schema 54 answers unimplemented.
+    pub async fn record_progress(
+        &self,
+        call: &CallInfo,
+        id: ItemRef,
+        position_ms: u64,
+        finished: bool,
+        at_ms: i64,
+    ) -> Result<crate::offline_progress::Verdict, ClientError> {
+        use crate::offline_progress::Verdict;
+        use pharos_api::pharos_capnp::{recorded_progress_result, ProgressVerdict as W};
+        let mut req = self.user_data.record_progress_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            set_item_ref(p.reborrow().init_id(), id);
+            p.set_position_ms(position_ms);
+            p.set_finished(finished);
+            p.set_at(at_ms);
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            recorded_progress_result::Recorded(r) => {
+                Ok(match r?.get_verdict().map_err(capnp::Error::from)? {
+                    W::Kept => Verdict::Kept,
+                    W::Finished => Verdict::Finished,
+                    W::Older => Verdict::Older,
+                    W::BelowMinimum => Verdict::BelowMinimum,
+                })
+            }
+            recorded_progress_result::Error(e) => Err(ClientError::from_api(e?)),
         }
     }
 
@@ -1270,6 +1566,8 @@ impl NativeApi {
                         name: text(d.get_name())?,
                         current: d.get_current(),
                         converted_audio,
+                        app: text(d.get_app())?,
+                        last_used_at_ms: d.get_last_used_at_ms(),
                     });
                 }
                 Ok(out)
@@ -1299,6 +1597,41 @@ impl NativeApi {
         }
         let reply = req.send().promise.await?;
         crate::read_done(reply.get()?.get_result()?)
+    }
+
+    /// Signs the user out of another of their devices at once (051
+    /// FR-802): `notFound` when they hold no sign-in there, `notPermitted`
+    /// for this device.
+    pub async fn sign_out_device(
+        &self,
+        call: &CallInfo,
+        device_id: &str,
+    ) -> Result<(), ClientError> {
+        let mut req = self.session.sign_out_device_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_device_id(device_id);
+        }
+        let reply = req.send().promise.await?;
+        crate::read_done(reply.get()?.get_result()?)
+    }
+
+    /// Signs the user out of every device but this one (051 FR-802);
+    /// answers how many went.
+    pub async fn sign_out_other_devices(&self, call: &CallInfo) -> Result<u32, ClientError> {
+        let mut req = self.session.sign_out_other_devices_request();
+        call.write(req.get().init_ctx());
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            signed_out_result::Count(n) => Ok(n),
+            signed_out_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
     }
 
     /// The signed-in user's live e-reader passwords, newest first (045).
@@ -2442,6 +2775,31 @@ fn read_page(result: items_result::Reader<'_>) -> Result<Page, ClientError> {
             })
         }
         items_result::Error(e) => Err(ClientError::from_api(e?)),
+    }
+}
+
+fn read_playlist_info(
+    p: pharos_api::pharos_capnp::playlist_info::Reader<'_>,
+) -> Result<PlaylistInfo, capnp::Error> {
+    let art = if p.has_art() {
+        Some(read_item(p.get_art()?)?)
+    } else {
+        None
+    };
+    Ok(PlaylistInfo {
+        id: text(p.get_id())?,
+        name: text(p.get_name())?,
+        count: p.get_count(),
+        art,
+    })
+}
+
+fn read_playlist_result(
+    r: pharos_api::pharos_capnp::playlist_result::Reader<'_>,
+) -> Result<PlaylistInfo, ClientError> {
+    match r.which().map_err(capnp::Error::from)? {
+        playlist_result::Playlist(p) => Ok(read_playlist_info(p?)?),
+        playlist_result::Error(e) => Err(ClientError::from_api(e?)),
     }
 }
 

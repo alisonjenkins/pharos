@@ -444,6 +444,10 @@ pub struct FakeGroups {
     seen: Rc<RefCell<Vec<MemberSeen>>>,
     refuse_follow: Rc<Cell<bool>>,
     refuse_seek: Rc<Cell<bool>>,
+    refuse_pause: Rc<Cell<bool>>,
+    hang_leave: Rc<Cell<bool>>,
+    #[allow(clippy::type_complexity)]
+    on_pause: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     refuse_tracks: Rc<Cell<bool>>,
     refuse_set_item: Rc<Cell<bool>>,
     refuse_hold_next: Rc<Cell<bool>>,
@@ -507,6 +511,23 @@ impl FakeGroups {
     /// Makes every `set_item` fail, as a server before schemaVersion 23 would.
     pub fn refuse_set_item(&self) {
         self.refuse_set_item.set(true);
+    }
+
+    /// Runs `hook` inside every `pause`, before it answers: what happens
+    /// while the call is out.
+    pub fn on_pause(&self, hook: impl Fn() + 'static) {
+        *self.on_pause.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// Makes every `leave` log and then never answer, as a hung connection
+    /// would.
+    pub fn hang_leave(&self) {
+        self.hang_leave.set(true);
+    }
+
+    /// Makes every `pause` fail, as a dropped connection would.
+    pub fn refuse_pause(&self) {
+        self.refuse_pause.set(true);
     }
 
     /// Makes every `seek` fail, as a dropped connection would.
@@ -665,6 +686,12 @@ impl GroupClient for FakeGroups {
 
     async fn pause(&self) -> Result<(), GroupError> {
         self.log("pause".into());
+        if let Some(hook) = self.on_pause.borrow().as_ref() {
+            hook();
+        }
+        if self.refuse_pause.get() {
+            return Err(GroupError("connection lost".into()));
+        }
         Ok(())
     }
 
@@ -805,6 +832,9 @@ impl GroupClient for FakeGroups {
 
     async fn leave(&self) -> Result<(), GroupError> {
         self.log("leave".into());
+        if self.hang_leave.get() {
+            std::future::pending::<()>().await;
+        }
         let Some(id) = self.joined.borrow_mut().take() else {
             return Ok(());
         };

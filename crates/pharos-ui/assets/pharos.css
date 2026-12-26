@@ -115,6 +115,142 @@ body {
 .pharos-flash-error {
   color: var(--px-color-danger);
 }
+/* 051 FR-401: Remove from Continue watching offers an Undo for 5 s. */
+.pharos-flash-undo {
+  margin-left: 0.75rem;
+  vertical-align: middle;
+}
+
+/* 051 FR-402: a tile's menu, by right click or the Menu key. Nothing on the
+   tile shows it is there (B1340). At the pointer, or centred for a key so a
+   remote's focus can reach it. */
+.pharos-tile-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+/* A tile still running its arrival effect has a transform, which would make
+   it the fixed menu's containing block and throw the menu off the pointer
+   (CR): the effect ends at once while its menu is open, and stays off once
+   it closes (`.pharos-arrive-done`), or it would start again and the tile
+   blink. Where :has() is not supported the menu sits off for the effect's
+   last moments only.
+   has-allowed: a TV that drops this rule only shows the menu off for the
+   effect's last moments (spec 051 FR-602). */
+.pharos-arrive:has(.pharos-tile-menu, .pharos-arrive-done) {
+  animation: none !important;
+}
+.pharos-tile-menu {
+  position: fixed;
+  z-index: 41;
+  display: flex;
+  flex-direction: column;
+  min-width: 14rem;
+  max-width: calc(100vw - 2rem);
+  padding: var(--px-space-unit) 0;
+  border: var(--px-border) solid var(--px-color-border);
+  border-radius: var(--px-radius);
+  background: var(--px-color-surface-raised);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--px-shade) 35%, transparent);
+}
+.pharos-tile-menu--centred {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+.pharos-tile-menu-item {
+  display: block;
+  padding: 0.6rem 1rem;
+  border: 0;
+  background: none;
+  color: var(--px-color-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pharos-tile-menu-item:hover,
+.pharos-tile-menu-item:focus-visible {
+  background: var(--px-color-surface);
+  outline: none;
+}
+/* 051 FR-404: hand-made playlists. */
+.pharos-playlist-pick {
+  width: min(22rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 4rem);
+  overflow-y: auto;
+}
+.pharos-playlist-pick-title,
+.pharos-playlist-pick-note {
+  margin: 0;
+  padding: 0.4rem 1rem;
+}
+.pharos-playlist-pick-title {
+  font-weight: 600;
+}
+.pharos-playlist-pick-new,
+.pharos-queue-save-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+}
+.pharos-playlist-pick-new .pharos-input,
+.pharos-queue-save-form .pharos-input {
+  flex: 1 1 10rem;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0.5rem 0.7rem;
+  border: var(--px-border) solid var(--px-color-border);
+  border-radius: var(--px-radius);
+  background: var(--px-color-bg);
+  color: var(--px-color-fg);
+  font: inherit;
+}
+.pharos-queue-save-form {
+  padding: 0.25rem 0;
+}
+/* A chip beside Mix, not a full-width bar across the panel. */
+.pharos-queue-save {
+  align-self: flex-start;
+  margin: 0 0 0.5rem;
+}
+.pharos-mix-tile-kind {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: var(--px-type-step--1);
+}
+.pharos-playlist {
+  max-width: 48rem;
+  padding: var(--px-space-unit) 0;
+}
+.pharos-playlist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+.pharos-playlist-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pharos-playlist-entry {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+  border-bottom: var(--px-border) solid var(--px-color-border);
+}
+.pharos-playlist-entry-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
 
 /* The last listing under the next one's load (B822). */
 /* The frame a screen sits in, busy or not, so it is never remounted by
@@ -3435,6 +3571,28 @@ input:focus-visible {
 }
 .pharos-up-next-number,
 .pharos-up-next-count {
+  font-size: 0.85rem;
+  opacity: 0.85;
+}
+/* "Still watching?" and a card that waits (051 FR-201, FR-202): no
+   countdown bar, so the buttons keep their gap below the text. */
+.pharos-up-next.is-asking .pharos-up-next-actions,
+.pharos-up-next-count + .pharos-up-next-actions {
+  margin-top: 0.6rem;
+}
+/* The sleep timer's time left, beside its menu (051 FR-205). */
+.pharos-sleep-status {
+  font-size: 0.85rem;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.pharos-queue-sleep {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0 0.5rem;
+}
+.pharos-queue-sleep-label {
   font-size: 0.85rem;
   opacity: 0.85;
 }
@@ -7305,6 +7463,41 @@ body::before {
 .pharos-my-device-current {
   color: var(--px-color-fg-muted);
   font-weight: 400;
+}
+/* 051 FR-801/802: name, app and last use beside Sign out; the row wraps so
+   a phone held upright keeps the button on screen. */
+.pharos-my-device-head {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+}
+.pharos-my-device-text {
+  display: grid;
+  flex: 1 1 14rem;
+  gap: 0.2rem;
+  min-width: 0;
+}
+.pharos-my-device-name,
+.pharos-my-device-detail {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.pharos-my-device-actions,
+.pharos-my-devices-all {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.pharos-my-devices-all {
+  margin-top: 1rem;
+}
+.pharos-my-devices-all > p {
+  flex: 1 1 100%;
+  margin: 0;
 }
 
 /* Settings → Account, "E-readers" (045). Every row wraps, so a phone held

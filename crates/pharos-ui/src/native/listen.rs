@@ -259,6 +259,18 @@ pub fn ListenView(
     };
     let tap = use_hook(Tap::default);
     tap.on_host.set(on_host.then_some(!media.paused));
+    // Lyrics, karaoke and the visualiser are sound with a picture: the
+    // screen stays on while the song plays here, and may sleep once it is
+    // paused or this view goes (051 FR-206).
+    // Each view's want is its own: a song mounted ahead, paused, does not
+    // release the playing song's.
+    let sounding = !media.paused;
+    let wake_id = use_hook(super::unattended::screen_wake_id);
+    use_effect(use_reactive!(|sounding| {
+        let reason = if karaoke_on() { "karaoke" } else { "listen" };
+        super::unattended::want_screen_on(wake_id, sounding.then_some(reason));
+    }));
+    use_drop(move || super::unattended::want_screen_on(wake_id, None));
     // A choice below that this device could not store (FR-705).
     let not_stored = use_signal(move || not_stored);
     let shortcuts = use_shortcuts(media, previous, next, on_control).for_song();
@@ -785,6 +797,16 @@ pub(super) fn QueuePanel(
             }
             if !videos {
                 MixBar { playing, audiobook }
+            }
+            // 051 FR-404: the queue, the song playing first, as a playlist.
+            if !videos && total > 0 {
+                super::playlists::SaveQueue {
+                    items: playing.into_iter().chain(queue.iter().map(|e| e.id)).collect::<Vec<_>>(),
+                }
+            }
+            // An audiobook has its own timer, under its controls.
+            if !videos && !audiobook {
+                super::unattended::QueueSleep { playing }
             }
             if asking {
                 div {

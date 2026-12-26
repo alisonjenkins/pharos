@@ -212,6 +212,77 @@ pub(crate) mod auth_token {
         out
     }
 
+    /// One `auth_tokens` row as [`fold_sessions`] reads it:
+    /// `(device_id, client, created_at, last_used_at)`, newest first.
+    pub(crate) type SessionRow = (String, Option<String>, i64, Option<i64>);
+
+    /// Folds a user's live session rows, newest first, into one
+    /// [`pharos_core::SessionRecord`] per device: the newest token names the
+    /// app (else the newest that recorded one) and the sign-in time, the latest use of any of them is the last use.
+    /// Most recently used (else signed in) first; both backends share it so
+    /// they answer alike.
+    pub(crate) fn fold_sessions(rows: Vec<SessionRow>) -> Vec<pharos_core::SessionRecord> {
+        let mut out: Vec<pharos_core::SessionRecord> = Vec::new();
+        for (device_id, client, created_at, last_used) in rows {
+            if let Some(d) = out.iter_mut().find(|d| d.device_id == device_id) {
+                d.last_used_unix_secs = d.last_used_unix_secs.max(last_used);
+                // Two tokens issued in one second sort either way: an app
+                // recorded on either names the device.
+                if d.client.is_none() {
+                    d.client = client;
+                }
+                continue;
+            }
+            out.push(pharos_core::SessionRecord {
+                device_id,
+                client,
+                signed_in_at_unix_secs: created_at,
+                last_used_unix_secs: last_used,
+            });
+        }
+        // Ties (one second's resolution) break by device id, so the order
+        // never rests on the rows' own.
+        out.sort_by(|a, b| {
+            let at = |d: &pharos_core::SessionRecord| {
+                d.last_used_unix_secs.unwrap_or(d.signed_in_at_unix_secs)
+            };
+            at(b)
+                .cmp(&at(a))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        out
+    }
+
+    /// One row a revoke's delete returned: a [`SessionRow`] and whether it
+    /// was a live session (1) or not (0: an API key, a child, a restricted
+    /// or expired token), decided in the `RETURNING` clause against the
+    /// same rules as `sessions_for`.
+    pub(crate) type RevokedRow = (String, Option<String>, i64, Option<i64>, i32);
+
+    /// What a revoke removed, from its returned rows (in any order).
+    pub(crate) fn fold_revoked(mut rows: Vec<RevokedRow>) -> pharos_core::Revoked {
+        let total = rows.len() as u64;
+        rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+        let sessions = fold_sessions(
+            rows.into_iter()
+                .filter(|r| r.4 == 1)
+                .map(|(d, c, at, used, _)| (d, c, at, used))
+                .collect(),
+        );
+        pharos_core::Revoked {
+            rows: total,
+            sessions,
+        }
+    }
+
+    /// The longest app label stored; the sign-in path already bounds it,
+    /// this is the store's own guard.
+    pub(crate) const CLIENT_MAX_CHARS: usize = 64;
+
+    pub(crate) fn clamp_client(client: &str) -> String {
+        client.chars().take(CLIENT_MAX_CHARS).collect()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -224,6 +295,40 @@ pub(crate) mod auth_token {
             assert_ne!(h, "abc123");
             assert_eq!(h, hash("abc123")); // deterministic
             assert_ne!(h, hash("abc124")); // sensitive to input
+        }
+
+        #[test]
+        fn sessions_fold_per_device_with_the_latest_use() {
+            let rows = vec![
+                ("tv".to_string(), Some("TV".to_string()), 300, None),
+                (
+                    "web".to_string(),
+                    Some("Firefox".to_string()),
+                    200,
+                    Some(250),
+                ),
+                ("web".to_string(), Some("old".to_string()), 100, Some(900)),
+            ];
+            let out = fold_sessions(rows);
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].device_id, "web", "used at 900 comes first");
+            assert_eq!(
+                out[0].client.as_deref(),
+                Some("Firefox"),
+                "newest token names it"
+            );
+            assert_eq!(out[0].signed_in_at_unix_secs, 200);
+            assert_eq!(out[0].last_used_unix_secs, Some(900));
+            assert_eq!(out[1].device_id, "tv");
+            assert_eq!(out[1].last_used_unix_secs, None);
+        }
+
+        #[test]
+        fn a_client_label_is_clamped() {
+            assert_eq!(
+                clamp_client(&"x".repeat(200)).chars().count(),
+                CLIENT_MAX_CHARS
+            );
         }
     }
 }

@@ -20,16 +20,16 @@ use crate::StoreError;
 use pharos_core::{
     AdminCensus, AuthError, AuthResult, AuthToken, Collection, CollectionCount, CollectionStore,
     DomainError, DomainResult, EntityCounts, ExternalRatings, FailedLogins, Fingerprint, Genre,
-    GenreCount, GenreStore, IssuedToken, ItemPerson, Library, LibraryKind, LibraryStore, MediaId,
-    MediaItem, MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore, OverrideSource,
-    PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount, PersonDetails, PersonKind,
-    PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry, PlaylistStore,
-    PreferenceStore, ReadPosition, ReadPositionStore, ResolvedToken, ScanState, SecretString,
-    SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore, SeriesInfo, SeriesKeyUpdate,
-    SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride, Studio, StudioCount,
-    StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenScope, TokenSelector,
-    TokenStore, TranscodeSessionStore, UserDataStore, UserId, UserItemData, UserPolicy, UserRecord,
-    UserStore,
+    GenreCount, GenreStore, IssuedToken, ItemPerson, Keep, Library, LibraryKind, LibraryStore,
+    MediaId, MediaItem, MediaKind, MediaMetadata, MediaProbe, MediaQuery, MediaStore,
+    OverrideSource, PersistedSyncGroup, PersistedTranscodeSession, Person, PersonCount,
+    PersonDetails, PersonKind, PersonRef, PersonStore, PlaybackProgress, Playlist, PlaylistEntry,
+    PlaylistStore, PreferenceStore, ReadPosition, ReadPositionStore, ResolvedToken, ScanState,
+    SecretString, SeriesEpisodeRow, SeriesIdentityRow, SeriesIdentityStore, SeriesInfo,
+    SeriesKeyUpdate, SeriesMatchCandidate, SeriesMetadata, SeriesMetadataStore, SeriesOverride,
+    Studio, StudioCount, StudioStore, SyncGroupStore, Tag, TagCount, TagStore, TokenId, TokenScope,
+    TokenSelector, TokenStore, TranscodeSessionStore, UserDataStore, UserId, UserItemData,
+    UserPolicy, UserRecord, UserStore,
 };
 
 const MEDIA_COLUMNS: &str = "id, path, title, kind, size_bytes, duration_ms, container, \
@@ -3116,31 +3116,46 @@ impl PlaylistStore for PostgresStore {
         wire_id: &str,
         item_ids: &[MediaId],
     ) -> DomainResult<Option<u64>> {
+        Ok(self
+            .add_playlist_items_within(wire_id, item_ids, u64::MAX)
+            .await?
+            .map(|r| r.unwrap_or(0)))
+    }
+
+    #[tracing::instrument(skip(self, item_ids))]
+    async fn add_playlist_items_within(
+        &self,
+        wire_id: &str,
+        item_ids: &[MediaId],
+        cap: u64,
+    ) -> DomainResult<Option<Result<u64, u64>>> {
+        let backend = |e: sqlx::Error| DomainError::Backend(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some((pid,)) =
-            sqlx::query_as::<_, (i64,)>("SELECT id FROM playlists WHERE wire_id = $1")
+            sqlx::query_as::<_, (i64,)>("SELECT id FROM playlists WHERE wire_id = $1 FOR UPDATE")
                 .bind(wire_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .map_err(backend)?
         else {
             return Ok(None);
         };
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-        let (mut next_order,) = sqlx::query_as::<_, (i64,)>(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlist_items WHERE playlist_id = $1",
+        let (held, mut next_order) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COALESCE(MAX(sort_order), -1) + 1 FROM playlist_items WHERE playlist_id = $1",
         )
         .bind(pid)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        .map_err(backend)?;
+        let held = u64::try_from(held).unwrap_or(0);
+        if held.saturating_add(item_ids.len() as u64) > cap {
+            return Ok(Some(Err(held)));
+        }
         let mut added = 0u64;
         for item in item_ids {
             let item_i64 = i64::try_from(*item)
                 .map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
+            // Each add is a fresh entry — a playlist may hold an item twice.
             let entry_id = uuid::Uuid::new_v4().simple().to_string();
             sqlx::query(
                 "INSERT INTO playlist_items (playlist_id, entry_id, item_id, sort_order) \
@@ -3152,14 +3167,12 @@ impl PlaylistStore for PostgresStore {
             .bind(next_order)
             .execute(&mut *tx)
             .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
+            .map_err(backend)?;
             added += 1;
             next_order += 1;
         }
-        tx.commit()
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-        Ok(Some(added))
+        tx.commit().await.map_err(backend)?;
+        Ok(Some(Ok(added)))
     }
 
     #[tracing::instrument(skip(self, entry_ids))]
@@ -3899,19 +3912,35 @@ impl PostgresStore {
             .bind(now)
             .bind(crate::auth_token::hash(token)),
             TokenSelector::Device(device_id) => sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = $1 AND (c.expires_at IS NULL OR c.expires_at > $2) AND p.device_id = $3",
+                // The descendants of the device's sessions (parentless), however
+                // nested, as the delete's cascade takes them: never the
+                // children of a child that carries the label.
+                "WITH RECURSIVE fam(h) AS ( \
+                   SELECT token_hash FROM auth_tokens WHERE user_id = $1 AND device_id = $3 AND parent_hash IS NULL \
+                   UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h) \
+                 SELECT COUNT(*) FROM auth_tokens c WHERE c.parent_hash IS NOT NULL \
+                 AND c.token_hash IN (SELECT h FROM fam) AND (c.expires_at IS NULL OR c.expires_at > $2)",
             )
             .bind(user_bytes)
             .bind(now)
             .bind(device_id.to_owned()),
+            // The kept session's whole family (however nested) is left out,
+            // as the delete leaves it.
             TokenSelector::AllExcept(keep) => sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = $1 AND (c.expires_at IS NULL OR c.expires_at > $2) AND substr(p.device_id, 1, length($3)) <> $3 \
-                 AND (CAST($4 AS TEXT) IS NULL OR p.token_hash <> $4)",
+                "WITH RECURSIVE up(h, parent) AS ( \
+                   SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST($4 AS TEXT) AND user_id = $1 AND (expires_at IS NULL OR expires_at > $2) \
+                   UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > $2), \
+                 root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
+                 fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h), \
+                 kept(h) AS (SELECT h FROM fam WHERE $5 UNION SELECT h FROM up WHERE NOT $5) \
+                 SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = $1 AND (c.expires_at IS NULL OR c.expires_at > $2) AND substr(p.device_id, 1, length($3)) <> $3 \
+                 AND c.token_hash NOT IN (SELECT h FROM kept) AND ($5 = FALSE OR EXISTS (SELECT 1 FROM root))",
             )
             .bind(user_bytes)
             .bind(now)
             .bind(pharos_core::API_KEY_DEVICE_PREFIX)
-            .bind(keep.map(crate::auth_token::hash)),
+            .bind(keep.map(|k| crate::auth_token::hash(k.token())))
+            .bind(keep.is_some_and(Keep::revokes_nothing_if_gone)),
         };
         let (n,) = query.fetch_one(&self.pool).await.map_err(map_sqlx)?;
         Ok(u64::try_from(n).unwrap_or(0))
@@ -4020,6 +4049,24 @@ impl TokenStore for PostgresStore {
     }
 
     #[tracing::instrument(skip(self, token))]
+    async fn session_device_for_token(&self, token: &str) -> AuthResult<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "WITH RECURSIVE chain(device_id, parent) AS ( \
+               SELECT device_id, parent_hash FROM auth_tokens \
+                 WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > $2) \
+               UNION SELECT t.device_id, t.parent_hash FROM auth_tokens t \
+                 JOIN chain ON t.token_hash = chain.parent \
+             ) SELECT device_id FROM chain WHERE parent IS NULL",
+        )
+        .bind(crate::auth_token::hash(token))
+        .bind(now_unix_secs())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map(|(device_id,)| device_id))
+    }
+
+    #[tracing::instrument(skip(self, token))]
     async fn revoke(&self, token: &str) -> AuthResult<()> {
         sqlx::query("DELETE FROM auth_tokens WHERE token_hash = $1")
             .bind(crate::auth_token::hash(token))
@@ -4054,50 +4101,124 @@ impl TokenStore for PostgresStore {
     /// T58 phase 3 — revoke every token belonging to `user` whose
     /// `device_id` matches the supplied value (mirrors the sqlite twin).
     #[tracing::instrument(skip(self), fields(user.id = %user.0.simple()))]
-    async fn revoke_tokens_by_device(&self, user: UserId, device_id: &str) -> AuthResult<u64> {
+    async fn revoke_tokens_by_device(
+        &self,
+        user: UserId,
+        device_id: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
-        let res = sqlx::query("DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2")
+        let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
+            "DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2 AND parent_hash IS NULL RETURNING device_id, client, created_at, last_used_at, \
+            CASE WHEN scope IS NULL AND parent_hash IS NULL \
+            AND (expires_at IS NULL OR expires_at > $3) \
+            AND substr(device_id, 1, length($4)) <> $4 \
+            THEN 1 ELSE 0 END",
+        )
             .bind(user_bytes)
             .bind(device_id)
-            .execute(&self.pool)
+            .bind(now_unix_secs())
+            .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+            .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx)?;
-        Ok(res.rows_affected())
+        Ok(crate::auth_token::fold_revoked(rows))
+    }
+
+    #[tracing::instrument(skip(self, caller), fields(user.id = %user.0.simple()))]
+    async fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
+        let user_bytes = user.0.as_bytes().to_vec();
+        // The caller's session: up the chain from its token, which must be
+        // live, to the parentless ancestor, whose device must differ.
+        let rows: Vec<crate::auth_token::RevokedRow> = sqlx::query_as(
+            "WITH RECURSIVE up(h, parent, dev) AS ( \
+               SELECT token_hash, parent_hash, device_id FROM auth_tokens \
+                 WHERE token_hash = CAST($5 AS TEXT) AND user_id = $1 AND (expires_at IS NULL OR expires_at > $3) \
+               UNION SELECT t.token_hash, t.parent_hash, t.device_id FROM auth_tokens t JOIN up ON t.token_hash = up.parent) \
+             DELETE FROM auth_tokens WHERE user_id = $1 AND device_id = $2 AND parent_hash IS NULL \
+             AND EXISTS (SELECT 1 FROM up WHERE parent IS NULL AND dev <> $2) \
+             RETURNING device_id, client, created_at, last_used_at, \
+            CASE WHEN scope IS NULL AND parent_hash IS NULL \
+            AND (expires_at IS NULL OR expires_at > $3) \
+            AND substr(device_id, 1, length($4)) <> $4 \
+            THEN 1 ELSE 0 END",
+        )
+            .bind(user_bytes)
+            .bind(device_id)
+            .bind(now_unix_secs())
+            .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+            .bind(crate::auth_token::hash(caller))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(crate::auth_token::fold_revoked(rows))
     }
 
     /// Revoke all of `user`'s session tokens but `keep` (a password change
-    /// keeps the caller's own session). API keys are left alone.
+    /// keeps the caller's own session) and `keep`'s children (its media
+    /// and manage tokens). API keys are left alone.
     #[tracing::instrument(skip(self, keep), fields(user.id = %user.0.simple()))]
-    async fn revoke_sessions_except(&self, user: UserId, keep: Option<&str>) -> AuthResult<u64> {
+    async fn revoke_sessions_except(
+        &self,
+        user: UserId,
+        keep: Option<Keep<'_>>,
+    ) -> AuthResult<pharos_core::Revoked> {
         let user_bytes = user.0.as_bytes().to_vec();
         // An exact, case-sensitive prefix match: SQLite's LIKE ignores ASCII
         // case and Postgres's does not, so LIKE would split the backends.
         let api_key_prefix = pharos_core::API_KEY_DEVICE_PREFIX;
-        let res = match keep {
-            Some(token) => {
-                sqlx::query(
-                    "DELETE FROM auth_tokens WHERE user_id = $1 \
-                     AND substr(device_id, 1, length($2)) <> $2 AND token_hash <> $3",
+        let rows: Vec<crate::auth_token::RevokedRow> = match keep {
+            Some(keep) => {
+                // The kept session is found up the chain from `keep`, and
+                // its family down from there, in this one statement.
+                sqlx::query_as(
+                    "WITH RECURSIVE up(h, parent) AS ( \
+                       SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = CAST($3 AS TEXT) AND user_id = $1 AND (expires_at IS NULL OR expires_at > $4) \
+                       UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t JOIN up ON t.token_hash = up.parent WHERE t.expires_at IS NULL OR t.expires_at > $4), \
+                     root(h) AS (SELECT h FROM up WHERE parent IS NULL), \
+                     fam(h) AS (SELECT h FROM root UNION SELECT t.token_hash FROM auth_tokens t JOIN fam ON t.parent_hash = fam.h), \
+                 kept(h) AS (SELECT h FROM fam WHERE $5 UNION SELECT h FROM up WHERE NOT $5) \
+                     DELETE FROM auth_tokens WHERE user_id = $1 \
+                     AND substr(device_id, 1, length($2)) <> $2 \
+                     AND token_hash NOT IN (SELECT h FROM kept) \
+                     AND ($5 = FALSE OR EXISTS (SELECT 1 FROM root)) \
+                     RETURNING device_id, client, created_at, last_used_at, \
+                    CASE WHEN scope IS NULL AND parent_hash IS NULL \
+                    AND (expires_at IS NULL OR expires_at > $4) \
+                    AND substr(device_id, 1, length($2)) <> $2 \
+                    AND device_id IS DISTINCT FROM (SELECT k.device_id FROM auth_tokens k WHERE k.token_hash IN (SELECT h FROM root)) \
+                    THEN 1 ELSE 0 END",
                 )
-                .bind(user_bytes)
-                .bind(api_key_prefix)
-                .bind(crate::auth_token::hash(token))
-                .execute(&self.pool)
-                .await
+                    .bind(user_bytes)
+                    .bind(api_key_prefix)
+                    .bind(crate::auth_token::hash(keep.token()))
+                    .bind(now_unix_secs())
+                    .bind(keep.revokes_nothing_if_gone())
+                    .fetch_all(&self.pool)
+                    .await
             }
             None => {
-                sqlx::query(
+                sqlx::query_as(
                     "DELETE FROM auth_tokens WHERE user_id = $1 \
-                     AND substr(device_id, 1, length($2)) <> $2",
+                     AND substr(device_id, 1, length($2)) <> $2 RETURNING device_id, client, created_at, last_used_at, \
+                    CASE WHEN scope IS NULL AND parent_hash IS NULL \
+                    AND (expires_at IS NULL OR expires_at > $3) \
+                    AND substr(device_id, 1, length($2)) <> $2 \
+                    THEN 1 ELSE 0 END",
                 )
-                .bind(user_bytes)
-                .bind(api_key_prefix)
-                .execute(&self.pool)
-                .await
+                    .bind(user_bytes)
+                    .bind(api_key_prefix)
+                    .bind(now_unix_secs())
+                    .fetch_all(&self.pool)
+                    .await
             }
         }
         .map_err(map_sqlx)?;
-        Ok(res.rows_affected())
+        Ok(crate::auth_token::fold_revoked(rows))
     }
 
     #[tracing::instrument(skip(self), fields(user.id = %user.0.simple()))]
@@ -4121,6 +4242,54 @@ impl TokenStore for PostgresStore {
         .await
         .map_err(map_sqlx)?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    #[tracing::instrument(skip(self, token))]
+    async fn set_token_client(&self, token: &str, client: &str) -> AuthResult<()> {
+        sqlx::query("UPDATE auth_tokens SET client = $1 WHERE token_hash = $2")
+            .bind(crate::auth_token::clamp_client(client))
+            .bind(crate::auth_token::hash(token))
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, token))]
+    async fn touch_token(&self, token: &str, at_unix_secs: i64) -> AuthResult<()> {
+        sqlx::query(
+            "UPDATE auth_tokens SET last_used_at = $1 \
+             WHERE token_hash IN (WITH RECURSIVE chain(h) AS ( \
+                 SELECT CAST($2 AS TEXT) UNION SELECT t.parent_hash FROM auth_tokens t \
+                   JOIN chain ON t.token_hash = chain.h WHERE t.parent_hash IS NOT NULL \
+               ) SELECT h FROM chain) \
+             AND (last_used_at IS NULL OR last_used_at < $1)",
+        )
+        .bind(at_unix_secs)
+        .bind(crate::auth_token::hash(token))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(user.id = %user.0.simple()))]
+    async fn sessions_for(&self, user: UserId) -> AuthResult<Vec<pharos_core::SessionRecord>> {
+        let rows: Vec<crate::auth_token::SessionRow> = sqlx::query_as(
+            "SELECT device_id, client, created_at, last_used_at FROM auth_tokens \
+             WHERE user_id = $1 AND (scope IS NULL OR scope = $2) AND parent_hash IS NULL \
+             AND (expires_at IS NULL OR expires_at > $3) \
+             AND substr(device_id, 1, length($4)) <> $4 \
+             ORDER BY created_at DESC",
+        )
+        .bind(user.0.as_bytes().to_vec())
+        .bind(TokenScope::Full.to_stored())
+        .bind(now_unix_secs())
+        .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(crate::auth_token::fold_sessions(rows))
     }
 }
 
@@ -4185,6 +4354,85 @@ impl UserDataStore for PostgresStore {
             // a later write, e.g. a Stopped, got there first): keep the row.
             None => self.get_user_data(user, item).await,
         }
+    }
+
+    #[tracing::instrument(skip(self, play), fields(user.id = %user.0, media.id = %item))]
+    async fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: pharos_core::OfflinePlay,
+    ) -> DomainResult<Option<UserItemData>> {
+        let id_bytes = user.0.as_bytes().to_vec();
+        let item_i64 = media_id_i64(item)?;
+        let pos = if play.finished {
+            0
+        } else {
+            play.position_ticks
+        };
+        let pos_i64 = i64::try_from(pos)
+            .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
+        let finished = i32::from(play.finished);
+        // The inserted row is the play on its own: played and a count of 1
+        // when finished. On conflict those columns carry the increment.
+        let row: Option<PgUserDataRow> = sqlx::query_as(
+            "INSERT INTO user_data
+               (user_id, item_id, played, play_count, last_played_position_ticks,
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
+             VALUES ($1, $2, $3, $3, $4, 0, $5, NULL, NULL)
+             ON CONFLICT (user_id, item_id) DO UPDATE SET
+               played = GREATEST(user_data.played, EXCLUDED.played),
+               play_count = user_data.play_count + EXCLUDED.play_count,
+               last_played_position_ticks = EXCLUDED.last_played_position_ticks,
+               last_played_at = EXCLUDED.last_played_at
+             WHERE user_data.last_played_at < EXCLUDED.last_played_at
+               AND NOT ($6 AND user_data.played = 1
+                        AND user_data.last_played_position_ticks = 0)
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(id_bytes)
+        .bind(item_i64)
+        .bind(finished)
+        .bind(pos_i64)
+        .bind(play.at)
+        .bind(play.finished && play.at_moved)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(row.map(row_to_user_data))
+    }
+
+    #[tracing::instrument(skip(self), fields(user.id = %user.0, media.id = %item))]
+    async fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: MediaId,
+        position_ticks: u64,
+        expect: pharos_core::ResumeMark,
+    ) -> DomainResult<Option<UserItemData>> {
+        let ticks = |t: u64| {
+            i64::try_from(t).map_err(|e| DomainError::Backend(format!("position overflow: {e}")))
+        };
+        let row: Option<PgUserDataRow> = sqlx::query_as(
+            "UPDATE user_data SET last_played_position_ticks = $1
+             WHERE user_id = $2 AND item_id = $3
+               AND last_played_position_ticks = $4 AND last_played_at = $5
+               AND played = $6 AND play_count = $7
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(ticks(position_ticks)?)
+        .bind(user.0.as_bytes().to_vec())
+        .bind(media_id_i64(item)?)
+        .bind(ticks(expect.position_ticks)?)
+        .bind(expect.last_played_at)
+        .bind(i32::from(expect.played))
+        .bind(i64::from(expect.play_count))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(row.map(row_to_user_data))
     }
 
     #[tracing::instrument(skip(self, data), fields(user.id = %user.0, media.id = %item))]

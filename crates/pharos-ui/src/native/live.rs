@@ -55,9 +55,12 @@ impl Refresh {
     }
 }
 
-/// The last watched, favourite and play count state seen for each item.
+/// The last watched, favourite and play count state seen for each item, and
+/// whether it had a resume place: a place gained or lost (Remove from
+/// Continue watching, its Undo, a first progress save) moves the resume
+/// rails, while a place that only moves (a playing item's saves) does not.
 #[derive(Debug, Default)]
-pub struct Known(HashMap<ItemRef, (bool, bool, u32)>);
+pub struct Known(HashMap<ItemRef, (bool, bool, u32, bool)>);
 
 impl Known {
     /// What `batch` changes, remembering its states.
@@ -70,13 +73,18 @@ impl Known {
                     played,
                     favorite,
                     play_count,
-                    ..
+                    position_ms,
                 } => {
                     if self.0.len() >= KNOWN_MAX {
                         self.0.clear();
                     }
-                    let state = (*played, *favorite, *play_count);
-                    if self.0.insert(*id, state) != Some(state) {
+                    let state = (*played, *favorite, *play_count, *position_ms > 0);
+                    // A place taken away from an unwatched item (a Remove
+                    // from Continue watching) always reloads: a background
+                    // flush can have given it a place again unannounced, so
+                    // the remembered "no place" may be stale (CR).
+                    let removed = !*played && *position_ms == 0;
+                    if self.0.insert(*id, state) != Some(state) || removed {
                         refresh.user_data = true;
                     }
                 }
@@ -322,6 +330,26 @@ mod tests {
         assert!(!known.plan(&[user_data(1, false, 40_000)]).any());
         // Finishing it flips the watched mark.
         assert!(known.plan(&[user_data(1, true, 0)]).user_data);
+    }
+
+    /// 051 FR-401 (CR): Remove from Continue watching on one device and its
+    /// Undo each reload the rails on another, though watched, favourite and
+    /// play count all stay. Disarm check: with the place left out of the
+    /// remembered state, neither reloads.
+    #[test]
+    fn a_place_gained_or_lost_reloads() {
+        let mut known = Known::default();
+        known.plan(&[user_data(1, false, 1_200_000)]);
+        assert!(known.plan(&[user_data(1, false, 0)]).user_data, "removed");
+        // Removed again after a place came back unannounced: reloads.
+        assert!(
+            known.plan(&[user_data(1, false, 0)]).user_data,
+            "removed again"
+        );
+        assert!(
+            known.plan(&[user_data(1, false, 1_200_000)]).user_data,
+            "undone"
+        );
     }
 
     #[test]

@@ -186,7 +186,11 @@ existing report counter with a `from` label (`palette`, `privacy`,
 - **FR-404** Playlists made by hand: "Save queue as playlist", "Add to
   playlist" on a song, an album and the tile menu, and reorder and remove
   inside a playlist. They sit in the Playlists tab beside saved mixes, each
-  marked as a mix or a list. The listen view does not change.
+  marked as a mix or a list. The listen view does not change. Play on a
+  list queues the entries of its first entry's sort, songs or films and
+  episodes: songs and videos play from two separate queues, and neither
+  hands over to the other, so a mixed list plays one sort at a time. Its
+  other entries still play from the list page.
 - **FR-405** The audio, subtitle and description language selects offer
   every language the library has a track or description in, by name, with
   the nine now fixed in code (`account_settings.rs`,

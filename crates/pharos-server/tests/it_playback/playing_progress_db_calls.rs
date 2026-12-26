@@ -78,16 +78,39 @@ async fn a_progress_report_store_call_count() {
         test::call_service(&app, req)
     };
 
+    // The last-use stamp (051 FR-801) runs in a task of its own, off the
+    // request: counted apart, in whatever order it lands.
+    let touches = std::cell::Cell::new(0);
+    let calls = |log: &StoreCallLog| {
+        let all = log.take();
+        touches.set(touches.get() + all.iter().filter(|c| **c == "touch_token").count());
+        all.into_iter()
+            .filter(|c| *c != "touch_token")
+            .collect::<Vec<_>>()
+    };
+
     assert_eq!(report(100_000_000).await.status().as_u16(), 204);
     assert_eq!(
-        log.take(),
+        calls(&log),
         ["resolve_scoped", "get", "get", "record_playback_progress"],
         "first report: token, user, item (kind and runtime), one user-data upsert"
     );
     assert_eq!(report(110_000_000).await.status().as_u16(), 204);
     assert_eq!(
-        log.take(),
+        calls(&log),
         ["resolve_scoped", "get", "get"],
         "a held report costs no user-data call"
+    );
+    for _ in 0..200 {
+        if touches.get() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        calls(&log);
+    }
+    assert_eq!(
+        touches.get(),
+        1,
+        "the token is stamped once, not again within five minutes"
     );
 }

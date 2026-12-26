@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 51;
+const schemaVersion :UInt32 = 56;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -179,14 +179,54 @@ interface Session {
   # Revokes one of the user's e-reader passwords at once; an id they hold no
   # live password by answers notFound. Since schemaVersion 47.
   revokeReaderPassword @20 (ctx :CallContext, id :Text) -> (result :Done);
+  # The user's hand-made playlists (051 FR-404). Never refused, like
+  # `library`; each call checks the session itself. Since schemaVersion 53.
+  playlists @21 (ctx :CallContext) -> (playlists :Playlists);
+  # Signs the user out of one of their other devices at once (051 FR-802,
+  # ADR 0169): its next call answers revoked. A device they hold no live
+  # sign-in on (or an API key) answers notFound; this session's own device
+  # answers notPermitted (that is logout). Since schemaVersion 56.
+  signOutDevice @22 (ctx :CallContext, deviceId :Text) -> (result :Done);
+  # Signs the user out of every device but this one; API keys stay. Answers
+  # how many devices went. Since schemaVersion 56.
+  signOutOtherDevices @23 (ctx :CallContext) -> (result :SignedOutResult);
   # Capability getters return a capability, never fail; a revoked session makes
   # every call on the returned capability fail with Error.kind.revoked.
   # Sessions, Queue, RemoteSources arrive with specs 013/014 (append-only).
 }
 struct AdminResult { union { admin @0 :Admin; error @1 :Error; } }
+# A hand-made playlist (051 FR-404), named by its opaque `id`. `count` is how
+# many of its entries the user may open; `art` is the first such entry's item,
+# for its tile. Since schemaVersion 53.
+struct PlaylistInfo { id @0 :Text; name @1 :Text; count @2 :UInt32; art @3 :ItemSummary; }
+# One place in a playlist: the same item may sit in two, each with its own
+# `entryId`, which remove and move name.
+struct PlaylistEntry { entryId @0 :Text; item @1 :ItemSummary; }
+struct PlaylistsResult { union { playlists @0 :List(PlaylistInfo); error @1 :Error; } }
+struct PlaylistResult { union { playlist @0 :PlaylistInfo; error @1 :Error; } }
+struct PlaylistEntriesResult { union { entries @0 :List(PlaylistEntry); error @1 :Error; } }
+# The user's own playlists, by name (051 FR-404). A playlist the user does not
+# own answers notFound, as one that does not exist. `items` may name songs,
+# films and episodes, and albums, which add their songs in disc order; an item
+# the user may not open, a book, or more than 1000 entries answers invalid on
+# `items`. A blank name, or one over 128 characters, answers invalid on `name`.
+# Since schemaVersion 53.
+interface Playlists {
+  list    @0 (ctx :CallContext) -> (result :PlaylistsResult);
+  create  @1 (ctx :CallContext, name :Text, items :List(ItemId)) -> (result :PlaylistResult);
+  entries @2 (ctx :CallContext, id :Text) -> (result :PlaylistEntriesResult);
+  add     @3 (ctx :CallContext, id :Text, items :List(ItemId)) -> (result :PlaylistResult);
+  remove  @4 (ctx :CallContext, id :Text, entryIds :List(Text)) -> (result :PlaylistResult);
+  # Moves the entry to `index` among the playlist's entries, clamped to the end.
+  moveEntry @5 (ctx :CallContext, id :Text, entryId :Text, index :UInt32) -> (result :PlaylistResult);
+  delete  @6 (ctx :CallContext, id :Text) -> (result :Done);
+}
 # One device the user is signed in on. `current` marks the one this session
-# runs on. Since schemaVersion 38.
-struct MyDevice { id @0 :Text; name @1 :Text; current @2 :Bool; convertedAudio @3 :List(Text); }
+# runs on. Since schemaVersion 38. `app` is the app it signed in from, empty
+# when unknown; `lastUsedAtMs` is unix ms of its latest use (to within a few
+# minutes), else of its sign-in. Both since schemaVersion 56.
+struct MyDevice { id @0 :Text; name @1 :Text; current @2 :Bool; convertedAudio @3 :List(Text); app @4 :Text; lastUsedAtMs @5 :Int64; }
+struct SignedOutResult { union { count @0 :UInt32; error @1 :Error; } }
 struct MyDevicesResult { union { devices @0 :List(MyDevice); error @1 :Error; } }
 struct AvatarResult { union { tag @0 :Text; error @1 :Error; } }
 # An e-reader password as listed; `lastUsedAtMs` 0 = never used. Since
@@ -469,8 +509,24 @@ interface UserData {
   # Refused with Error for a non-book, an unreadable book, a locator over 256 bytes or a fraction outside 0..1. Since schemaVersion 32.
   # `readAt` is when the page was read, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now. The server keeps the newest reading: an older one is not stored and the state answers with the stored position. Since schemaVersion 36.
   setReadPosition @2 (ctx :CallContext, id :ItemId, locator :Text, fraction :Float32, readAt :Int64) -> (result :UserStateResult);
+  # Sets where a film, episode or song resumes, the position alone: played, favourite, play count, chosen tracks and last played stay as stored (051 FR-401). 0 takes it off Continue watching or Continue listening, and the answer's `removal` names what that cleared. An Undo sends `removal.positionMs` back with `undo` set to that removal: it is stored only while the removal is still the latest thing to happen to the title (its position still 0, its last played unchanged), and refused with `notPermitted "moved_on"` once it has been played or removed again since. A position other than 0 without `undo` is refused `invalid "undo"`. Refused with Error for a series, season or album, and for a position past the longest version's length. Since schemaVersion 52.
+  setResumePosition @3 (ctx :CallContext, id :ItemId, positionMs :UInt64, undo :ResumeRemoval) -> (result :ResumeSetResult);
+  # A place played from a download while the server could not be told, sent once it can (spec 051 FR-101–FR-103, ADR-0167).
+  # `at` is when it was played, unix milliseconds on the client's clock; 0 means now, one ahead of the server's clock counts as now.
+  # `finished`: the device saw the end. The server also applies its own played threshold to `positionMs`, and keeps the record only
+  # when `at` is newer than the item's last play it holds; otherwise the verdict is `older` and the state is the one it holds.
+  # An item the user cannot see, or that is gone, is refused with Error (notFound): the client drops that record. Since schemaVersion 54.
+  recordProgress @4 (ctx :CallContext, id :ItemId, positionMs :UInt64, finished :Bool, at :Int64) -> (result :RecordedProgressResult);
 }
+# What a Remove from Continue watching cleared: the position, and the title's last played time (unix seconds, 0 = never) that an Undo checks has not moved on. Since schemaVersion 52.
+struct ResumeRemoval { positionMs @0 :UInt64; lastPlayedAt @1 :Int64; played @2 :Bool; playCount @3 :UInt32; }
+struct ResumeSet { state @0 :UserState; removal @1 :ResumeRemoval; }
+struct ResumeSetResult { union { set @0 :ResumeSet; error @1 :Error; } }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
+# What the server did with a recordProgress record; mirrors pharos_offline_progress_total's outcome. Since schemaVersion 54.
+enum ProgressVerdict { kept @0; finished @1; older @2; belowMinimum @3; }
+struct RecordedProgress { verdict @0 :ProgressVerdict; state @1 :UserState; }
+struct RecordedProgressResult { union { recorded @0 :RecordedProgress; error @1 :Error; } }
 
 # ---- playback -------------------------------------------------------------
 # `copySurface`: the player takes the H.264 copy surface (spec 041), so a transcode's stream URL may ask for it with `copy=1`. Since schemaVersion 45.
@@ -575,7 +631,7 @@ enum EventKind {               # closed catalogue, 016 contracts/events.md
   groupDrift @19; groupHardSeek @20; groupWait @21; playbackResume @22;
   playbackStart @23; playbackSummary @24;
   autoplayRefused @25;         # the browser refused to start a video unasked (038 FR-407). Since schemaVersion 43.
-
+  upNext @26;                  # the Up next card played on, waited, asked "Still watching?", was answered or timed out (051 FR-201..203). Since schemaVersion 55.
 }
 enum Level { error @0; warn @1; info @2; }
 struct TelemetryEvent {

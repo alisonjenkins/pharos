@@ -25,8 +25,9 @@ pub use segment_grid::{
 
 pub use auth::{
     AccessSchedule, AdminCensus, AuthBackend, AuthError, AuthResult, AuthToken, FailedLogins,
-    IssuedToken, ResolvedToken, TokenId, TokenRecord, TokenScope, TokenSelector, TokenStore, User,
-    UserId, UserPolicy, UserRecord, UserStore, API_KEY_DEVICE_PREFIX,
+    IssuedToken, Keep, ResolvedToken, Revoked, SessionRecord, TokenId, TokenRecord, TokenScope,
+    TokenSelector, TokenStore, User, UserId, UserPolicy, UserRecord, UserStore,
+    API_KEY_DEVICE_PREFIX,
 };
 pub use client_ids::{ClientDeviceId, PlaySessionId};
 pub use ensemble::ensemble_cast;
@@ -2247,6 +2248,19 @@ pub trait PlaylistStore: Send + Sync {
         wire_id: &str,
         item_ids: &[MediaId],
     ) -> impl std::future::Future<Output = DomainResult<Option<u64>>> + Send;
+
+    /// [`Self::add_playlist_items`], but only while the playlist then holds
+    /// at most `cap` entries: the count and the append run in one
+    /// transaction that locks the playlist, so two appends, from this server
+    /// or another sharing the store, cannot both take the last slots.
+    /// Answers `Some(Ok(added))`, `Some(Err(held))` when it would pass `cap`
+    /// (nothing is written), or `None` for no such playlist.
+    fn add_playlist_items_within(
+        &self,
+        wire_id: &str,
+        item_ids: &[MediaId],
+        cap: u64,
+    ) -> impl std::future::Future<Output = DomainResult<Option<Result<u64, u64>>>> + Send;
 
     /// Remove the entries whose `entry_id` is in `entry_ids` from the
     /// playlist named by `wire_id`, then re-pack the remaining order.
@@ -4661,6 +4675,21 @@ pub struct UserItemData {
     pub subtitle_stream_index: Option<i32>,
 }
 
+/// A resume position as stored, with the row's `last_played_at`: what
+/// [`UserDataStore::set_resume_position_if`] expects to find before it
+/// writes (051 FR-401). Remove names the row it read; an Undo names the row
+/// its Remove left (position 0, the same last played). `played` and
+/// `play_count` are matched too: a Mark played or a finished play in the
+/// same second as the Remove leaves `last_played_at` as it was, but not
+/// those (CR #1618).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeMark {
+    pub position_ticks: u64,
+    pub last_played_at: i64,
+    pub played: bool,
+    pub play_count: u32,
+}
+
 /// What one in-flight playback report says about the item: where the viewer
 /// is and, when the report names them, which tracks they are playing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4677,6 +4706,23 @@ pub struct PlaybackProgress {
     /// leaves it unset and is always applied, so a replica whose clock runs
     /// behind another's is never silenced.
     pub only_if_newer: bool,
+}
+
+/// A place played from a download while the server could not be told, sent
+/// once it can (spec 051 FR-102, ADR-0167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfflinePlay {
+    /// The resume point; ignored (stored as 0) when `finished`.
+    pub position_ticks: u64,
+    /// A finished play: marks played and adds one to the play count.
+    pub finished: bool,
+    /// Unix seconds it was played.
+    pub at: i64,
+    /// `at` is the server's now, not the device's time (none was sent, or
+    /// one ahead of the server's clock). A retry of the same record then
+    /// carries a later `at`, so a finished one is not written over a row
+    /// that is already finished: it counts no second play.
+    pub at_moved: bool,
 }
 
 pub trait UserDataStore: Send + Sync {
@@ -4707,6 +4753,34 @@ pub trait UserDataStore: Send + Sync {
         item: MediaId,
         data: UserItemData,
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
+
+    /// Record an offline play in one statement, only when `play.at` is
+    /// strictly newer than the stored `last_played_at`, and return the row as
+    /// stored; `None` when the stored play is as new or newer and nothing was
+    /// written. The comparison is in the write itself, so a play stored
+    /// meanwhile by another replica is never overwritten (V1569). Touches the
+    /// resume point and `last_played_at`; a finished play also sets `played`
+    /// and adds one to `play_count`. Favourite and tracks are left as stored.
+    fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: OfflinePlay,
+    ) -> impl std::future::Future<Output = DomainResult<Option<UserItemData>>> + Send;
+
+    /// Set the resume position alone, in one statement, and only while the
+    /// row still holds `expect` (051 FR-401). `last_played_at`, played, play
+    /// count, favourite and the tracks are left as stored by the statement
+    /// itself, so a playback report landing meanwhile is never written over.
+    /// Answers the row as written, or `None` when it no longer matches
+    /// `expect` (or there is no row) and nothing was written.
+    fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: MediaId,
+        position_ticks: u64,
+        expect: ResumeMark,
+    ) -> impl std::future::Future<Output = DomainResult<Option<UserItemData>>> + Send;
 
     /// Bulk fetch keyed by `(user, item)`. Items not in the store
     /// default to `UserItemData::default()` — callers do not need to

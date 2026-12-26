@@ -1457,6 +1457,18 @@ impl PlaylistStore for AnyStore {
         }
     }
 
+    async fn add_playlist_items_within(
+        &self,
+        wire_id: &str,
+        item_ids: &[MediaId],
+        cap: u64,
+    ) -> DomainResult<Option<Result<u64, u64>>> {
+        match self {
+            AnyStore::Sqlite(s) => s.add_playlist_items_within(wire_id, item_ids, cap).await,
+            AnyStore::Postgres(p) => p.add_playlist_items_within(wire_id, item_ids, cap).await,
+        }
+    }
+
     async fn remove_playlist_entries(
         &self,
         wire_id: &str,
@@ -1962,6 +1974,37 @@ impl UserDataStore for AnyStore {
         }
     }
 
+    async fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: pharos_core::OfflinePlay,
+    ) -> DomainResult<Option<UserItemData>> {
+        match self {
+            AnyStore::Sqlite(s) => s.record_offline_play(user, item, play).await,
+            AnyStore::Postgres(p) => p.record_offline_play(user, item, play).await,
+        }
+    }
+
+    async fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: MediaId,
+        position_ticks: u64,
+        expect: pharos_core::ResumeMark,
+    ) -> DomainResult<Option<UserItemData>> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                s.set_resume_position_if(user, item, position_ticks, expect)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                p.set_resume_position_if(user, item, position_ticks, expect)
+                    .await
+            }
+        }
+    }
+
     async fn set_user_data(
         &self,
         user: UserId,
@@ -2218,6 +2261,13 @@ impl TokenStore for AnyStore {
         }
     }
 
+    async fn session_device_for_token(&self, token: &str) -> AuthResult<Option<String>> {
+        match self {
+            AnyStore::Sqlite(s) => s.session_device_for_token(token).await,
+            AnyStore::Postgres(p) => p.session_device_for_token(token).await,
+        }
+    }
+
     async fn revoke(&self, token: &str) -> AuthResult<()> {
         match self {
             AnyStore::Sqlite(s) => s.revoke(token).await,
@@ -2232,14 +2282,34 @@ impl TokenStore for AnyStore {
         }
     }
 
-    async fn revoke_tokens_by_device(&self, user: UserId, device_id: &str) -> AuthResult<u64> {
+    async fn revoke_tokens_by_device(
+        &self,
+        user: UserId,
+        device_id: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_tokens_by_device(user, device_id).await,
             AnyStore::Postgres(p) => p.revoke_tokens_by_device(user, device_id).await,
         }
     }
 
-    async fn revoke_sessions_except(&self, user: UserId, keep: Option<&str>) -> AuthResult<u64> {
+    async fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> AuthResult<pharos_core::Revoked> {
+        match self {
+            AnyStore::Sqlite(s) => s.revoke_device_for(user, device_id, caller).await,
+            AnyStore::Postgres(p) => p.revoke_device_for(user, device_id, caller).await,
+        }
+    }
+
+    async fn revoke_sessions_except(
+        &self,
+        user: UserId,
+        keep: Option<pharos_core::Keep<'_>>,
+    ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_sessions_except(user, keep).await,
             AnyStore::Postgres(p) => p.revoke_sessions_except(user, keep).await,
@@ -2254,6 +2324,27 @@ impl TokenStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => s.count_sessions_excluding_device(user, device_id).await,
             AnyStore::Postgres(p) => p.count_sessions_excluding_device(user, device_id).await,
+        }
+    }
+
+    async fn set_token_client(&self, token: &str, client: &str) -> AuthResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.set_token_client(token, client).await,
+            AnyStore::Postgres(p) => p.set_token_client(token, client).await,
+        }
+    }
+
+    async fn touch_token(&self, token: &str, at_unix_secs: i64) -> AuthResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.touch_token(token, at_unix_secs).await,
+            AnyStore::Postgres(p) => p.touch_token(token, at_unix_secs).await,
+        }
+    }
+
+    async fn sessions_for(&self, user: UserId) -> AuthResult<Vec<pharos_core::SessionRecord>> {
+        match self {
+            AnyStore::Sqlite(s) => s.sessions_for(user).await,
+            AnyStore::Postgres(p) => p.sessions_for(user).await,
         }
     }
 }

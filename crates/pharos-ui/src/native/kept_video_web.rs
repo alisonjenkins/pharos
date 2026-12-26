@@ -33,6 +33,10 @@ use super::kept_video::{
 use super::platform::{self, info, warn};
 
 const SW_KIND: &str = "pharos-sw";
+/// The accounts whose whole cache a claim asked to drop and that are not
+/// known dropped yet (051 FR-803): kept until the delete succeeds, so a
+/// failed one is tried again at the next claim.
+const CLEANUP_KEY: &str = "pharos.video_cleanup_pending";
 const CONCURRENCY: usize = 2;
 
 thread_local! {
@@ -46,6 +50,18 @@ thread_local! {
     /// Which run owns each download: a stale run touches nothing of its
     /// successor's.
     static RUNS: RefCell<RunIds> = RefCell::new(RunIds::default());
+    /// The delete of an account's whole cache still in flight, by account
+    /// (051 FR-803): one at a time per account, and awaited by anything
+    /// about to write to that cache.
+    static CLEARING: RefCell<HashMap<String, js_sys::Promise>> = RefCell::new(HashMap::new());
+    /// Why the records index read as empty when it could not be read or
+    /// parsed: a claim over it cannot tell whose downloads are here.
+    static INDEX_UNREADABLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Downloads with their account's cache open, writing: the ones a
+    /// claim's clearing waits for. One still waiting in `open_cache` is not
+    /// here (051 FR-803). Counted per key: a resumed run can start before
+    /// the paused one's future ends, and each drops only its own.
+    static WRITERS: RefCell<HashMap<(String, String), u32>> = RefCell::new(HashMap::new());
 }
 
 /// The URL a stored key is fetched from: the key itself, or the key under
@@ -103,6 +119,30 @@ fn current_cap() -> u64 {
     cap_from_stored(stored.as_deref())
 }
 
+/// The pending-cleanup list. Err when it cannot be read or is damaged:
+/// never read as empty, so a claim over it stays incomplete.
+fn pending_cleanups() -> Result<Vec<String>, String> {
+    let text = local_storage()
+        .and_then(|s| s.get_item(CLEANUP_KEY).map_err(|e| describe(&e)))
+        .map_err(|e| format!("cleanup list unreadable: {e}"))?;
+    match text {
+        Some(text) => serde_json::from_str(&text).map_err(|e| format!("cleanup list damaged: {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Adds (`pending`) or drops `user` on the cleanup list. Err when the list
+/// could not be written.
+fn mark_cleanup(user: &str, pending: bool) -> Result<(), String> {
+    let mut list = pending_cleanups()?;
+    list.retain(|u| u != user);
+    if pending {
+        list.push(user.to_owned());
+    }
+    let text = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+    local_storage().and_then(|s| s.set_item(CLEANUP_KEY, &text).map_err(|e| describe(&e)))
+}
+
 fn load() -> Vec<KeptVideo> {
     let text = match local_storage().and_then(|s| s.get_item(RECORDS_KEY).map_err(|e| describe(&e)))
     {
@@ -110,11 +150,13 @@ fn load() -> Vec<KeptVideo> {
         Ok(None) => return Vec::new(),
         Err(e) => {
             warn(&format!("pharos: video record unreadable error={e}"));
+            INDEX_UNREADABLE.with(|u| *u.borrow_mut() = Some(format!("unreadable: {e}")));
             return Vec::new();
         }
     };
     serde_json::from_str(&text).unwrap_or_else(|e| {
         warn(&format!("pharos: video record damaged error={e}"));
+        INDEX_UNREADABLE.with(|u| *u.borrow_mut() = Some(format!("damaged: {e}")));
         Vec::new()
     })
 }
@@ -165,10 +207,88 @@ fn caches() -> Result<web_sys::CacheStorage, String> {
 }
 
 async fn open_cache(user: &str) -> Result<web_sys::Cache, String> {
+    cleared_first(user).await?;
+    open_cache_now(user).await
+}
+
+/// The handle to `user`'s cache, with no wait for its clearing.
+async fn open_cache_now(user: &str) -> Result<web_sys::Cache, String> {
     let cache = JsFuture::from(caches()?.open(&cache_name(user)))
         .await
         .map_err(|e| describe(&e))?;
     cache.dyn_into().map_err(|e| describe(&e))
+}
+
+/// Starts the clearing of `user`'s whole cache, or returns the one already
+/// in flight: the delete, then the account off the cleanup list. The
+/// promise settles only once both are done, so nothing reopens the cache
+/// while a marker that would delete it again is still on file; on either
+/// failure it rejects and the account stays listed for the next claim or
+/// the next open. It also stays listed while a download of the account
+/// that has the cache open still runs
+/// ([`super::kept_video::clearing_may_finish`]).
+fn start_clearing(user: &str) -> Result<js_sys::Promise, String> {
+    if let Some(running) = CLEARING.with(|c| c.borrow().get(user).cloned()) {
+        return Ok(running);
+    }
+    let delete = caches()?.delete(&cache_name(user));
+    let owner = user.to_owned();
+    let promise = wasm_bindgen_futures::future_to_promise(async move {
+        let cleared = match JsFuture::from(delete).await {
+            // Read once the delete is done: a download that turned Ready
+            // meanwhile lost files to it and goes too.
+            Ok(_) => super::kept_video::settle_cleared_records(
+                &owner,
+                |f| with_list(|l| f(l)),
+                save,
+                &|item| {
+                    WRITERS.with(|w| w.borrow().contains_key(&(owner.clone(), item.to_owned())))
+                },
+            )
+            .map_err(|e| format!("records not settled: {e}"))
+            .and_then(|()| {
+                mark_cleanup(&owner, false).map_err(|e| format!("cleanup list not saved: {e}"))
+            }),
+            Err(e) => Err(describe(&e)),
+        };
+        CLEARING.with(|c| c.borrow_mut().remove(&owner));
+        match &cleared {
+            Ok(()) => info(&format!(
+                "pharos: video keep account cache verdict=removed reason=another_account owner={owner}"
+            )),
+            Err(e) => warn(&format!(
+                "pharos: video keep account cache verdict=failed reason=another_account owner={owner} error={e} retry=next_claim"
+            )),
+        }
+        notify_worker();
+        cleared
+            .map(|()| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&e))
+    });
+    CLEARING.with(|c| c.borrow_mut().insert(user.to_owned(), promise.clone()));
+    Ok(promise)
+}
+
+/// Before anything is written to `user`'s cache: a delete of it still in
+/// flight, or still owed from an earlier claim, finishes first, so it can
+/// neither take the new files with it nor be dropped for them.
+async fn cleared_first(user: &str) -> Result<(), String> {
+    let running = CLEARING.with(|c| c.borrow().get(user).cloned());
+    let owed = running.is_some() || pending_cleanups()?.iter().any(|u| u == user);
+    if !owed {
+        return Ok(());
+    }
+    info(&format!(
+        "pharos: video keep account cache verdict=awaited reason=cleanup_pending owner={user}"
+    ));
+    let promise = match running {
+        Some(running) => running,
+        None => start_clearing(user)?,
+    };
+    JsFuture::from(promise)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("cache cleanup failed: {}", describe(&e)))
 }
 
 /// Tells the service worker the set of video caches changed.
@@ -511,11 +631,37 @@ async fn delete_files(user: &str, files: &[String]) {
     }
 }
 
+/// A download's place in [`WRITERS`], from the cache's opening to the
+/// download's end, however it ends.
+struct Writing((String, String));
+
+impl Writing {
+    fn new(user: &str, item: &str) -> Self {
+        let key = (user.to_owned(), item.to_owned());
+        WRITERS.with(|w| *w.borrow_mut().entry(key.clone()).or_insert(0) += 1);
+        Self(key)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITERS.with(|w| super::kept_video::leave_writers(&mut w.borrow_mut(), &self.0));
+    }
+}
+
 /// The download, from planning to Ready. `resume` is a restart after the
 /// page closed: the size check is not repeated against bytes already kept.
 async fn download(user: &str, item: &str, run: u64, resume: bool) -> Result<u64, Stop> {
     let record = with_list(|l| find(l, user, item).cloned()).ok_or(Stop::Gone)?;
-    let cache = open_cache(user).await.map_err(Stop::Failed)?;
+    // A writer from just before the open is issued: a clearing that starts
+    // while it is in flight keeps the account listed.
+    let (cache, _writing) = super::kept_video::open_as_writer(
+        cleared_first(user),
+        || Writing::new(user, item),
+        || open_cache_now(user),
+    )
+    .await
+    .map_err(Stop::Failed)?;
     notify_worker();
     let origin = origin();
     let master = absolute_url(&origin, &record.master_url);
@@ -940,6 +1086,99 @@ pub struct WebVideoStore;
 impl VideoStore for WebVideoStore {
     fn videos(&self, user: &str) -> Vec<KeptVideo> {
         with_list(|l| l.iter().filter(|v| v.user == user).cloned().collect())
+    }
+
+    fn forget_account(&self, user: &str) -> Result<(), String> {
+        // `remove` clears each file after its record, and its failures are
+        // not seen: the account's whole cache goes, so nothing it held is
+        // left behind once another account has claimed the device. The
+        // account goes on the cleanup list first, durably, and stays until
+        // the delete succeeds; a list that cannot be written starts nothing.
+        if let Err(e) = mark_cleanup(user, true) {
+            warn(&format!(
+                "pharos: video keep cleanup list not saved owner={user} error={e}"
+            ));
+            return Err(e);
+        }
+        // Listed, so a delete that cannot start is retried by the next claim.
+        if let Err(e) = start_clearing(user) {
+            warn(&format!(
+                "pharos: video keep account cache verdict=failed reason=another_account owner={user} error={e} retry=next_claim"
+            ));
+        }
+        Ok(())
+    }
+
+    fn pending_cleanup(&self) -> Result<Vec<String>, String> {
+        pending_cleanups()
+    }
+
+    fn retry_cleanup(&self, signing_in: &str) {
+        let pending = match pending_cleanups() {
+            Ok(pending) => pending,
+            Err(e) => {
+                warn(&format!("pharos: video keep cleanup not retried error={e}"));
+                return;
+            }
+        };
+        for user in pending {
+            // The account signed in again is retried too: its marker goes
+            // only when its delete settles, and its new downloads wait for
+            // that (`cleared_first`), so neither drops the other.
+            info(&format!(
+                "pharos: video keep account cache verdict=retried reason={} owner={user}",
+                if user == signing_in {
+                    "signed_in_again"
+                } else {
+                    "cleanup_pending"
+                }
+            ));
+            // Already listed: a failed write leaves it listed.
+            let _ = self.forget_account(&user);
+        }
+    }
+
+    fn inventory_error(&self) -> Option<String> {
+        // A failed read is tried again here, so storage that recovered
+        // lets the next claim go on without a reload.
+        if INDEX_UNREADABLE.with(|u| u.borrow_mut().take()).is_some() {
+            LIST.with(|cell| *cell.borrow_mut() = None);
+        }
+        with_list(|_| ());
+        INDEX_UNREADABLE.with(|u| u.borrow().clone())
+    }
+
+    fn forget_record(&self, user: &str, item: &str) {
+        // The bytes go with the account's whole cache (`forget_account`),
+        // the one owner of that delete: a per-file delete spawned here
+        // could run after the account signed in again and take its new
+        // files.
+        let Some(record) = with_list(|l| take(l, user, item)) else {
+            return;
+        };
+        match save() {
+            Ok(()) => info(&format!(
+                "pharos: video keep record forgotten item={item} reason=another_account owner={user}"
+            )),
+            // Put back: removed only in memory, a reload would bring it
+            // back Ready over a cache already cleared. Still listed, it
+            // leaves the claim incomplete, and the next claim tries again.
+            Err(e) => {
+                warn(&format!(
+                    "pharos: video keep record kept item={item} reason=save_failed owner={user} error={e}"
+                ));
+                with_list(|l| l.push(record));
+            }
+        }
+    }
+
+    fn owners(&self) -> Vec<String> {
+        with_list(|l| {
+            let mut users: Vec<String> = l.iter().map(|v| v.user.clone()).collect();
+            users.sort();
+            users.dedup();
+            users
+        })
     }
 
     fn start(&self, request: KeepVideoRequest) -> Result<(), KeepVideoRefusal> {

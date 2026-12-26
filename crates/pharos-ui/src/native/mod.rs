@@ -65,6 +65,7 @@ mod offline_art_web;
 pub mod offline_device;
 pub mod offline_library;
 pub mod offline_names;
+pub mod offline_progress;
 pub mod offline_start;
 pub mod offline_ui;
 pub mod offline_video;
@@ -92,6 +93,7 @@ pub use platform::use_server_proxy;
 mod platform;
 pub mod playback;
 pub mod playback_settings;
+pub mod playlists;
 pub mod ports;
 /// For the non-native player's `<video>` (V455).
 pub use platform::lift_cues_as_shown;
@@ -154,6 +156,7 @@ pub mod style_picker;
 mod subs_web;
 pub mod subtitle_look;
 pub mod subtitles;
+pub mod tile_menu;
 pub mod together;
 pub mod together_view;
 // The device token and its user in one file (android.rs keeps it; builds on
@@ -166,8 +169,10 @@ pub(crate) mod test_dir;
 pub mod track_follow;
 pub mod trail;
 pub mod turn;
+// 051 G2: Up next by itself, Still watching?, the sleep timer.
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod turn_web;
+pub mod unattended;
 pub mod wait;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod xr_web;

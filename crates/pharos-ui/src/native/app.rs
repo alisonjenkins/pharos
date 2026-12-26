@@ -92,8 +92,8 @@ use super::versions;
 use super::views::{
     open_route, reveal_palette_row, Busy, ErrorNote, FirstLoad, FlashNote, GroupEndedNote, Hits,
     HomeView, LoadError, LoadFailure, Loading, MarkFavorite, MarkPlayed, Nav, PaletteView,
-    PlayFailure, PlayFromStart, PlaybackFailure, SearchBox, Shell, SignInView, StartFailure,
-    StatusView, StoredMark, TitleView, PALETTE_INPUT,
+    PlayFailure, PlayFromStart, PlaybackFailure, RemoveResume, SearchBox, Shell, SignInView,
+    StartFailure, StatusView, StoredMark, TitleView, PALETTE_INPUT,
 };
 use super::watch_view::{
     split_position, text_track_id, total_ms, Control, Controls, Skip, UpNextCard, VideoQueueView,
@@ -158,6 +158,12 @@ pub fn Root() -> Element {
     use_context_provider(|| StageCtx(stage));
     // An audiobook's minute sleep timer outlives the per-part player.
     use_context_provider(|| super::audiobook::SleepTimer(Signal::new(None)));
+    // Playback with nobody watching (051 G2): the sleep timer and the count
+    // of episodes played by themselves outlive each item's player, and the
+    // account's next-episode switch is read once for all of them.
+    use_context_provider(|| super::unattended::Sleep(Signal::new(None)));
+    use_context_provider(|| super::unattended::Unattended(Signal::new(0)));
+    use_context_provider(|| super::unattended::NextEpisodeAuto(Signal::new(None)));
     // The TV remote's Back at the first page closes the player still
     // floating there before it leaves the app.
     use_hook(move || {
@@ -288,6 +294,15 @@ pub fn Root() -> Element {
 /// page (spec 020 FR-001): the page stays and the stage plays the item.
 /// `asked` is a navigation someone made, not the queue or a group moving on:
 /// such a play opens full once it mounts as a video (B1411).
+/// A sign-in this app made itself succeeded: the account it learns next
+/// may claim the downloads on the device (051 FR-803). Another tab's
+/// sign-in, or a resume, never does.
+fn note_sign_in_made_here(reply: &SignInReply) {
+    if super::machine::sign_in_error(reply).is_none() {
+        super::offline_video::note_fresh_sign_in();
+    }
+}
+
 fn plays_in_place(mut stage: Signal<Stage>, to: &Route, asked: bool) -> bool {
     if !matches!(to, Route::Watch(_)) || !stage.peek().compact_shown() {
         return false;
@@ -2000,20 +2015,262 @@ const FLASH_MS: u32 = 7000;
 pub(super) struct Flash {
     line: Signal<Option<Notice>>,
     generation: Signal<u32>,
+    /// What the line's Undo puts back, while it shows one (051 FR-401).
+    undo: Signal<Option<UndoResume>>,
+}
+
+/// How long a line with an Undo stays up (051 FR-401).
+const UNDO_MS: u32 = 5000;
+
+/// A title taken off Continue watching or listening, and what the server
+/// says the Remove cleared: what the flash line's Undo sends back. The
+/// server takes it only while that Remove is still the latest thing to
+/// happen to the title, so an Undo never writes over newer progress.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct UndoResume {
+    pub(super) id: ItemRef,
+    pub(super) removal: pharos_client::api::ResumeRemoval,
+    pub(super) name: String,
+    pub(super) rail: &'static str,
+    /// The signed-in session that removed it ([`Machine::session`]): an
+    /// Undo is sent only from that same session, never on behalf of whoever
+    /// signs in after. A reconnect starts a new session too, so it also
+    /// takes the Undo away: the safe side.
+    pub(super) session: u32,
 }
 
 impl Flash {
-    pub(super) fn say(mut self, text: String, error: bool) {
+    fn new() -> Self {
+        Self {
+            line: Signal::new(None),
+            generation: Signal::new(0),
+            undo: Signal::new(None),
+        }
+    }
+
+    pub(super) fn say(self, text: String, error: bool) {
+        self.show(Notice { text, error }, None, FLASH_MS);
+    }
+
+    /// A line with an Undo that puts `undo` back, up for [`UNDO_MS`].
+    pub(super) fn offer_undo(self, text: String, undo: UndoResume) {
+        platform::info(&format!(
+            "pharos: flash undo offered item={} rail={} position_ms={}",
+            undo.id, undo.rail, undo.removal.position_ms
+        ));
+        self.show(Notice { text, error: false }, Some(undo), UNDO_MS);
+    }
+
+    /// Takes the line down at once (its Undo was pressed).
+    fn clear(mut self) {
         let this = self.generation.peek().wrapping_add(1);
         self.generation.set(this);
-        self.line.set(Some(Notice { text, error }));
-        spawn(async move {
-            platform::sleep_ms(FLASH_MS).await;
+        self.line.set(None);
+        self.undo.set(None);
+    }
+
+    fn show(mut self, line: Notice, undo: Option<UndoResume>, ms: u32) {
+        let this = self.generation.peek().wrapping_add(1);
+        self.generation.set(this);
+        self.line.set(Some(line));
+        self.undo.set(undo);
+        // Not the caller's scope: a menu that said it has closed by now,
+        // and its tasks with it.
+        spawn_forever(async move {
+            platform::sleep_ms(ms).await;
             if self.generation.try_peek().is_ok_and(|g| *g == this) {
                 self.line.set(None);
+                self.undo.set(None);
             }
         });
     }
+}
+
+/// Sets where `id` resumes for the signed-in user: what Remove from
+/// Continue watching (0, no removal) and its Undo (the cleared position and
+/// the removal it reverses) send.
+type SendResume = Rc<
+    dyn Fn(
+        ItemRef,
+        u64,
+        Option<pharos_client::api::ResumeRemoval>,
+        CallInfo,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                    Output = Result<pharos_client::api::ResumeSet, ClientError>,
+                >,
+            >,
+        >,
+    >,
+>;
+
+fn send_resume(api: Signal<Option<NativeApi>>) -> SendResume {
+    Rc::new(move |id, position_ms, undo, call| {
+        let api = api.peek().clone()?;
+        Some(Box::pin(async move {
+            api.set_resume_position(&call, id, position_ms, undo).await
+        }))
+    })
+}
+
+/// Takes a title off Continue watching or listening (051 FR-401): the
+/// server clears its resume position, the rails reload, and the flash line
+/// offers an Undo with the position it had. A refusal says so.
+fn remove_resume_handler(
+    send: SendResume,
+    machine: Signal<Machine>,
+    flash: Flash,
+    mut marks: Signal<u32>,
+) -> EventHandler<super::views::ResumeRemoval> {
+    EventHandler::new(move |r: super::views::ResumeRemoval| {
+        let Some(sent) = send(r.id, 0, None, call("tile_menu", "remove_resume")) else {
+            return;
+        };
+        let session = machine.peek().session();
+        // The menu or title page that asked may be gone before the answer
+        // (the rail reloads around it); a scoped task would die with it.
+        spawn_forever(async move {
+            let result = sent.await;
+            let settled = settle_session(machine, session, result);
+            marks += 1;
+            // The line names the title: one answered after the account that
+            // asked was signed out is not shown to whoever is signed in now,
+            // nor written while signed out (the session id stays the same
+            // until the next sign-in resumes).
+            if !still_signed_in(&machine.peek(), session) {
+                let now = machine.peek().session();
+                platform::info(&format!(
+                    "pharos: resume remove verdict=notice_dropped reason=other_session item={} removed_in={session} current={now} ok={}",
+                    r.id,
+                    settled.is_ok()
+                ));
+                return;
+            }
+            match settled {
+                Ok(set) => {
+                    platform::info(&format!(
+                        "pharos: resume remove verdict=removed item={} kind={:?} rail={} shown_ms={} before_ms={}",
+                        r.id, r.kind, r.rail, r.position_ms, set.removal.position_ms
+                    ));
+                    let line = removed_line(&r.name, r.rail);
+                    // Already off the rail (another device removed it, or
+                    // it finished): nothing to put back.
+                    if set.removal.position_ms == 0 {
+                        flash.say(line, false);
+                        return;
+                    }
+                    flash.offer_undo(
+                        line,
+                        UndoResume {
+                            id: r.id,
+                            removal: set.removal,
+                            name: r.name,
+                            rail: r.rail,
+                            session,
+                        },
+                    );
+                }
+                Err(e) => {
+                    platform::warn(&format!(
+                        "pharos: resume remove verdict=failed item={} rail={} error={e}",
+                        r.id, r.rail
+                    ));
+                    flash.say(format!("Couldn't remove {}: {e}", r.name), true);
+                }
+            }
+        });
+    })
+}
+
+/// The Undo on the flash line: puts the title's old position back, so it
+/// returns to its place on the rail.
+fn undo_resume_handler(
+    send: SendResume,
+    machine: Signal<Machine>,
+    flash: Flash,
+    mut marks: Signal<u32>,
+) -> EventHandler<UndoResume> {
+    EventHandler::new(move |u: UndoResume| {
+        flash.clear();
+        let session = machine.peek().session();
+        if session != u.session {
+            platform::info(&format!(
+                "pharos: resume remove verdict=undo_refused reason=other_session item={} removed_in={} current={session}",
+                u.id, u.session
+            ));
+            return;
+        }
+        let Some(sent) = send(
+            u.id,
+            u.removal.position_ms,
+            Some(u.removal),
+            call("flash", "undo_remove_resume"),
+        ) else {
+            return;
+        };
+        // The flash line that held the Undo is cleared above, so a task
+        // scoped to it would never run.
+        spawn_forever(async move {
+            let result = sent.await;
+            // Played or removed again since: the newer place stands.
+            let moved_on = matches!(
+                &result,
+                Err(ClientError::Api {
+                    kind: "notPermitted",
+                    ..
+                })
+            );
+            let settled = settle_session(machine, session, result);
+            marks += 1;
+            match settled {
+                Ok(_) => platform::info(&format!(
+                    "pharos: resume remove verdict=undone item={} rail={} position_ms={}",
+                    u.id, u.rail, u.removal.position_ms
+                )),
+                Err(_) if moved_on => {
+                    platform::info(&format!(
+                        "pharos: resume remove verdict=undo_refused reason=moved_on item={} rail={}",
+                        u.id, u.rail
+                    ));
+                    if still_signed_in(&machine.peek(), session) {
+                        flash.say(
+                            format!(
+                                "{} was played or removed again since, so it stays as it is.",
+                                u.name
+                            ),
+                            true,
+                        );
+                    }
+                }
+                Err(e) => {
+                    platform::warn(&format!(
+                        "pharos: resume remove verdict=undo_failed item={} rail={} error={e}",
+                        u.id, u.rail
+                    ));
+                    if still_signed_in(&machine.peek(), session) {
+                        flash.say(format!("Couldn't put back {}: {e}", u.name), true);
+                    }
+                }
+            }
+        });
+    })
+}
+
+/// Whether the session a call was sent in is still the one signed in: the
+/// same session, and not signed out since. A reconnect keeps both.
+fn still_signed_in(machine: &Machine, session: u32) -> bool {
+    machine.session() == session && machine.had_session()
+}
+
+/// What the flash line says once a title is off its rail.
+pub(super) fn removed_line(name: &str, rail: &str) -> String {
+    let from = match rail {
+        "continue_listening" => "Continue listening",
+        _ => "Continue watching",
+    };
+    format!("Removed {name} from {from}.")
 }
 
 /// Which of an item's marks a [`mark_handler`] stores.
@@ -2205,6 +2462,9 @@ pub(crate) fn use_me<A: Clone + 'static, M: Clone + 'static>(
                 return Stamped { session, me: None };
             }
             on_me(&me);
+            // Places played offline wait for a known user: the kick when the
+            // session came found none, so send them now (spec 051 FR-102).
+            super::offline_progress::kick();
             Stamped {
                 session,
                 me: Some(me),
@@ -2243,6 +2503,20 @@ fn NativeApp(route: Route) -> Element {
     // The session `api` came from, with the token it was resumed with: set
     // and cleared with `api`, read only by `use_me`.
     let mut session = use_signal(|| None::<Session<NativeApi>>);
+    // Playback with nobody watching keeps account state at the root (051
+    // G2): the sign-in screen showing means that account's session ended,
+    // and its switch, count and sleep timer go with it.
+    {
+        let auto = try_use_context::<super::unattended::NextEpisodeAuto>();
+        let count = try_use_context::<super::unattended::Unattended>();
+        let sleep = try_use_context::<super::unattended::Sleep>();
+        let at_sign_in = use_memo(move || matches!(machine.read().phase(), Phase::SignIn { .. }));
+        use_effect(move || {
+            if at_sign_in() {
+                super::unattended::account_ended(auto, count, sleep);
+            }
+        });
+    }
     let mut task = use_signal(|| None::<dioxus::core::Task>);
     let mut started = use_signal(|| None::<u32>);
     // A connection attempt that has not answered in a while (a tunnel, where
@@ -2261,10 +2535,24 @@ fn NativeApp(route: Route) -> Element {
     let scan = use_signal(crate::views::scan_progress::ScanView::default);
     use_context_provider(|| crate::views::scan_progress::ScanWatch(scan));
     super::live::use_live_updates(api, marks, library_rev, scan);
-    let flash = Flash {
-        line: use_signal(|| None),
-        generation: use_signal(|| 0),
-    };
+    // Places played from a download are sent when the server is reached,
+    // and the rails fetch again once it answers (spec 051 FR-102, FR-104).
+    use_hook(move || {
+        super::offline_progress::install(
+            move || api.peek().clone(),
+            move || {
+                let mut marks = marks;
+                let next = marks.peek().wrapping_add(1);
+                marks.set(next);
+            },
+        );
+    });
+    use_effect(move || {
+        if api.read().is_some() {
+            super::offline_progress::kick();
+        }
+    });
+    let flash = use_hook(Flash::new);
     use_context_provider(|| flash);
     let mut offline = use_signal(|| None::<Rc<OfflineLibrary>>);
     let offline_shown = use_memo(move || offline.read().is_some());
@@ -2403,6 +2691,8 @@ fn NativeApp(route: Route) -> Element {
             super::offline_device::library_switched();
             offline.set(None);
             if reason == "connected" {
+                // Places played meanwhile go to the server (FR-102).
+                super::offline_progress::kick();
                 back_online.set(true);
                 spawn(async move {
                     platform::sleep_ms(BACK_ONLINE_MS).await;
@@ -2551,6 +2841,17 @@ fn NativeApp(route: Route) -> Element {
             stored,
         ))
     });
+    // 051 FR-401: Remove from Continue watching, and the flash line's Undo.
+    let resume_send = use_hook(|| send_resume(api));
+    let remove_send = resume_send.clone();
+    use_context_provider(|| {
+        RemoveResume(remove_resume_handler(remove_send, machine, flash, marks))
+    });
+    let undo_resume = use_hook(|| undo_resume_handler(resume_send, machine, flash, marks));
+    // 051 FR-404: the Add to playlist dialog, drawn here so an add outlives
+    // the menu or row that asked for it.
+    let playlist_pick = use_context_provider(|| super::playlists::PlaylistPick(Signal::new(None)));
+    use_context_provider(|| super::playlists::PlaylistRev(Signal::new(0)));
     let search = Search {
         text: use_signal(String::new),
         find: use_signal(Find::default),
@@ -2634,6 +2935,11 @@ fn NativeApp(route: Route) -> Element {
             // Nor may Back draw them the last user's Home or titles.
             if let Some(revisit) = revisit.as_mut() {
                 revisit.forget();
+            }
+            // Nor the flash line, which can name the last user's title
+            // (Removed … from Continue watching) and hold its Undo.
+            if flash.line.peek().is_some() || flash.undo.peek().is_some() {
+                flash.clear();
             }
             if !names.peek().is_empty() {
                 names.write().clear();
@@ -2896,7 +3202,25 @@ fn NativeApp(route: Route) -> Element {
                     ErrorNote { message }
                 }
                 if let Some(line) = flash.line.read().clone() {
-                    FlashNote { text: line.text, error: line.error }
+                    FlashNote {
+                        text: line.text,
+                        error: line.error,
+                        // Offered only to the session that removed it: a
+                        // sign-out, sign-in or reconnect takes it away.
+                        undo: flash
+                            .undo
+                            .read()
+                            .as_ref()
+                            .is_some_and(|u| u.session == machine.read().session()),
+                        on_undo: move |_| {
+                            // Taken out first: an `if let` on the peek would
+                            // hold its borrow while the handler clears it.
+                            let undo = flash.undo.peek().clone();
+                            if let Some(u) = undo {
+                                undo_resume.call(u);
+                            }
+                        },
+                    }
                 }
                 Screen { route: route.clone() }
                 StageView {}
@@ -2910,6 +3234,9 @@ fn NativeApp(route: Route) -> Element {
                 }
                 if (report_open.0)() {
                     ReportScreen {}
+                }
+                if let Some(request) = (playlist_pick.0)() {
+                    super::playlists::PlaylistPicker { key: "{request.items.len()}-{request.name}", request }
                 }
             }
         };
@@ -2960,12 +3287,16 @@ fn NativeApp(route: Route) -> Element {
                     machine.write().apply(Event::SignInSubmitted);
                     spawn(async move {
                         let reply = platform::sign_in(&name, &password).await;
+                        note_sign_in_made_here(&reply);
                         machine.write().apply(Event::SignInAnswered(reply));
                     });
                 },
                 after: platform::offers_quick_connect().then(|| rsx! {
                     QuickConnectSignIn {
-                        on_signed_in: move |reply| machine.write().apply(Event::SignInAnswered(reply)),
+                        on_signed_in: move |reply: SignInReply| {
+                            note_sign_in_made_here(&reply);
+                            machine.write().apply(Event::SignInAnswered(reply));
+                        },
                     }
                 }),
             }
@@ -3232,6 +3563,7 @@ fn Screen(route: Route) -> Element {
         Route::Find => rsx! { FindScreen {} },
         Route::Together => rsx! { TogetherScreen {} },
         Route::TogetherGroup(id) => rsx! { InviteScreen { id } },
+        Route::Playlist(id) => rsx! { super::playlists::PlaylistScreen { id } },
         Route::NotFound(path) => rsx! { NotFoundView { path } },
     }
 }
@@ -3391,6 +3723,14 @@ enum Slot {
 }
 
 impl Slot {
+    /// The [`Stage::play`] this slot's player is, or will be once it starts.
+    fn play(self) -> Option<u32> {
+        match self {
+            Slot::Current { play, .. } | Slot::Next { play } => Some(play),
+            Slot::Outgoing(_) => None,
+        }
+    }
+
     fn class(self) -> &'static str {
         match self {
             Slot::Current { waiting: false, .. } => "pharos-stage-slot",
@@ -3432,6 +3772,116 @@ impl Slot {
 }
 
 type OnMedia = Box<dyn FnMut(MediaEvent)>;
+
+/// The sleep timer's end (051 FR-204): the sound fades out over
+/// [`SLEEP_FADE_MS`](super::unattended::SLEEP_FADE_MS), playback pauses, and
+/// the volume goes back to where it was for the next play. A pause is
+/// reported like the viewer's own, so the position is saved. In a group the
+/// group pauses, as the viewer's Pause would.
+/// Puts the level a sleep fade started from back when the fade ends, also
+/// when it is dropped unfinished.
+struct FadeRestore {
+    io: CopyValue<MediaIo>,
+    volume: f64,
+    muted: bool,
+    /// The fade reached its pause. Dropped before that (the player was
+    /// replaced mid-fade, as Up next playing on does), the stop is owed to
+    /// whatever plays next.
+    paused: bool,
+}
+
+impl Drop for FadeRestore {
+    fn drop(&mut self) {
+        if !self.paused {
+            super::unattended::owe_stop();
+        }
+        // The player's MediaIo may already be gone with it.
+        if let Ok(io) = self.io.try_read() {
+            io.set_volume(VIDEO_ID, self.volume, self.muted);
+            platform::info(&format!(
+                "pharos: sleep timer volume restored volume={} muted={}",
+                self.volume, self.muted
+            ));
+        } else {
+            platform::info(&format!(
+                "pharos: sleep timer volume restore skipped volume={} muted={} reason=player_gone",
+                self.volume, self.muted
+            ));
+        }
+    }
+}
+
+async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_app::AppSession>>) {
+    use super::unattended::{fade_volume, SLEEP_FADE_MS, SLEEP_FADE_STEPS};
+    let state = io.read().state(VIDEO_ID);
+    if state.paused {
+        // Paused here is not paused in the group: a group Play may already
+        // be scheduled to start this player, so the group still hears the
+        // stop (no fade: nothing is sounding).
+        if group.is_some_and(|g| g.pause_group()) {
+            platform::info(
+                "pharos: sleep timer paused by=group faded=false reason=already_paused_here",
+            );
+        } else {
+            platform::info("pharos: sleep timer pause skipped reason=already_paused");
+        }
+        return;
+    }
+    // The level comes back however the fade ends: paused, or cut off when
+    // the player unmounts mid-fade (the task is cancelled), so the next
+    // song is not left quiet.
+    let mut restore = FadeRestore {
+        io,
+        volume: state.volume,
+        muted: state.muted,
+        paused: false,
+    };
+    if !state.muted {
+        for step in 1..=SLEEP_FADE_STEPS {
+            io.read()
+                .set_volume(VIDEO_ID, fade_volume(state.volume, step), false);
+            platform::sleep_ms(SLEEP_FADE_MS / SLEEP_FADE_STEPS).await;
+        }
+    }
+    // An explicit pause: someone may have paused during the fade, and a
+    // toggle would then resume the group.
+    let by = match group {
+        Some(g) if g.pause_group() => "group",
+        _ => {
+            io.read().pause(VIDEO_ID);
+            "local"
+        }
+    };
+    restore.paused = true;
+    platform::info(&format!(
+        "pharos: sleep timer paused by={by} position_ms={} faded={}",
+        io.read().position_ms(VIDEO_ID),
+        !state.muted
+    ));
+}
+
+/// "Still watching?" answered Stop, or not answered at all (051 FR-203):
+/// the player stops as the Stop key does. It pauses, reports where it
+/// stopped (`stop`), leaves the full player and closes the stage, so the
+/// server's playback and its transcode end.
+fn stop_unwatched(
+    io: CopyValue<MediaIo>,
+    mut stage: Signal<Stage>,
+    nav: Nav,
+    stop: impl FnOnce(),
+    item: ItemRef,
+    reason: &'static str,
+) {
+    io.read().pause(VIDEO_ID);
+    stop();
+    if stage.peek().view == View::Full {
+        leave_player(nav);
+    }
+    stage.write().close();
+    platform::info(&format!(
+        "pharos: stage view=closed item={item} reason={reason}"
+    ));
+}
 
 /// The `reason` a queue move held for an audiobook's sleep timer logs.
 const SLEEP_TIMER_HOLD: &str = "sleep_timer";
@@ -4510,16 +4960,22 @@ fn ApproveDeviceScreen() -> Element {
 /// device's sound formats on each toggle, one save per device at a time.
 #[component]
 fn MyDevicesScreen() -> Element {
-    use super::my_devices::{with_saved, MyDevicesState, MyDevicesView};
+    use super::my_devices::{only_current, with_saved, without, MyDevicesState, MyDevicesView};
     let ctx = use_context::<Ctx>();
     let mut state = use_signal(|| MyDevicesState::Loading);
     let mut saving = use_signal(std::collections::BTreeSet::<String>::new);
     let mut problem = use_signal(|| None::<String>);
+    let mut notice = use_signal(|| None::<String>);
+    let mut signing_out = use_signal(|| false);
     // Counts connections. A call on a closed socket can hang instead of
     // failing, so a new connection drops every save still in flight: its
     // device can be changed again, and a late answer from the old one is
     // ignored.
     let mut connection = use_signal(|| 0u64);
+    // Counts changes to the list. A reload's answer is dropped when the
+    // list changed after it was asked (a later sign-out or save), so an
+    // older snapshot never brings back a device just signed out.
+    let mut listing = use_signal(|| 0u64);
     let report = move |e: &ClientError, what: &str| {
         if e.needs_sign_in() {
             let mut machine = ctx.machine;
@@ -4531,6 +4987,9 @@ fn MyDevicesScreen() -> Element {
     use_effect(move || {
         let api = ctx.api.read().clone();
         *connection.write() += 1;
+        // A sign-out asked on the old connection may never answer; its
+        // answer is ignored anyway, so the buttons come back.
+        signing_out.set(false);
         let dropped = std::mem::take(&mut *saving.write());
         if !dropped.is_empty() {
             platform::warn(&format!(
@@ -4547,6 +5006,7 @@ fn MyDevicesScreen() -> Element {
         // The old list's toggles would save on the new connection and then
         // be overwritten by this load's older snapshot; hide them meanwhile.
         state.set(MyDevicesState::Loading);
+        *listing.write() += 1;
         let loaded_on = *connection.peek();
         spawn(async move {
             let result = api.my_devices(&call("my_devices", "my_devices")).await;
@@ -4567,11 +5027,125 @@ fn MyDevicesScreen() -> Element {
             }
         });
     });
+    // Reloads the list after a sign-out, so it shows what the server holds.
+    let reload = move || {
+        let Some(api) = ctx.api.peek().clone() else {
+            return;
+        };
+        let loaded_on = *connection.peek();
+        let asked_at = *listing.peek();
+        spawn(async move {
+            let result = api.my_devices(&call("my_devices", "my_devices")).await;
+            if *connection.peek() != loaded_on || *listing.peek() != asked_at {
+                platform::info("my_devices: reload answered after the list changed; ignored");
+                return;
+            }
+            match result {
+                Ok(devices) => state.set(MyDevicesState::Loaded(devices)),
+                Err(e) => report(&e, "my devices"),
+            }
+        });
+    };
     rsx! {
         MyDevicesView {
             state: state(),
             saving: saving(),
             problem: problem(),
+            now_ms: platform::wall_clock_ms() as i64,
+            signing_out: signing_out(),
+            notice: notice(),
+            on_sign_out: move |device_id: String| {
+                let Some(api) = ctx.api.peek().clone() else {
+                    return;
+                };
+                if *signing_out.peek() {
+                    return;
+                }
+                signing_out.set(true);
+                problem.set(None);
+                notice.set(None);
+                let started_on = *connection.peek();
+                let name = match &*state.peek() {
+                    MyDevicesState::Loaded(d) => d
+                        .iter()
+                        .find(|d| d.id == device_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                spawn(async move {
+                    let result = api
+                        .sign_out_device(&call("my_devices", "sign_out_device"), &device_id)
+                        .await;
+                    // A new connection cleared the flag already, and may
+                    // have a sign-out of its own in flight.
+                    if *connection.peek() != started_on {
+                        platform::warn("my_devices: sign-out answered after the connection changed; ignored");
+                        return;
+                    }
+                    signing_out.set(false);
+                    match result {
+                        // Already gone is what was asked for.
+                        Ok(()) | Err(ClientError::Api { kind: "notFound", .. }) => {
+                            platform::info(&format!("my_devices: signed out device={device_id}"));
+                            let current = state.peek().clone();
+                            if let MyDevicesState::Loaded(devices) = current {
+                                state.set(MyDevicesState::Loaded(without(devices, &device_id)));
+                                *listing.write() += 1;
+                            }
+                            notice.set(Some(format!("Signed out {name}.")));
+                        }
+                        Err(e) => {
+                            report(&e, "sign out device");
+                            problem.set(Some(format!("Couldn't sign out {name}: {e}")));
+                            reload();
+                        }
+                    }
+                });
+            },
+            on_sign_out_others: move |()| {
+                let Some(api) = ctx.api.peek().clone() else {
+                    return;
+                };
+                if *signing_out.peek() {
+                    return;
+                }
+                signing_out.set(true);
+                problem.set(None);
+                notice.set(None);
+                let started_on = *connection.peek();
+                spawn(async move {
+                    let result = api
+                        .sign_out_other_devices(&call("my_devices", "sign_out_other_devices"))
+                        .await;
+                    if *connection.peek() != started_on {
+                        platform::warn("my_devices: sign-out of the others answered after the connection changed; ignored");
+                        return;
+                    }
+                    signing_out.set(false);
+                    match result {
+                        Ok(n) => {
+                            platform::info(&format!("my_devices: signed out other devices count={n}"));
+                            // The others are gone whatever a reload says
+                            // or whether it answers.
+                            let current = state.peek().clone();
+                            if let MyDevicesState::Loaded(devices) = current {
+                                state.set(MyDevicesState::Loaded(only_current(devices)));
+                                *listing.write() += 1;
+                            }
+                            notice.set(Some(match n {
+                                1 => "Signed out 1 other device.".to_owned(),
+                                n => format!("Signed out {n} other devices."),
+                            }));
+                        }
+                        Err(e) => {
+                            report(&e, "sign out other devices");
+                            problem.set(Some(format!("Couldn't sign out the other devices: {e}")));
+                        }
+                    }
+                    reload();
+                });
+            },
             on_change: move |(device_id, codecs): (String, Vec<String>)| {
                 let Some(api) = ctx.api.peek().clone() else {
                     return;
@@ -4600,6 +5174,7 @@ fn MyDevicesScreen() -> Element {
                             let current = state.peek().clone();
                             if let MyDevicesState::Loaded(devices) = current {
                                 state.set(MyDevicesState::Loaded(with_saved(devices, &device_id, codecs)));
+                                *listing.write() += 1;
                             }
                         }
                         Err(e) => {
@@ -5022,6 +5597,28 @@ fn PlaybackScreen() -> Element {
         playback_settings::SUBTITLE_MODE_PREF,
         "subtitle mode",
     );
+    let next_episode = use_account_pref(
+        ctx,
+        notice,
+        super::unattended::NEXT_EPISODE_PREF,
+        "next episode",
+    );
+    // The players read the switch from the app's copy: keep it in step with
+    // what this page shows (051 FR-201).
+    let next_auto = try_use_context::<super::unattended::NextEpisodeAuto>();
+    use_effect(move || {
+        let stored = next_episode.value.read().clone();
+        // Empty until read (or unset, which is on): the app's copy stands.
+        if stored.is_empty() {
+            return;
+        }
+        if let Some(mut auto) = next_auto.map(|n| n.0) {
+            let on = super::unattended::plays_next_by_itself(&stored);
+            if *auto.peek() != Some(on) {
+                auto.set(Some(on));
+            }
+        }
+    });
     let mut max_quality = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let mut subtitle_size = use_signal(stored_subtitle_size);
     let mut crossfade = use_signal(crossfade_seconds);
@@ -5040,6 +5637,10 @@ fn PlaybackScreen() -> Element {
             subtitle_mode: subtitle_mode.value.read().clone(),
             on_subtitle_mode: move |value: String| {
                 subtitle_mode.pick(ctx, notice, playback_settings::SUBTITLE_MODE_PREF, "subtitle mode", value)
+            },
+            next_episode: next_episode.value.read().clone(),
+            on_next_episode: move |value: String| {
+                next_episode.pick(ctx, notice, super::unattended::NEXT_EPISODE_PREF, "next episode", value)
             },
             episode_turn: episode_turn(),
             on_episode_turn: move |choice: EpisodeTurn| {
@@ -6444,6 +7045,22 @@ impl Playing {
     /// Keep `at_ms` on the device when this is a downloaded copy; false when
     /// the server's grant reports it instead.
     fn save_offline(&self, at_ms: u64) -> bool {
+        self.save_offline_as(at_ms, false, false)
+    }
+
+    /// [`Self::save_offline`] for a stop: also sent at once when the server
+    /// is there (spec 051 FR-102).
+    fn stop_offline(&self, at_ms: u64) -> bool {
+        self.save_offline_as(at_ms, false, true)
+    }
+
+    /// [`Self::save_offline`] for the end: the device keeps the copy's
+    /// place at the start, and the server is told it was watched.
+    fn finish_offline(&self) -> bool {
+        self.save_offline_as(0, true, true)
+    }
+
+    fn save_offline_as(&self, at_ms: u64, finished: bool, settled: bool) -> bool {
         let Some(save) = &self.offline else {
             return false;
         };
@@ -6454,8 +7071,9 @@ impl Playing {
             ));
             return true;
         }
-        save.store
-            .save_position(&save.user, &self.detail.item.id.to_string(), at_ms);
+        let item = self.detail.item.id.to_string();
+        save.store.save_position(&save.user, &item, at_ms);
+        super::offline_progress::record(&save.user, &item, at_ms, finished, settled);
         true
     }
 
@@ -6465,8 +7083,10 @@ impl Playing {
         let Some(save) = &self.offline else {
             return;
         };
-        save.store
-            .save_position(&save.user, &self.detail.item.id.to_string(), at_ms);
+        let item = self.detail.item.id.to_string();
+        save.store.save_position(&save.user, &item, at_ms);
+        // Sent when they are signed in again, never as the new owner.
+        super::offline_progress::record(&save.user, &item, at_ms, false, true);
     }
 
     /// Whether the player takes no more media events or lifecycle changes:
@@ -6671,6 +7291,12 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let Some(VideoQueueCtx(mut q, _)) = video_queue else {
             return;
         };
+        // Past here this play takes nothing more from the video queue. A
+        // song mounted ahead is not that play yet: its number may go to
+        // another item if it is dropped (CR #1618).
+        if let Slot::Current { play, .. } = slot {
+            ctx_stage.write().video_queue_heard(play);
+        }
         if group_view.peek().drives(id) {
             return;
         }
@@ -6734,6 +7360,9 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
         let mixing = mix_ctx.is_some_and(|m| m.0.peek().is_some());
         let rest = mixes::album_rest(mixing, rest);
         queue.write().started(id, rest, seed());
+        if let Some(play) = slot.play() {
+            ctx_stage.write().queue_heard(play);
+        }
         let q = queue.peek();
         platform::info(&format!(
             "pharos: queue started item={id} album_rest={} upcoming={} shuffled={}",
@@ -8022,6 +8651,62 @@ fn Player(
     });
     let mut up_next = use_signal(UpNext::default);
     let mut up_next_step = use_signal(|| UpNextStep::Hidden);
+    // Playback with nobody watching (051 G2, ADR 0168). Read when present:
+    // the root provides them, a test harness may not.
+    let unattended = try_use_context::<super::unattended::Unattended>();
+    let sleep_timer = try_use_context::<super::unattended::Sleep>();
+    let next_auto = try_use_context::<super::unattended::NextEpisodeAuto>();
+    // The card stays up past where it would have played on: waiting for a
+    // press (the switch is off) or asking "Still watching?".
+    let mut up_next_hold = use_signal(|| None::<super::unattended::UpNextMode>);
+    // "Still watching?" was asked on this episode, so it is counted once.
+    let still_asked = use_hook(|| Rc::new(Cell::new(false)));
+    // The card shows the question now, over the credits, before any hold:
+    // an input then is an answer too, and the card waits (ADR 0168).
+    let mut asking_shown = use_signal(|| false);
+    // The account's switch, read once for the app.
+    use_hook(move || {
+        let Some(mut auto) = next_auto.map(|n| n.0) else {
+            return;
+        };
+        if auto.peek().is_some() {
+            return;
+        }
+        let Some(api) = ctx.api.peek().clone() else {
+            return;
+        };
+        let machine = ctx.machine;
+        let asked_in = machine.peek().session();
+        spawn(async move {
+            match api
+                .pref(
+                    &call("playback", "next_episode_read"),
+                    super::unattended::NEXT_EPISODE_PREF,
+                )
+                .await
+            {
+                Ok(value) => {
+                    let stored = value
+                        .map(|v| String::from_utf8_lossy(&v).into_owned())
+                        .unwrap_or_default();
+                    let on = super::unattended::plays_next_by_itself(&stored);
+                    // Another account's answer, if the session changed
+                    // while it was asked: dropped, not kept for this one.
+                    let now = machine.peek().session();
+                    if now != asked_in {
+                        platform::info(&format!(
+                            "pharos: up next: switch read on={on} verdict=stale_dropped sent_in={asked_in} current={now}"
+                        ));
+                        return;
+                    }
+                    platform::info(&format!("pharos: up next: switch read on={on}"));
+                    auto.set(Some(on));
+                }
+                // Unknown stays on, the default; the next player asks again.
+                Err(e) => platform::warn(&format!("pharos: up next: switch not read error={e}")),
+            }
+        });
+    });
     // The group's queue entry the countdown belongs to: a group moving to
     // another entry of the same item keeps this player, not its Cancel.
     let up_next_entry = use_hook(|| Rc::new(RefCell::new(String::new())));
@@ -8314,7 +8999,7 @@ fn Player(
                 return;
             }
             let at = last_ms.get();
-            if p.save_offline(at) {
+            if p.stop_offline(at) {
                 return;
             }
             let Some(grant) = p.grant.borrow().clone() else {
@@ -8337,6 +9022,8 @@ fn Player(
         let stop = stop.clone();
         move || Rc::new(platform::on_page_hide(stop))
     });
+    // "Still watching?" stops as the Stop key does (051 FR-203).
+    let (stop_answered, stop_waited) = (stop.clone(), stop.clone());
     // A tab that goes hidden reports where it is, since closing it often
     // fires no pagehide; a page restored from the back/forward cache reports
     // again (B809).
@@ -8365,7 +9052,7 @@ fn Player(
                         return;
                     };
                     let at = last_ms.get();
-                    if p.save_offline(at) {
+                    if p.stop_offline(at) {
                         return;
                     }
                     let Some(grant) = p.grant.borrow().clone() else {
@@ -9105,7 +9792,7 @@ fn Player(
             // A stop at the end is how the server marks an item watched,
             // once, whether or not an earlier stop (page hide) went first.
             let at = total_ms(&media.peek(), p.detail.item.runtime_ms);
-            let grant = if p.save_offline(0) {
+            let grant = if p.finish_offline() {
                 None
             } else {
                 p.grant.borrow().clone()
@@ -9156,9 +9843,25 @@ fn Player(
         let autoplays = autoplay_after(grouped, start_paused) && !slot.is_next();
         let autoplay_checked = Rc::clone(&autoplay_checked);
         let media_now = Rc::clone(&media_now);
+        let mounted_ahead = slot.is_next();
         move |event: MediaEvent| {
             if p.is_retired(retiring.get()) {
                 return;
+            }
+            // An "End of this song" timer belongs to the song it was set
+            // on: another one playing drops it (051 FR-204).
+            if event == MediaEvent::Playing && !mounted_ahead {
+                if let Some(timer) = sleep_timer {
+                    timer.moved_to(playing_id);
+                }
+                // A sleep fade cut off when the last player went (Up next
+                // played on mid-fade): this one stops instead.
+                if super::unattended::take_owed_stop() {
+                    platform::info(&format!(
+                        "pharos: sleep timer stop carried item={playing_id} reason=player_replaced_mid_fade"
+                    ));
+                    spawn(fade_and_pause(io, session().filter(|s| s.drives())));
+                }
             }
             // The `autoplay` attribute fails silently when the browser
             // refuses it; a `play()` of our own at the first `canplay` reads
@@ -9317,6 +10020,15 @@ fn Player(
                 platform::info(&format!(
                     "pharos: queue advance skipped item={playing_id} reason={reason}"
                 ));
+                if reason == SLEEP_TIMER_HOLD {
+                    if let Some(timer) = sleep_timer {
+                        // A copy, not the signal's read guard: `fired`
+                        // writes the same signal.
+                        if let Some(set) = timer.ending_with(playing_id) {
+                            timer.fired(set, playing_id, io.read().position_ms(VIDEO_ID));
+                        }
+                    }
+                }
                 // Nothing moves on: a song mounted ahead goes.
                 let mut stage = stage;
                 let mounted = stage.peek().next.is_some();
@@ -9381,6 +10093,15 @@ fn Player(
             {
                 platform::set_speed(VIDEO_ID, want);
             }
+            if event == MediaEvent::Ended && up_next_to.get().is_none() && !music {
+                if let Some(timer) = sleep_timer {
+                    // A copy, not the signal's read guard: `fired` writes
+                    // the same signal.
+                    if let Some(set) = timer.ending_with(playing_id) {
+                        timer.fired(set, playing_id, state.position_ms);
+                    }
+                }
+            }
             if let Some(next) = up_next_to.get() {
                 let total = total_ms(&state, p.detail.item.runtime_ms);
                 let from = up_next_at(&p.detail.segments, total);
@@ -9423,14 +10144,93 @@ fn Player(
                 // Still at the old entry's end: the group has already moved
                 // on, so no countdown or end from there may move it again.
                 if up_next_reset.get().is_none() {
+                    use super::unattended::{asks, report, Outcome, UpNextMode};
                     let step = up_next.write().step(state.position_ms, from, total);
-                    if let Some(why) = up_next.peek().moves_on(step, event) {
-                        platform::info(&format!(
-                            "pharos: up next: playing {next} ({why}) at={}ms of={total}ms from={from:?}",
-                            state.position_ms
-                        ));
-                        advance(next);
-                        return;
+                    // A group moves on as it always has; the switch and the
+                    // question are one viewer's (051 FR-201, FR-202).
+                    let in_group = session().is_some_and(|s| s.drives());
+                    let count = unattended.map_or(0, |u| u.count());
+                    let auto = in_group || next_auto.is_none_or(|n| n.on());
+                    // Only asked while the switch is on: with it off nothing
+                    // plays on by itself (ADR 0168).
+                    let asking = auto && asks(count, in_group);
+                    let mode = UpNextMode::of(auto, asking);
+                    let held = *up_next_hold.peek();
+                    let shown = *asking_shown.peek();
+                    if step == UpNextStep::Hidden && held.is_some() {
+                        up_next_hold.set(None);
+                    }
+                    // Someone pressed something while it asked, held or
+                    // still over the credits: that is the answer. The card
+                    // then waits for their choice rather than play on.
+                    if (held == Some(UpNextMode::Asking) || (held.is_none() && shown)) && !asking {
+                        report(Outcome::Answered, playing_id, count, "answer=input");
+                        up_next_hold.set(Some(UpNextMode::Waiting));
+                    }
+                    let shows = asking && matches!(step, UpNextStep::Counting { .. });
+                    if shown != shows {
+                        asking_shown.set(shows);
+                    }
+                    if asking
+                        && matches!(step, UpNextStep::Counting { .. })
+                        && !still_asked.replace(true)
+                    {
+                        report(
+                            Outcome::Asked,
+                            playing_id,
+                            count,
+                            &format!("at_ms={}", state.position_ms),
+                        );
+                    }
+                    let sleeps_here = sleep_timer.and_then(|t| t.ending_with(playing_id));
+                    let moves = up_next.peek().moves_on(step, event);
+                    if let Some(why) = moves {
+                        if let (Some(set), Some(timer)) = (sleeps_here, sleep_timer) {
+                            // "End of this episode": it stops here and
+                            // nothing plays on (051 FR-204).
+                            timer.fired(set, playing_id, state.position_ms);
+                            up_next.write().cancel();
+                            up_next_step.set(UpNextStep::Hidden);
+                            spawn(fade_and_pause(io, session().filter(|s| s.drives())));
+                            return;
+                        }
+                        let hold_now = *up_next_hold.peek();
+                        match hold_now {
+                            Some(_) => {}
+                            None if mode == UpNextMode::Counting => {
+                                let count = unattended.map_or(0, |u| u.advanced());
+                                report(
+                                    Outcome::Played,
+                                    playing_id,
+                                    count,
+                                    &format!("reason={why}"),
+                                );
+                                platform::info(&format!(
+                                    "pharos: up next: playing {next} ({why}) at={}ms of={total}ms from={from:?}",
+                                    state.position_ms
+                                ));
+                                advance(next);
+                                return;
+                            }
+                            None => {
+                                let outcome = if mode == UpNextMode::Asking {
+                                    Outcome::Asked
+                                } else {
+                                    Outcome::Waited
+                                };
+                                platform::info(&format!(
+                                    "pharos: up next: held mode={} reason={why} at={}ms of={total}ms",
+                                    mode.label(),
+                                    state.position_ms
+                                ));
+                                // A question is counted once, when it first
+                                // shows: usually over the credits, before this.
+                                if outcome == Outcome::Waited || !still_asked.replace(true) {
+                                    report(outcome, playing_id, count, &format!("reason={why}"));
+                                }
+                                up_next_hold.set(Some(mode));
+                            }
+                        }
                     }
                     if *up_next_step.peek() != step {
                         up_next_step.set(step);
@@ -9623,6 +10423,31 @@ fn Player(
             if retiring.get() {
                 return;
             }
+            // Every control is the viewer's: someone is there (051 FR-202).
+            // A hover is the pointer moving over the seek bar, not a press,
+            // and does not count (ADR 0168).
+            let pressed = !matches!(control, Control::Hover(..));
+            let unattended_before = unattended.map_or(0, |u| u.count());
+            if let (Some(u), true) = (unattended, pressed) {
+                u.input("control");
+            }
+            // Any other control while it asks answers it (ADR 0168), also
+            // while the question shows before the hold.
+            let held = *up_next_hold.peek();
+            let shown = *asking_shown.peek();
+            if pressed
+                && (held == Some(super::unattended::UpNextMode::Asking)
+                    || (held.is_none() && shown))
+                && !matches!(control, Control::KeepWatching | Control::StopWatching)
+            {
+                super::unattended::report(
+                    super::unattended::Outcome::Answered,
+                    playing_id,
+                    unattended_before,
+                    "answer=input",
+                );
+                up_next_hold.set(Some(super::unattended::UpNextMode::Waiting));
+            }
             // A menu pick as the primary's stream, which the group names
             // (ADR-0089); one the primary lacks stays on this player.
             let to_group = |kind: activity::TrackKind, own: u32| {
@@ -9782,6 +10607,43 @@ fn Player(
                     seek_wait.set(None);
                     watch.0.borrow_mut().seeking(now_ms_u64());
                     io.read().seek_ms(VIDEO_ID, ms);
+                }
+                Control::KeepWatching => {
+                    use super::unattended::{report, Outcome};
+                    report(
+                        Outcome::Answered,
+                        playing_id,
+                        unattended_before,
+                        "answer=keep",
+                    );
+                    up_next_hold.set(None);
+                    if let Some(next) = up_next_to.get() {
+                        platform::info(&format!("pharos: up next: playing {next} (keep watching)"));
+                        advance(next);
+                    }
+                }
+                Control::StopWatching => {
+                    use super::unattended::{report, Outcome};
+                    report(
+                        Outcome::Answered,
+                        playing_id,
+                        unattended_before,
+                        "answer=stop",
+                    );
+                    up_next_hold.set(None);
+                    stop_unwatched(
+                        io,
+                        stage,
+                        nav,
+                        stop_answered.clone(),
+                        playing_id,
+                        "still_watching_stop",
+                    );
+                }
+                Control::Sleep(choice) => {
+                    if let Some(timer) = sleep_timer {
+                        timer.choose(choice, playing_id, "player");
+                    }
                 }
                 Control::CancelNext => {
                     let shared = session().is_some_and(|s| s.hold_next());
@@ -9994,6 +10856,102 @@ fn Player(
         }
     };
 
+    // "Still watching?" unanswered for STILL_WATCHING_WAIT_MS from where Up
+    // next would have played on: stop (051 FR-203). Each hold is its own
+    // wait, so an answer and a new question do not share one.
+    let still_wait = use_hook(|| Rc::new(Cell::new(0_u32)));
+    use_effect({
+        let (still_wait, stop) = (Rc::clone(&still_wait), stop_waited);
+        move || {
+            use super::unattended::{report, Outcome, UpNextMode, STILL_WATCHING_WAIT_MS};
+            let run = still_wait.get().wrapping_add(1);
+            still_wait.set(run);
+            if up_next_hold() != Some(UpNextMode::Asking) {
+                return;
+            }
+            let (still_wait, stop) = (Rc::clone(&still_wait), stop.clone());
+            spawn(async move {
+                platform::sleep_ms(STILL_WATCHING_WAIT_MS).await;
+                let count = unattended.map_or(0, |u| u.count());
+                // A key or press on the player since (it resets the count
+                // without a media event) is an answer too.
+                if still_wait.get() != run
+                    || *up_next_hold.peek() != Some(UpNextMode::Asking)
+                    || !super::unattended::asks(count, false)
+                {
+                    return;
+                }
+                report(
+                    Outcome::TimedOut,
+                    playing_id,
+                    count,
+                    &format!("waited_ms={STILL_WATCHING_WAIT_MS}"),
+                );
+                up_next_hold.set(None);
+                stop_unwatched(io, stage, nav, stop, playing_id, "still_watching_timeout");
+            });
+        }
+    });
+    // A minute sleep timer, waited out by the player on show; the next
+    // episode's or song's player takes the rest of the wait over (051
+    // FR-204). One that ran out with nothing playing is dropped, not fired.
+    use_effect({
+        let together = together.clone();
+        move || {
+            let Some(timer) = sleep_timer else {
+                return;
+            };
+            let Some(set) = timer.0() else {
+                return;
+            };
+            if !current {
+                return;
+            }
+            let Some(left) = set.left_ms(platform::wall_clock_ms()) else {
+                return;
+            };
+            if left == 0 {
+                platform::info(&format!(
+                    "pharos: ui_action sleep_timer lapsed={} item={playing_id}",
+                    set.token()
+                ));
+                let mut slot = timer.0;
+                slot.set(None);
+                return;
+            }
+            let together = together.clone();
+            spawn(async move {
+                platform::sleep_ms(u32::try_from(left).unwrap_or(u32::MAX)).await;
+                if *timer.0.peek() != Some(set) {
+                    return;
+                }
+                timer.fired(set, playing_id, io.read().position_ms(VIDEO_ID));
+                let group = together.current().filter(|s| s.drives());
+                fade_and_pause(io, group).await;
+            });
+        }
+    });
+    // "End of this song" holds the queue at this song's end as an
+    // audiobook's timer does; armed here only while it is this song's.
+    let sleep_armed = use_hook(|| Rc::new(Cell::new(false)));
+    use_effect({
+        let (book_stop, sleep_armed) = (book_stop.clone(), Rc::clone(&sleep_armed));
+        move || {
+            let ends = sleep_timer
+                .and_then(|t| t.0())
+                .is_some_and(|set| set.ends_with(playing_id));
+            if !audio || !current {
+                return;
+            }
+            if ends {
+                book_stop.arm(true);
+            } else if sleep_armed.get() {
+                book_stop.arm(false);
+            }
+            sleep_armed.set(ends);
+        }
+    });
+
     // The player on show answers track skips from anywhere in the page
     // (B562): a song's previous goes through `Control::Previous` like its
     // button, an episode's to the one before, and next is what the button
@@ -10112,7 +11070,19 @@ fn Player(
                     .is_some_and(|d| d.verdict == "unindexed");
                 w.card(seek_tick(), unindexed)
             }),
-        up_next: match (up_next_step(), upcoming.as_ref()) {
+        up_next: match (
+            match (up_next_step(), up_next_hold()) {
+                // Held past where it would have played on: the card stays,
+                // with nothing left to count.
+                (UpNextStep::Go, Some(_)) => UpNextStep::Counting {
+                    left_ms: 0,
+                    of_ms: 1,
+                    due_ms: 0,
+                },
+                (step, _) => step,
+            },
+            upcoming.as_ref(),
+        ) {
             (
                 UpNextStep::Counting {
                     left_ms,
@@ -10135,6 +11105,23 @@ fn Player(
                 )
                 .is_some_and(|from| from.credits);
                 card.pill = up_next_pill(credits, left_ms);
+                // Read, not peeked: an input that resets the count turns a
+                // question back into a countdown at once (051 FR-202).
+                let count = unattended.map_or(0, |u| (u.0)());
+                let in_group = session().is_some_and(|s| s.drives());
+                let auto = in_group || next_auto.is_none_or(|n| (n.0)().unwrap_or(true));
+                let asks_now = auto && super::unattended::asks(count, in_group);
+                card.mode = match up_next_hold() {
+                    // Answered by a press on the player: it waits for them.
+                    Some(super::unattended::UpNextMode::Asking) if !asks_now => {
+                        super::unattended::UpNextMode::Waiting
+                    }
+                    Some(held) => held,
+                    // Shown asking over the credits and answered by a press:
+                    // it waits too, rather than count down again.
+                    None if asking_shown() && !asks_now => super::unattended::UpNextMode::Waiting,
+                    None => super::unattended::UpNextMode::of(auto, asks_now),
+                };
                 // The decision line, once per way it is shown (038 FR-405/406).
                 let mode = match (view, card.pill) {
                     (View::Full, true) => "pill",
@@ -10196,6 +11183,11 @@ fn Player(
         version: p.version.clone(),
         speed: speed(),
         subtitle_delay_ms: subtitle_delay(),
+        // An "End of this episode" set on another item is not this one's.
+        sleep: sleep_timer
+            .and_then(|t| t.0())
+            .filter(|set| !set.stale_on(playing_id)),
+        sleep_word: super::unattended::item_word(p.kind == ItemKind::Episode, audio),
         quality: QualityView {
             manual: manual_cap,
             auto: auto_cap,
@@ -10402,7 +11394,13 @@ fn Player(
                     count: queue.read().upcoming().len(),
                     open: dock(),
                 }),
-                up_next_in: controls.up_next.as_ref().map(|card| card.seconds),
+                // Only a countdown has seconds to show; a card that waits or
+                // asks stays on the full player.
+                up_next_in: controls
+                    .up_next
+                    .as_ref()
+                    .filter(|card| card.mode == super::unattended::UpNextMode::Counting)
+                    .map(|card| card.seconds),
             }
             // Only the slot in sight: a song handing over shows one queue.
             if audio && dock() && in_sight {
@@ -11532,10 +12530,7 @@ mod tests {
             });
             let stored: Stored = use_signal(|| None);
             let marks = use_signal(|| 0u32);
-            let flash = Flash {
-                line: use_signal(|| None),
-                generation: use_signal(|| 0),
-            };
+            let flash = use_hook(Flash::new);
             let handler = use_hook(|| {
                 let send: SendMark = Rc::new(|_, _, _| {
                     let answer = ANSWER.with(|a| a.borrow_mut().take())?;
@@ -11599,6 +12594,185 @@ mod tests {
             offline_video::forget_user();
             now
         }
+    }
+
+    /// 051 FR-401, V1582: Remove sends 0 and the flash line offers an Undo
+    /// carrying the old position; the Undo sends that position back and
+    /// takes the line down. Disarm check: with `offer_undo` swapped for
+    /// `say`, no Undo is held and the second half fails.
+    #[test]
+    fn remove_from_continue_watching_offers_an_undo_that_sends_the_old_place() {
+        use pharos_client::api::ResumeRemoval;
+        #[allow(non_upper_case_globals)]
+        const ServerCleared: ResumeRemoval = ResumeRemoval {
+            position_ms: 1_500_000,
+            last_played_at: 77,
+            played: false,
+            play_count: 0,
+        };
+        type Parts = (
+            EventHandler<super::super::views::ResumeRemoval>,
+            EventHandler<UndoResume>,
+            Flash,
+            Signal<u32>,
+            Signal<Machine>,
+        );
+        type Sent = Vec<(ItemRef, u64, Option<ResumeRemoval>, String)>;
+        thread_local! {
+            static SENT: RefCell<Sent> = const { RefCell::new(Vec::new()) };
+            static PARTS: RefCell<Option<Parts>> = const { RefCell::new(None) };
+        }
+        fn root() -> Element {
+            let machine = use_signal(|| {
+                let mut m = app_machine();
+                m.apply(Event::Resumed { epoch: 0 });
+                m
+            });
+            let marks = use_signal(|| 0u32);
+            let flash = use_hook(Flash::new);
+            let send: SendResume = use_hook(|| {
+                Rc::new(|id, position_ms, undo, call: CallInfo| {
+                    SENT.with(|s| {
+                        s.borrow_mut()
+                            .push((id, position_ms, undo, call.ui_action.clone()))
+                    });
+                    // The server had moved on from what the rail showed:
+                    // the Undo puts back what it cleared, not the tile's.
+                    let removal = match undo {
+                        None => ServerCleared,
+                        Some(_) => ResumeRemoval {
+                            position_ms: 0,
+                            last_played_at: 77,
+                            played: false,
+                            play_count: 0,
+                        },
+                    };
+                    Some(Box::pin(async move {
+                        Ok(pharos_client::api::ResumeSet {
+                            position_ms,
+                            removal,
+                        })
+                    }) as _)
+                })
+            });
+            let remove = use_hook(|| remove_resume_handler(send.clone(), machine, flash, marks));
+            let undo = use_hook(|| undo_resume_handler(send.clone(), machine, flash, marks));
+            PARTS.with(|p| p.replace(Some((remove, undo, flash, marks, machine))));
+            rsx! { div {} }
+        }
+        let id: ItemRef = "7".parse().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let (remove, undo, flash, marks, machine) = PARTS.with(|p| p.borrow_mut().take()).unwrap();
+        let session = dom.in_runtime(|| machine.peek().session());
+        let settle = |dom: &mut VirtualDom, want: u32| {
+            rt.block_on(async {
+                for _ in 0..200 {
+                    if dom.in_runtime(|| *marks.peek()) >= want {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(20),
+                        dom.wait_for_work(),
+                    )
+                    .await;
+                    dom.render_immediate_to_vec();
+                }
+            });
+        };
+        dom.in_runtime(|| {
+            remove.call(super::super::views::ResumeRemoval {
+                id,
+                kind: ItemKind::Movie,
+                name: "Film A".into(),
+                position_ms: 1_200_000,
+                rail: "continue_watching",
+            })
+        });
+        platform::take_info_lines();
+        settle(&mut dom, 1);
+        // The host's timers do not wait, so the line is down again by now:
+        // its log line says what it offered.
+        let lines = platform::take_info_lines();
+        assert!(
+            lines.iter().any(|l| l
+                == "pharos: flash undo offered item=7 rail=continue_watching position_ms=1500000"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("resume remove verdict=removed item=7")),
+            "{lines:?}"
+        );
+
+        dom.in_runtime(|| {
+            undo.call(UndoResume {
+                id,
+                removal: ServerCleared,
+                name: "Film A".into(),
+                rail: "continue_watching",
+                session: session + 1,
+            })
+        });
+        // An Undo from another session than the one that removed it sends
+        // nothing.
+        let lines = platform::take_info_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("verdict=undo_refused reason=other_session item=7")),
+            "{lines:?}"
+        );
+        assert_eq!(SENT.with(|s| s.borrow().len()), 1);
+        dom.in_runtime(|| {
+            undo.call(UndoResume {
+                id,
+                removal: ServerCleared,
+                name: "Film A".into(),
+                rail: "continue_watching",
+                session,
+            })
+        });
+        settle(&mut dom, 2);
+        assert_eq!(dom.in_runtime(|| flash.undo.peek().clone()), None);
+        assert_eq!(
+            removed_line("Film A", "continue_watching"),
+            "Removed Film A from Continue watching."
+        );
+        assert_eq!(
+            SENT.with(|s| s.borrow().clone()),
+            vec![
+                (id, 0, None, "remove_resume".to_owned()),
+                (
+                    id,
+                    1_500_000,
+                    Some(ServerCleared),
+                    "undo_remove_resume".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// CR (#1600 review 3): a Remove or Undo answered while signed out, or
+    /// in a later session, writes no flash line: the session id alone stays
+    /// the same from a sign-out until the next sign-in resumes.
+    /// Disarm check: with `still_signed_in` comparing the ids alone, the
+    /// signed-out case answers true.
+    #[test]
+    fn a_reply_counts_only_in_the_session_still_signed_in() {
+        let mut m = app_machine();
+        m.apply(Event::Resumed { epoch: 0 });
+        let session = m.session();
+        assert!(still_signed_in(&m, session));
+        assert!(!still_signed_in(&m, session + 1));
+        m.apply(Event::SessionNeedsSignIn { session });
+        assert_eq!(m.session(), session, "the id has not moved");
+        assert!(!still_signed_in(&m, session), "signed out");
     }
 
     /// CR 4638660942: only an accepted resume notes a newer server's

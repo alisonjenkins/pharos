@@ -21,25 +21,25 @@ Schema and migration numbers come from the merge queue when a task needs one.
 
 ## G1 — Your place follows you
 
-- [ ] T051-100 Reproduce: play a download with the server unreachable, reconnect, and show that the server's position did not move. Record that no signal shows it.
-- [ ] T051-101 Add `pharos_offline_progress_total{outcome}` and the client log line; assert both and watch them fail when disarmed.
-- [ ] T051-102 Device-side record of offline plays that survives a restart (FR-101), shared by web and phone.
-- [ ] T051-103 Server accepts dated records and keeps the newer (FR-102, FR-103); `just test-postgres`.
-- [ ] T051-104 ADR 0167: how positions saved offline are merged.
-- [ ] T051-105 Send on reconnect and refresh the rails (FR-102, FR-104).
+- [x] T051-100 Reproduce: play a download with the server unreachable, reconnect, and show that the server's position did not move. Record that no signal shows it.
+- [x] T051-101 Add `pharos_offline_progress_total{outcome}` and the client log line; assert both and watch them fail when disarmed.
+- [x] T051-102 Device-side record of offline plays that survives a restart (FR-101), shared by web and phone.
+- [x] T051-103 Server accepts dated records and keeps the newer (FR-102, FR-103); `just test-postgres`.
+- [x] T051-104 ADR 0167: how positions saved offline are merged.
+- [x] T051-105 Send on reconnect and refresh the rails (FR-102, FR-104).
 - [ ] T051-106 Kobo reports reading position and marks read (FR-105). Install on a Kobo only on Alison's go.
 - [ ] T051-107 "Furthest place" offer when opening a book (FR-106).
 - [ ] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
 
 ## G2 — Playback with nobody watching
 
-- [ ] T051-200 Reproduce: Up Next advances with the old pref off; nothing asks after three episodes. Name the existing Up Next signal.
-- [ ] T051-201 Extend `pharos_up_next_total{outcome}` with `waited`, `asked`, `answered`, `timed_out`; test and disarm.
-- [ ] T051-202 "Play the next episode by itself" in Settings → Playback, read by the native player (FR-201). Retire or wire the old pane's switch so only one exists.
-- [ ] T051-203 Still watching: count, ask, stop (FR-202, FR-203), with ADR 0168 for the rule.
-- [ ] T051-204 Sleep timer for video in the settings sheet (FR-204, FR-205).
-- [ ] T051-205 Sleep timer for music in the queue panel (FR-204, FR-205). No change to the listen view.
-- [ ] T051-206 Keep the screen on for lyrics, karaoke and the visualiser on web, phone and TV (FR-206). On-TV check on Alison's go.
+- [x] T051-200 Reproduce: Up Next advances with the old pref off; nothing asks after three episodes. Name the existing Up Next signal.
+- [x] T051-201 Extend `pharos_up_next_total{outcome}` with `waited`, `asked`, `answered`, `timed_out`; test and disarm.
+- [x] T051-202 "Play the next episode by itself" in Settings → Playback, read by the native player (FR-201). Retire or wire the old pane's switch so only one exists.
+- [x] T051-203 Still watching: count, ask, stop (FR-202, FR-203), with ADR 0168 for the rule.
+- [x] T051-204 Sleep timer for video in the settings sheet (FR-204, FR-205).
+- [x] T051-205 Sleep timer for music in the queue panel (FR-204, FR-205). No change to the listen view.
+- [x] T051-206 Keep the screen on for lyrics, karaoke and the visualiser on web, phone and TV (FR-206). On-TV check on Alison's go (not done yet).
 
 ## G3 — Player extras
 
@@ -55,10 +55,10 @@ panel from spec 038; T051-302 added only its `from` label (T051-300).
 ## G4 — Home and browse
 
 - [ ] T051-400 Signal first: `ui_action` for menu actions, `pharos_resume_removed_total`, `pharos_playlist_total{action}`.
-- [ ] T051-401 Remove from Continue watching and Continue listening, with Undo (FR-401).
-- [ ] T051-402 Tile menu on right click and the Menu key; same actions on the title page (FR-402). TV check on Alison's go.
-- [ ] T051-403 [ALISON] A touch gesture for the tile menu (FR-403).
-- [ ] T051-404 Hand-made playlists (FR-404).
+- [x] T051-401 Remove from Continue watching and Continue listening, with Undo (FR-401).
+- [x] T051-402 Tile menu on right click and the Menu key; same actions on the title page (FR-402). TV check on Alison's go (not done yet).
+- [x] T051-403 [ALISON] A touch gesture for the tile menu (FR-403). No answer by the build (2026-12-21): the spec's default stands, the menu's actions on the title page.
+- [x] T051-404 Hand-made playlists (FR-404).
 - [ ] T051-405 Language selects from what the library holds (FR-405).
 
 ## G5 — Books, audiobooks and the Kobo
@@ -91,10 +91,10 @@ panel from spec 038; T051-302 added only its `from` label (T051-300).
 
 ## G8 — Account
 
-- [ ] T051-800 Signal first: `pharos_session_revoked_total{by}` and the audit line.
-- [ ] T051-801 Devices list with app and last used (FR-801).
-- [ ] T051-802 Sign out one device and all others, with ADR 0169 (FR-802).
-- [ ] T051-803 What the signed-out device does with its downloads (FR-803).
+- [x] T051-800 Signal first: `pharos_session_revoked_total{by}` and the audit line.
+- [x] T051-801 Devices list with app and last used (FR-801).
+- [x] T051-802 Sign out one device and all others, with ADR 0169 (FR-802).
+- [x] T051-803 What the signed-out device does with its downloads (FR-803).
 
 ## G9 — Approved product changes (Alison, 2026-12-13)
 
