@@ -52,6 +52,95 @@ impl NextEpisodeAuto {
     }
 }
 
+/// Who wants the screen kept on (051 FR-206), by view: gapless playback
+/// mounts the next song's view, paused, beside the playing one, so one
+/// view letting go must not release another's want. The screen stays on
+/// while any view wants it.
+#[derive(Debug, Default)]
+pub struct WakeWants {
+    wants: std::collections::BTreeMap<u64, &'static str>,
+    next_id: u64,
+}
+
+impl WakeWants {
+    /// A new view's id.
+    pub fn join(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// `id` wants the screen on for `reason`, or no longer (`None`).
+    /// Returns the platform's new want when it changed: `Some(None)` to
+    /// release, `Some(Some(r))` to hold, `None` when nothing changes.
+    pub fn set(&mut self, id: u64, reason: Option<&'static str>) -> Option<Option<&'static str>> {
+        let before = self.effective();
+        match reason {
+            Some(r) => {
+                self.wants.insert(id, r);
+            }
+            None => {
+                self.wants.remove(&id);
+            }
+        }
+        let after = self.effective();
+        (before != after).then_some(after)
+    }
+
+    fn effective(&self) -> Option<&'static str> {
+        self.wants.values().next().copied()
+    }
+}
+
+thread_local! {
+    static WAKE_WANTS: std::cell::RefCell<WakeWants> = std::cell::RefCell::default();
+}
+
+/// This view's want of the screen kept on, `None` when it lets go; the
+/// platform hears only a change in what all the views want together.
+pub fn want_screen_on(id: u64, reason: Option<&'static str>) {
+    if let Some(want) = WAKE_WANTS.with(|w| w.borrow_mut().set(id, reason)) {
+        platform::keep_screen_on(want);
+    }
+}
+
+/// A view's id for [`want_screen_on`].
+pub fn screen_wake_id() -> u64 {
+    WAKE_WANTS.with(|w| w.borrow_mut().join())
+}
+
+/// The signed-in account ended (sign-out, a refused session, another
+/// account signing in): the switch, the count and any armed sleep timer
+/// were that account's, so they go with it. The next player reads the new
+/// account's switch.
+pub fn account_ended(
+    auto: Option<NextEpisodeAuto>,
+    count: Option<Unattended>,
+    sleep: Option<Sleep>,
+) {
+    let (mut had_switch, mut had_count, mut had_timer) = (false, false, false);
+    if let Some(mut a) = auto.map(|a| a.0) {
+        had_switch = a.peek().is_some();
+        if had_switch {
+            a.set(None);
+        }
+    }
+    if let Some(mut c) = count.map(|c| c.0) {
+        had_count = *c.peek() > 0;
+        if had_count {
+            c.set(0);
+        }
+    }
+    if let Some(mut t) = sleep.map(|t| t.0) {
+        had_timer = t.peek().is_some();
+        if had_timer {
+            t.set(None);
+        }
+    }
+    platform::info(&format!(
+        "pharos: up next: account ended switch_cleared={had_switch} count_cleared={had_count} sleep_timer_cleared={had_timer}"
+    ));
+}
+
 /// How many episodes in a row Up next has played by itself since the
 /// viewer last pressed, clicked, tapped or typed anything in the player.
 /// Kept by the app root, as each episode mounts a player of its own.
@@ -105,8 +194,10 @@ pub enum UpNextMode {
 
 impl UpNextMode {
     /// The mode for this episode's card.
+    /// "Still watching?" is only asked when the switch is on: with it off
+    /// nothing plays on by itself, so there is nothing to ask (ADR 0168).
     pub fn of(auto_next: bool, asking: bool) -> Self {
-        if asking {
+        if auto_next && asking {
             Self::Asking
         } else if auto_next {
             Self::Counting
@@ -300,6 +391,11 @@ impl SleepSet {
         })
     }
 
+    /// An "End of this …" timer set on another item than `item`.
+    pub fn stale_on(&self, item: ItemRef) -> bool {
+        self.choice == SleepChoice::EndOfItem && self.item != item
+    }
+
     /// Whether this timer stops playback at the end of `item`.
     pub fn ends_with(&self, item: ItemRef) -> bool {
         self.choice == SleepChoice::EndOfItem && self.item == item
@@ -328,6 +424,32 @@ impl Sleep {
             set.map_or_else(|| "off".to_owned(), |s| s.token())
         ));
         self.0.set(set);
+    }
+
+    /// The armed timer, copied out of the signal, so no read guard is held
+    /// while the caller writes it (`fired`, `moved_to`).
+    pub fn armed(self) -> Option<SleepSet> {
+        *self.0.peek()
+    }
+
+    /// The armed timer when it stops at the end of `item`.
+    pub fn ending_with(self, item: ItemRef) -> Option<SleepSet> {
+        self.armed().filter(|set| set.ends_with(item))
+    }
+
+    /// `item` started playing: an "End of this …" timer set on another item
+    /// is dropped, so it never shows as armed for this one. Minute timers
+    /// carry on.
+    pub fn moved_to(mut self, item: ItemRef) {
+        let Some(set) = self.armed().filter(|set| set.stale_on(item)) else {
+            return;
+        };
+        platform::info(&format!(
+            "pharos: ui_action sleep_timer cleared={} item={} reason=item_changed now={item}",
+            set.token(),
+            set.item
+        ));
+        self.0.set(None);
     }
 
     /// The timer fired on `item`: logged once, then cleared.
@@ -383,7 +505,8 @@ pub fn QueueSleep(playing: Option<ItemRef>) -> Element {
     let Some(timer) = try_use_context::<Sleep>() else {
         return rsx! {};
     };
-    let set = timer.0();
+    // An "End of this song" set on another song is not this song's.
+    let set = timer.0().filter(|s| playing.is_some_and(|p| !s.stale_on(p)));
     let current = set.map_or(SleepChoice::Off, |s| s.choice);
     rsx! {
         div { class: "pharos-queue-sleep",
@@ -442,7 +565,38 @@ mod tests {
         assert_eq!(UpNextMode::of(true, false), UpNextMode::Counting);
         assert_eq!(UpNextMode::of(false, false), UpNextMode::Waiting);
         assert_eq!(UpNextMode::of(true, true), UpNextMode::Asking);
-        assert_eq!(UpNextMode::of(false, true), UpNextMode::Asking);
+        assert_eq!(UpNextMode::of(false, true), UpNextMode::Waiting);
+    }
+
+    #[test]
+    fn an_end_of_item_timer_is_stale_on_another_item_and_a_minute_timer_never() {
+        let (a, b) = (ItemRef::Real(1), ItemRef::Real(2));
+        let end = SleepSet {
+            choice: SleepChoice::EndOfItem,
+            item: a,
+            ends_at_ms: None,
+        };
+        assert!(!end.stale_on(a));
+        assert!(end.stale_on(b));
+        let mins = SleepSet {
+            choice: SleepChoice::Minutes(30),
+            item: a,
+            ends_at_ms: Some(1_800_000.0),
+        };
+        assert!(!mins.stale_on(b));
+    }
+
+    /// Gapless playback: the next song's paused view letting go must not
+    /// release the playing song's want (051 FR-206).
+    #[test]
+    fn one_view_letting_go_keeps_another_views_wake() {
+        let mut w = WakeWants::default();
+        let (playing, ahead) = (w.join(), w.join());
+        assert_eq!(w.set(playing, Some("listen")), Some(Some("listen")));
+        assert_eq!(w.set(ahead, None), None);
+        assert_eq!(w.set(ahead, Some("listen")), None);
+        assert_eq!(w.set(playing, None), None);
+        assert_eq!(w.set(ahead, None), Some(None));
     }
 
     /// The server counts these strings; a renamed one lands in `unknown`.
