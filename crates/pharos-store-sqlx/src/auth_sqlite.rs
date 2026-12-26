@@ -666,4 +666,50 @@ impl TokenStore for SqliteStore {
         .map_err(map_sqlx)?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
+
+    #[tracing::instrument(skip(self, token))]
+    async fn set_token_client(&self, token: &str, client: &str) -> AuthResult<()> {
+        sqlx::query("UPDATE auth_tokens SET client = ?1 WHERE token_hash = ?2")
+            .bind(crate::auth_token::clamp_client(client))
+            .bind(crate::auth_token::hash(token))
+            .execute(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, token))]
+    async fn touch_token(&self, token: &str, at_unix_secs: i64) -> AuthResult<()> {
+        sqlx::query(
+            "UPDATE auth_tokens SET last_used_at = ?1 \
+             WHERE (token_hash = ?2 \
+                    OR token_hash = (SELECT parent_hash FROM auth_tokens WHERE token_hash = ?2)) \
+             AND (last_used_at IS NULL OR last_used_at < ?1)",
+        )
+        .bind(at_unix_secs)
+        .bind(crate::auth_token::hash(token))
+        .execute(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(user.id = %user.0.simple()))]
+    async fn sessions_for(&self, user: UserId) -> AuthResult<Vec<pharos_core::SessionRecord>> {
+        let rows: Vec<crate::auth_token::SessionRow> = sqlx::query_as(
+            "SELECT device_id, client, created_at, last_used_at FROM auth_tokens \
+             WHERE user_id = ?1 AND (scope IS NULL OR scope = ?2) AND parent_hash IS NULL \
+             AND (expires_at IS NULL OR expires_at > ?3) \
+             AND substr(device_id, 1, length(?4)) <> ?4 \
+             ORDER BY created_at DESC",
+        )
+        .bind(user.0.as_bytes().to_vec())
+        .bind(TokenScope::Full.to_stored())
+        .bind(now_unix_secs())
+        .bind(pharos_core::API_KEY_DEVICE_PREFIX)
+        .fetch_all(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(crate::auth_token::fold_sessions(rows))
+    }
 }
