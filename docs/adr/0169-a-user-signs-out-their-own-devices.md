@@ -32,11 +32,16 @@ them, from Settings → Devices, over the native API:
   device with no live sign-in, so the call reveals nothing about other
   accounts.
 - `Session.signOutOtherDevices()` revokes every session token of the account
-  but the caller's, sparing API keys (the same rule as a password change), and
-  answers how many devices went.
+  but the caller's, sparing API keys (the same rule as a password change) and
+  the caller's own media and manage tokens, and answers how many devices went.
 - Both go through the existing revoke paths, so media tokens go with their
-  parent in the same statement and every open connection of a revoked device
-  closes on the announcement, at once.
+  parent in the same statement. The count, the metric and the audit line come
+  from the rows the delete itself returned (`RETURNING`), so two racing
+  revokes never both count one device.
+- Every token is checked on every call, so a revoked device's next call is
+  refused on any replica. Its open native connections close at once only on
+  the replica that took the request: the revocation announcement is
+  in-process. A connection held on another replica closes at its next call.
 - The device list (`Session.myDevices`, `TokenStore::sessions_for`) holds only
   devices with a live, full-scope, parentless token that is not an API key, and
   shows each one's app and last use. The app is recorded at sign-in from a
