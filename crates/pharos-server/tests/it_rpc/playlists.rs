@@ -6,7 +6,7 @@
 use pharos_api::pharos_capnp::{
     done, error, item_id, playlist_entries_result, playlist_result, playlists_result, session,
 };
-use pharos_core::{MediaItem, MediaKind, MediaStore as _, PlaylistStore as _};
+use pharos_core::{MediaItem, MediaKind, MediaStore as _, PlaylistStore as _, UserStore as _};
 
 use crate::common::Fixture;
 use crate::telemetry::{connect, counter, session_for, subscriber, Captured};
@@ -14,6 +14,7 @@ use crate::telemetry::{connect, counter, session_for, subscriber, Captured};
 const SONG_A: u64 = 7201;
 const SONG_B: u64 = 7202;
 const BOOK: u64 = 7203;
+const HIDDEN_SONG: u64 = 7204;
 
 async fn seed(fx: &Fixture) {
     for (id, name, kind) in [
@@ -231,6 +232,22 @@ async fn a_playlist_round_trips_in_order() {
 async fn refusals_store_nothing_and_say_why() {
     let fx = crate::common::seed_rich().await;
     seed(&fx).await;
+    // A song only in the second library, which the guest may not open.
+    fx.state
+        .stores
+        .put(MediaItem {
+            id: HIDDEN_SONG,
+            path: "/libB/music/Hidden Song.bin".into(),
+            title: "Hidden Song".into(),
+            kind: MediaKind::Audio,
+            probe: pharos_core::MediaProbe {
+                album: Some("Hidden Album".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let logs = Captured::default();
     let _log = tracing::subscriber::set_default(subscriber(&logs));
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
@@ -256,6 +273,39 @@ async fn refusals_store_nothing_and_say_why() {
             req.get().init_ctx();
             req.get().set_name("Folder");
             req.get().init_items(1).get(0).set_synth(424_242);
+            let reply = req.send().promise.await.unwrap();
+            assert_eq!(
+                info(reply.get().unwrap().get_result().unwrap()),
+                Err("invalid: items".to_owned())
+            );
+            assert!(list(&guest).await.is_empty());
+            // An album whose every song the guest may not open adds
+            // nothing, so it is refused rather than answered as a change.
+            // Only the first library from here on; the song is in the second.
+            fx.state
+                .stores
+                .set_policy(
+                    fx.user_id,
+                    pharos_core::UserPolicy {
+                        enable_all_folders: false,
+                        enabled_folders: vec![fx.lib_a_wire.clone()],
+                        ..pharos_core::UserPolicy::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let pharos_jellyfin_api::dto::WireId::Synth(hidden) =
+                pharos_jellyfin_api::dto::WireId::parse(&pharos_jellyfin_api::dto::album_id_for(
+                    "Hidden Album",
+                ))
+                .unwrap()
+            else {
+                panic!("an album id is synthetic");
+            };
+            let mut req = playlists(&guest).create_request();
+            req.get().init_ctx();
+            req.get().set_name("Hidden");
+            req.get().init_items(1).get(0).set_synth(hidden);
             let reply = req.send().promise.await.unwrap();
             assert_eq!(
                 info(reply.get().unwrap().get_result().unwrap()),
@@ -312,13 +362,14 @@ async fn refusals_store_nothing_and_say_why() {
         )
     };
     assert_eq!(n("create", "invalid_name"), 1);
-    assert_eq!(n("create", "invalid_items"), 2);
+    assert_eq!(n("create", "invalid_items"), 3);
     assert_eq!(n("add", "not_found"), 2);
     let text = logs.text();
     assert!(
         text.contains("playlist call refused")
             && text.contains(&format!("item={BOOK} reason=book"))
-            && text.contains("reason=not_album"),
+            && text.contains("reason=not_album")
+            && text.contains("reason=no_visible_songs"),
         "{text}"
     );
 }

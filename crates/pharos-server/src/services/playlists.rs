@@ -258,6 +258,11 @@ async fn resolve_items(
                     .iter()
                     .filter(|i| i.kind == MediaKind::Audio)
                     .collect();
+                // An album whose every song this user may not open adds
+                // nothing: refused, not answered as a change (CR #1618).
+                if songs.is_empty() {
+                    return Err(invalid(format!("item={synth} reason=no_visible_songs")));
+                }
                 songs.sort_by_key(|i| {
                     (
                         i.probe.disc_number.unwrap_or(1),
