@@ -1557,7 +1557,12 @@ pub fn PosterTile(
     let mut hold = use_signal(TileHold::default);
     // 051 FR-402: the tile's menu, by right click or the Menu key; never
     // drawn on the tile itself (B1340).
-    let offered = super::tile_menu::use_menu_offered() && !read;
+    // Never a menu with nothing in it (a library or person tile, or a kind
+    // this app does not know): it would hold no control to focus (CR).
+    let queues = super::tile_menu::use_queues();
+    let offered = super::tile_menu::use_menu_offered()
+        && !read
+        && !super::tile_menu::actions(&item, rail, queues).is_empty();
     let mut menu = use_signal(|| None::<MenuAt>);
     let tile_id = super::tile_menu::tile_id(item.id, rail);
     let close_to = tile_id.clone();
