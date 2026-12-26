@@ -26,14 +26,23 @@ carries `readAt` and the store keeps the newest, V1131).
 ## Decision
 
 We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
-60) and merge each record by **when it was played**:
+54) and merge each record by **when it was played**:
 
 - `at` is the device's unix ms at the moment of the place. The server reads
   it to the second; 0 means now, a time ahead of the server's clock counts
   as now, so a fast clock cannot outrank every later play.
-- Under the per-(user, item) write lock, the record is kept only when `at`
-  is strictly newer than the item's `last_played_at`. Otherwise nothing is
-  stored and the answer is `older` with the state held (V1569).
+- The record is kept only when `at` is strictly newer than the item's
+  `last_played_at`. The comparison is made in the store's write itself
+  (`UserDataStore::record_offline_play`, one conditional upsert), not read
+  and then written, so a play another replica stores meanwhile is never
+  overwritten. Otherwise nothing is stored and the answer is `older` with
+  the state held (V1569).
+- A finished record put at now (no time, or one ahead of the server's
+  clock) over a row already finished counts no second play: it cannot be
+  told from its own retry after a lost answer, whose time moves to a later
+  now. The store checks this in the same conditional write
+  (`OfflinePlay.at_moved`), so a retry on another replica that overlaps
+  the first cannot count twice either.
 - A kept record is stored as a stop would be: past the played threshold, or
   `finished` from the device, marks it played (count + 1, place cleared);
   otherwise the place is the resume point. A place under the minimum resume
@@ -50,7 +59,9 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
 - The device keeps at most one record per (user, item), the newest, in a
   plain-text queue shared by every client (`pharos_client::offline_progress`),
   at most 200, sent oldest first, and only while the user it was played as
-  is signed in.
+  is signed in. A sign-in on another account's credentials makes the owner
+  unknown until it is learned on the new link, and the replay runs beside
+  the app's own calls, never inside their time limit.
 
 ## Consequences
 
@@ -58,7 +69,8 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   client having to know what the server holds.
 - A device with a wrong clock can still misorder its own records against
   other devices' plays; the clamp to now bounds the damage to "counts as
-  now".
+  now". A device whose clock runs ahead and that watches a finished item
+  again offline does not add to its play count.
 - The minimum resume point and the played threshold stay the server's, so
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
