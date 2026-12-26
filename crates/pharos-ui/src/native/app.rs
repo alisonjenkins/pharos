@@ -3384,10 +3384,17 @@ struct FadeRestore {
     io: CopyValue<MediaIo>,
     volume: f64,
     muted: bool,
+    /// The fade reached its pause. Dropped before that (the player was
+    /// replaced mid-fade, as Up next playing on does), the stop is owed to
+    /// whatever plays next.
+    paused: bool,
 }
 
 impl Drop for FadeRestore {
     fn drop(&mut self) {
+        if !self.paused {
+            super::unattended::owe_stop();
+        }
         // The player's MediaIo may already be gone with it.
         if let Ok(io) = self.io.try_read() {
             io.set_volume(VIDEO_ID, self.volume, self.muted);
@@ -3418,10 +3425,11 @@ async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_ap
     // The level comes back however the fade ends: paused, or cut off when
     // the player unmounts mid-fade (the task is cancelled), so the next
     // song is not left quiet.
-    let _restore = FadeRestore {
+    let mut restore = FadeRestore {
         io,
         volume: state.volume,
         muted: state.muted,
+        paused: false,
     };
     if !state.muted {
         for step in 1..=SLEEP_FADE_STEPS {
@@ -3439,6 +3447,7 @@ async fn fade_and_pause(io: CopyValue<MediaIo>, group: Option<Rc<super::group_ap
             "local"
         }
     };
+    restore.paused = true;
     platform::info(&format!(
         "pharos: sleep timer paused by={by} position_ms={} faded={}",
         io.read().position_ms(VIDEO_ID),
@@ -9192,6 +9201,14 @@ fn Player(
             if event == MediaEvent::Playing && !mounted_ahead {
                 if let Some(timer) = sleep_timer {
                     timer.moved_to(playing_id);
+                }
+                // A sleep fade cut off when the last player went (Up next
+                // played on mid-fade): this one stops instead.
+                if super::unattended::take_owed_stop() {
+                    platform::info(&format!(
+                        "pharos: sleep timer stop carried item={playing_id} reason=player_replaced_mid_fade"
+                    ));
+                    spawn(fade_and_pause(io, session().filter(|s| s.drives())));
                 }
             }
             // The `autoplay` attribute fails silently when the browser

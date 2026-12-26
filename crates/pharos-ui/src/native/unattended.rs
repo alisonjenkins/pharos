@@ -108,6 +108,36 @@ pub fn screen_wake_id() -> u64 {
     WAKE_WANTS.with(|w| w.borrow_mut().join())
 }
 
+/// How long a cut-off fade's stop waits for the next player: the episode
+/// Up next plays on to starts within this, and a play the viewer starts
+/// much later is theirs, not the timer's.
+pub const STOP_OWED_FOR_MS: f64 = 60_000.0;
+
+thread_local! {
+    static STOP_OWED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// A fired sleep timer's fade was cut off before its pause (the player was
+/// replaced, as Up next playing on mid-fade does): the next player to play
+/// stops instead (051 FR-204).
+pub fn owe_stop() {
+    STOP_OWED.with(|o| o.set(Some(platform::wall_clock_ms())));
+    platform::info("pharos: sleep timer stop owed reason=fade_cut_off");
+}
+
+/// Whether a stop is owed, clearing it: the player that takes it stops.
+pub fn take_owed_stop() -> bool {
+    owed_at(
+        STOP_OWED.with(std::cell::Cell::take),
+        platform::wall_clock_ms(),
+    )
+}
+
+/// Whether a stop owed since `since` still holds at `now_ms`.
+fn owed_at(since: Option<f64>, now_ms: f64) -> bool {
+    since.is_some_and(|at| now_ms - at <= STOP_OWED_FOR_MS)
+}
+
 /// The signed-in account ended (sign-out, a refused session, another
 /// account signing in): the switch, the count and any armed sleep timer
 /// were that account's, so they go with it. The next player reads the new
@@ -118,6 +148,7 @@ pub fn account_ended(
     sleep: Option<Sleep>,
 ) {
     let (mut had_switch, mut had_count, mut had_timer) = (false, false, false);
+    let had_owed = take_owed_stop();
     if let Some(mut a) = auto.map(|a| a.0) {
         had_switch = a.peek().is_some();
         if had_switch {
@@ -137,7 +168,7 @@ pub fn account_ended(
         }
     }
     platform::info(&format!(
-        "pharos: up next: account ended switch_cleared={had_switch} count_cleared={had_count} sleep_timer_cleared={had_timer}"
+        "pharos: up next: account ended switch_cleared={had_switch} count_cleared={had_count} sleep_timer_cleared={had_timer} owed_stop_cleared={had_owed}"
     ));
 }
 
@@ -597,6 +628,18 @@ mod tests {
         assert_eq!(w.set(ahead, Some("listen")), None);
         assert_eq!(w.set(playing, None), None);
         assert_eq!(w.set(ahead, None), Some(None));
+    }
+
+    /// A cut-off fade's stop is taken once, by the next player.
+    #[test]
+    fn an_owed_stop_is_taken_once() {
+        assert!(!take_owed_stop());
+        owe_stop();
+        assert!(take_owed_stop());
+        assert!(!take_owed_stop());
+        // A play long after is the viewer's own.
+        assert!(owed_at(Some(0.0), STOP_OWED_FOR_MS));
+        assert!(!owed_at(Some(0.0), STOP_OWED_FOR_MS + 1.0));
     }
 
     /// The server counts these strings; a renamed one lands in `unknown`.
