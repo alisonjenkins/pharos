@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pharos_api::pharos_capnp::{bootstrap, session};
 use pharos_client::api::{ItemRef, MediaToken};
+use pharos_client::offline_progress::{self, PendingPlay};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use super::cache::{self, Cache, Download, MusicPending, OfflineSummary, MIN_FREE_BYTES};
@@ -21,6 +22,7 @@ use super::error::ContentError;
 use super::id::NodeId;
 use super::net::{self, Closed, NativeCatalogue};
 use super::node::{Node, Urls};
+use super::offline_queue::{self, Store};
 use super::prefetch::{Downloader, ResolveError, Resolver, Tuning};
 use super::token;
 use super::tree;
@@ -78,6 +80,8 @@ struct Shared {
     /// playing and paused reports are skipped, so a slow server never piles
     /// them up in front of the car's browsing.
     progress_queued: AtomicBool,
+    /// Places played offline, waiting for the server (ADR-0167).
+    pending: Store,
 }
 
 impl Shared {
@@ -121,6 +125,9 @@ enum Op {
     Node(NodeId),
     Book(ItemRef),
     Progress(ItemRef, u64, tree::Progress),
+    /// Send the places played offline to the server (ADR-0167): the phone is
+    /// back online.
+    FlushProgress,
     Search(String),
     SignOut,
     Reload,
@@ -137,6 +144,7 @@ impl Op {
             Op::Node(id) => format!("node {id}"),
             Op::Book(a) => format!("book {a}"),
             Op::Progress(id, at, p) => format!("progress {} {id} at_ms={at}", p.label()),
+            Op::FlushProgress => "send offline progress".into(),
             Op::Search(q) => format!("search {q:?}"),
             Op::SignOut => "sign out".into(),
             Op::Reload => "reload credentials".into(),
@@ -309,6 +317,7 @@ impl Library {
             }),
             changed: Condvar::new(),
             progress_queued: AtomicBool::new(false),
+            pending: Store::in_dir(token_path.parent().unwrap_or_else(|| Path::new(""))),
         });
         if token::load(token_path)?.is_some() {
             log::info!("device token found at {}", token_path.display());
@@ -329,6 +338,7 @@ impl Library {
                     token_path,
                     shared: for_worker,
                     link: None,
+                    synced: None,
                     qc: None,
                     qc_gen: 0,
                     qc_approved: Arc::default(),
@@ -403,7 +413,9 @@ impl Library {
 
     /// Tells the server, without waiting, that the track `media_id` is at
     /// `at_ms`, so the phone and any other device resume there. Offline, the
-    /// report is dropped: the position kept on this phone covers it.
+    /// place is kept on this phone and sent when the server is reachable
+    /// again, merged by when it was played (ADR-0167): see
+    /// [`Library::queue_offline`].
     pub fn progress(
         &self,
         media_id: &str,
@@ -414,8 +426,9 @@ impl Library {
             return Err(ContentError::BadId(format!("{media_id} is not a track")));
         };
         if !self.online.load(Ordering::SeqCst) {
+            let outcome = self.queue_offline(id, at_ms, p);
             log::info!(
-                "car progress {} {id} at_ms={at_ms}: outcome=skipped_offline",
+                "car progress {} {id} at_ms={at_ms}: outcome={outcome}",
                 p.label()
             );
             return Ok(());
@@ -436,6 +449,28 @@ impl Library {
                 reply,
             })
             .map_err(|_| ContentError::WorkerGone)
+    }
+
+    /// Keeps a place reported while offline. Every tick is kept (the queue
+    /// holds the newest per item); only a pause or a stop is logged as a
+    /// record, so a long listen does not fill the log. The outcome names why
+    /// nothing was kept when nothing was.
+    fn queue_offline(&self, id: ItemRef, at_ms: u64, p: tree::Progress) -> &'static str {
+        let Some(user) = self.shared.pending.user() else {
+            return "skipped_offline_no_user";
+        };
+        let play = PendingPlay {
+            user,
+            item: id.to_string(),
+            position_ms: at_ms,
+            finished: false,
+            at_ms: i64::try_from(now_ms()).unwrap_or(i64::MAX),
+        };
+        if p != tree::Progress::Playing {
+            log::info!("{}", offline_progress::log_line(&play, "queued"));
+        }
+        self.shared.pending.queue(play);
+        "queued_offline"
     }
 
     /// Every part of the book `media_id` (an `album/` id) and the one to
@@ -846,9 +881,33 @@ impl Library {
 
     fn apply_online(&self) {
         let online = self.network_up.load(Ordering::SeqCst) && !super::fault::unreachable();
-        self.online.store(online, Ordering::SeqCst);
+        let was = self.online.swap(online, Ordering::SeqCst);
+        if online && !was {
+            self.send_offline_progress();
+        }
         if let Some(o) = self.offline.get() {
             o.downloader.set_online(online);
+        }
+    }
+
+    /// Asks the worker to send what was played offline, without waiting: the
+    /// phone just came back online. Nothing is asked for when nothing waits.
+    fn send_offline_progress(&self) {
+        if self.shared.pending.read().is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        tests::FLUSH_ASKED.with(|n| n.set(n.get() + 1));
+        let (reply, _) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd {
+                op: Op::FlushProgress,
+                reply,
+            })
+            .is_err()
+        {
+            log::warn!("offline progress not sent: the worker is gone");
         }
     }
 
@@ -935,6 +994,9 @@ struct Worker {
     token_path: PathBuf,
     shared: Arc<Shared>,
     link: Option<Link>,
+    /// The link whose user was learned and whose offline progress was sent:
+    /// a different connection (a reconnect, a new sign-in) does both again.
+    synced: Option<NativeCatalogue>,
     /// The QuickConnect poller, while one runs.
     qc: Option<tokio::task::JoinHandle<()>>,
     /// Names the current poller. Its events carry it, so one queued before a
@@ -1116,6 +1178,8 @@ impl Worker {
     ) -> Result<Out, ContentError> {
         if matches!(op, Op::SignOut) {
             self.link = None;
+            self.synced = None;
+            self.shared.pending.set_user(None);
             self.stop_sign_in();
             let ended = self.end_session("sign_out", None);
             self.shared.set_auth(AuthState::SignedOut);
@@ -1202,6 +1266,8 @@ impl Worker {
         let mut last = None;
         for attempt in 0..2 {
             let link = self.link(events).await?;
+            self.sync_offline_progress(&link, matches!(op, Op::FlushProgress))
+                .await;
             let urls = Urls::new(&self.base, &link.media.token);
             let r = match op {
                 Op::Children(id) => tree::children(&link.cat, &urls, *id).await.map(Out::Nodes),
@@ -1213,7 +1279,7 @@ impl Worker {
                 Op::Search(q) => tree::search(&link.cat, &urls, q)
                     .await
                     .map(|(n, r)| Out::Ranked(n, r)),
-                Op::SignOut | Op::Reload | Op::StaySignedOut => Ok(Out::Done),
+                Op::FlushProgress | Op::SignOut | Op::Reload | Op::StaySignedOut => Ok(Out::Done),
             };
             match r {
                 Err(e) if e.is_revoked() => {
@@ -1229,6 +1295,43 @@ impl Worker {
             }
         }
         Err(last.unwrap_or(ContentError::WorkerGone))
+    }
+
+    /// On a connection not seen before (or when `force`d): learns who is
+    /// signed in, so a later offline play is attributed, and sends the places
+    /// played offline (ADR-0167). Failures are logged, never returned: the
+    /// call that asked for the link must not fail over this, and every record
+    /// not answered waits for the next connection.
+    async fn sync_offline_progress(&mut self, link: &Link, force: bool) {
+        let new = !self
+            .synced
+            .as_ref()
+            .is_some_and(|s| s.same_connection(&link.cat));
+        if !new && !force {
+            return;
+        }
+        let user = match link.cat.user_id().await {
+            Ok(u) => u,
+            Err(e) => {
+                log::warn!("offline progress: user unknown: {}", e.redacted());
+                return;
+            }
+        };
+        self.synced = Some(link.cat.clone());
+        self.shared.pending.set_user(Some(&user));
+        let cat = &link.cat;
+        let sent = offline_queue::flush(&self.shared.pending, &user, |id, p| {
+            cat.record_progress(id, p.position_ms, p.finished, p.at_ms)
+        })
+        .await;
+        if sent != offline_queue::Flushed::default() {
+            log::info!(
+                "offline progress sent: done={} refused={} kept={}",
+                sent.done,
+                sent.refused,
+                sent.kept
+            );
+        }
     }
 
     /// A live link: the open one (media token refreshed if near expiry), or
@@ -1621,6 +1724,9 @@ mod tests {
         pub(super) static RESUMED_WITH: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
         /// The link a resume yields instead of asking the server.
+        /// How many times the library asked its worker to send offline
+        /// progress (counted on the calling thread).
+        pub(super) static FLUSH_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static RESUME_LINK: std::cell::RefCell<Option<super::Link>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -2059,8 +2165,47 @@ mod tests {
     }
 
     #[test]
-    fn progress_offline_is_dropped_and_says_so() {
+    fn progress_offline_is_queued_and_says_so() {
         let root = test_root("progress");
+        let (lib, _) = offline_lib(&root);
+        lib.shared.pending.set_user(Some("u1"));
+        lib.set_online(false);
+        crate::testlog::start();
+        lib.progress("track/2", 61_000, tree::Progress::Paused)
+            .unwrap();
+        let lines = crate::testlog::lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with("paused 2 at_ms=61000: outcome=queued_offline")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("offline progress item=2 ") && l.ends_with("verdict=queued")),
+            "{lines:?}"
+        );
+        // Kept in the file beside the token, read back by a new queue.
+        let held = Store::in_dir(&root).read().for_user("u1");
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].item.as_str(), held[0].position_ms), ("2", 61_000));
+        assert!(!held[0].finished);
+        assert!(held[0].at_ms > 0, "stamped with the device clock");
+        lib.progress("track/2", 70_000, tree::Progress::Playing)
+            .unwrap();
+        let held = Store::in_dir(&root).read().for_user("u1");
+        assert_eq!(held.len(), 1, "the newest per item");
+        assert_eq!(held[0].position_ms, 70_000);
+        assert!(
+            lib.progress("album/7", 1, tree::Progress::Playing).is_err(),
+            "only a track has a position"
+        );
+    }
+
+    #[test]
+    fn progress_offline_with_no_known_user_is_dropped_and_says_so() {
+        let root = test_root("progress-nouser");
         let (lib, _) = offline_lib(&root);
         lib.set_online(false);
         crate::testlog::start();
@@ -2069,14 +2214,38 @@ mod tests {
         assert!(
             crate::testlog::lines()
                 .iter()
-                .any(|l| l.ends_with("paused 2 at_ms=61000: outcome=skipped_offline")),
+                .any(|l| l.ends_with("outcome=skipped_offline_no_user")),
             "{:?}",
             crate::testlog::lines()
         );
-        assert!(
-            lib.progress("album/7", 1, tree::Progress::Playing).is_err(),
-            "only a track has a position"
-        );
+        assert!(Store::in_dir(&root).read().is_empty());
+    }
+
+    #[test]
+    fn going_online_asks_the_worker_to_send_what_waits() {
+        let root = test_root("flush-trigger");
+        let (lib, _) = offline_lib(&root);
+        lib.shared.pending.set_user(Some("u1"));
+        lib.set_online(false);
+        lib.progress("track/2", 61_000, tree::Progress::Paused)
+            .unwrap();
+        let before = FLUSH_ASKED.with(std::cell::Cell::get);
+        lib.set_online(false);
+        assert_eq!(FLUSH_ASKED.with(std::cell::Cell::get), before, "no change");
+        lib.set_online(true);
+        assert_eq!(FLUSH_ASKED.with(std::cell::Cell::get), before + 1);
+        lib.set_online(true);
+        assert_eq!(FLUSH_ASKED.with(std::cell::Cell::get), before + 1, "once");
+    }
+
+    #[test]
+    fn going_online_with_nothing_waiting_asks_for_nothing() {
+        let root = test_root("flush-empty");
+        let (lib, _) = offline_lib(&root);
+        lib.set_online(false);
+        let before = FLUSH_ASKED.with(std::cell::Cell::get);
+        lib.set_online(true);
+        assert_eq!(FLUSH_ASKED.with(std::cell::Cell::get), before);
     }
 
     #[test]
@@ -2136,6 +2305,7 @@ mod tests {
             }),
             changed: Condvar::new(),
             progress_queued: AtomicBool::new(false),
+            pending: Store::in_dir(dir),
         });
         let token_path = dir.join("device.token");
         let w = Worker {
@@ -2143,6 +2313,7 @@ mod tests {
             token_path: token_path.clone(),
             shared: shared.clone(),
             link: None,
+            synced: None,
             qc: None,
             qc_gen: 0,
             qc_approved: Arc::default(),

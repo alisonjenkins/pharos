@@ -21,6 +21,7 @@ mod id;
 mod library;
 mod net;
 mod node;
+mod offline_queue;
 mod prefetch;
 pub mod ranged;
 mod resume;
