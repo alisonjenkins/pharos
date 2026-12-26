@@ -509,10 +509,15 @@ async fn a_stop_without_a_play_session_id_still_beats_the_older_held_report() {
     assert_eq!(ud.last_played_position_ticks, 0, "no resume point");
 }
 
-/// A store whose progress writes can be made to fail or never finish.
+/// A store whose progress writes can be made to fail, never finish, or wait
+/// for the test to let them through.
 struct Wrapped {
     inner: Stores,
     mode: std::sync::Mutex<Mode>,
+    /// `Mode::Hold`: told when a write reaches the store, and waits for
+    /// `release` before it goes on.
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[derive(Clone, Copy)]
@@ -520,6 +525,7 @@ enum Mode {
     Pass,
     Fail,
     Stall,
+    Hold,
 }
 
 impl Wrapped {
@@ -527,6 +533,8 @@ impl Wrapped {
         Self {
             inner: inner.clone(),
             mode: std::sync::Mutex::new(Mode::Pass),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
         }
     }
     fn set(&self, m: Mode) {
@@ -535,6 +543,17 @@ impl Wrapped {
 }
 
 impl UserDataStore for Wrapped {
+    async fn set_resume_position_if(
+        &self,
+        user: UserId,
+        item: pharos_core::MediaId,
+        position_ticks: u64,
+        expect: pharos_core::ResumeMark,
+    ) -> pharos_core::DomainResult<Option<pharos_core::UserItemData>> {
+        self.inner
+            .set_resume_position_if(user, item, position_ticks, expect)
+            .await
+    }
     async fn get_user_data(
         &self,
         user: UserId,
@@ -557,6 +576,13 @@ impl UserDataStore for Wrapped {
             }
             Mode::Fail => Err(pharos_core::DomainError::Backend("down".into())),
             Mode::Stall => std::future::pending().await,
+            Mode::Hold => {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner
+                    .record_playback_progress(user, item, progress)
+                    .await
+            }
         }
     }
     async fn record_offline_play(
@@ -666,4 +692,68 @@ async fn the_shutdown_flush_gives_up_at_its_deadline_and_counts_what_it_abandone
         10 * SEC,
         "nothing was written"
     );
+}
+
+fn viewer(uid: UserId) -> pharos_core::User {
+    pharos_core::User {
+        id: uid,
+        name: "u".into(),
+        policy: UserPolicy::default(),
+        has_password: true,
+    }
+}
+
+/// B1569: Remove from Continue watching drops the report held from before
+/// it, so no flush puts the title back.
+/// Disarm check: with `ProgressCoalescer::fence` not dropping what is held,
+/// the tick writes 11 s back and the title returns.
+#[actix_web::test]
+async fn a_remove_drops_the_report_held_before_it() {
+    let (state, token, uid) = seed().await;
+    let app = app!(state);
+    progress!(app, token, 10u64);
+    progress!(app, token, 11u64);
+    age_row(&state, uid).await;
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    pharos_server::services::user_data::set_resume_position(&state, &viewer(uid), 1, 0, None)
+        .await
+        .unwrap();
+    flush_due(&state.progress_writes, &state.stores, later(20)).await;
+    flush_all(&state.progress_writes, &state.stores).await;
+    let ud = stored(&state, uid).await;
+    assert_eq!(ud.last_played_position_ticks, 0, "still off the rail");
+    assert_eq!(ud.last_played_at, 1, "last played kept");
+    assert_eq!(counter(&snapshotter, "dropped_fenced", "held"), 1);
+}
+
+/// B1569: a report a flush took before the Remove and is still writing
+/// lands first, and the Remove then clears it, rather than the Remove
+/// landing first and the late write putting the title back.
+/// Disarm check: with `write_held` not taking the item's gate, the held
+/// write lands after the Remove and the position is 11 s again.
+#[actix_web::test]
+async fn a_report_being_written_when_remove_arrives_does_not_outlive_it() {
+    let (state, store, uid) = one_held_report().await;
+    store.set(Mode::Hold);
+    let flush = flush_due(&state.progress_writes, &store, later(20));
+    let me = viewer(uid);
+    let remove = async {
+        store.entered.notified().await;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            store.release.notify_one();
+        };
+        tokio::join!(
+            pharos_server::services::user_data::set_resume_position(&state, &me, 1, 0, None),
+            release
+        )
+        .0
+    };
+    let (written, removed) = tokio::join!(flush, remove);
+    assert_eq!(written, 1);
+    let (_, _, replaced) = removed.unwrap();
+    assert_eq!(replaced.position_ticks, 11 * SEC, "it cleared what landed");
+    assert_eq!(stored(&state, uid).await.last_played_position_ticks, 0);
 }
