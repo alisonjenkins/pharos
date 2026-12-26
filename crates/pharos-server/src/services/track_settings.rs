@@ -7,7 +7,9 @@
 use pharos_core::{PreferenceStore, UserId};
 
 use crate::metadata_language::{normalize, ORIGINAL};
-use crate::services::user_config::{get_string_field, set_string_field, SetFieldError};
+use crate::services::user_config::{
+    get_bool_field, get_string_field, set_bool_field, set_string_field, SetFieldError,
+};
 
 /// One configuration field the native settings page edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,9 @@ pub enum TrackSetting {
     AudioLanguage,
     SubtitleLanguage,
     SubtitleMode,
+    /// `EnableNextEpisodeAutoPlay`, a bool (spec 051 FR-203): the bytes
+    /// `true` / `false` on the wire, a JSON bool in the configuration.
+    NextEpisodeAutoPlay,
 }
 
 /// The `SubtitleMode` values `stream_select::SubtitleMode::from_config`
@@ -28,6 +33,7 @@ impl TrackSetting {
             "playback.audio_language" => Some(Self::AudioLanguage),
             "playback.subtitle_language" => Some(Self::SubtitleLanguage),
             "playback.subtitle_mode" => Some(Self::SubtitleMode),
+            "playback.next_episode_auto_play" => Some(Self::NextEpisodeAutoPlay),
             _ => None,
         }
     }
@@ -37,6 +43,7 @@ impl TrackSetting {
             Self::AudioLanguage => "AudioLanguagePreference",
             Self::SubtitleLanguage => "SubtitleLanguagePreference",
             Self::SubtitleMode => "SubtitleMode",
+            Self::NextEpisodeAutoPlay => "EnableNextEpisodeAutoPlay",
         }
     }
 
@@ -60,6 +67,7 @@ impl TrackSetting {
                 .iter()
                 .find(|m| m.eq_ignore_ascii_case(raw))
                 .map(|m| (*m).to_string()),
+            Self::NextEpisodeAutoPlay => matches!(raw, "true" | "false").then(|| raw.to_string()),
         }
     }
 }
@@ -72,6 +80,10 @@ pub async fn get_setting<S: PreferenceStore>(
     user: UserId,
     setting: TrackSetting,
 ) -> Result<String, String> {
+    if setting == TrackSetting::NextEpisodeAutoPlay {
+        let stored = get_bool_field(store, user, setting.field()).await?;
+        return Ok(stored.map(|b| b.to_string()).unwrap_or_default());
+    }
     let stored = get_string_field(store, user, setting.field()).await?;
     Ok(setting.canonical(&stored).unwrap_or(stored))
 }
@@ -85,6 +97,9 @@ pub async fn set_setting<S: PreferenceStore>(
     value: &str,
 ) -> Result<(), SetFieldError> {
     let value = setting.canonical(value).ok_or(SetFieldError::Invalid)?;
+    if setting == TrackSetting::NextEpisodeAutoPlay {
+        return set_bool_field(store, user, setting.field(), value == "true").await;
+    }
     set_string_field(store, user, setting.field(), &value).await
 }
 
@@ -128,6 +143,21 @@ mod tests {
         assert_eq!(m.canonical("onlyforced").as_deref(), Some("OnlyForced"));
         assert_eq!(m.canonical(""), None);
         assert_eq!(m.canonical("Sometimes"), None);
+    }
+
+    #[test]
+    fn next_episode_auto_play_takes_only_true_or_false() {
+        let m = TrackSetting::NextEpisodeAutoPlay;
+        assert_eq!(m.canonical("true").as_deref(), Some("true"));
+        assert_eq!(m.canonical("false").as_deref(), Some("false"));
+        for bad in ["", "maybe", "True", "1", "yes"] {
+            assert_eq!(m.canonical(bad), None, "{bad:?}");
+        }
+        assert_eq!(m.field(), "EnableNextEpisodeAutoPlay");
+        assert_eq!(
+            TrackSetting::from_key("playback.next_episode_auto_play"),
+            Some(m)
+        );
     }
 
     #[test]

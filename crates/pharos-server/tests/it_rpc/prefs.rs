@@ -373,6 +373,42 @@ async fn the_playback_keys_are_kept_in_the_user_configuration_and_drive_selectio
         .await;
 }
 
+/// 051 FR-203: "Play the next episode by itself" is the configuration's
+/// `EnableNextEpisodeAutoPlay` bool: unset by default, `false` stored as a
+/// JSON bool next to the other fields, anything but `true`/`false` refused.
+/// Disarm check: with the key off `ALLOWED_KEYS` the set is refused.
+#[actix_web::test]
+async fn next_episode_auto_play_is_the_configurations_bool() {
+    use pharos_core::PreferenceStore;
+    const KEY: &str = "playback.next_episode_auto_play";
+    let fx = seed_rich().await;
+    fx.state
+        .stores
+        .set_user_configuration(fx.user_id, r#"{"SomethingNew":1}"#)
+        .await
+        .unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let prefs = prefs_for(&fx, &fx.user_token).await;
+            assert_eq!(get(&prefs, KEY).await, Got::NotSet);
+            set(&prefs, KEY, b"false").await.expect("stored");
+            assert_eq!(get(&prefs, KEY).await, Got::Value(b"false".to_vec()));
+            let cfg = configuration(&fx).await;
+            assert_eq!(
+                cfg["EnableNextEpisodeAutoPlay"],
+                serde_json::Value::Bool(false)
+            );
+            assert_eq!(cfg["SomethingNew"], 1);
+            set(&prefs, KEY, b"true").await.expect("stored");
+            assert_eq!(get(&prefs, KEY).await, Got::Value(b"true".to_vec()));
+            for bad in [&b"maybe"[..], b"", b"True", b"\xff"] {
+                assert!(set(&prefs, KEY, bad).await.is_err(), "{bad:?}");
+            }
+            assert_eq!(get(&prefs, KEY).await, Got::Value(b"true".to_vec()));
+        })
+        .await;
+}
+
 /// A value a key does not accept is refused with a WARN that carries the key
 /// and the size but not the value, and the stored setting stays. Disarm
 /// check: with the `Invalid` arm in `canonical` accepting anything, the bad

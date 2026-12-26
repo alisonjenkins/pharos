@@ -43,6 +43,27 @@ pub async fn get_string_field<S: PreferenceStore>(
         .unwrap_or_default())
 }
 
+/// `field` of the stored configuration `raw` as a bool: `None` when it is
+/// missing or not a JSON bool (a string `"true"` is not one).
+pub fn bool_field(raw: &str, field: &str) -> Result<Option<bool>, serde_json::Error> {
+    let v: serde_json::Value = serde_json::from_str(raw)?;
+    Ok(v.get(field).and_then(serde_json::Value::as_bool))
+}
+
+/// `field` of `user`'s stored configuration as a bool, `None` when there is
+/// no configuration or the field is missing or not a bool.
+pub async fn get_bool_field<S: PreferenceStore>(
+    store: &S,
+    user: UserId,
+    field: &str,
+) -> Result<Option<bool>, String> {
+    let raw = store
+        .get_user_configuration(user)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(raw.and_then(|r| bool_field(&r, field).ok()).flatten())
+}
+
 /// Held across each read-modify-write, so two fields set at once (audio and
 /// subtitle language picked in quick succession) cannot each write back a
 /// blob without the other's change. Sets are rare; one lock for all users
@@ -57,6 +78,26 @@ pub async fn set_string_field<S: PreferenceStore>(
     user: UserId,
     field: &'static str,
     value: &str,
+) -> Result<(), SetFieldError> {
+    set_field(store, user, field, value.into()).await
+}
+
+/// Store the JSON bool `value` as `field` of `user`'s configuration, with
+/// the same guarantees as [`set_string_field`].
+pub async fn set_bool_field<S: PreferenceStore>(
+    store: &S,
+    user: UserId,
+    field: &'static str,
+    value: bool,
+) -> Result<(), SetFieldError> {
+    set_field(store, user, field, value.into()).await
+}
+
+async fn set_field<S: PreferenceStore>(
+    store: &S,
+    user: UserId,
+    field: &'static str,
+    value: serde_json::Value,
 ) -> Result<(), SetFieldError> {
     let _one_at_a_time = FIELD_WRITE.lock().await;
     let raw = store
@@ -73,12 +114,12 @@ pub async fn set_string_field<S: PreferenceStore>(
             }
         },
     };
-    cfg[field] = value.into();
+    cfg[field] = value.clone();
     store
         .set_user_configuration(user, &cfg.to_string())
         .await
         .map_err(|e| SetFieldError::Store(e.to_string()))?;
-    tracing::info!(user.id = %user, field, value, "user configuration field set");
+    tracing::info!(user.id = %user, field, value = %value, "user configuration field set");
     Ok(())
 }
 
@@ -123,5 +164,42 @@ mod tests {
                 "{field} lost: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn a_bool_field_is_read_only_when_it_is_a_json_bool() {
+        assert_eq!(bool_field(r#"{"F":false}"#, "F").unwrap(), Some(false));
+        assert_eq!(bool_field(r#"{"F":true}"#, "F").unwrap(), Some(true));
+        assert_eq!(bool_field(r#"{"F":"true"}"#, "F").unwrap(), None);
+        assert_eq!(bool_field(r#"{"F":1}"#, "F").unwrap(), None);
+        assert_eq!(bool_field("{}", "F").unwrap(), None);
+        assert!(bool_field("nope", "F").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bool_is_stored_as_a_json_bool_and_keeps_the_other_fields() {
+        let s = SqliteStore::connect("sqlite::memory:").await.unwrap();
+        let uid = UserId::new();
+        UserStore::create(
+            &s,
+            UserRecord {
+                id: uid,
+                name: "invented".into(),
+                password_hash: SecretString::new("$argon2id$fake"),
+                policy: UserPolicy::default(),
+            },
+        )
+        .await
+        .unwrap();
+        s.set_user_configuration(uid, r#"{"Other":7}"#)
+            .await
+            .unwrap();
+        set_bool_field(&s, uid, "Flag", false).await.unwrap();
+        let raw = s.get_user_configuration(uid).await.unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["Flag"], serde_json::Value::Bool(false));
+        assert_eq!(v["Other"], 7);
+        assert_eq!(get_bool_field(&s, uid, "Flag").await.unwrap(), Some(false));
+        assert_eq!(get_bool_field(&s, uid, "Nope").await.unwrap(), None);
     }
 }
