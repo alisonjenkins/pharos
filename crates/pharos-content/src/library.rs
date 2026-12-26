@@ -5,8 +5,10 @@
 //! callers send it a command and wait with a deadline. A call that gets no
 //! answer returns an error naming the call, never hangs the binder thread.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -338,7 +340,8 @@ impl Library {
                     token_path,
                     shared: for_worker,
                     link: None,
-                    synced: None,
+                    owner_token: None,
+                    sync: None,
                     qc: None,
                     qc_gen: 0,
                     qc_approved: Arc::default(),
@@ -989,14 +992,42 @@ enum Event {
     },
 }
 
+/// One connection's offline-progress sync: learns who is signed in, then
+/// sends the places played offline (ADR-0167).
+struct ProgressSync {
+    cat: NativeCatalogue,
+    handle: tokio::task::JoinHandle<()>,
+    state: Rc<SyncState>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    /// The user was learned and the queue sent through: a later command on
+    /// this connection starts nothing.
+    done: Cell<bool>,
+    /// A send was asked for while this one ran: it sends once more.
+    again: Cell<bool>,
+}
+
+impl Drop for ProgressSync {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 struct Worker {
     base: String,
     token_path: PathBuf,
     shared: Arc<Shared>,
     link: Option<Link>,
-    /// The link whose user was learned and whose offline progress was sent:
-    /// a different connection (a reconnect, a new sign-in) does both again.
-    synced: Option<NativeCatalogue>,
+    /// The device token the offline queue's owner belongs to: a link on any
+    /// other token (another account's sign-in) makes the owner unknown until
+    /// it is learned on that link, so a play is never filed under the
+    /// previous account (ADR-0167).
+    owner_token: Option<String>,
+    /// The offline-progress sync on the current connection. It runs beside
+    /// the commands, never inside one's time limit.
+    sync: Option<ProgressSync>,
     /// The QuickConnect poller, while one runs.
     qc: Option<tokio::task::JoinHandle<()>>,
     /// Names the current poller. Its events carry it, so one queued before a
@@ -1042,6 +1073,37 @@ fn note_forgotten(at: &str, ended: token::Ended) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The sync [`Worker::start_sync`] runs: failures are logged, never
+/// returned, and every record not answered waits for the next connection.
+async fn sync_offline_progress(cat: NativeCatalogue, shared: Arc<Shared>, state: Rc<SyncState>) {
+    loop {
+        let user = match cat.user_id().await {
+            Ok(u) => u,
+            Err(e) => {
+                log::warn!("offline progress: user unknown: {}", e.redacted());
+                return;
+            }
+        };
+        shared.pending.set_user(Some(&user));
+        let sent = offline_queue::flush(&shared.pending, &user, |id, p| {
+            cat.record_progress(id, p.position_ms, p.finished, p.at_ms)
+        })
+        .await;
+        if sent != offline_queue::Flushed::default() {
+            log::info!(
+                "offline progress sent: done={} refused={} kept={}",
+                sent.done,
+                sent.refused,
+                sent.kept
+            );
+        }
+        if !state.again.take() {
+            break;
+        }
+    }
+    state.done.set(true);
 }
 
 fn now_ms() -> u64 {
@@ -1158,7 +1220,12 @@ impl Worker {
                     // token was out: the link is not published.
                     Ok(_) if self.fenced_after(&token, "quickconnect") => {}
                     Ok(media) => {
-                        self.link = Some(Link::new(cat, media, token));
+                        self.owner_for(&token, "quickconnect");
+                        let link = Link::new(cat, media, token);
+                        // The new account's user is learned now, not at the
+                        // next command, so an offline play is filed under it.
+                        self.start_sync(&link, false);
+                        self.link = Some(link);
                         self.shared.set_auth(AuthState::SignedIn);
                     }
                     Err(e) => {
@@ -1178,8 +1245,7 @@ impl Worker {
     ) -> Result<Out, ContentError> {
         if matches!(op, Op::SignOut) {
             self.link = None;
-            self.synced = None;
-            self.shared.pending.set_user(None);
+            self.forget_owner("sign_out");
             self.stop_sign_in();
             let ended = self.end_session("sign_out", None);
             self.shared.set_auth(AuthState::SignedOut);
@@ -1266,8 +1332,7 @@ impl Worker {
         let mut last = None;
         for attempt in 0..2 {
             let link = self.link(events).await?;
-            self.sync_offline_progress(&link, matches!(op, Op::FlushProgress))
-                .await;
+            self.start_sync(&link, matches!(op, Op::FlushProgress));
             let urls = Urls::new(&self.base, &link.media.token);
             let r = match op {
                 Op::Children(id) => tree::children(&link.cat, &urls, *id).await.map(Out::Nodes),
@@ -1297,40 +1362,63 @@ impl Worker {
         Err(last.unwrap_or(ContentError::WorkerGone))
     }
 
-    /// On a connection not seen before (or when `force`d): learns who is
-    /// signed in, so a later offline play is attributed, and sends the places
-    /// played offline (ADR-0167). Failures are logged, never returned: the
-    /// call that asked for the link must not fail over this, and every record
-    /// not answered waits for the next connection.
-    async fn sync_offline_progress(&mut self, link: &Link, force: bool) {
-        let new = !self
-            .synced
-            .as_ref()
-            .is_some_and(|s| s.same_connection(&link.cat));
-        if !new && !force {
+    /// On a connection not seen before (or when `force`d): starts the sync
+    /// that learns who is signed in, so a later offline play is attributed,
+    /// and sends the places played offline (ADR-0167). It runs as its own
+    /// task: the command that asked for the link goes on at once, and a slow
+    /// replay never spends that command's time limit. A sync that failed to
+    /// learn the user runs again on the next command; one asked for while it
+    /// runs sends once more when it ends.
+    fn start_sync(&mut self, link: &Link, force: bool) {
+        if let Some(sync) = &self.sync {
+            if sync.cat.same_connection(&link.cat) {
+                if !sync.handle.is_finished() {
+                    if force {
+                        sync.state.again.set(true);
+                    }
+                    return;
+                }
+                if sync.state.done.get() && !force {
+                    return;
+                }
+            }
+        }
+        let state = Rc::new(SyncState::default());
+        let handle = tokio::task::spawn_local(sync_offline_progress(
+            link.cat.clone(),
+            self.shared.clone(),
+            Rc::clone(&state),
+        ));
+        // Replacing the previous sync aborts it.
+        self.sync = Some(ProgressSync {
+            cat: link.cat.clone(),
+            handle,
+            state,
+        });
+    }
+
+    /// The link about to be published is on `token`: when that is not the
+    /// token the queue's owner was learned with, the owner is unknown until
+    /// the sync learns it on this link. Records already queued keep the
+    /// user they name.
+    fn owner_for(&mut self, token: &str, at: &str) {
+        if self.owner_token.as_deref() == Some(token) {
             return;
         }
-        let user = match link.cat.user_id().await {
-            Ok(u) => u,
-            Err(e) => {
-                log::warn!("offline progress: user unknown: {}", e.redacted());
-                return;
-            }
-        };
-        self.synced = Some(link.cat.clone());
-        self.shared.pending.set_user(Some(&user));
-        let cat = &link.cat;
-        let sent = offline_queue::flush(&self.shared.pending, &user, |id, p| {
-            cat.record_progress(id, p.position_ms, p.finished, p.at_ms)
-        })
-        .await;
-        if sent != offline_queue::Flushed::default() {
-            log::info!(
-                "offline progress sent: done={} refused={} kept={}",
-                sent.done,
-                sent.refused,
-                sent.kept
-            );
+        self.forget_owner(at);
+        self.owner_token = Some(token.to_owned());
+    }
+
+    /// The session ended or its credentials changed: no offline play is
+    /// attributed until a new link learns its user, and the sync for the old
+    /// one stops.
+    fn forget_owner(&mut self, at: &str) {
+        let had = self.shared.pending.user().is_some();
+        self.owner_token = None;
+        self.sync = None;
+        self.shared.pending.set_user(None);
+        if had {
+            log::info!("offline progress owner verdict=forgotten reason={at}");
         }
     }
 
@@ -1465,6 +1553,7 @@ impl Worker {
         if self.fenced_after(device_token, "resume") {
             return None;
         }
+        self.owner_for(device_token, "resume");
         self.link = Some(link.clone());
         self.signed_in_by_resume();
         Some(link)
@@ -1493,7 +1582,10 @@ impl Worker {
         let token = self.load_token()?.is_some();
         let (verdict, result) = if token {
             match self.link(events).await {
-                Ok(_) => ("signed_in", Ok(Out::Done)),
+                Ok(link) => {
+                    self.start_sync(&link, false);
+                    ("signed_in", Ok(Out::Done))
+                }
                 Err(e) => ("failed", Err(e)),
             }
         } else {
@@ -1591,6 +1683,7 @@ impl Worker {
         seen: Option<String>,
     ) -> ContentError {
         self.link = None;
+        self.forget_owner("revoked");
         match seen.as_deref() {
             Some(seen) => {
                 let _ = self.end_session("revoked", Some(seen));
@@ -2313,7 +2406,8 @@ mod tests {
             token_path: token_path.clone(),
             shared: shared.clone(),
             link: None,
-            synced: None,
+            owner_token: None,
+            sync: None,
             qc: None,
             qc_gen: 0,
             qc_approved: Arc::default(),
@@ -3040,7 +3134,129 @@ mod tests {
             t.set_expires_at_ms(u64::MAX);
             std::future::ready(Ok(()))
         }
+        fn me(
+            self: std::rc::Rc<Self>,
+            _: session::MeParams,
+            results: &mut session::MeResults,
+        ) -> impl std::future::Future<Output = Result<(), capnp::Error>> {
+            let me = HOOK_ME.with(std::cell::Cell::get);
+            if me == MeAnswer::User {
+                results
+                    .get()
+                    .init_result()
+                    .init_me()
+                    .init_id()
+                    .set_uuid(&[0xbb; 16]);
+            }
+            async move {
+                match me {
+                    MeAnswer::Unimplemented => Err(capnp::Error::unimplemented("me".into())),
+                    MeAnswer::Hangs => std::future::pending().await,
+                    MeAnswer::User => Ok(()),
+                }
+            }
+        }
     }
+
+    /// What a hook session's `me` does.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MeAnswer {
+        Unimplemented,
+        Hangs,
+        User,
+    }
+
+    /// The user id a hook session's `me` names (`MeAnswer::User`).
+    const HOOK_USER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    thread_local! {
+        static HOOK_ME: std::cell::Cell<MeAnswer> =
+            const { std::cell::Cell::new(MeAnswer::Unimplemented) };
+    }
+
+    fn queued_for(user: &str, item: &str) -> PendingPlay {
+        PendingPlay {
+            user: user.into(),
+            item: item.into(),
+            position_ms: 61_000,
+            finished: false,
+            at_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// CR 5054106578: a sign-in on another account's token makes the offline
+    /// queue's owner unknown at once, and the new account's user is learned
+    /// on its link, so a play offline after it is never filed under the
+    /// previous account. Records already queued keep the user they name.
+    #[test]
+    fn a_new_accounts_sign_in_replaces_the_offline_owner() {
+        let root = test_root("qc-owner");
+        let (mut w, shared, _) = worker(&root);
+        let (rt, local) = local_rt();
+        shared.pending.set_user(Some("aaaa"));
+        w.owner_token = Some("tokA".into());
+        shared.pending.queue(queued_for("aaaa", "2"));
+        HOOK_ME.with(|m| m.set(MeAnswer::User));
+        approve(&mut w, &rt, &local, || {}, "tokB");
+        assert_ne!(shared.pending.user().as_deref(), Some("aaaa"));
+        assert_eq!(w.owner_token.as_deref(), Some("tokB"));
+        local.block_on(&rt, async {
+            for _ in 0..100 {
+                if w.sync.as_ref().is_some_and(|s| s.handle.is_finished()) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        HOOK_ME.with(|m| m.set(MeAnswer::Unimplemented));
+        assert_eq!(shared.pending.user().as_deref(), Some(HOOK_USER));
+        assert!(w.sync.as_ref().is_some_and(|s| s.state.done.get()));
+        assert_eq!(
+            shared.pending.read().for_user("aaaa"),
+            vec![queued_for("aaaa", "2")],
+            "the previous account's record stays its own"
+        );
+        // A reconnect on the same token keeps the owner.
+        w.owner_for("tokB", "resume");
+        assert_eq!(shared.pending.user().as_deref(), Some(HOOK_USER));
+        // A sign-out forgets it.
+        w.forget_owner("sign_out");
+        assert_eq!(shared.pending.user(), None);
+        assert!(w.sync.is_none());
+    }
+
+    /// CR 5054106582: the replay runs beside the command that found the new
+    /// connection: a server slow to answer it leaves the command its whole
+    /// time limit, and a send asked for meanwhile runs when it ends.
+    #[test]
+    fn the_offline_replay_never_holds_a_command() {
+        let root = test_root("replay-beside");
+        let (mut w, shared, _) = worker(&root);
+        let (rt, local) = local_rt();
+        let (events, _rx) = unbounded_channel::<(u64, Event)>();
+        shared.pending.set_user(Some(HOOK_USER));
+        shared.pending.queue(queued_for(HOOK_USER, "2"));
+        HOOK_ME.with(|m| m.set(MeAnswer::Hangs));
+        approve(&mut w, &rt, &local, || {}, "tokB");
+        let done = local.block_on(&rt, async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                w.execute(&Op::FlushProgress, &events),
+            )
+            .await
+        });
+        HOOK_ME.with(|m| m.set(MeAnswer::Unimplemented));
+        assert!(
+            matches!(done, Ok(Ok(Out::Done))),
+            "the command waited for the replay"
+        );
+        let sync = w.sync.as_ref().expect("a sync runs");
+        assert!(!sync.handle.is_finished(), "still waiting on the server");
+        assert!(sync.state.again.get(), "the asked-for send is remembered");
+        assert!(!sync.state.done.get());
+        assert_eq!(shared.pending.read().for_user(HOOK_USER).len(), 1);
+    }
+
     struct HookBoot;
     impl pharos_api::server::bootstrap::Handler for HookBoot {}
 
