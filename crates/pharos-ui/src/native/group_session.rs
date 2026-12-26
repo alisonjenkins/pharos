@@ -100,6 +100,11 @@ pub const PING_EVERY_S: u64 = 30;
 /// A group command whose RPC has not answered after this long is given up on,
 /// so one that never answers cannot hold back every later one.
 pub const COMMAND_TIMEOUT_MS: u32 = 10_000;
+
+/// How long the sleep timer's group pause may take before this member
+/// leaves the group and pauses on its own (051 FR-204): inside
+/// [`COMMAND_TIMEOUT_MS`], so the fallback runs before the queue gives up.
+pub const SLEEP_PAUSE_WAIT_MS: u32 = 5_000;
 /// Clock re-sync cadence, and the `groupDrift` sample cadence.
 pub const SAMPLE_EVERY_S: u64 = 10;
 /// Playhead travel past a buffering report that proves the video plays
@@ -1897,23 +1902,47 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
     }
 
     /// Pause the group, never unpause it: the sleep timer's stop (051
-    /// FR-204). `false` when the group does not drive the stage. A group
-    /// already paused (someone paused during the fade) sends nothing.
+    /// FR-204). `false` when the group does not drive the stage. The pause
+    /// is always sent, whatever this player shows: a Play the group has
+    /// already taken may still be scheduled here. If the group does not
+    /// take it (the call fails, or no answer within
+    /// [`SLEEP_PAUSE_WAIT_MS`]), this member leaves the group and pauses
+    /// here: the timer's stop holds, and no drift check restarts it.
     pub fn pause_group(&self) -> bool {
-        let (active, paused) = {
+        let active = {
             let inner = self.inner.borrow();
-            (
-                inner.active && inner.state.drives_stage(),
-                inner.player.as_ref().is_none_or(|p| p.paused()),
-            )
+            inner.active && inner.state.drives_stage()
         };
         if !active {
             return false;
         }
-        if !paused {
-            let client = self.client.clone();
-            self.command("pause".to_owned(), async move { client.pause().await });
-        }
+        let (client, me) = (self.client.clone(), self.me());
+        self.command("pause(sleep_timer)".to_owned(), async move {
+            let Some(me) = me else {
+                return client.pause().await;
+            };
+            let answer = select(Box::pin(client.pause()), me.env.sleep(SLEEP_PAUSE_WAIT_MS)).await;
+            let failed = match answer {
+                Either::Left((Ok(()), _)) => return Ok(()),
+                Either::Left((Err(e), _)) => e,
+                Either::Right(_) => GroupError(format!("no answer after {SLEEP_PAUSE_WAIT_MS} ms")),
+            };
+            me.env.warn(&format!(
+                "pharos: sleep timer group pause failed fallback=leave_and_pause error={}",
+                failed.0
+            ));
+            let player = me.inner.borrow().player.clone();
+            let left = Rc::clone(&me);
+            me.env.spawn(Box::pin(async move {
+                left.leave().await;
+                if let Some(player) = player {
+                    player.pause();
+                }
+                left.env
+                    .info("pharos: sleep timer paused by=local reason=group_pause_failed");
+            }));
+            Err(failed)
+        });
         true
     }
 
@@ -3054,6 +3083,32 @@ mod tests {
             rig.player.log.borrow().is_empty(),
             "the player is not touched"
         );
+    }
+
+    /// The sleep timer's stop is an explicit pause, sent even when this
+    /// player already shows paused (a group Play may be scheduled).
+    #[test]
+    fn the_sleep_pause_is_sent_even_when_the_player_shows_paused() {
+        let rig = rig();
+        rig.player.paused.set(true);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert_eq!(calls(&rig).last().map(String::as_str), Some("pause"));
+        assert!(rig.session.view().active, "a taken pause keeps the seat");
+    }
+
+    /// A group that does not take the sleep pause: this member leaves and
+    /// pauses here, so the stop holds.
+    #[test]
+    fn a_refused_sleep_pause_leaves_the_group_and_pauses_here() {
+        let rig = rig();
+        rig.groups.refuse_pause();
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert!(!rig.session.view().active, "left the group");
+        assert!(calls(&rig).iter().any(|c| c == "leave"));
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
     }
 
     #[test]
