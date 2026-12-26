@@ -5058,6 +5058,8 @@ where
     let mark = |position_ticks, last_played_at| ResumeMark {
         position_ticks,
         last_played_at,
+        played: false,
+        play_count: 3,
     };
     // No row: nothing to match, nothing written.
     assert_eq!(
@@ -5092,6 +5094,25 @@ where
             .unwrap(),
         None
     );
+    // So does one whose played flag or play count is out of date.
+    for stale in [
+        ResumeMark {
+            played: true,
+            ..mark(500, 1_000)
+        },
+        ResumeMark {
+            play_count: 2,
+            ..mark(500, 1_000)
+        },
+    ] {
+        assert_eq!(
+            store
+                .set_resume_position_if(uid, film, 0, stale)
+                .await
+                .unwrap(),
+            None
+        );
+    }
     // The matching one writes the position and leaves the rest.
     let cleared = UserItemData {
         last_played_position_ticks: 0,

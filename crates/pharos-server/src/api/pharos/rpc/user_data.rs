@@ -134,11 +134,15 @@ impl server::user_data::Handler for UserData {
         let id = read_item_id(params.get_id()?)?;
         let position_ms = params.get_position_ms();
         // An Undo names the removal it reverses; it may land only over the
-        // row that removal left: no position, the same last played.
+        // row that removal left: no position, the same last played, played
+        // flag and play count.
         let undo = if params.has_undo() {
+            let undo = params.get_undo()?;
             Some(pharos_core::ResumeMark {
                 position_ticks: 0,
-                last_played_at: params.get_undo()?.get_last_played_at(),
+                last_played_at: undo.get_last_played_at(),
+                played: undo.get_played(),
+                play_count: undo.get_play_count(),
             })
         } else {
             None
@@ -181,6 +185,8 @@ impl server::user_data::Handler for UserData {
                 let mut removal = set.init_removal();
                 removal.set_position_ms(replaced.position_ticks / 10_000);
                 removal.set_last_played_at(replaced.last_played_at);
+                removal.set_played(replaced.played);
+                removal.set_play_count(replaced.play_count);
             }
             Err(denial) => denial.write(out.init_error()),
         }

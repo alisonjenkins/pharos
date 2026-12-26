@@ -12607,6 +12607,8 @@ mod tests {
         const ServerCleared: ResumeRemoval = ResumeRemoval {
             position_ms: 1_500_000,
             last_played_at: 77,
+            played: false,
+            play_count: 0,
         };
         type Parts = (
             EventHandler<super::super::views::ResumeRemoval>,
@@ -12641,6 +12643,8 @@ mod tests {
                         Some(_) => ResumeRemoval {
                             position_ms: 0,
                             last_played_at: 77,
+                            played: false,
+                            play_count: 0,
                         },
                     };
                     Some(Box::pin(async move {

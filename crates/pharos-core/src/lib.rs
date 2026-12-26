@@ -4678,11 +4678,16 @@ pub struct UserItemData {
 /// A resume position as stored, with the row's `last_played_at`: what
 /// [`UserDataStore::set_resume_position_if`] expects to find before it
 /// writes (051 FR-401). Remove names the row it read; an Undo names the row
-/// its Remove left (position 0, the same last played).
+/// its Remove left (position 0, the same last played). `played` and
+/// `play_count` are matched too: a Mark played or a finished play in the
+/// same second as the Remove leaves `last_played_at` as it was, but not
+/// those (CR #1618).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumeMark {
     pub position_ticks: u64,
     pub last_played_at: i64,
+    pub played: bool,
+    pub play_count: u32,
 }
 
 /// What one in-flight playback report says about the item: where the viewer

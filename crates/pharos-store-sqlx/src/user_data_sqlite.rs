@@ -151,6 +151,7 @@ impl UserDataStore for SqliteStore {
             "UPDATE user_data SET last_played_position_ticks = ?
              WHERE user_id = ? AND item_id = ?
                AND last_played_position_ticks = ? AND last_played_at = ?
+               AND played = ? AND play_count = ?
              RETURNING played, play_count, last_played_position_ticks, is_favorite,
                        last_played_at, audio_stream_index, subtitle_stream_index",
         )
@@ -159,6 +160,8 @@ impl UserDataStore for SqliteStore {
         .bind(media_id_i64(item)?)
         .bind(ticks(expect.position_ticks)?)
         .bind(expect.last_played_at)
+        .bind(i64::from(expect.played))
+        .bind(i64::from(expect.play_count))
         .fetch_optional(self.pool())
         .await
         .map_err(map_err)?;

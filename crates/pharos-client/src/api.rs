@@ -50,6 +50,10 @@ pub struct ResumeRemoval {
     pub position_ms: u64,
     /// The title's last played time, unix seconds; 0 = never.
     pub last_played_at: i64,
+    /// Its played flag and play count then: a play or a Mark played since,
+    /// even in the same second, makes the Undo stale (CR #1618).
+    pub played: bool,
+    pub play_count: u32,
 }
 
 /// What [`NativeApi::set_resume_position`] answers: the stored position and
@@ -1105,6 +1109,8 @@ impl NativeApi {
                 let mut w = p.init_undo();
                 w.set_position_ms(u.position_ms);
                 w.set_last_played_at(u.last_played_at);
+                w.set_played(u.played);
+                w.set_play_count(u.play_count);
             }
         }
         let reply = req.send().promise.await?;
@@ -1122,6 +1128,8 @@ impl NativeApi {
                     removal: ResumeRemoval {
                         position_ms: removal.get_position_ms(),
                         last_played_at: removal.get_last_played_at(),
+                        played: removal.get_played(),
+                        play_count: removal.get_play_count(),
                     },
                 })
             }

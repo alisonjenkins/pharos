@@ -58,8 +58,10 @@ async fn seed(fx: &Fixture) {
 }
 
 /// What a set answers: the stored position, and the row it replaced
-/// (position, last played), which a Remove's Undo names back.
-type Set = Result<(u64, (u64, i64)), String>;
+/// (position, last played, played, play count), which a Remove's Undo
+/// names back.
+type Set = Result<(u64, Removal), String>;
+type Removal = (u64, i64, bool, u32);
 
 async fn set(session: &session::Client, id: WireId, position_ms: u64) -> Set {
     set_with(session, id, position_ms, None).await
@@ -69,7 +71,7 @@ async fn set_with(
     session: &session::Client,
     id: WireId,
     position_ms: u64,
-    undo: Option<(u64, i64)>,
+    undo: Option<Removal>,
 ) -> Set {
     let user_data = session.user_data_request().send().pipeline.get_user_data();
     let mut req = user_data.set_resume_position_request();
@@ -79,10 +81,12 @@ async fn set_with(
         WireId::Synth(n) => req.get().init_id().set_synth(n),
     }
     req.get().set_position_ms(position_ms);
-    if let Some((ms, at)) = undo {
+    if let Some((ms, at, played, count)) = undo {
         let mut u = req.get().init_undo();
         u.set_position_ms(ms);
         u.set_last_played_at(at);
+        u.set_played(played);
+        u.set_play_count(count);
     }
     let reply = req.send().promise.await.expect("setResumePosition");
     match reply.get().unwrap().get_result().unwrap().which().unwrap() {
@@ -91,7 +95,12 @@ async fn set_with(
             let r = s.get_removal().unwrap();
             Ok((
                 s.get_state().unwrap().get_position_ms(),
-                (r.get_position_ms(), r.get_last_played_at()),
+                (
+                    r.get_position_ms(),
+                    r.get_last_played_at(),
+                    r.get_played(),
+                    r.get_play_count(),
+                ),
             ))
         }
         resume_set_result::Error(e) => Err(match e.unwrap().get_kind().which().unwrap() {
@@ -147,7 +156,7 @@ async fn remove_then_undo_keeps_everything_but_the_position() {
             let session = session_for(&client, &fx.user_token).await;
             assert!(resume_ids(&session).await.contains(&FILM));
 
-            let removal = (LEFT_AT_MS, LAST_PLAYED);
+            let removal = (LEFT_AT_MS, LAST_PLAYED, false, 2);
             assert_eq!(set(&session, WireId::Real(FILM), 0).await, Ok((0, removal)));
             assert!(!resume_ids(&session).await.contains(&FILM));
             let after = fx
@@ -171,7 +180,7 @@ async fn remove_then_undo_keeps_everything_but_the_position() {
 
             assert_eq!(
                 set_with(&session, WireId::Real(FILM), LEFT_AT_MS, Some(removal)).await,
-                Ok((LEFT_AT_MS, (0, LAST_PLAYED)))
+                Ok((LEFT_AT_MS, (0, LAST_PLAYED, false, 2)))
             );
             assert!(resume_ids(&session).await.contains(&FILM));
             // The same Undo again finds the title back on the rail, not as
@@ -311,6 +320,51 @@ async fn an_undo_after_the_title_played_again_keeps_the_newer_place() {
     assert_eq!(kept.last_played_at, LAST_PLAYED + 60);
 }
 
+/// A Mark played in the same second as the Remove leaves `last_played_at`
+/// as it was, but the Undo is still stale: it names the row's played flag
+/// and play count too (CR #1618).
+/// Disarm check: with `set_resume_position_if` matching position and last
+/// played alone, the Undo puts the old place back on a played title.
+#[actix_web::test]
+async fn an_undo_after_a_same_second_mark_played_is_refused() {
+    let fx = crate::common::seed_rich().await;
+    seed(&fx).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let client = connect(&fx);
+            let session = session_for(&client, &fx.user_token).await;
+            let (_, removal) = set(&session, WireId::Real(FILM), 0).await.unwrap();
+            // Marked played in that second: the play count and the flag
+            // change, last played does not.
+            let mut now = fx
+                .state
+                .stores
+                .get_user_data(fx.user_id, FILM)
+                .await
+                .unwrap();
+            now.played = true;
+            now.play_count += 1;
+            fx.state
+                .stores
+                .set_user_data(fx.user_id, FILM, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                set_with(&session, WireId::Real(FILM), removal.0, Some(removal)).await,
+                Err("not permitted: moved_on".to_owned())
+            );
+        })
+        .await;
+    let kept = fx
+        .state
+        .stores
+        .get_user_data(fx.user_id, FILM)
+        .await
+        .unwrap();
+    assert_eq!(kept.last_played_position_ticks, 0);
+    assert!(kept.played);
+}
+
 /// A place in a longer version is put back: a version plays under the
 /// item's own id, so its position can pass the primary file's length.
 /// Disarm check: with the bound read from the primary file alone, the Undo is
@@ -337,7 +391,7 @@ async fn an_undo_in_a_longer_version_is_within_bounds() {
             let (_, removal) = set(&session, WireId::Real(FILM), 0).await.unwrap();
             assert_eq!(
                 set_with(&session, WireId::Real(FILM), past_primary, Some(removal)).await,
-                Ok((past_primary, (0, LAST_PLAYED)))
+                Ok((past_primary, (0, LAST_PLAYED, false, 2)))
             );
             assert_eq!(
                 set_with(&session, WireId::Real(FILM), 2 * HOUR_MS, None).await,

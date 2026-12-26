@@ -427,6 +427,8 @@ pub async fn set_resume_position(
                         ResumeMark {
                             position_ticks: now.last_played_position_ticks,
                             last_played_at: now.last_played_at,
+                            played: now.played,
+                            play_count: now.play_count,
                         },
                         now,
                     );
@@ -434,6 +436,8 @@ pub async fn set_resume_position(
                 ResumeMark {
                     position_ticks: now.last_played_position_ticks,
                     last_played_at: now.last_played_at,
+                    played: now.played,
+                    play_count: now.play_count,
                 }
             }
         };

@@ -519,7 +519,7 @@ interface UserData {
   recordProgress @4 (ctx :CallContext, id :ItemId, positionMs :UInt64, finished :Bool, at :Int64) -> (result :RecordedProgressResult);
 }
 # What a Remove from Continue watching cleared: the position, and the title's last played time (unix seconds, 0 = never) that an Undo checks has not moved on. Since schemaVersion 52.
-struct ResumeRemoval { positionMs @0 :UInt64; lastPlayedAt @1 :Int64; }
+struct ResumeRemoval { positionMs @0 :UInt64; lastPlayedAt @1 :Int64; played @2 :Bool; playCount @3 :UInt32; }
 struct ResumeSet { state @0 :UserState; removal @1 :ResumeRemoval; }
 struct ResumeSetResult { union { set @0 :ResumeSet; error @1 :Error; } }
 struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
