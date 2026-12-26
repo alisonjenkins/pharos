@@ -65,6 +65,17 @@ them, from Settings → Devices, over the native API:
   minutes per active token. The write is skipped by an in-process throttle,
   so with more than one replica each stamps on its own; the stamp is a hint,
   not a gate.
+- Migration 0085 is a rollback boundary, like every migration before it:
+  a binary from before it refuses to start on a database that has applied a
+  migration it does not know (`VersionMissing(85)`). The columns are
+  additive and nullable, so the old code reads the table as it did. Rolling
+  the image back after 0085 has run means undoing it by hand on either
+  backend (live DB writes need the owner's OK): `ALTER TABLE auth_tokens
+  DROP COLUMN last_used_at; ALTER TABLE auth_tokens DROP COLUMN client;
+  DELETE FROM _sqlx_migrations WHERE version = 85;`. The next upgrade then
+  runs it again. Last-use times and app labels recorded since are lost.
+  Letting a binary start over unknown applied migrations is a decision for
+  every migration, not this one's.
 - The app label is only as good as the `User-Agent`: native Rust clients that
   send none show as "Pharos app". A client that names itself in `CallContext`
   would do better; that is follow-up work, not part of this decision.
