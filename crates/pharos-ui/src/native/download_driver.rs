@@ -55,6 +55,19 @@ pub fn load() -> Queue {
     }
 }
 
+/// Held across every load, change and save of the queue, by every writer:
+/// the claim of another account's downloads runs off the UI thread (051
+/// FR-803), and the platform's preferences replace the file whole, so two
+/// unserialized writers would each lose the other's change. Never held
+/// across an await.
+static QUEUE_EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn edit_lock() -> std::sync::MutexGuard<'static, ()> {
+    QUEUE_EDIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn save(queue: &Queue) {
     let saved = serde_json::to_string(queue)
         .map_err(|e| e.to_string())
@@ -162,6 +175,7 @@ pub(super) async fn enqueue(
         ));
         return Err("The signed-in account changed. Open this title again to download it.".into());
     }
+    let _edit = edit_lock();
     let mut queue = load();
     let records = store.videos(&user);
     admit(
@@ -205,6 +219,7 @@ pub fn pause(store: &dyn VideoStore, user: &str, item: &str) -> Result<(), Strin
         store.pause(user, item)?;
         release(item, "paused");
     }
+    let _edit = edit_lock();
     let mut queue = load();
     queue.set_paused(user, item, true);
     save(&queue);
@@ -219,6 +234,7 @@ pub fn resume(user: &str, item: &str) {
     if !owner_unchanged("resume", item, user) {
         return;
     }
+    let _edit = edit_lock();
     let mut queue = load();
     queue.set_paused(user, item, false);
     if let Some(e) = queue
@@ -252,6 +268,7 @@ pub(super) fn retry(ctx: Ctx, user: &str, item: &str) {
 
 /// Records or drops the viewer's Retry intent on the queued entry.
 fn set_retry_due(user: &str, item: &str, due: bool) {
+    let _edit = edit_lock();
     let mut queue = load();
     if queue.set_retry_due(user, item, due) {
         save(&queue);
@@ -263,6 +280,7 @@ pub fn shift(user: &str, item: &str, up: bool) {
     if !owner_unchanged("shift", item, user) {
         return;
     }
+    let _edit = edit_lock();
     let mut queue = load();
     if queue.shift(user, item, up) {
         save(&queue);
@@ -277,6 +295,7 @@ pub fn shift(user: &str, item: &str, up: bool) {
 /// entry, the grant and the tries go too.
 pub fn forget(user: &str, item: &str) {
     release(item, "removed");
+    let _edit = edit_lock();
     let mut queue = load();
     if queue.remove(user, item) {
         save(&queue);
@@ -298,6 +317,7 @@ pub fn queued_downloads() -> Vec<(String, String)> {
 /// (051 FR-803). Safe off the UI thread: saved without the change signal,
 /// which the driver's next poll does not need.
 pub fn forget_for_another_account(user: &str, item: &str) {
+    let _edit = edit_lock();
     let mut queue = load();
     if !queue.remove(user, item) {
         return;
@@ -340,10 +360,14 @@ async fn tick(ctx: Ctx) {
         return;
     }
     let records = store.videos(&user);
-    let mut queue = load();
-    if queue.reconcile(&user, &records) {
-        save(&queue);
-    }
+    let queue = {
+        let _edit = edit_lock();
+        let mut queue = load();
+        if queue.reconcile(&user, &records) {
+            save(&queue);
+        }
+        queue
+    };
     note_progress(&records);
     for r in &records {
         if !matches!(r.state, KeptState::Downloading { .. }) {
@@ -407,6 +431,7 @@ fn fail_for_good(user: &str, item: &str, reason: String) {
     platform::warn(&format!(
         "pharos: video queue failed item={item} reason={reason}"
     ));
+    let _edit = edit_lock();
     let mut queue = load();
     if let Some(e) = queue
         .entries
