@@ -429,19 +429,27 @@ impl SqliteStore {
         })
     }
 
-    /// The hash of the session `token` belongs to: its parent's for a child
-    /// (a media or manage token), else its own, also for a token not on
+    /// The hash of the session `token` belongs to: its parentless
+    /// ancestor's for a child (a media or manage token, however nested),
+    /// else its own, also for a token not on
     /// file (which then spares nothing). What a "keep" spares, with its
     /// children.
     async fn session_root_hash(&self, token: &str) -> AuthResult<String> {
         let hash = crate::auth_token::hash(token);
-        let row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT parent_hash FROM auth_tokens WHERE token_hash = ?1")
-                .bind(&hash)
-                .fetch_optional(self.pool())
-                .await
-                .map_err(map_sqlx)?;
-        Ok(row.and_then(|(parent,)| parent).unwrap_or(hash))
+        // Up the parent chain (a manage token can mint another): the
+        // ancestor with no parent is the session.
+        let row: Option<(String,)> = sqlx::query_as(
+            "WITH RECURSIVE chain(h, parent) AS ( \
+               SELECT token_hash, parent_hash FROM auth_tokens WHERE token_hash = ?1 \
+               UNION SELECT t.token_hash, t.parent_hash FROM auth_tokens t \
+                 JOIN chain ON t.token_hash = chain.parent \
+             ) SELECT h FROM chain WHERE parent IS NULL",
+        )
+        .bind(&hash)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map_or(hash, |(root,)| root))
     }
 
     /// Live (unexpired) children of the tokens `selector` names, for the
@@ -584,9 +592,12 @@ impl TokenStore for SqliteStore {
     #[tracing::instrument(skip(self, token))]
     async fn session_device_for_token(&self, token: &str) -> AuthResult<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
-            "SELECT COALESCE(p.device_id, t.device_id) FROM auth_tokens t \
-             LEFT JOIN auth_tokens p ON p.token_hash = t.parent_hash \
-             WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2)",
+            "WITH RECURSIVE chain(device_id, parent) AS ( \
+               SELECT device_id, parent_hash FROM auth_tokens \
+                 WHERE token_hash = ?1 AND (expires_at IS NULL OR expires_at > ?2) \
+               UNION SELECT t.device_id, t.parent_hash FROM auth_tokens t \
+                 JOIN chain ON t.token_hash = chain.parent \
+             ) SELECT device_id FROM chain WHERE parent IS NULL",
         )
         .bind(crate::auth_token::hash(token))
         .bind(now_unix_secs())
@@ -673,8 +684,10 @@ impl TokenStore for SqliteStore {
             Some(token) => {
                 sqlx::query_as(
                     "DELETE FROM auth_tokens WHERE user_id = ?1 \
-                     AND substr(device_id, 1, length(?2)) <> ?2 AND token_hash <> ?3 \
-                     AND (parent_hash IS NULL OR parent_hash <> ?3) RETURNING device_id, client, created_at, last_used_at, \
+                     AND substr(device_id, 1, length(?2)) <> ?2 \
+                     AND token_hash NOT IN (WITH RECURSIVE fam(h) AS ( \
+                       SELECT CAST(?3 AS TEXT) UNION SELECT t.token_hash FROM auth_tokens t \
+                         JOIN fam ON t.parent_hash = fam.h) SELECT h FROM fam) RETURNING device_id, client, created_at, last_used_at, \
                     CASE WHEN scope IS NULL AND parent_hash IS NULL \
                     AND (expires_at IS NULL OR expires_at > ?4) \
                     AND substr(device_id, 1, length(?2)) <> ?2 \
@@ -745,8 +758,10 @@ impl TokenStore for SqliteStore {
     async fn touch_token(&self, token: &str, at_unix_secs: i64) -> AuthResult<()> {
         sqlx::query(
             "UPDATE auth_tokens SET last_used_at = ?1 \
-             WHERE (token_hash = ?2 \
-                    OR token_hash = (SELECT parent_hash FROM auth_tokens WHERE token_hash = ?2)) \
+             WHERE token_hash IN (WITH RECURSIVE chain(h) AS ( \
+                 SELECT CAST(?2 AS TEXT) UNION SELECT t.parent_hash FROM auth_tokens t \
+                   JOIN chain ON t.token_hash = chain.h WHERE t.parent_hash IS NOT NULL \
+               ) SELECT h FROM chain) \
              AND (last_used_at IS NULL OR last_used_at < ?1)",
         )
         .bind(at_unix_secs)
