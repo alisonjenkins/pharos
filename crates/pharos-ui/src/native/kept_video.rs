@@ -303,6 +303,18 @@ pub trait VideoStore: Send + Sync {
     fn owners(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Why the store cannot tell whose downloads it holds (its index
+    /// could not be read), or None. A claim then removes nothing and
+    /// records nobody. None by default.
+    fn inventory_error(&self) -> Option<String> {
+        None
+    }
+    /// A claim's removal of another account's download (051 FR-803), after
+    /// [`Self::forget_account`]: a store that clears the account's storage
+    /// whole drops only the record here. [`Self::remove`] by default.
+    fn forget_record(&self, user: &str, item: &str) {
+        self.remove(user, item);
+    }
     /// Before a claim removes the downloads of `user` (051 FR-803): drop
     /// whatever storage the store keeps for that account, recording the
     /// cleanup durably first, so one that does not finish is listed by
@@ -620,6 +632,113 @@ pub fn request_line(key: &str, verdict: Verdict, bytes: u64) -> String {
         verdict.label(),
         url_path(key)
     )
+}
+
+/// Opens an account's cache to write to (051 FR-803): once `cleared` (its
+/// pending clearing) has settled, the run registers as a writer *before*
+/// the handle is asked for, then opens. The browser may answer an open
+/// and a later delete in either order, so an open already issued counts
+/// for any clearing that starts after it, never for the one it waited on,
+/// which settled first. Returns the handle and the registration.
+pub async fn open_as_writer<T, G, F>(
+    cleared: impl std::future::Future<Output = Result<(), String>>,
+    register: impl FnOnce() -> G,
+    open: impl FnOnce() -> F,
+) -> Result<(T, G), String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    cleared.await?;
+    let writing = register();
+    let handle = open().await?;
+    Ok((handle, writing))
+}
+
+/// One run of a download leaves the writers of its key, counted, so an
+/// overlapping run (a resume before the paused run's future ends) stays
+/// registered until it ends too.
+pub fn leave_writers(
+    writers: &mut std::collections::HashMap<(String, String), u32>,
+    key: &(String, String),
+) {
+    if let Some(n) = writers.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            writers.remove(key);
+        }
+    }
+}
+
+/// Whether a clearing of `user`'s cache may take the account off
+/// the cleanup list: not while a download of theirs that is `writing` (has
+/// the cache open) still runs, which could finish Ready over files the
+/// delete took. One still waiting to open it writes only after the
+/// clearing, so it holds nothing. Err names it; the account stays listed
+/// and the next claim clears again.
+pub fn clearing_may_finish(
+    list: &[KeptVideo],
+    user: &str,
+    writing: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    match list.iter().find(|v| {
+        v.user == user && matches!(v.state, KeptState::Downloading { .. }) && writing(&v.item)
+    }) {
+        Some(v) => Err(format!("download still running item={}", v.item)),
+        None => Ok(()),
+    }
+}
+
+/// Once `user`'s whole cache is deleted (051 FR-803): every finished
+/// download of theirs listed *now* lost its files, one that turned Ready
+/// while the delete ran included, so all of them go, saved; then a
+/// download of theirs that was `writing` (had the cache open) holds the
+/// account on the cleanup list ([`clearing_may_finish`]), whichever
+/// clearing this is: a claim's, or one a returning account's open waits
+/// on. A download still waiting to open the cache holds nothing. Err
+/// leaves it listed.
+pub fn settle_cleared_records(
+    user: &str,
+    edit: impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
+    save: impl FnOnce() -> Result<(), String>,
+    writing: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut finished = Vec::new();
+    edit(&mut |list| {
+        finished = list
+            .iter()
+            .filter(|v| v.user == user && v.ready())
+            .map(|v| v.item.clone())
+            .collect();
+    });
+    drop_finished_records(user, &finished, &edit, save)?;
+    let mut verdict = Ok(());
+    edit(&mut |list| verdict = clearing_may_finish(list, user, writing));
+    verdict
+}
+
+/// Drops `user`'s finished downloads among `items` from the list `edit`
+/// opens, then `save`s it (051 FR-803, a cleared cache's records). When the
+/// save fails they are put back, so a retry without a reload finds and
+/// removes them again instead of passing over a removal never persisted.
+/// Err with the save's error.
+pub fn drop_finished_records(
+    user: &str,
+    items: &[String],
+    edit: &impl Fn(&mut dyn FnMut(&mut Vec<KeptVideo>)),
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut removed = Vec::new();
+    edit(&mut |list| {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(list)
+            .into_iter()
+            .partition(|v| v.user == user && v.ready() && items.contains(&v.item));
+        *list = kept;
+        removed = gone;
+    });
+    if removed.is_empty() {
+        return Ok(());
+    }
+    save().inspect_err(|_| edit(&mut |list| list.append(&mut removed.clone())))
 }
 
 /// Where the record of downloaded videos is kept on a device (a JSON array
@@ -2149,6 +2268,183 @@ mod tests {
             labels,
             ["Small (1 Mbps)", "Medium (2 Mbps)", "Large (4 Mbps)"]
         );
+    }
+
+    /// A failed save puts the records back: the retry, without a reload,
+    /// removes and persists them, and the reload finds none (CR on batch
+    /// #1618). Disarm check: without the restore the retry finds nothing,
+    /// saves nothing, and the reload brings the record back.
+    #[test]
+    fn a_failed_record_drop_is_retried_until_it_is_saved() {
+        use std::cell::{Cell, RefCell};
+        let list = RefCell::new(vec![
+            video("alice", "a1", KeptState::Ready),
+            video("bob", "b1", KeptState::Ready),
+        ]);
+        let stored = RefCell::new(list.borrow().clone());
+        let fail = Cell::new(true);
+        let edit = |f: &mut dyn FnMut(&mut Vec<KeptVideo>)| f(&mut list.borrow_mut());
+        let save = || {
+            if fail.get() {
+                return Err("quota".to_owned());
+            }
+            *stored.borrow_mut() = list.borrow().clone();
+            Ok(())
+        };
+        let items = ["a1".to_owned()];
+        assert!(drop_finished_records("alice", &items, &edit, save).is_err());
+        assert_eq!(list.borrow().len(), 2, "put back");
+        fail.set(false);
+        assert!(drop_finished_records("alice", &items, &edit, save).is_ok());
+        // The reload: what storage holds.
+        let reloaded: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
+        assert_eq!(reloaded, ["b1"]);
+    }
+
+    /// A download still running keeps a claim's clearing listed, so it is
+    /// cleared again once it stops (CR on batch #1618); another account's,
+    /// or a finished or failed one, does not.
+    #[test]
+    fn a_running_download_keeps_the_clearing_listed() {
+        let running = KeptState::Downloading {
+            done: 1,
+            total: 3,
+            bytes: 10,
+        };
+        let list = vec![
+            video("alice", "a1", KeptState::Ready),
+            video("alice", "a2", KeptState::Failed { reason: "x".into() }),
+            video("bob", "b1", running.clone()),
+        ];
+        let writing = |_: &str| true;
+        assert!(clearing_may_finish(&list, "alice", &writing).is_ok());
+        let mut list = list;
+        list.push(video("alice", "a3", running));
+        let e = clearing_may_finish(&list, "alice", &writing).unwrap_err();
+        assert!(e.contains("item=a3"), "{e}");
+        // Waiting to open the cache (a returning account's new download):
+        // it writes only after the clearing, so it holds nothing (CR on
+        // batch #1618). Disarm check: counting every Downloading record,
+        // this is Err.
+        assert!(clearing_may_finish(&list, "alice", &|_| false).is_ok());
+    }
+
+    /// A download that turns Ready while the cache delete runs lost files
+    /// to it: read after the delete, it goes and the clearing finishes; one
+    /// still running holds a claim's clearing (CR on batch #1618: the
+    /// Ready records were read before the delete, so a1 stayed).
+    #[test]
+    fn a_download_finished_during_the_delete_is_cleared_with_it() {
+        use std::cell::RefCell;
+        let list = RefCell::new(vec![
+            video(
+                "alice",
+                "a1",
+                KeptState::Downloading {
+                    done: 1,
+                    total: 2,
+                    bytes: 5,
+                },
+            ),
+            video("bob", "b1", KeptState::Ready),
+        ]);
+        let stored = RefCell::new(list.borrow().clone());
+        let edit = |f: &mut dyn FnMut(&mut Vec<KeptVideo>)| f(&mut list.borrow_mut());
+        let save = || {
+            *stored.borrow_mut() = list.borrow().clone();
+            Ok(())
+        };
+        // The delete runs; a1 finishes meanwhile.
+        list.borrow_mut()[0].state = KeptState::Ready;
+        let writing = |_: &str| true;
+        assert!(settle_cleared_records("alice", edit, save, &writing).is_ok());
+        let kept: Vec<String> = stored.borrow().iter().map(|v| v.item.clone()).collect();
+        assert_eq!(kept, ["b1"]);
+        // Still running when the delete settles: a claim's clearing waits.
+        list.borrow_mut().push(video(
+            "alice",
+            "a2",
+            KeptState::Downloading {
+                done: 0,
+                total: 2,
+                bytes: 0,
+            },
+        ));
+        // Any clearing, a returning account's open's too (CR on batch
+        // #1618: that one skipped the check).
+        assert!(settle_cleared_records("alice", edit, || Ok(()), &writing).is_err());
+        assert!(
+            settle_cleared_records("alice", edit, || Ok(()), &|_| false).is_ok(),
+            "a2 only waits for the cache"
+        );
+    }
+
+    /// Two overlapping runs of one download: the first to end leaves the
+    /// other registered (CR on batch #1618). Disarm check: removing the
+    /// key outright drops the second run's registration.
+    #[test]
+    fn an_overlapping_run_stays_a_writer_until_it_ends() {
+        let key = ("alice".to_owned(), "a1".to_owned());
+        let mut writers = std::collections::HashMap::new();
+        *writers.entry(key.clone()).or_insert(0) += 1;
+        *writers.entry(key.clone()).or_insert(0) += 1;
+        leave_writers(&mut writers, &key);
+        assert!(writers.contains_key(&key), "the successor still writes");
+        leave_writers(&mut writers, &key);
+        assert!(writers.is_empty());
+    }
+
+    /// An open already issued, whose answer the browser holds back while a
+    /// clearing that started after it settles: the run is a writer from
+    /// before the open, so that clearing keeps the account listed and no
+    /// Ready can land over files it took (CR on batch #1618). Disarm
+    /// check: registering after the open resolves, the settle is Ok.
+    #[tokio::test]
+    async fn an_open_in_flight_holds_a_later_clearing() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let writers: Rc<RefCell<std::collections::HashMap<(String, String), u32>>> = Rc::default();
+        let key = ("alice".to_owned(), "a1".to_owned());
+        let (answer, held) = tokio::sync::oneshot::channel::<()>();
+        let local = tokio::task::LocalSet::new();
+        let run = {
+            let (writers, key) = (writers.clone(), key.clone());
+            local.spawn_local(async move {
+                open_as_writer(
+                    async { Ok(()) },
+                    || *writers.borrow_mut().entry(key).or_insert(0) += 1,
+                    || async move { held.await.map_err(|e| e.to_string()) },
+                )
+                .await
+            })
+        };
+        local
+            .run_until(async {
+                tokio::task::yield_now().await;
+                let list = RefCell::new(vec![video(
+                    "alice",
+                    "a1",
+                    KeptState::Downloading {
+                        done: 0,
+                        total: 2,
+                        bytes: 0,
+                    },
+                )]);
+                let edit = |f: &mut dyn FnMut(&mut Vec<KeptVideo>)| f(&mut list.borrow_mut());
+                let writing = |item: &str| {
+                    writers
+                        .borrow()
+                        .contains_key(&("alice".to_owned(), item.to_owned()))
+                };
+                assert!(
+                    settle_cleared_records("alice", edit, || Ok(()), &writing).is_err(),
+                    "the open in flight holds the clearing"
+                );
+                answer.send(()).unwrap();
+                assert!(run.await.unwrap().is_ok());
+            })
+            .await;
+        assert_eq!(writers.borrow().get(&key), Some(&1));
     }
 
     fn video(user: &str, item: &str, state: KeptState) -> KeptVideo {

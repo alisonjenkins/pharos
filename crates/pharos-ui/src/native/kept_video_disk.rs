@@ -5851,6 +5851,16 @@ impl VideoStore for DiskVideoStore {
             .collect()
     }
 
+    fn inventory_error(&self) -> Option<String> {
+        // Folders whose record cannot be read are downloads of nobody
+        // known: a claim cannot tell whose they are (051 FR-803). A sweep
+        // first, so one that became readable no longer holds it back.
+        self.inner.sweep_held(Sweep::Ordinary);
+        let st = lock(&self.inner.state);
+        let (held, unknown) = (st.held.len(), st.unmeasured.len());
+        (held + unknown > 0).then(|| format!("unreadable folders held={held} unknown={unknown}"))
+    }
+
     fn owners(&self) -> Vec<String> {
         let mut users: Vec<String> = lock(&self.inner.state)
             .list
@@ -12202,6 +12212,21 @@ pub(crate) mod tests {
         assert!(store.size_unknown(), "the damaged manifest did not block");
         assert_eq!(store.unreadable_count(), 1);
         (rig, store, good, manifest)
+    }
+
+    /// A held folder is a download of nobody known: the store answers an
+    /// inventory error, so a claim of another account's downloads waits,
+    /// and clears it once a sweep reads the folder again (CR on batch
+    /// #1618). Disarm check: with the default `inventory_error` the first
+    /// assertion fails.
+    #[tokio::test]
+    async fn a_held_folder_is_an_inventory_error_until_it_reads_again() {
+        let (_rig, store, good, manifest) = held_download("held-inventory").await;
+        let e = store.inventory_error();
+        assert!(e.as_deref().is_some_and(|e| e.contains("held=1")), "{e:?}");
+        std::fs::write(&manifest, good).unwrap();
+        assert_eq!(store.inventory_error(), None);
+        store.settled().await;
     }
 
     /// CR 4642574435: the readiness poll answers from memory and runs the
