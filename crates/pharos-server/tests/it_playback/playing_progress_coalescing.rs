@@ -757,3 +757,30 @@ async fn a_report_being_written_when_remove_arrives_does_not_outlive_it() {
     assert_eq!(replaced.position_ticks, 11 * SEC, "it cleared what landed");
     assert_eq!(stored(&state, uid).await.last_played_position_ticks, 0);
 }
+
+/// CR (batch #1618 review 2): a flush waiting on an item's gate, held by a
+/// stalled live write, gives up within the write timeout and puts the
+/// report back, so one item cannot hold up everyone else's flush.
+/// Disarm check: with the gate taken outside the timeout, the flush never
+/// returns while the gate is held.
+#[actix_web::test]
+async fn a_flush_waits_on_a_held_gate_no_longer_than_a_write() {
+    let (state, store, uid) = one_held_report().await;
+    let held = state.progress_writes.gate(uid, 1).await;
+    let flushed = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        flush_due(&state.progress_writes, &store, later(20)),
+    )
+    .await;
+    assert_eq!(flushed, Ok(0), "gave up on the held item");
+    drop(held);
+    assert_eq!(
+        flush_all(&state.progress_writes, &store).await,
+        1,
+        "and kept it"
+    );
+    assert_eq!(
+        stored(&state, uid).await.last_played_position_ticks,
+        11 * SEC
+    );
+}

@@ -136,7 +136,7 @@ body {
    has-allowed: a TV that drops this rule only shows the menu off for the
    effect's last moments (spec 051 FR-602). */
 .pharos-arrive:has(.pharos-tile-menu) {
-  animation: none;
+  animation: none !important;
 }
 .pharos-tile-menu {
   position: fixed;
