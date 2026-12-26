@@ -178,9 +178,37 @@ fn settle(mut stored: PendingPlays, before: &PendingPlays, after: &PendingPlays)
     stored
 }
 
+/// One flush at a time: a kick while one is in flight is remembered, not
+/// dropped, and runs once more when it ends (that flush sent its earlier copy
+/// of the queue, so a record queued meanwhile would otherwise wait).
+#[derive(Debug, Default)]
+struct Gate {
+    in_flight: Cell<bool>,
+    again: Cell<bool>,
+}
+
+impl Gate {
+    /// Whether a kick starts a flush now; when one is in flight it is noted.
+    fn start(&self) -> bool {
+        if self.in_flight.get() {
+            self.again.set(true);
+            return false;
+        }
+        self.in_flight.set(true);
+        self.again.set(false);
+        true
+    }
+
+    /// Ends a flush or a kick that sent nothing: whether a kick came meanwhile.
+    fn end(&self) -> bool {
+        self.in_flight.set(false);
+        self.again.take()
+    }
+}
+
 thread_local! {
     static KICK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    static IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+    static GATE: Gate = Gate::default();
 }
 
 /// Asks the app's flusher to send now, if one is installed.
@@ -198,22 +226,28 @@ pub fn install(api: impl Fn() -> Option<NativeApi> + 'static, refreshed: impl Fn
     let refreshed = Rc::new(refreshed);
     let api = Rc::new(api);
     let run: Rc<dyn Fn()> = Rc::new(move || {
-        if IN_FLIGHT.with(Cell::get) {
+        if !GATE.with(Gate::start) {
             return;
         }
         let (Some(api), Some(user)) = (api(), super::offline_video::last_user()) else {
+            GATE.with(Gate::end);
             return;
         };
         if load().for_user(&user).is_empty() {
+            GATE.with(Gate::end);
             return;
         }
-        IN_FLIGHT.with(|f| f.set(true));
         let refreshed = Rc::clone(&refreshed);
         platform::spawn_detached(async move {
             let done = flush(&api, &user).await;
-            IN_FLIGHT.with(|f| f.set(false));
+            let again = GATE.with(Gate::end);
             if done.answered > 0 {
                 refreshed();
+            }
+            // Once only: the next flush resolves the API and user again, and
+            // a server still away leaves the records for a later kick.
+            if again {
+                kick();
             }
         });
     });
@@ -248,6 +282,18 @@ mod tests {
             reason: String::new(),
             trace_id: String::new(),
         }
+    }
+
+    #[test]
+    fn a_kick_during_a_flush_runs_one_more_when_it_ends() {
+        let gate = Gate::default();
+        assert!(gate.start(), "the first kick flushes");
+        assert!(!gate.start(), "one at a time");
+        assert!(!gate.start());
+        assert!(gate.end(), "the kicks meanwhile ask for one more");
+        assert!(gate.start());
+        assert!(!gate.end(), "nothing came meanwhile: no loop");
+        assert!(gate.start(), "the gate is open again");
     }
 
     #[test]
