@@ -1962,6 +1962,18 @@ impl UserDataStore for AnyStore {
         }
     }
 
+    async fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: pharos_core::OfflinePlay,
+    ) -> DomainResult<Option<UserItemData>> {
+        match self {
+            AnyStore::Sqlite(s) => s.record_offline_play(user, item, play).await,
+            AnyStore::Postgres(p) => p.record_offline_play(user, item, play).await,
+        }
+    }
+
     async fn set_user_data(
         &self,
         user: UserId,
