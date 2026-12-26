@@ -77,6 +77,17 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   other devices' plays; the clamp to now bounds the damage to "counts as
   now". A device whose clock runs ahead and that watches a finished item
   again offline does not add to its play count.
+- A record from a fast clock has no identity of its own across retries:
+  its first send is put at the server's now, and a retry sent after a lost
+  answer, once the server's clock has passed the device's time, carries the
+  device's time unmoved. That retry passes as a newer play: a finish counts
+  a second time, and a live play stored between the two sends loses its
+  resume point to it. It needs a fast clock, a lost answer and a retry that
+  late together. Keeping the device's time instead (tried in review of
+  #1618) or ordering live writes around it each opened a worse case for
+  every client (held reports dropped, Undo of a removal passing stale);
+  closing it for good means a per-record id sent with the record and
+  stored on the row (a wire field, a column and a migration).
 - The minimum resume point and the played threshold stay the server's, so
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
