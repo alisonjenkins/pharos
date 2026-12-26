@@ -543,6 +543,14 @@ pub trait TokenStore: Send + Sync {
         token: &str,
     ) -> impl std::future::Future<Output = AuthResult<Option<String>>> + Send;
 
+    /// The device of the session a live `token` belongs to: its parent's
+    /// for a child (a media or manage token carries a reserved id of its
+    /// own), else its own. `None` for an unknown or expired token.
+    fn session_device_for_token(
+        &self,
+        token: &str,
+    ) -> impl std::future::Future<Output = AuthResult<Option<String>>> + Send;
+
     /// Tokens issued to `user`. Drives admin "active devices" list. Each
     /// entry carries the device_id (Emby-Authorization header) + issued_at
     /// unix-seconds. Token strings deliberately not exposed.
@@ -564,8 +572,9 @@ pub trait TokenStore: Send + Sync {
     /// Revoke every session token `user` holds except `keep` (all of them
     /// when `keep` is `None`). API keys (`device_id` starting with
     /// [`API_KEY_DEVICE_PREFIX`]) are not sessions and are never touched.
-    /// `keep`'s own child tokens (the media and manage tokens of the kept
-    /// session) stay with it. Returns what the delete itself removed. A
+    /// `keep` is resolved to its session first: a child keeps its parent,
+    /// and the kept session's own child tokens (its media and manage
+    /// tokens) stay with it. Returns what the delete itself removed. A
     /// `keep` that is not one of the user's tokens spares nothing.
     fn revoke_sessions_except(
         &self,

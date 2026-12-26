@@ -2218,6 +2218,13 @@ impl TokenStore for AnyStore {
         }
     }
 
+    async fn session_device_for_token(&self, token: &str) -> AuthResult<Option<String>> {
+        match self {
+            AnyStore::Sqlite(s) => s.session_device_for_token(token).await,
+            AnyStore::Postgres(p) => p.session_device_for_token(token).await,
+        }
+    }
+
     async fn revoke(&self, token: &str) -> AuthResult<()> {
         match self {
             AnyStore::Sqlite(s) => s.revoke(token).await,

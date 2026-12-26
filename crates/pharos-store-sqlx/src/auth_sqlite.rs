@@ -429,10 +429,29 @@ impl SqliteStore {
         })
     }
 
+    /// The hash of the session `token` belongs to: its parent's for a child
+    /// (a media or manage token), else its own, also for a token not on
+    /// file (which then spares nothing). What a "keep" spares, with its
+    /// children.
+    async fn session_root_hash(&self, token: &str) -> AuthResult<String> {
+        let hash = crate::auth_token::hash(token);
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT parent_hash FROM auth_tokens WHERE token_hash = ?1")
+                .bind(&hash)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(map_sqlx)?;
+        Ok(row.and_then(|(parent,)| parent).unwrap_or(hash))
+    }
+
     /// Live (unexpired) children of the tokens `selector` names, for the
     /// revoke metric. The removal is the `parent_hash` cascade, not this.
     async fn count_children(&self, user: UserId, selector: TokenSelector<'_>) -> AuthResult<u64> {
         let user_bytes = user.0.as_bytes().to_vec();
+        let keep_root = match selector {
+            TokenSelector::AllExcept(Some(keep)) => Some(self.session_root_hash(keep).await?),
+            _ => None,
+        };
         let now = now_unix_secs();
         let query = match selector {
             TokenSelector::Token(token) => sqlx::query_as::<_, (i64,)>(
@@ -447,14 +466,14 @@ impl SqliteStore {
             .bind(user_bytes)
             .bind(now)
             .bind(device_id.to_owned()),
-            TokenSelector::AllExcept(keep) => sqlx::query_as::<_, (i64,)>(
+            TokenSelector::AllExcept(_) => sqlx::query_as::<_, (i64,)>(
                 "SELECT COUNT(*) FROM auth_tokens c JOIN auth_tokens p ON c.parent_hash = p.token_hash WHERE p.user_id = ?1 AND (c.expires_at IS NULL OR c.expires_at > ?2) AND substr(p.device_id, 1, length(?3)) <> ?3 \
                  AND (?4 IS NULL OR p.token_hash <> ?4)",
             )
             .bind(user_bytes)
             .bind(now)
             .bind(pharos_core::API_KEY_DEVICE_PREFIX)
-            .bind(keep.map(crate::auth_token::hash)),
+            .bind(keep_root),
         };
         let (n,) = query.fetch_one(self.pool()).await.map_err(map_sqlx)?;
         Ok(u64::try_from(n).unwrap_or(0))
@@ -563,6 +582,21 @@ impl TokenStore for SqliteStore {
     }
 
     #[tracing::instrument(skip(self, token))]
+    async fn session_device_for_token(&self, token: &str) -> AuthResult<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT COALESCE(p.device_id, t.device_id) FROM auth_tokens t \
+             LEFT JOIN auth_tokens p ON p.token_hash = t.parent_hash \
+             WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2)",
+        )
+        .bind(crate::auth_token::hash(token))
+        .bind(now_unix_secs())
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map(|(device_id,)| device_id))
+    }
+
+    #[tracing::instrument(skip(self, token))]
     async fn revoke(&self, token: &str) -> AuthResult<()> {
         sqlx::query("DELETE FROM auth_tokens WHERE token_hash = ?")
             .bind(crate::auth_token::hash(token))
@@ -648,7 +682,7 @@ impl TokenStore for SqliteStore {
                 )
                     .bind(user_bytes)
                     .bind(api_key_prefix)
-                    .bind(crate::auth_token::hash(token))
+                    .bind(self.session_root_hash(token).await?)
                     .bind(now_unix_secs())
                     .fetch_all(self.pool())
                     .await
