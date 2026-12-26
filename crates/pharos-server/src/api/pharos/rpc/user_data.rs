@@ -156,6 +156,8 @@ impl server::user_data::Handler for UserData {
                         ResumeError::Refused(refusal) => {
                             let field = match refusal {
                                 user_data::ResumeRefusal::Book => "id",
+                                // A set with no removal names none.
+                                user_data::ResumeRefusal::NeedsUndo => "undo",
                                 _ => "positionMs",
                             };
                             Denial::Invalid { field }
