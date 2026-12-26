@@ -77,6 +77,31 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   other devices' plays; the clamp to now bounds the damage to "counts as
   now". A device whose clock runs ahead and that watches a finished item
   again offline does not add to its play count.
+- A record has no identity of its own across retries, so a retry after a
+  lost answer is judged afresh against the row as it is then. It passes as
+  a newer play whenever the row was left older than the record between the
+  sends:
+  - by a live write stamped before the record but written after it, from
+    any clock: a live report is applied whatever the stored time
+    (`only_if_newer` unset), and a stop writes back the row it read, so
+    either can move `last_played_at` back under a record stored meanwhile;
+  - by any live write, while a fast device's clock is still ahead: the
+    retry is put at its own now, and the finished-row guard no longer
+    applies once a live report or stop moved the row;
+  - or by nothing at all, once the server's clock has passed a fast
+    device's time: that time goes through unmoved and is newer than the
+    now the first send was put at.
+  Then a finish counts a second time, and a place written in between, on
+  any device, is replaced by the record's. Without a lost answer none of
+  these happen, and a clock that is not ahead with no older-stamped write
+  between keeps the retry refused. Keeping the device's time when a little
+  ahead, with live writes keeping the later time, was tried and opened
+  worse cases for every client (held reports dropped, Undo of a removal
+  passing stale); closing the retry cases for good means a per-record id
+  sent with the record and stored on the row (a wire field, a column and a
+  migration). An older-stamped live write that lands after a newer offline
+  record also undoes that record's place on its own, as it does a newer
+  live stop from another device today: live writes are last-writer-wins.
 - The minimum resume point and the played threshold stay the server's, so
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
