@@ -1923,6 +1923,9 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             return false;
         }
         let (client, me) = (self.client.clone(), self.me());
+        // The membership this pause is for: a group joined while it waits
+        // is not left or paused by its failure.
+        let epoch = self.inner.borrow().epoch;
         self.command("pause(sleep_timer)".to_owned(), async move {
             let Some(me) = me else {
                 return client.pause().await;
@@ -1933,6 +1936,14 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
                 Either::Left((Err(e), _)) => e,
                 Either::Right(_) => GroupError(format!("no answer after {SLEEP_PAUSE_WAIT_MS} ms")),
             };
+            let now = me.inner.borrow().epoch;
+            if now != epoch {
+                me.env.info(&format!(
+                    "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={}",
+                    failed.0
+                ));
+                return Err(failed);
+            }
             me.env.warn(&format!(
                 "pharos: sleep timer group pause failed fallback=leave_and_pause error={}",
                 failed.0
@@ -3124,6 +3135,30 @@ mod tests {
         assert!(!rig.session.view().active, "left the group");
         assert!(calls(&rig).iter().any(|c| c == "leave"));
         assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
+    }
+
+    /// A sleep pause that fails after the membership changed (another group
+    /// joined meanwhile) leaves nothing and pauses nothing.
+    #[test]
+    fn a_stale_sleep_pause_failure_leaves_the_new_membership_alone() {
+        let rig = rig();
+        rig.groups.refuse_pause();
+        let session = Rc::clone(&rig.session);
+        rig.groups.on_pause(move || {
+            session.inner.borrow_mut().epoch += 1;
+        });
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert!(rig.session.view().active, "the newer membership stays");
+        assert!(calls(&rig).iter().all(|c| c != "leave"));
+        assert!(rig.player.log.borrow().iter().all(|c| c != "pause"));
+        assert!(rig
+            .env
+            .logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("fallback=skipped reason=membership_changed")));
     }
 
     /// A leave that never answers does not hold the sleep timer's stop:
