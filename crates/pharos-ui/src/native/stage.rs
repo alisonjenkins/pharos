@@ -239,6 +239,13 @@ fn decode_width(s: &str) -> Option<f64> {
 pub struct Stage {
     /// The item playing; none when nothing is.
     pub item: Option<ItemRef>,
+    /// The [`Stage::play`] whose start the play queue has heard
+    /// (`Queue::started`): until it has, the queue still holds the entry
+    /// that start will take (CR #1618).
+    pub heard: Option<u32>,
+    /// The same for the video queue, whose entry a play takes as its screen
+    /// mounts (V853): from then on that play takes none.
+    pub heard_video: Option<u32>,
     pub view: View,
     /// The view to use when the player leaves full: floating or mini.
     pub compact: View,
@@ -276,6 +283,8 @@ impl Default for Stage {
             next: None,
             video: false,
             lift: false,
+            heard: None,
+            heard_video: None,
         }
     }
 }
@@ -579,6 +588,28 @@ impl Stage {
             store(WIDTH_KEY, &format!("{w:.0}"));
         }
         self.keep_spot();
+    }
+
+    /// The queue has heard play `play` start.
+    pub fn queue_heard(&mut self, play: u32) {
+        self.heard = Some(play);
+    }
+
+    /// The video queue has had play `play`'s take.
+    pub fn video_queue_heard(&mut self, play: u32) {
+        self.heard_video = Some(play);
+    }
+
+    /// The item playing once the queue (the video queue when `video`) has
+    /// heard its start, so it will not take an entry from that queue again;
+    /// none before, or when nothing plays.
+    pub fn started_item(&self, video: bool) -> Option<ItemRef> {
+        let heard = if video { self.heard_video } else { self.heard };
+        if heard == Some(self.play) {
+            self.item
+        } else {
+            None
+        }
     }
 
     /// Stop showing anything. A song gap being timed ends with it: a
@@ -1379,6 +1410,26 @@ mod tests {
         let mut stage = Stage::default();
         stage.follow(&Route::Watch(ItemRef::Real(id)));
         stage
+    }
+
+    /// A started, C chosen, then A again before C's start reached the
+    /// queue: the new A play has not been heard, so it is not yet the
+    /// queue's started item even though A is on the stage (CR #1618).
+    #[test]
+    fn a_play_counts_as_started_only_once_the_queue_heard_it() {
+        let a = ItemRef::Real(1);
+        let mut stage = playing_full(1);
+        assert_eq!(stage.started_item(false), None, "not heard yet");
+        stage.queue_heard(stage.play);
+        assert_eq!(stage.started_item(false), Some(a));
+        assert_eq!(stage.started_item(true), None, "the video queue's own");
+        stage.follow(&Route::Watch(ItemRef::Real(3)));
+        stage.follow(&Route::Watch(a));
+        assert_eq!(stage.item, Some(a));
+        assert_eq!(stage.started_item(false), None, "the new A play is loading");
+        // A video's play takes from the video queue as it mounts (CR #1618).
+        stage.video_queue_heard(stage.play);
+        assert_eq!(stage.started_item(true), Some(a));
     }
 
     #[test]
