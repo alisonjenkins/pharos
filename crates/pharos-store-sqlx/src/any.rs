@@ -2296,7 +2296,7 @@ impl TokenStore for AnyStore {
     async fn revoke_sessions_except(
         &self,
         user: UserId,
-        keep: Option<&str>,
+        keep: Option<pharos_core::Keep<'_>>,
     ) -> AuthResult<pharos_core::Revoked> {
         match self {
             AnyStore::Sqlite(s) => s.revoke_sessions_except(user, keep).await,

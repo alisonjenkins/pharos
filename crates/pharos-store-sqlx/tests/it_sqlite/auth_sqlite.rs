@@ -119,7 +119,10 @@ async fn revoke_sessions_except_spares_only_the_kept_token_of_that_user() {
     let lookalike = s.issue(aid, "APIKEY:cli").await.unwrap();
 
     let n = s
-        .revoke_sessions_except(aid, Some(keep.0.expose()))
+        .revoke_sessions_except(
+            aid,
+            Some(pharos_core::Keep::OrSpareNothing(keep.0.expose())),
+        )
         .await
         .unwrap();
     assert_eq!(n.rows, 2);
