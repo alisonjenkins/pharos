@@ -19,10 +19,16 @@ function authHeader(device: string, token?: string): string {
   return token ? `${base}, Token="${token}"` : base;
 }
 
+/**
+ * Signs `name` in over the Jellyfin API. A missing seeded administrator
+ * skips the case (no test user on this server); an account the case just
+ * made must sign in, so its failure fails the case.
+ */
 async function signInApi(
   request: APIRequestContext,
   name: string,
   password: string,
+  seeded = false,
 ): Promise<{ token: string; userId: string }> {
   const auth = await request.post(`${PHAROS_URL}/Users/AuthenticateByName`, {
     headers: {
@@ -31,7 +37,11 @@ async function signInApi(
     },
     data: { Username: name, Pw: password },
   });
-  test.skip(!auth.ok(), `pharos has no seeded test user (${name})`);
+  if (seeded) {
+    test.skip(!auth.ok(), `pharos has no seeded test user (${name})`);
+  } else {
+    expect(auth.ok(), `the new viewer ${name} could not sign in: ${auth.status()}`).toBeTruthy();
+  }
   const { AccessToken: token, User: user } = await auth.json();
   return { token, userId: user.Id };
 }
@@ -45,7 +55,7 @@ async function viewerPartWay(request: APIRequestContext, tag: string): Promise<s
     probe.status() !== 405,
     `native API is not enabled (status ${probe.status()}); skipping native test`,
   );
-  const admin = await signInApi(request, TEST_USER, TEST_PASS);
+  const admin = await signInApi(request, TEST_USER, TEST_PASS, true);
   const name = `pw-tilemenu-${tag}-${Date.now()}`;
   const created = await request.post(`${PHAROS_URL}/Users/New`, {
     headers: { "X-Emby-Token": admin.token, "Content-Type": "application/json" },
@@ -113,7 +123,15 @@ test("the Menu key opens a tile's menu and Escape hands focus back", async ({
 
   const menu = page.getByRole("dialog", { name: /^Options for / });
   await expect(menu).toBeVisible();
-  await expect(menu.getByRole("button", { name: "Remove from Continue watching" })).toBeFocused();
+  const first = menu.getByRole("button", { name: "Remove from Continue watching" });
+  await expect(first).toBeFocused();
+  // Focus stays in the menu: Home and Tab do not reach the page behind it,
+  // so Escape still closes it.
+  await page.keyboard.press("End");
+  await page.keyboard.press("Home");
+  await expect(first).toBeFocused();
+  for (let i = 0; i < 8; i++) await page.keyboard.press("Tab");
+  await expect(menu.locator(":focus")).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(tile).toBeFocused();
