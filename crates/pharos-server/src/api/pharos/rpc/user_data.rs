@@ -3,13 +3,14 @@
 
 use std::rc::Rc;
 
-use pharos_api::pharos_capnp::{user_data as wire, user_state_result};
+use pharos_api::pharos_capnp::{user_data as wire, user_state_result, ProgressVerdict};
 use pharos_api::{server, Denial};
 use pharos_core::{ReadPosition, UserItemData};
 use pharos_jellyfin_api::dto::WireId;
 
 use super::library::{item_denial, read_item_id, wire_denial, write_read_state, write_user_state};
 use super::session::Session;
+use crate::services::offline_progress::{self, RecordError, Verdict};
 use crate::services::user_data::{self, Mark, ReadError, ResumeError};
 
 pub(super) struct UserData {
@@ -159,6 +160,67 @@ impl server::user_data::Handler for UserData {
         };
         write_result(results.get().init_result(), written);
         Ok(())
+    }
+
+    async fn record_progress(
+        self: Rc<Self>,
+        params: wire::RecordProgressParams,
+        results: &mut wire::RecordProgressResults,
+    ) -> Result<(), capnp::Error> {
+        let params = params.get()?;
+        let id = read_item_id(params.get_id()?)?;
+        let (position_ms, finished, at_ms) = (
+            params.get_position_ms(),
+            params.get_finished(),
+            params.get_at(),
+        );
+        let recorded = match (self.session.current_user().await, id) {
+            (Err(denial), _) => Err(denial),
+            (Ok(user), WireId::Real(item)) => offline_progress::record(
+                &self.session.state,
+                &user,
+                offline_progress::Record {
+                    item,
+                    position_ms,
+                    finished,
+                    at_ms,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                RecordError::Book => Denial::Invalid { field: "id" },
+                RecordError::Item(e) => item_denial(item, &e, "record_progress"),
+            }),
+            // A series, season or album has no place of its own.
+            (Ok(_), synth @ WireId::Synth(_)) => {
+                tracing::info!(item.id = %synth, verdict = "refused", reason = "folder", "offline progress refused, nothing stored");
+                metrics::counter!("pharos_offline_progress_total", "outcome" => Verdict::Refused.label())
+                    .increment(1);
+                Err(Denial::NotFound { what: "item" })
+            }
+        };
+        let out = results.get().init_result();
+        match recorded {
+            Ok((verdict, data)) => {
+                let mut ok = out.init_recorded();
+                ok.set_verdict(wire_verdict(verdict));
+                write_user_state(ok.init_state(), data);
+            }
+            Err(denial) => denial.write(out.init_error()),
+        }
+        Ok(())
+    }
+}
+
+fn wire_verdict(verdict: Verdict) -> ProgressVerdict {
+    use ProgressVerdict as W;
+    match verdict {
+        Verdict::Kept => W::Kept,
+        Verdict::Finished => W::Finished,
+        Verdict::Older => W::Older,
+        Verdict::BelowMinimum => W::BelowMinimum,
+        // Never answered as a verdict: both are errors on the wire.
+        Verdict::Refused | Verdict::StoreError => W::Older,
     }
 }
 
