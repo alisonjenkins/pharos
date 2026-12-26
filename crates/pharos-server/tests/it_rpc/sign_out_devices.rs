@@ -259,6 +259,11 @@ async fn each_device_signed_out_is_counted_and_audited() {
             .await
             .unwrap();
     }
+    // An older sign-in on this very device: "everywhere else" takes the
+    // token, but the device stays, so it is neither counted nor audited
+    // (CR on batch #1618). Verified red: without the kept-device filter in
+    // `revoke_other_sessions` the count reads 3.
+    fx.state.stores.issue(fx.user_id, "test").await.unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
             let client = crate::telemetry::connect(&fx);

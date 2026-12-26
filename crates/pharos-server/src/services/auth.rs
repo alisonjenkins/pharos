@@ -766,7 +766,10 @@ pub async fn revoke_other_tokens(
 }
 
 /// [`revoke_other_tokens`], answering what the delete itself removed. The
-/// kept session's own media and manage tokens stay with it.
+/// kept session (a child `keep_token` keeps its parent) and its own media
+/// and manage tokens stay. `sessions` names other devices only: an older
+/// token of the kept device goes too, but that device stays signed in, so
+/// it is neither counted nor audited as revoked.
 pub async fn revoke_other_sessions(
     state: &AppState,
     user: UserId,
@@ -774,10 +777,28 @@ pub async fn revoke_other_sessions(
     cause: RevokeCause,
 ) -> Result<pharos_core::Revoked, AuthError> {
     let children = count_children(state, user, TokenSelector::AllExcept(keep_token), cause).await;
-    let revoked = state
+    let kept_device = match keep_token {
+        Some(token) => match state.stores.session_device_for_token(token).await {
+            Ok(device) => device,
+            Err(e) => {
+                tracing::warn!(
+                    user_id = %user.0,
+                    cause = cause.label(),
+                    error = %e,
+                    "auth: could not read the kept session's device; every device revoked is counted"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let mut revoked = state
         .stores
         .revoke_sessions_except(user, keep_token)
         .await?;
+    if let Some(kept) = kept_device.as_deref() {
+        revoked.sessions.retain(|d| d.device_id != kept);
+    }
     record_children_revoked(user, cause, children);
     if revoked.rows > 0 {
         record_revoked_sessions(state, user, cause, &revoked.sessions).await;
@@ -1002,7 +1023,8 @@ pub const LAST_USED_GRANULARITY_SECS: i64 = 300;
 
 /// Tokens stamped this process within [`LAST_USED_GRANULARITY_SECS`], by
 /// token id (the hash, never the secret). Past this many it is pruned of
-/// stale entries, so a burst of one-off tokens cannot grow it without end.
+/// stale entries, and emptied when every entry is fresh, so it never holds
+/// more than this many.
 const LAST_USED_REMEMBERED: usize = 4_096;
 
 static LAST_USED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
@@ -1013,14 +1035,33 @@ fn last_used_due(token_id: &str, now: i64) -> bool {
     let Ok(mut seen) = LAST_USED.lock() else {
         return false;
     };
+    due_and_remember(&mut seen, token_id, now, LAST_USED_REMEMBERED)
+}
+
+/// [`last_used_due`] over `seen`, which never holds more than `cap`: past it,
+/// stale entries are pruned, and when every entry is fresh (a burst of
+/// one-off tokens) it starts over rather than scan a growing map on every
+/// insert. Each token then stamps again at most once, so the cost stays
+/// bounded and the stamp stays a hint.
+fn due_and_remember(
+    seen: &mut std::collections::HashMap<String, i64>,
+    token_id: &str,
+    now: i64,
+    cap: usize,
+) -> bool {
     if seen
         .get(token_id)
         .is_some_and(|at| now.saturating_sub(*at) < LAST_USED_GRANULARITY_SECS)
     {
         return false;
     }
-    if seen.len() >= LAST_USED_REMEMBERED {
+    if seen.len() >= cap {
         seen.retain(|_, at| now.saturating_sub(*at) < LAST_USED_GRANULARITY_SECS);
+        if seen.len() >= cap {
+            metrics::counter!("pharos_token_last_used_total", "outcome" => "forgotten")
+                .increment(seen.len() as u64);
+            seen.clear();
+        }
     }
     seen.insert(token_id.to_owned(), now);
     true
@@ -1245,6 +1286,23 @@ mod tests {
         assert!(last_used_due("g8-b", now + 1), "another token is its own");
         assert!(!last_used_due("g8-a", now + LAST_USED_GRANULARITY_SECS - 1));
         assert!(last_used_due("g8-a", now + LAST_USED_GRANULARITY_SECS));
+    }
+
+    /// CodeRabbit on batch #1618: a burst of fresh tokens kept the map at
+    /// the cap, scanning it on every insert. Disarm check: without the
+    /// clear, the map holds 5 after the fifth token.
+    #[test]
+    fn the_last_used_map_never_grows_past_its_cap() {
+        let mut seen = std::collections::HashMap::new();
+        let now = 1_900_000_000;
+        for i in 0..10 {
+            assert!(due_and_remember(&mut seen, &format!("t{i}"), now, 4));
+            assert!(seen.len() <= 4, "{} after t{i}", seen.len());
+        }
+        assert!(
+            !due_and_remember(&mut seen, "t9", now + 1, 4),
+            "still remembered"
+        );
     }
 
     #[test]
