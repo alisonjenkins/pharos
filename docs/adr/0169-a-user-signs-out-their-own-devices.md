@@ -70,10 +70,20 @@ them, from Settings → Devices, over the native API:
   migration it does not know (`VersionMissing(85)`). The columns are
   additive and nullable, so the old code reads the table as it did. Rolling
   the image back after 0085 has run means undoing it by hand on either
-  backend (live DB writes need the owner's OK): `ALTER TABLE auth_tokens
-  DROP COLUMN last_used_at; ALTER TABLE auth_tokens DROP COLUMN client;
-  DELETE FROM _sqlx_migrations WHERE version = 85;`. The next upgrade then
-  runs it again. Last-use times and app labels recorded since are lost.
+  backend (live DB writes need the owner's OK), in this order:
+  1. Stop every replica of the new version and keep it from restarting
+     (scale the Deployment to zero, or suspend what reconciles it). A
+     replica left running fails its device-list queries once the columns
+     are gone, and one that restarts applies 0085 again.
+  2. Run the three statements in one transaction, so an interrupted
+     session leaves the schema and the migration record as they were.
+     Both backends run `DROP COLUMN` inside a transaction:
+     `BEGIN; ALTER TABLE auth_tokens DROP COLUMN last_used_at;
+     ALTER TABLE auth_tokens DROP COLUMN client;
+     DELETE FROM _sqlx_migrations WHERE version = 85; COMMIT;`
+  3. Only then start the old version.
+  The next upgrade runs 0085 again. Last-use times and app labels recorded
+  since are lost.
   Letting a binary start over unknown applied migrations is a decision for
   every migration, not this one's.
 - The app label is only as good as the `User-Agent`: native Rust clients that
