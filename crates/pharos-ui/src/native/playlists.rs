@@ -452,7 +452,7 @@ pub fn PlaylistScreen(id: String) -> Element {
             music.map(|QueueCtx(q)| q)
         };
         if let Some(mut queue) = queue {
-            queue.write().play_next(tracks);
+            queue_list(&mut queue.write(), tracks);
         }
         if let Some(nav) = nav {
             nav.0.call(Route::Watch(first.id));
@@ -644,6 +644,19 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
         })
         .collect();
     (video, tracks)
+}
+
+/// Queues Play's `tracks` next. When the first is the song already
+/// playing it goes on playing and never starts again, so it would stay at
+/// the queue's head and play twice: it is left out (CR #1618).
+pub fn queue_list(queue: &mut super::queue::Queue, mut tracks: Vec<Track>) {
+    if tracks
+        .first()
+        .is_some_and(|t| queue.current() == Some(t.id))
+    {
+        tracks.remove(0);
+    }
+    queue.play_next(tracks);
 }
 
 /// Save as playlist, in the queue panel (051 FR-404): a name, then the
@@ -939,5 +952,26 @@ mod tests {
         q.started(ItemRef::Real(2), Some(&album_after), 0);
         let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![ItemRef::Real(3), ItemRef::Real(1)]);
+    }
+
+    /// Play on a list whose first song is already playing: that song goes
+    /// on and the list's rest follows it, the first not again.
+    #[test]
+    fn play_skips_the_first_song_when_it_is_already_playing() {
+        let list = [
+            item(2, "Song B", ItemKind::Audio),
+            item(1, "Song A", ItemKind::Audio),
+        ];
+        let mut q = super::super::queue::Queue::default();
+        q.started(ItemRef::Real(2), None, 0);
+        let (_, tracks) = play_tracks(&list, ItemKind::Audio);
+        queue_list(&mut q, tracks);
+        let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![ItemRef::Real(1)]);
+        // Not playing yet: the whole list queues.
+        let mut q = super::super::queue::Queue::default();
+        let (_, tracks) = play_tracks(&list, ItemKind::Audio);
+        queue_list(&mut q, tracks);
+        assert_eq!(q.upcoming().len(), 2);
     }
 }
