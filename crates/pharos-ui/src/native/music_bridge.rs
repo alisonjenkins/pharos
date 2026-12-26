@@ -408,6 +408,19 @@ impl MediaIo {
         }
     }
 
+    /// Sets the volume of `id`, on the host's engine or the element; the
+    /// sleep timer's fade (051 FR-204) steps it down and puts it back.
+    pub fn set_volume(&self, id: &str, volume: f64, muted: bool) {
+        match self.host_for(id) {
+            None => platform::set_volume(id, volume, muted),
+            Some(m) => {
+                if let Some(m) = m {
+                    m.set_volume(volume, muted);
+                }
+            }
+        }
+    }
+
     pub fn buffered_to_ms(&self, id: &str) -> u64 {
         match self.host_for(id) {
             None => platform::buffered_to_ms(id),
