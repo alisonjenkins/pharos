@@ -307,3 +307,62 @@ async fn theirs_id(fx: &Fixture) -> String {
         .unwrap()
         .wire_id
 }
+
+/// A move counts the entries the user sees: with a hidden entry stored
+/// first, Move A down still puts A after B. Disarm check: passing `index`
+/// to the store unchanged leaves the visible order as it was.
+#[actix_web::test]
+async fn a_move_counts_only_the_entries_the_user_sees() {
+    use pharos_core::{UserPolicy, UserStore as _};
+    const HIDDEN: u64 = 7204;
+    let fx = crate::common::seed_rich().await;
+    seed(&fx).await;
+    fx.state
+        .stores
+        .put(MediaItem {
+            id: HIDDEN,
+            path: "/libB/music/Song H.bin".into(),
+            title: "Song H".into(),
+            kind: MediaKind::Audio,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    pharos_core::LibraryStore::backfill_library_ids(&fx.state.stores)
+        .await
+        .unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let s = session_for(&connect(&fx), &fx.user_token).await;
+            let (id, _, _) = create(&s, "Mixed", &[HIDDEN, SONG_A, SONG_B])
+                .await
+                .unwrap();
+            fx.state
+                .stores
+                .set_policy(
+                    fx.user_id,
+                    UserPolicy {
+                        enable_all_folders: false,
+                        enabled_folders: vec![fx.lib_a_wire.clone()],
+                        ..UserPolicy::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let s = session_for(&connect(&fx), &fx.user_token).await;
+            let shown = entries(&s, &id).await.unwrap();
+            assert_eq!(
+                shown.iter().map(|e| e.1).collect::<Vec<_>>(),
+                [SONG_A, SONG_B]
+            );
+            move_entry(&s, &id, &shown[0].0, 1).await.unwrap();
+            let after: Vec<u64> = entries(&s, &id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.1)
+                .collect();
+            assert_eq!(after, [SONG_B, SONG_A]);
+        })
+        .await;
+}
