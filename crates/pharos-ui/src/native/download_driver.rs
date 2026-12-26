@@ -285,6 +285,36 @@ pub fn forget(user: &str, item: &str) {
     platform::info(&format!("pharos: video queue removed item={item}"));
 }
 
+/// Every queued download, as `(account, item)`.
+pub fn queued_downloads() -> Vec<(String, String)> {
+    load()
+        .entries
+        .into_iter()
+        .map(|e| (e.user, e.item))
+        .collect()
+}
+
+/// Drops `user`'s queued `item` when another account claimed the device
+/// (051 FR-803). Safe off the UI thread: saved without the change signal,
+/// which the driver's next poll does not need.
+pub fn forget_for_another_account(user: &str, item: &str) {
+    let mut queue = load();
+    if !queue.remove(user, item) {
+        return;
+    }
+    let saved = serde_json::to_string(&queue)
+        .map_err(|e| e.to_string())
+        .and_then(|t| platform::store_theme(QUEUE_KEY, &t));
+    match saved {
+        Ok(()) => platform::info(&format!(
+            "pharos: video queue removed item={item} reason=another_account"
+        )),
+        Err(e) => platform::warn(&format!(
+            "pharos: video queue not saved item={item} reason=another_account error={e}"
+        )),
+    }
+}
+
 /// Starts the driver once for the app's life. Call it where [`Ctx`] is
 /// provided.
 pub fn use_download_driver() {

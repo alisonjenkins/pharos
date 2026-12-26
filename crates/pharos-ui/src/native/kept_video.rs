@@ -298,6 +298,11 @@ pub trait VideoStore: Send + Sync {
     fn start(&self, request: KeepVideoRequest) -> Result<(), KeepVideoRefusal>;
     /// Delete a download's files and record.
     fn remove(&self, user: &str, item: &str);
+    /// Every account that holds a download record on this device, for a
+    /// sign-in with no owner on file (051 FR-803). None by default.
+    fn owners(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Note where the viewer stopped, for the next offline start.
     fn save_position(&self, user: &str, item: &str, position_ms: u64);
     fn cap_bytes(&self) -> u64;

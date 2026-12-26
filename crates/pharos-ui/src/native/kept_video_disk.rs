@@ -5851,6 +5851,17 @@ impl VideoStore for DiskVideoStore {
             .collect()
     }
 
+    fn owners(&self) -> Vec<String> {
+        let mut users: Vec<String> = lock(&self.inner.state)
+            .list
+            .iter()
+            .map(|v| v.user.clone())
+            .collect();
+        users.sort();
+        users.dedup();
+        users
+    }
+
     fn ready_videos(&self, user: &str) -> Vec<KeptVideo> {
         // The list in memory: the poll runs on the UI thread, and the held
         // folders' recovery (manifests read again, folders measured) can
