@@ -79,6 +79,12 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
   server's; it is only ever compared and sorted, never shown as "now".
+- Taking a title off Continue watching (051 FR-401, `setResumePosition` 0)
+  clears its place but keeps `last_played_at`, so an offline record played
+  after the last stored play but sent after the removal puts the title
+  back. Telling the two apart needs the removal's time stored (a column and
+  a migration); until then the later-sent play wins, and the title can be
+  removed again.
 - A server older than schema 54 answers unimplemented: the record waits on
   the device (bounded by the queue's cap) until the server is upgraded.
 
