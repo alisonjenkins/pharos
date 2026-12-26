@@ -4680,6 +4680,18 @@ pub struct PlaybackProgress {
     pub only_if_newer: bool,
 }
 
+/// A place played from a download while the server could not be told, sent
+/// once it can (spec 051 FR-102, ADR-0167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfflinePlay {
+    /// The resume point; ignored (stored as 0) when `finished`.
+    pub position_ticks: u64,
+    /// A finished play: marks played and adds one to the play count.
+    pub finished: bool,
+    /// Unix seconds it was played.
+    pub at: i64,
+}
+
 pub trait UserDataStore: Send + Sync {
     fn get_user_data(
         &self,
@@ -4708,6 +4720,20 @@ pub trait UserDataStore: Send + Sync {
         item: MediaId,
         data: UserItemData,
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
+
+    /// Record an offline play in one statement, only when `play.at` is
+    /// strictly newer than the stored `last_played_at`, and return the row as
+    /// stored; `None` when the stored play is as new or newer and nothing was
+    /// written. The comparison is in the write itself, so a play stored
+    /// meanwhile by another replica is never overwritten (V1569). Touches the
+    /// resume point and `last_played_at`; a finished play also sets `played`
+    /// and adds one to `play_count`. Favourite and tracks are left as stored.
+    fn record_offline_play(
+        &self,
+        user: UserId,
+        item: MediaId,
+        play: OfflinePlay,
+    ) -> impl std::future::Future<Output = DomainResult<Option<UserItemData>>> + Send;
 
     /// Bulk fetch keyed by `(user, item)`. Items not in the store
     /// default to `UserItemData::default()` — callers do not need to
