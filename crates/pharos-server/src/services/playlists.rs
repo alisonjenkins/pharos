@@ -7,8 +7,8 @@
 //! refusal logs the offending value.
 
 use pharos_core::{
-    MediaId, MediaItem, MediaKind, MediaStore, Playlist, PlaylistStore, User, UserDataStore,
-    UserItemData,
+    DomainError, MediaId, MediaItem, MediaKind, MediaStore, Playlist, PlaylistStore, User,
+    UserDataStore, UserItemData,
 };
 use pharos_jellyfin_api::dto::WireId;
 
@@ -99,7 +99,16 @@ async fn playlist_for(
 ) -> Result<Playlist, PlaylistError> {
     let id = crate::api::jellyfin::items::canonical_wire_id(id).into_owned();
     match store(state.stores.playlist_by_wire_id(&id).await)? {
-        Some(p) if check_playlist(state, user, &p, access, "playlist").await => Ok(p),
+        // Only the user's own, as `list` shows (CR #1618): Jellyfin's rule
+        // also lets anyone read an unowned or orphaned playlist and an
+        // administrator change one, which the native contract does not
+        // offer.
+        Some(p)
+            if p.owner_user_id.as_deref() == Some(owner(user).as_str())
+                && check_playlist(state, user, &p, access, "playlist").await =>
+        {
+            Ok(p)
+        }
         _ => Err(PlaylistError::NotFound("playlist")),
     }
 }
@@ -157,7 +166,6 @@ async fn listed_after_write(
     user: &User,
     action: &'static str,
     playlist: Playlist,
-    count_if_unread: u32,
 ) -> Listed {
     match listed(state, user, playlist.clone()).await {
         Ok(l) => l,
@@ -171,32 +179,15 @@ async fn listed_after_write(
             );
             metrics::counter!("pharos_playlist_summary_unavailable_total", "action" => action)
                 .increment(1);
+            // No count: the store's would include entries this user may
+            // not see (CR). The client reloads the list it shows anyway.
             Listed {
                 playlist,
-                count: count_if_unread,
+                count: 0,
                 art: None,
             }
         }
     }
-}
-
-/// One writer at a time per playlist in this process, so a count and the
-/// write that relies on it are not interleaved with another add.
-fn playlist_lock(wire_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
-    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let mut map = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.retain(|_, held| held.strong_count() > 0);
-    if let Some(lock) = map.get(wire_id).and_then(Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    map.insert(wire_id.to_owned(), Arc::downgrade(&lock));
-    lock
 }
 
 /// The user's own playlists, by name.
@@ -238,17 +229,25 @@ async fn resolve_items(
                 if check_item(state, user, id, "playlist").await.is_err() {
                     return Err(invalid(format!("item={id} reason=hidden")));
                 }
-                let item = state
-                    .stores
-                    .get(id)
-                    .await
-                    .map_err(|_| invalid(format!("item={id} reason=not_found")))?;
+                let item = state.stores.get(id).await.map_err(|e| match e {
+                    // A store that fails is not a bad item (CR #1618).
+                    DomainError::NotFound(_) => invalid(format!("item={id} reason=not_found")),
+                    e => (
+                        PlaylistError::Store(e),
+                        format!("item={id} reason=store_failed"),
+                    ),
+                })?;
                 if item.kind == MediaKind::Book {
                     return Err(invalid(format!("item={id} reason=book")));
                 }
                 out.push(id);
             }
             synth @ WireId::Synth(_) => {
+                // Only an album expands: a series or season would give no
+                // songs, and an unknown id nothing, both read as added (CR).
+                if !crate::services::user_data::is_album(state, &synth.to_string()).await {
+                    return Err(invalid(format!("item={synth} reason=not_album")));
+                }
                 let songs =
                     crate::services::user_data::folder_items(state, user, &synth.to_string())
                         .await
@@ -300,7 +299,6 @@ pub async fn create(
         Err((e, why)) => return record("create", user, &why, Err(e)),
     };
     let media_type = media_type_of(state, &ids).await;
-    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
     let result = async {
         let p = store(
             state
@@ -308,7 +306,7 @@ pub async fn create(
                 .create_playlist(name, Some(&owner(user)), media_type, &ids)
                 .await,
         )?;
-        Ok(listed_after_write(state, user, "create", p, count).await)
+        Ok(listed_after_write(state, user, "create", p).await)
     }
     .await;
     record("create", user, &format!("entries={}", ids.len()), result)
@@ -358,10 +356,8 @@ pub async fn add(
         Ok(p) => p,
         Err(e) => return record("add", user, &format!("playlist={id}"), Err(e)),
     };
-    // The count and the append run under one lock, so two adds in this
-    // process cannot both see room for the last slot.
-    let lock = playlist_lock(&p.wire_id);
-    let _held_lock = lock.lock().await;
+    // An early count, to bound how far an album expands; the store's append
+    // checks the cap again in the transaction that writes.
     let held = match store(state.stores.playlist_entries(&p.wire_id).await) {
         Ok(e) => e.len(),
         Err(e) => return record("add", user, &format!("playlist={id}"), Err(e)),
@@ -379,32 +375,24 @@ pub async fn add(
         }
     };
     let result = async {
-        match store(state.stores.add_playlist_items(&p.wire_id, &ids).await)? {
-            Some(_) => {}
+        // The count and the append run in one transaction that locks the
+        // playlist, so two adds, from this server or another sharing the
+        // store, never both take the last slots (CR).
+        let cap = MAX_PLAYLIST_ENTRIES as u64;
+        match store(
+            state
+                .stores
+                .add_playlist_items_within(&p.wire_id, &ids, cap)
+                .await,
+        )? {
+            Some(Ok(_)) => {}
+            Some(Err(held_now)) => {
+                tracing::info!(playlist = %p.wire_id, held = held_now, adding = ids.len(), "playlist add refused, it would pass the cap");
+                return Err(PlaylistError::Invalid("items"));
+            }
             None => return Err(PlaylistError::NotFound("playlist")),
         }
-        // Another server sharing the store may have appended meanwhile, past
-        // the lock above: past the cap, this add takes the newest entries
-        // back out (as many as it added) and is refused, so the playlist
-        // never stays over the cap.
-        let after = store(state.stores.playlist_entries(&p.wire_id).await)?;
-        if after.len() > MAX_PLAYLIST_ENTRIES {
-            let mine: Vec<String> = after
-                .iter()
-                .rev()
-                .take(ids.len())
-                .map(|e| e.entry_id.clone())
-                .collect();
-            store(
-                state
-                    .stores
-                    .remove_playlist_entries(&p.wire_id, &mine)
-                    .await,
-            )?;
-            return Err(PlaylistError::Invalid("items"));
-        }
-        let count = u32::try_from(after.len()).unwrap_or(u32::MAX);
-        Ok(listed_after_write(state, user, "add", p, count).await)
+        Ok(listed_after_write(state, user, "add", p).await)
     }
     .await;
     record(
@@ -430,7 +418,7 @@ pub async fn remove(
                 .remove_playlist_entries(&p.wire_id, entry_ids)
                 .await,
         )? {
-            Some(_) => Ok(listed_after_write(state, user, "remove", p, 0).await),
+            Some(_) => Ok(listed_after_write(state, user, "remove", p).await),
             None => Err(PlaylistError::NotFound("playlist")),
         }
     }
@@ -477,7 +465,7 @@ pub async fn move_entry(
         )? {
             None => Err(PlaylistError::NotFound("playlist")),
             Some(false) => Err(PlaylistError::NotFound("entry")),
-            Some(true) => Ok(listed_after_write(state, user, "move", p, 0).await),
+            Some(true) => Ok(listed_after_write(state, user, "move", p).await),
         }
     }
     .await;
