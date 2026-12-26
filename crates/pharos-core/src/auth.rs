@@ -460,33 +460,36 @@ pub enum TokenSelector<'a> {
     AllExcept(Option<Keep<'a>>),
 }
 
-/// The session a bulk revoke ([`TokenStore::revoke_sessions_except`])
-/// keeps, named by any token of it, and what the revoke does when that
-/// token is gone by the time it runs. Resolved inside the delete itself,
-/// so a concurrent removal cannot change what it spares halfway.
+/// What a bulk revoke ([`TokenStore::revoke_sessions_except`]) keeps, named
+/// by a presented token, and what it does when that token is gone by the
+/// time it runs. Resolved inside the delete itself, so a concurrent
+/// removal cannot change what it spares halfway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep<'a> {
-    /// Gone: nothing is spared (a password change, after which no other
-    /// session may stand).
-    OrSpareNothing(&'a str),
-    /// Gone: nothing is revoked (a sign-out of the other devices, asked by
-    /// a session that is itself signed out by then).
-    OrRevokeNothing(&'a str),
+    /// The presented token alone, with the parents it hangs from (which a
+    /// cascade would otherwise take with them); the session's other
+    /// children (its media and manage tokens) go. A password change: only
+    /// the request's own credential stands after it. Gone: nothing is
+    /// spared.
+    Token(&'a str),
+    /// The presented token's whole session, every child of it included. A
+    /// sign-out of the other devices, which leaves this device as it was.
+    /// Gone: nothing is revoked (the session asking is signed out by then).
+    Session(&'a str),
 }
-
 impl<'a> Keep<'a> {
     /// The token naming the kept session.
     #[must_use]
     pub fn token(self) -> &'a str {
         match self {
-            Self::OrSpareNothing(t) | Self::OrRevokeNothing(t) => t,
+            Self::Token(t) | Self::Session(t) => t,
         }
     }
 
     /// Whether a revoke whose kept session is gone removes nothing.
     #[must_use]
     pub fn revokes_nothing_if_gone(self) -> bool {
-        matches!(self, Self::OrRevokeNothing(_))
+        matches!(self, Self::Session(_))
     }
 }
 
@@ -589,8 +592,11 @@ pub trait TokenStore: Send + Sync {
         user: UserId,
     ) -> impl std::future::Future<Output = AuthResult<Vec<TokenRecord>>> + Send;
 
-    /// Revoke every token belonging to `user` whose `device_id` matches
-    /// the supplied value. Returns what the delete itself removed (rows,
+    /// Revoke every session (parentless token) belonging to `user` whose
+    /// `device_id` matches the supplied value; their children go with them
+    /// by the `parent_hash` cascade. A child's own device id is a reserved
+    /// label, not a device, so a session that happens to carry that id
+    /// never takes another session's children. Returns what the delete itself removed (rows,
     /// so the caller can 404 on a stale id, and the live sessions among
     /// them, for the audit).
     fn revoke_tokens_by_device(
@@ -599,16 +605,31 @@ pub trait TokenStore: Send + Sync {
         device_id: &str,
     ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
 
+    /// [`TokenStore::revoke_tokens_by_device`] on behalf of the session
+    /// `caller` (any token of it) belongs to, checked in the same
+    /// statement: nothing goes unless that session is still live, is
+    /// `user`'s, and runs on another device than `device_id`. A user's own
+    /// "sign out this device" (051 FR-802), which neither a revocation of
+    /// the caller nor a sign-in landing meanwhile can turn on the caller's
+    /// own device.
+    fn revoke_device_for(
+        &self,
+        user: UserId,
+        device_id: &str,
+        caller: &str,
+    ) -> impl std::future::Future<Output = AuthResult<Revoked>> + Send;
+
     /// Revoke every session token `user` holds except `keep` (all of them
     /// when `keep` is `None`). API keys (`device_id` starting with
     /// [`API_KEY_DEVICE_PREFIX`]) are not sessions and are never touched.
-    /// `keep` is resolved to its session in the same statement: a child
-    /// keeps its parent, and the kept session's own child tokens (its media
-    /// and manage tokens) stay with it. Returns what the delete itself
+    /// `keep` is resolved in the same statement: a child keeps the parents
+    /// it hangs from, and [`Keep::Session`] also the session's other child
+    /// tokens (its media and manage tokens), which [`Keep::Token`] revokes.
+    /// Returns what the delete itself
     /// removed; its `sessions` leave out the kept session's device, which
     /// stays signed in even when an older token of it goes. A `keep` that
     /// is not one of the user's tokens spares nothing, or, as
-    /// [`Keep::OrRevokeNothing`], revokes nothing.
+    /// [`Keep::Session`], revokes nothing.
     fn revoke_sessions_except(
         &self,
         user: UserId,
