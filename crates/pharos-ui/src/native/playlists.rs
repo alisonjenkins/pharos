@@ -651,14 +651,18 @@ pub fn play_tracks(items: &[Item], first: ItemKind) -> (bool, Vec<Track>) {
 /// Queues Play's `tracks` next. When the first is the item on the stage
 /// (`playing`, its player mounted) that player goes on and never starts it
 /// again, so it would stay at the queue's head and play twice: it is left
-/// out (CR #1618). The queue's last started song is not enough: it outlives
-/// a closed player, and a new player takes the first entry itself.
+/// out (CR #1618). Both must agree: the queue's last started song outlives a
+/// closed player, and a player whose start the queue has not heard yet (its
+/// neighbours still loading) takes the first entry itself when it does.
 pub fn queue_list(
     queue: &mut super::queue::Queue,
     mut tracks: Vec<Track>,
     playing: Option<ItemRef>,
 ) {
-    if tracks.first().is_some_and(|t| playing == Some(t.id)) {
+    if tracks
+        .first()
+        .is_some_and(|t| playing == Some(t.id) && queue.current() == Some(t.id))
+    {
         tracks.remove(0);
     }
     queue.play_next(tracks);
@@ -983,5 +987,13 @@ mod tests {
         q.started(ItemRef::Real(2), None, 0);
         let ids: Vec<ItemRef> = q.upcoming().iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![ItemRef::Real(1)], "the new player took it");
+        // On the stage, but its start not yet told to the queue (another
+        // song started last): the whole list queues, and the start takes
+        // the first entry.
+        let mut q = super::super::queue::Queue::default();
+        q.started(ItemRef::Real(7), None, 0);
+        let (_, tracks) = play_tracks(&list, ItemKind::Audio);
+        queue_list(&mut q, tracks, Some(ItemRef::Real(2)));
+        assert_eq!(q.upcoming().len(), 2, "kept until the start lands");
     }
 }
