@@ -291,9 +291,6 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
         }
         on_close.call(());
     });
-    // The page behind is inert while the menu is up, so Tab, Home and the
-    // TV's focus moves stay inside it and Escape keeps reaching it (CR).
-    super::views::use_modal_hold(".pharos-tile-menu-root");
     rsx! {
         div { class: "pharos-tile-menu-root",
         div {
@@ -314,8 +311,14 @@ pub fn TileMenu(item: Item, rail: TileRail, at: MenuAt, on_close: EventHandler<(
             aria_modal: "true",
             aria_label: "Options for {name}",
             "data-tile-menu": "{rail.label()}",
+            // aria-modal keeps the arrow keys, Home and End and the TV's
+            // moves inside the menu. Tab closes it, as a menu does, handing
+            // focus back to the tile, so the focus never sits on the page
+            // behind an open menu that Escape could then not reach (CR).
+            // No inert hold here: an action can open another dialog (Add
+            // to playlist) as this one closes, and two holds would fight.
             onkeydown: move |evt: KeyboardEvent| {
-                if evt.key() == Key::Named(NamedKey::Escape) {
+                if matches!(evt.key(), Key::Named(NamedKey::Escape | NamedKey::Tab)) {
                     evt.prevent_default();
                     evt.stop_propagation();
                     on_close.call(());
