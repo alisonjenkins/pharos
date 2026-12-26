@@ -349,6 +349,12 @@ fn session_device_id(auth: &super::auth_extractor::AuthHeader) -> Result<String,
             "DeviceId must not start with apikey:",
         ));
     }
+    // The ids a session's media and manage tokens carry: a full session
+    // under one would pass for a child token (051 G8, CR on #1604).
+    if crate::api::pharos::rpc::is_child_token_device(&device_id.to_ascii_lowercase()) {
+        tracing::warn!(device_id = %device_id, "session refused: device id reserved for child tokens");
+        return Err(actix_web::error::ErrorBadRequest("DeviceId is reserved"));
+    }
     Ok(device_id)
 }
 

@@ -369,3 +369,31 @@ async fn login_refuses_a_device_id_shaped_like_an_api_key() {
         assert_eq!(resp.status().as_u16(), 400, "{device}");
     }
 }
+
+/// A login cannot take the device id a session's media or manage token
+/// carries: a full session under it would pass for a child token (051 G8).
+/// Disarm check: without the reserved-id test in `session_device_id`, the
+/// login succeeds with 200.
+#[actix_web::test]
+async fn login_refuses_a_device_id_reserved_for_child_tokens() {
+    let f = seed().await;
+    let app = test::init_service(build_app(f.state.clone())).await;
+    for device in ["pharos-native:media", "Pharos-Native:Manage"] {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/Users/AuthenticateByName")
+                .insert_header((
+                    "X-Emby-Authorization",
+                    format!(
+                        r#"MediaBrowser Client="c", Device="d", DeviceId="{device}", Version="1""#
+                    ),
+                ))
+                .insert_header(("content-type", "application/json"))
+                .set_payload(r#"{"Username":"alice","Pw":"alice-pass"}"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400, "{device}");
+    }
+}
