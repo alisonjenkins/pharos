@@ -1891,13 +1891,27 @@ async fn wait_with_heartbeat(
 /// power cut the cache holds a full-size file of zeros under a key every
 /// later request trusts (B890).
 async fn sync_file(path: &Path) -> std::io::Result<()> {
-    tokio::fs::File::open(path).await?.sync_all().await
+    os_fsync(tokio::fs::File::open(path).await?).await
+}
+
+/// The one call to the OS's `fsync` (V1622). A test build only opens the
+/// file: no test here proves durability against a power cut, and a real
+/// `fsync` on CI's disk, shared with the builds beside the tests, can take
+/// seconds, longer than the deadlines the cache tests wait within (B1598).
+#[cfg(not(test))]
+async fn os_fsync(file: tokio::fs::File) -> std::io::Result<()> {
+    file.sync_all().await
+}
+
+#[cfg(test)]
+async fn os_fsync(_file: tokio::fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Make a rename inside `dir` durable. Best-effort: a filesystem that cannot
 /// fsync a directory still has the file's own data synced.
 async fn sync_dir(dir: &Path) {
-    let synced = async { tokio::fs::File::open(dir).await?.sync_all().await }.await;
+    let synced = async { os_fsync(tokio::fs::File::open(dir).await?).await }.await;
     if let Err(e) = synced {
         tracing::debug!(dir = %dir.display(), error = %e, "could not fsync cache directory");
     }
@@ -7671,6 +7685,30 @@ mod tests {
     use pharos_transcode::{AudioDelivery, ContinuousAudio};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::TempDir;
+
+    /// V1622: the cache's only call to the OS's `fsync` is `os_fsync`, which
+    /// a test build skips, so a CI disk busy with builds cannot spend a cache
+    /// test's deadline (B1598). Goes red if a sync point calls it directly.
+    #[test]
+    fn only_os_fsync_calls_the_os_fsync() {
+        let src = include_str!("hls_cache.rs");
+        let outside_tests = src.split("\nmod tests {").next().unwrap_or(src);
+        let call = concat!(".sync", "_all()");
+        let os_fsync = outside_tests
+            .split(concat!("#[cfg(not(test))]\nasync fn os_", "fsync("))
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the build's os_fsync");
+        assert_eq!(
+            outside_tests.matches(call).count(),
+            1,
+            "a sync point outside os_fsync calls the OS's fsync"
+        );
+        assert!(
+            os_fsync.contains(call),
+            "the cache's one OS fsync is not in the build's os_fsync"
+        );
+    }
 
     /// A storage failure and an encode failure must not share a label — they
     /// call for opposite responses (check the mount vs read the ffmpeg error),
