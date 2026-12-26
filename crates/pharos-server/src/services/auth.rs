@@ -69,7 +69,7 @@ pub async fn scoped_user_for_token(
         .await
         .map_err(|e| classify(e, TokenRefusal::InvalidToken))?;
     let user = live_user(stores, resolved.user).await?;
-    stamp_last_used(stores, token).await;
+    stamp_last_used(stores, token);
     Ok((user, resolved.scope))
 }
 
@@ -489,45 +489,31 @@ pub async fn revoke_device(
     device_id: &str,
     cause: RevokeCause,
 ) -> Result<u64, AuthError> {
+    Ok(revoke_device_sessions(state, user, device_id, cause)
+        .await?
+        .rows)
+}
+
+/// [`revoke_device`], answering what the delete itself removed: the
+/// metric and audit line name only those sessions, so two racing revokes
+/// never both count the same device.
+pub async fn revoke_device_sessions(
+    state: &AppState,
+    user: UserId,
+    device_id: &str,
+    cause: RevokeCause,
+) -> Result<pharos_core::Revoked, AuthError> {
     let children = count_children(state, user, TokenSelector::Device(device_id), cause).await;
-    let sessions = sessions_before_revoke(state, user, cause, |d| d.device_id == device_id).await;
-    let dropped = state
+    let revoked = state
         .stores
         .revoke_tokens_by_device(user, device_id)
         .await?;
     record_children_revoked(user, cause, children);
-    if dropped > 0 {
-        record_revoked_sessions(state, user, cause, &sessions).await;
+    if revoked.rows > 0 {
+        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
         state.revocations.announce(user, cause);
     }
-    Ok(dropped)
-}
-
-/// The sessions of `user` that `keep` selects, read just before a revoke
-/// with `cause` takes them, for the G8 metric and audit line. Empty when
-/// the cause is not one that line counts. Only feeds the signal: a failed
-/// read is logged and the revoke goes ahead.
-async fn sessions_before_revoke(
-    state: &AppState,
-    user: UserId,
-    cause: RevokeCause,
-    keep: impl Fn(&pharos_core::SessionRecord) -> bool,
-) -> Vec<pharos_core::SessionRecord> {
-    if cause.session_revoked_by().is_none() {
-        return Vec::new();
-    }
-    match state.stores.sessions_for(user).await {
-        Ok(all) => all.into_iter().filter(|d| keep(d)).collect(),
-        Err(e) => {
-            tracing::warn!(
-                user_id = %user.0.simple(),
-                cause = cause.label(),
-                error = %e,
-                "auth: could not list sessions before revoke; the audit line will lack them"
-            );
-            Vec::new()
-        }
-    }
+    Ok(revoked)
 }
 
 /// [`record_sessions_revoked`] for a revoke with `cause`, naming the account.
@@ -540,6 +526,9 @@ async fn record_revoked_sessions(
     let Some(by) = cause.session_revoked_by() else {
         return;
     };
+    if sessions.is_empty() {
+        return;
+    }
     let account = match state.stores.get(user).await {
         Ok(record) => record.name,
         // Deleted since: the id still names it.
@@ -771,30 +760,36 @@ pub async fn revoke_other_tokens(
     keep_token: Option<&str>,
     cause: RevokeCause,
 ) -> Result<u64, AuthError> {
+    Ok(revoke_other_sessions(state, user, keep_token, cause)
+        .await?
+        .rows)
+}
+
+/// [`revoke_other_tokens`], answering what the delete itself removed. The
+/// kept session's own media and manage tokens stay with it.
+pub async fn revoke_other_sessions(
+    state: &AppState,
+    user: UserId,
+    keep_token: Option<&str>,
+    cause: RevokeCause,
+) -> Result<pharos_core::Revoked, AuthError> {
     let children = count_children(state, user, TokenSelector::AllExcept(keep_token), cause).await;
-    let kept_device = match keep_token {
-        Some(token) => state.stores.device_for_token(token).await.ok().flatten(),
-        None => None,
-    };
-    let sessions = sessions_before_revoke(state, user, cause, |d| {
-        kept_device.as_deref() != Some(d.device_id.as_str())
-    })
-    .await;
     let revoked = state
         .stores
         .revoke_sessions_except(user, keep_token)
         .await?;
     record_children_revoked(user, cause, children);
-    if revoked > 0 {
-        record_revoked_sessions(state, user, cause, &sessions).await;
+    if revoked.rows > 0 {
+        record_revoked_sessions(state, user, cause, &revoked.sessions).await;
     }
     tracing::info!(
         user_id = %user.0,
         cause = cause.label(),
-        revoked,
+        revoked = revoked.rows,
+        sessions = revoked.sessions.len(),
         "auth: user tokens revoked"
     );
-    if revoked > 0 {
+    if revoked.rows > 0 {
         state.revocations.announce(user, cause);
     }
     Ok(revoked)
@@ -1039,22 +1034,28 @@ fn now_unix_secs() -> i64 {
 }
 
 /// Stamps a token that just resolved as used, at most once per
-/// [`LAST_USED_GRANULARITY_SECS`] (051 FR-801). Counted by outcome in
-/// `pharos_token_last_used_total{outcome}`; a failed stamp is logged and the
-/// request goes on: "last used" is a hint, not a gate.
-async fn stamp_last_used(stores: &Stores, token: &str) {
+/// [`LAST_USED_GRANULARITY_SECS`] (051 FR-801), in a task of its own: the
+/// request never waits on the write, so a slow or locked database delays
+/// "last used", never authentication. Counted by outcome in
+/// `pharos_token_last_used_total{outcome}`; a failed stamp is logged: "last
+/// used" is a hint, not a gate.
+fn stamp_last_used(stores: &Stores, token: &str) {
     let now = now_unix_secs();
     if !last_used_due(&stores.token_id(token), now) {
         return;
     }
-    let outcome = match stores.touch_token(token, now).await {
-        Ok(()) => "written",
-        Err(e) => {
-            tracing::warn!(error = %e, "auth: could not stamp a token as used");
-            "failed"
-        }
-    };
-    metrics::counter!("pharos_token_last_used_total", "outcome" => outcome).increment(1);
+    let stores = stores.clone();
+    let token = token.to_owned();
+    tokio::spawn(async move {
+        let outcome = match stores.touch_token(&token, now).await {
+            Ok(()) => "written",
+            Err(e) => {
+                tracing::warn!(error = %e, "auth: could not stamp a token as used");
+                "failed"
+            }
+        };
+        metrics::counter!("pharos_token_last_used_total", "outcome" => outcome).increment(1);
+    });
 }
 
 /// What app a sign-in came from, as Settings → Devices shows it (051

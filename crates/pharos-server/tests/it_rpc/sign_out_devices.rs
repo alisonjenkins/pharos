@@ -196,6 +196,51 @@ async fn signing_out_everywhere_else_keeps_this_device_and_api_keys() {
     assert_eq!(sign_out_others(&session).await, 0, "nothing else left");
 }
 
+/// This device goes on streaming after "Sign out everywhere else": the
+/// media token its session minted is a child of the kept token and stays,
+/// while another device's goes with its parent. Disarm check: without the
+/// `parent_hash` clause in `revoke_sessions_except`, the kept child is
+/// revoked and the first assertion fails.
+#[actix_web::test]
+async fn signing_out_everywhere_else_keeps_this_devices_media_token() {
+    use pharos_core::{TokenId, TokenScope};
+    let (server, fx) = start().await;
+    let phone = fx.state.stores.issue(fx.user_id, "phone").await.unwrap();
+    let child_of = |parent: &str| {
+        let stores = fx.state.stores.clone();
+        let parent = TokenId(stores.token_id(parent));
+        let user = fx.user_id;
+        async move {
+            stores
+                .issue_child_with_ttl(user, "media", 3600, TokenScope::Media, &parent)
+                .await
+                .unwrap()
+                .secret
+        }
+    };
+    let mine = child_of(&fx.user_token).await;
+    let phones = child_of(phone.0.expose()).await;
+    let (client, _closed) = connect(&server).await;
+    let session = signed_in(&client, &fx.user_token).await;
+
+    assert_eq!(sign_out_others(&session).await, 1);
+
+    assert!(
+        fx.state
+            .stores
+            .resolve_scoped(mine.0.expose())
+            .await
+            .is_ok(),
+        "this device's media token stays"
+    );
+    assert!(fx
+        .state
+        .stores
+        .resolve_scoped(phones.0.expose())
+        .await
+        .is_err());
+}
+
 /// The G8 signal: one count per device that went, labelled by who ended it,
 /// and an audit line naming the account and the device.
 #[actix_web::test]

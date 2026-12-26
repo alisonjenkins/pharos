@@ -88,10 +88,10 @@ pub async fn devices_of(state: &AppState, user: UserId) -> Result<Vec<OwnedDevic
         .await
         .map_err(|e| e.to_string())?;
     let mut out: Vec<OwnedDevice> = Vec::with_capacity(sessions.len());
+    // `sessions_for` lists only parentless full-scope tokens, so a media or
+    // manage token never shows; a full session under a reserved child id
+    // (refused at sign-in since 051) still shows, so it can be signed out.
     for s in sessions {
-        if crate::api::pharos::rpc::is_child_token_device(&s.device_id) {
-            continue;
-        }
         let app = s.client.unwrap_or_default();
         let name = match custom_name(state, &s.device_id).await {
             Some(name) => name,
@@ -156,6 +156,13 @@ pub async fn sign_out_device(
         );
         Err(e)
     };
+    // An API key is not a signed-in device (V1597), even the caller's own.
+    if device_id.starts_with(pharos_core::API_KEY_DEVICE_PREFIX) {
+        return refuse(
+            "not_signed_in",
+            SignOutError::NotFound(device_id.to_owned()),
+        );
+    }
     if device_of_token(state, token).await?.as_deref() == Some(device_id) {
         return refuse(
             "this_device",
@@ -173,7 +180,7 @@ pub async fn sign_out_device(
             SignOutError::NotFound(device_id.to_owned()),
         );
     }
-    let dropped = crate::services::auth::revoke_device(
+    let revoked = crate::services::auth::revoke_device_sessions(
         state,
         user,
         device_id,
@@ -181,7 +188,7 @@ pub async fn sign_out_device(
     )
     .await
     .map_err(|e| SignOutError::Store(e.to_string()))?;
-    if dropped == 0 {
+    if revoked.sessions.is_empty() {
         // Gone between the list and the revoke: someone else got there.
         return refuse(
             "not_signed_in",
@@ -192,21 +199,17 @@ pub async fn sign_out_device(
 }
 
 /// Signs `user` out of every device but the one `token` belongs to (051
-/// FR-802, "Sign out everywhere else"). API keys stay. Returns how many
-/// devices went.
+/// FR-802, "Sign out everywhere else"). API keys stay, and so do this
+/// session's media and manage tokens. Returns how many other devices the
+/// revoke itself removed (a device another request signed out first is
+/// not counted).
 pub async fn sign_out_other_devices(
     state: &AppState,
     user: UserId,
     token: &str,
 ) -> Result<usize, SignOutError> {
     let here = device_of_token(state, token).await?;
-    let others = devices_of(state, user)
-        .await
-        .map_err(SignOutError::Store)?
-        .iter()
-        .filter(|d| here.as_deref() != Some(d.id.as_str()))
-        .count();
-    crate::services::auth::revoke_other_tokens(
+    let revoked = crate::services::auth::revoke_other_sessions(
         state,
         user,
         Some(token),
@@ -214,7 +217,12 @@ pub async fn sign_out_other_devices(
     )
     .await
     .map_err(|e| SignOutError::Store(e.to_string()))?;
-    Ok(others)
+    // An older token of this device went too, but this device stays.
+    Ok(revoked
+        .sessions
+        .iter()
+        .filter(|d| here.as_deref() != Some(d.device_id.as_str()))
+        .count())
 }
 
 /// Sets the sound formats `device_id` is sent converted, for `user`, who must
