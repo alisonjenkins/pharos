@@ -1936,7 +1936,25 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
                 Either::Left((Err(e), _)) => e,
                 Either::Right(_) => GroupError(format!("no answer after {SLEEP_PAUSE_WAIT_MS} ms")),
             };
-            let now = me.inner.borrow().epoch;
+            let (now, active) = {
+                let inner = me.inner.borrow();
+                (inner.epoch, inner.active)
+            };
+            // The membership ended (the group ended, or it was left) and
+            // none followed: no group to leave, but the stop still holds.
+            if now != epoch && !active {
+                let player = me.inner.borrow().player.clone();
+                if let Some(player) = player {
+                    player.pause();
+                }
+                me.env.info(&format!(
+                    "pharos: sleep timer paused by=local reason=group_pause_failed membership=ended epoch={epoch} now={now} error={}",
+                    failed.0
+                ));
+                return Err(failed);
+            }
+            // Another group joined meanwhile: its membership is not this
+            // pause's to leave or pause.
             if now != epoch {
                 me.env.info(&format!(
                     "pharos: sleep timer group pause failed fallback=skipped reason=membership_changed epoch={epoch} now={now} error={}",
@@ -3159,6 +3177,26 @@ mod tests {
             .borrow()
             .iter()
             .any(|l| l.contains("fallback=skipped reason=membership_changed")));
+    }
+
+    /// A sleep pause that fails after the group ended, with no group since:
+    /// the stop still holds here.
+    #[test]
+    fn a_sleep_pause_failure_after_the_group_ended_still_pauses_here() {
+        let rig = rig();
+        rig.groups.refuse_pause();
+        let session = Rc::clone(&rig.session);
+        rig.groups
+            .on_pause(move || session.deliver(GroupUpdate::Ended));
+        rig.player.paused.set(false);
+        assert!(rig.session.pause_group());
+        rig.env.settle();
+        assert!(!rig.session.view().active);
+        assert!(
+            calls(&rig).iter().all(|c| c != "leave"),
+            "no group to leave"
+        );
+        assert!(rig.player.log.borrow().iter().any(|c| c == "pause"));
     }
 
     /// A leave that never answers does not hold the sleep timer's stop:
