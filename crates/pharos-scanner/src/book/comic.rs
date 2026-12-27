@@ -164,9 +164,9 @@ pub fn read_comic(path: &Path) -> Result<ComicMetadata, ComicError> {
                     .to_string(),
             ))
         }
-        ComicContainer::Zip => read_zip(path)?,
-        ComicContainer::Tar => read_tar(path)?,
-        ComicContainer::SevenZ => read_7z(path)?,
+        ComicContainer::Zip => read_zip(path, Info::Read)?,
+        ComicContainer::Tar => read_tar(path, Info::Read)?,
+        ComicContainer::SevenZ => read_7z(path, Info::Read)?,
     };
 
     let mut pages: Vec<String> = names.into_iter().filter(|n| is_page_entry(n)).collect();
@@ -309,6 +309,182 @@ pub fn read_comic_cover(path: &Path) -> Result<Option<Vec<u8>>, ComicError> {
     Ok(Some(bytes))
 }
 
+/// Largest page entry [`visit_comic_pages`] reads into memory. A bigger one
+/// reaches the visitor as an error, so one absurd entry cannot take the
+/// server's memory with it.
+pub const MAX_PAGE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One page handed to [`visit_comic_pages`]'s visitor: its place in reading
+/// order (from 0), its entry name, and its bytes or why they could not be
+/// read.
+#[derive(Debug)]
+pub struct ComicPage {
+    pub index: usize,
+    pub name: String,
+    pub bytes: Result<Vec<u8>, String>,
+}
+
+/// Reads at most [`MAX_PAGE_ENTRY_BYTES`] from `rd`.
+fn read_page_entry(rd: &mut dyn Read, declared: u64) -> Result<Vec<u8>, String> {
+    if declared > MAX_PAGE_ENTRY_BYTES {
+        return Err(format!(
+            "the entry is {declared} bytes; at most {MAX_PAGE_ENTRY_BYTES} are read"
+        ));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+    rd.take(MAX_PAGE_ENTRY_BYTES.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > MAX_PAGE_ENTRY_BYTES {
+        return Err(format!(
+            "the entry is over {MAX_PAGE_ENTRY_BYTES} bytes; at most that many are read"
+        ));
+    }
+    Ok(out)
+}
+
+/// Every page of the comic at `path`, in reading order for zip and in
+/// archive order for tar and 7z (which have no index to seek by); each
+/// carries its reading-order `index`, so a caller that writes them out can
+/// name them in order. Returns the page count. `visit` returning `false`
+/// stops the walk.
+///
+/// Used where a comic is served as pages (ADR-0144, spec 051 FR-501): a page
+/// that cannot be read reaches the visitor as an error rather than ending
+/// the walk, so one broken page costs one page.
+///
+/// # Errors
+///
+/// The archive cannot be opened or read at all, or it is a rar.
+pub fn visit_comic_pages(
+    path: &Path,
+    mut visit: impl FnMut(usize, ComicPage) -> bool,
+) -> Result<usize, ComicError> {
+    let container = ComicContainer::for_path(path).ok_or_else(|| {
+        ComicError::NotAComic(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_string(),
+        )
+    })?;
+    let unreadable = |container: &str| {
+        let container = container.to_owned();
+        move |e: &dyn std::fmt::Display| ComicError::Unreadable {
+            container: container.clone(),
+            detail: e.to_string(),
+        }
+    };
+    let names = match container {
+        ComicContainer::Rar => {
+            return Err(ComicError::RarUnsupported(
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        }
+        // Listing pages never reads `ComicInfo.xml`: the names are all it needs.
+        ComicContainer::Zip => read_zip(path, Info::Skip)?.0,
+        ComicContainer::Tar => read_tar(path, Info::Skip)?.0,
+        ComicContainer::SevenZ => read_7z(path, Info::Skip)?.0,
+    };
+    let mut pages: Vec<String> = names.into_iter().filter(|n| is_page_entry(n)).collect();
+    // Names that tie in natural order (`p1`, `p01`) need not sit next to a
+    // copy of themselves, so a name held twice is dropped by exact name, not
+    // by its neighbour, before sorting.
+    let mut seen = std::collections::HashSet::new();
+    pages.retain(|n| seen.insert(n.clone()));
+    pages.sort_by(|a, b| natural_cmp(a, b));
+    let total = pages.len();
+    let order: std::collections::HashMap<&str, usize> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let open = || std::fs::File::open(path).map_err(|e| ComicError::Open(e.to_string()));
+    // A tar or 7z may hold two entries of one name; the first is the page and
+    // a later one is passed over, so each index reaches the visitor once.
+    let mut visited = vec![false; total];
+    let mut first_visit = |index: usize| {
+        visited
+            .get_mut(index)
+            .is_some_and(|v| !std::mem::replace(v, true))
+    };
+    match container {
+        ComicContainer::Rar => {}
+        ComicContainer::Zip => {
+            let err = unreadable("zip");
+            let mut zip = zip::ZipArchive::new(open()?).map_err(|e| err(&e))?;
+            for (index, name) in pages.iter().enumerate() {
+                let bytes = match zip.by_name(name) {
+                    Ok(mut entry) => {
+                        let size = entry.size();
+                        read_page_entry(&mut entry, size)
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                let page = ComicPage {
+                    index,
+                    name: name.clone(),
+                    bytes,
+                };
+                if !visit(total, page) {
+                    break;
+                }
+            }
+        }
+        ComicContainer::Tar => {
+            let err = unreadable("tar");
+            let mut archive = tar::Archive::new(open()?);
+            for entry in archive.entries().map_err(|e| err(&e))? {
+                let mut entry = entry.map_err(|e| err(&e))?;
+                let Ok(p) = entry.path() else { continue };
+                let name = p.to_string_lossy().into_owned();
+                let Some(&index) = order.get(name.as_str()).filter(|i| first_visit(**i)) else {
+                    continue;
+                };
+                let size = entry.size();
+                let page = ComicPage {
+                    index,
+                    name,
+                    bytes: read_page_entry(&mut entry, size),
+                };
+                if !visit(total, page) {
+                    break;
+                }
+            }
+        }
+        ComicContainer::SevenZ => {
+            let err = unreadable("7z");
+            let mut reader =
+                sevenz_rust2::ArchiveReader::new(open()?, sevenz_rust2::Password::empty())
+                    .map_err(|e| err(&e))?;
+            let mut going = true;
+            reader
+                .for_each_entries(|entry, rd| {
+                    // Every entry is read past even when unwanted: a solid
+                    // block decodes in order.
+                    let Some(&index) = order
+                        .get(entry.name.as_str())
+                        .filter(|i| going && first_visit(**i))
+                    else {
+                        return Ok(true);
+                    };
+                    let page = ComicPage {
+                        index,
+                        name: entry.name.clone(),
+                        bytes: read_page_entry(rd, entry.size),
+                    };
+                    going = visit(total, page);
+                    Ok(going)
+                })
+                .map_err(|e| err(&e))?;
+        }
+    }
+    Ok(total)
+}
+
 /// The scan path's decision: a parse failure yields a page-count-less
 /// `BookMeta` rather than dropping the item (V6), and records WHY.
 ///
@@ -375,8 +551,37 @@ fn is_comic_info(name: &str) -> bool {
         .is_some_and(|f| f.eq_ignore_ascii_case("ComicInfo.xml"))
 }
 
+/// Largest `ComicInfo.xml` read. A tagger's file is a few KiB; a bigger one
+/// is passed over (the book imports with archive-derived data only), so a
+/// crafted archive cannot inflate an unbounded entry into memory.
+pub const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
+
+/// Whether a listing reads `ComicInfo.xml` or only names the entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Info {
+    Read,
+    Skip,
+}
+
+/// At most [`MAX_COMIC_INFO_BYTES`] of `rd` as text; `None` when it is larger
+/// or not text.
+fn read_comic_info(rd: &mut dyn Read) -> Option<String> {
+    let mut out = String::new();
+    rd.take(MAX_COMIC_INFO_BYTES.saturating_add(1))
+        .read_to_string(&mut out)
+        .ok()?;
+    if out.len() as u64 > MAX_COMIC_INFO_BYTES {
+        tracing::warn!(
+            max = MAX_COMIC_INFO_BYTES,
+            "ComicInfo.xml is over {MAX_COMIC_INFO_BYTES} bytes; importing with archive-derived data only"
+        );
+        return None;
+    }
+    Some(out)
+}
+
 /// Entry names plus `ComicInfo.xml`'s body, from a zip.
-fn read_zip(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
+fn read_zip(path: &Path, info: Info) -> Result<(Vec<String>, Option<String>), ComicError> {
     let file = std::fs::File::open(path).map_err(|e| ComicError::Open(e.to_string()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| ComicError::Unreadable {
         container: "zip".into(),
@@ -393,7 +598,7 @@ fn read_zip(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
         let Ok(name) = entry.name().map(|n| n.into_owned()) else {
             continue;
         };
-        if info_idx.is_none() && is_comic_info(&name) {
+        if info == Info::Read && info_idx.is_none() && is_comic_info(&name) {
             info_idx = Some(i);
         }
         names.push(name);
@@ -402,9 +607,7 @@ fn read_zip(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
     // Only ComicInfo.xml is inflated, and only when it exists.
     let info = info_idx.and_then(|i| {
         let mut entry = zip.by_index(i).ok()?;
-        let mut out = String::new();
-        entry.read_to_string(&mut out).ok()?;
-        Some(out)
+        read_comic_info(&mut entry)
     });
     Ok((names, info))
 }
@@ -414,7 +617,7 @@ fn read_zip(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
 /// A tar has no index, so this is one sequential pass: names are collected as
 /// they stream by and `ComicInfo.xml` is read at the moment it appears. There
 /// is no second pass to make.
-fn read_tar(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
+fn read_tar(path: &Path, want: Info) -> Result<(Vec<String>, Option<String>), ComicError> {
     let file = std::fs::File::open(path).map_err(|e| ComicError::Open(e.to_string()))?;
     let mut archive = tar::Archive::new(file);
     let entries = archive.entries().map_err(|e| ComicError::Unreadable {
@@ -431,11 +634,8 @@ fn read_tar(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
         })?;
         let Ok(p) = entry.path() else { continue };
         let name = p.to_string_lossy().into_owned();
-        if info.is_none() && is_comic_info(&name) {
-            let mut out = String::new();
-            if entry.read_to_string(&mut out).is_ok() {
-                info = Some(out);
-            }
+        if want == Info::Read && info.is_none() && is_comic_info(&name) {
+            info = read_comic_info(&mut entry);
         }
         names.push(name);
     }
@@ -448,7 +648,7 @@ fn read_tar(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
 /// decompressing anything. The decoder only runs when `ComicInfo.xml` is
 /// present, and it reuses the already-open handle and already-parsed header, so
 /// the file is still opened exactly once.
-fn read_7z(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
+fn read_7z(path: &Path, want: Info) -> Result<(Vec<String>, Option<String>), ComicError> {
     let file = std::fs::File::open(path).map_err(|e| ComicError::Open(e.to_string()))?;
     let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
         .map_err(|e| ComicError::Unreadable {
@@ -465,7 +665,7 @@ fn read_7z(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
         .iter()
         .map(|f| f.name.clone())
         .collect();
-    if !names.iter().any(|n| is_comic_info(n)) {
+    if want == Info::Skip || !names.iter().any(|n| is_comic_info(n)) {
         return Ok((names, None));
     }
 
@@ -473,10 +673,7 @@ fn read_7z(path: &Path) -> Result<(Vec<String>, Option<String>), ComicError> {
     reader
         .for_each_entries(|entry, rd| {
             if info.is_none() && is_comic_info(&entry.name) {
-                let mut out = String::new();
-                if rd.read_to_string(&mut out).is_ok() {
-                    info = Some(out);
-                }
+                info = read_comic_info(rd);
             }
             Ok(true)
         })
@@ -1001,6 +1198,79 @@ mod tests {
             Some("page1.jpg"),
             "lexicographic order would have made page10 the cover"
         );
+    }
+
+    /// A tar or 7z holding two entries of one page name hands that page to
+    /// the visitor once (the first entry), so a caller writing the pages out
+    /// never writes one name twice.
+    #[test]
+    fn a_duplicated_entry_name_is_visited_once() {
+        let td = tempfile::tempdir().unwrap();
+        let mut other = jpeg();
+        other.push(0);
+        let entries = [("p1.jpg", jpeg()), ("p2.jpg", jpeg()), ("p1.jpg", other)];
+        let tar = td.path().join("Twice.cbt");
+        write_cbt(&tar, &entries);
+        let mut seen = Vec::new();
+        let total = visit_comic_pages(&tar, |_, page| {
+            seen.push((page.index, page.name, page.bytes.map(|b| b.len())));
+            true
+        })
+        .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            seen,
+            vec![
+                (0, "p1.jpg".to_owned(), Ok(jpeg().len())),
+                (1, "p2.jpg".to_owned(), Ok(jpeg().len())),
+            ]
+        );
+    }
+
+    /// Names that tie in natural order (`p1.jpg`, `p01.jpg`) do not hide a
+    /// name held twice: the copy is dropped by its exact name, so no extra
+    /// (blank) page is listed.
+    #[test]
+    fn a_duplicate_is_dropped_even_between_names_that_tie() {
+        let td = tempfile::tempdir().unwrap();
+        let entries = [("p1.jpg", jpeg()), ("p01.jpg", jpeg()), ("p1.jpg", jpeg())];
+        let tar = td.path().join("Ties.cbt");
+        write_cbt(&tar, &entries);
+        let mut names = Vec::new();
+        let total = visit_comic_pages(&tar, |_, page| {
+            names.push(page.name);
+            true
+        })
+        .unwrap();
+        assert_eq!(total, 2, "{names:?}");
+        names.sort();
+        assert_eq!(names, vec!["p01.jpg".to_owned(), "p1.jpg".to_owned()]);
+    }
+
+    /// A `ComicInfo.xml` over [`MAX_COMIC_INFO_BYTES`] is passed over: the
+    /// book keeps its archive-derived page count and loses only the tags, and
+    /// the page walk (which never reads it) still serves every page.
+    #[test]
+    fn an_oversized_comicinfo_is_not_read() {
+        let td = tempfile::tempdir().unwrap();
+        let p = td.path().join("Huge.cbz");
+        let mut xml = COMIC_INFO.as_bytes().to_vec();
+        xml.extend(std::iter::repeat_n(b' ', MAX_COMIC_INFO_BYTES as usize));
+        write_cbz(&p, &[("ComicInfo.xml", xml), ("p1.jpg", jpeg())]);
+        let meta = read_comic(&p).unwrap();
+        assert_eq!(meta.page_count, Some(1));
+        assert_eq!(meta.series_name, None, "the oversized ComicInfo was parsed");
+        assert_eq!(visit_comic_pages(&p, |_, _| true).unwrap(), 1);
+
+        let small = td.path().join("Small.cbz");
+        write_cbz(
+            &small,
+            &[
+                ("ComicInfo.xml", COMIC_INFO.as_bytes().to_vec()),
+                ("p1.jpg", jpeg()),
+            ],
+        );
+        assert!(read_comic(&small).unwrap().series_name.is_some());
     }
 
     #[test]

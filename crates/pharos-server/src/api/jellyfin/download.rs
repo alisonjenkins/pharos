@@ -217,6 +217,7 @@ pub(crate) async fn serve_item_file(
             Err(Refusal::Pages(e)) => {
                 use crate::book_pages::PagesError as E;
                 let outcome = match e {
+                    E::Unsupported(_) => ReaderOutcome::Unsupported,
                     E::TooLarge { .. } | E::TooManyPages { .. } => ReaderOutcome::TooLarge,
                     _ => ReaderOutcome::Failed,
                 };
@@ -264,8 +265,10 @@ async fn serve_book_file(
     // V1460 — `pages=pictures` on a PDF asks for its pages drawn as a CBZ,
     // for a reader with no PDF engine. Unlike a slim copy there is no
     // fallback: the PDF is the one file such a client cannot open.
+    // V1586 — a comic asked for that way comes back the same, its pages
+    // fitted to the box (spec 051 FR-501); a CBR is refused with the reason.
     let pages = crate::book_pages::PagesRequest::from_query(req.query_string())
-        .filter(|_| content_type_for(&serve_path) == "application/pdf");
+        .filter(|_| crate::book_pages::draws_pages(&serve_path));
     if let Some(request) = pages {
         let drawn = crate::book_pages::get_or_draw(
             state.books.as_ref(),
