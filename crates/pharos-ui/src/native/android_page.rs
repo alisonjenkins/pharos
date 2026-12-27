@@ -1061,16 +1061,31 @@ pub fn focus_out_of(within: &str, to: &str) {
 }
 
 /// See the browser's `focus_page_start`. The WebView answers later, so this
-/// says only that it asked (`asked`); the phone uses it, never the TV.
-pub fn focus_page_start(main_id: &str) -> &'static str {
+/// says only that it asked (`asked`); the page itself looks again for a
+/// heading still loading (every 150 ms, about 3 s), while the focus stays
+/// on `main`. The phone uses it, never the TV. `again` is not used: the
+/// page's own retries take its place.
+pub fn focus_page_start(main_id: &str, again: bool) -> &'static str {
+    if again {
+        return "asked";
+    }
     run(format!(
         "const m = document.getElementById({}); \
          const a = document.activeElement; \
          if (m && !(a && a !== m && m.contains(a))) {{ \
-           const h = m.querySelector('h1, h2'); \
-           const t = h || m; \
-           if (h && !h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
-           t.focus({{preventScroll: true}}); \
+           const go = (n) => {{ \
+             const h = m.querySelector('h1, h2'); \
+             if (h) {{ \
+               if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
+               h.focus({{preventScroll: true}}); \
+             }} else {{ \
+               if (n === 0) m.focus({{preventScroll: true}}); \
+               if (n < 20) setTimeout(() => {{ \
+                 if (document.activeElement === m) go(n + 1); \
+               }}, 150); \
+             }} \
+           }}; \
+           go(0); \
          }}",
         js_str(main_id)
     ));

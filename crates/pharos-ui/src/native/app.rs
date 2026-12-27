@@ -148,7 +148,11 @@ pub fn Root() -> Element {
     use_context_provider(|| PageNames(names));
     // Page changes since the page loaded: the first page is not announced.
     let mut page_changes = use_signal(|| 0u32);
-    let mut announced = use_signal(String::new);
+    let announcer = use_context_provider(|| PageAnnouncer(Signal::new(String::new())));
+    let mut announced = announcer.0;
+    // The visit and name last said: a second page with the same name (one
+    // Together group after the list) is a new visit, said again.
+    let mut last_said = use_signal(|| None::<(u32, String)>);
     use_effect(move || {
         let at = route();
         let names = names.read();
@@ -156,13 +160,28 @@ pub fn Root() -> Element {
         platform::set_title(&at.page_title(name));
         // FR-704: a page change names the new page in the live line, once
         // its name is known.
-        if page_changes() > 0 {
-            if let Some(said) = super::page_focus::spoken(&at, name) {
-                if *announced.peek() != said {
-                    announced.set(said);
-                }
-            }
+        let visit = page_changes();
+        if visit == 0 {
+            return;
         }
+        let Some(said) = super::page_focus::spoken(&at, name) else {
+            return;
+        };
+        let now = Some((visit, said.clone()));
+        if *last_said.peek() == now {
+            return;
+        }
+        last_said.set(now.clone());
+        // Emptied first, then filled after a beat, so a screen reader hears
+        // a change even when the words are the same; a later visit's words
+        // replace these before they land.
+        announced.set(String::new());
+        spawn(async move {
+            platform::sleep_ms(ANNOUNCE_AFTER_MS).await;
+            if *last_said.peek() == now {
+                announced.set(said);
+            }
+        });
     });
     // FR-704: a page change moves the focus to the new page's heading, so a
     // keyboard or screen reader starts there and not at the top of the frame.
@@ -190,9 +209,23 @@ pub fn Root() -> Element {
         spawn(async move {
             // After the render that puts the new page in.
             platform::sleep_ms(0).await;
-            let landed = platform::focus_page_start(super::views::MAIN_ID);
+            let main = super::views::MAIN_ID;
+            let mut landed = platform::focus_page_start(main, false);
+            // A page still loading has no heading yet: the focus waits on
+            // `main` and moves to the heading once it shows, unless the
+            // visitor moved it meanwhile or left the page.
+            let mut waits = 0;
+            while landed == "main" && waits < PAGE_FOCUS_WAITS {
+                platform::sleep_ms(PAGE_FOCUS_WAIT_MS).await;
+                waits += 1;
+                if *focused_for.peek() != at {
+                    landed = "superseded";
+                    break;
+                }
+                landed = platform::focus_page_start(main, true);
+            }
             platform::info(&format!(
-                "pharos: page focus route={} verdict={} reason={} landed={landed}",
+                "pharos: page focus route={} verdict={} reason={} landed={landed} waits={waits}",
                 at.name(),
                 decision.label(),
                 decision.reason()
@@ -342,6 +375,18 @@ pub fn Root() -> Element {
         }
     }
 }
+
+/// The live line that names a page after a page change (FR-704); emptied
+/// at sign-out with the page names it may carry.
+#[derive(Clone, Copy)]
+struct PageAnnouncer(Signal<String>);
+
+/// How long the emptied live line waits before the page's name goes in.
+const ANNOUNCE_AFTER_MS: u32 = 100;
+/// How often, and how many times, a page change looks again for a heading
+/// still loading: about 3 s in all.
+const PAGE_FOCUS_WAIT_MS: u32 = 150;
+const PAGE_FOCUS_WAITS: u32 = 20;
 
 /// A play the compact player takes in place of a navigation to the watch
 /// page (spec 020 FR-001): the page stays and the stage plays the item.
@@ -3009,6 +3054,7 @@ fn NativeApp(route: Route) -> Element {
     // Signing out forgets the names pages loaded, so the tab title of a
     // signed-out page never shows the last user's item to the next one.
     let PageNames(mut names) = use_context::<PageNames>();
+    let announcer = use_context::<PageAnnouncer>();
     let mut revisit = try_use_context::<super::revisit::Revisit>();
     use_effect(move || {
         if matches!(machine.read().phase(), Phase::SignIn { .. }) {
@@ -3026,6 +3072,11 @@ fn NativeApp(route: Route) -> Element {
             }
             if !names.peek().is_empty() {
                 names.write().clear();
+            }
+            // Nor the live line, which can hold the last page's item name.
+            if !announcer.0.peek().is_empty() {
+                let mut line = announcer.0;
+                line.set(String::new());
             }
             // The queue, kept for the tab (B1281), is not the next user's,
             // nor is one still held from before a reload.

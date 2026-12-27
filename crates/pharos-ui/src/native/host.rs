@@ -376,7 +376,7 @@ pub fn select_field(_id: &str) {}
 
 pub fn focus_by_id(_id: &str) {}
 
-pub fn focus_page_start(_main_id: &str) -> &'static str {
+pub fn focus_page_start(_main_id: &str, _again: bool) -> &'static str {
     "none"
 }
 
