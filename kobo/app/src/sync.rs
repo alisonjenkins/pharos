@@ -180,9 +180,9 @@ pub struct Held {
     /// with it, and edited with it.
     pub copies: Vec<u64>,
     /// The copies whose note is not the first's (one edited elsewhere, or an
-    /// edit that reached only some): set to this reader's note when the
-    /// first agrees with it, so the copies never drift apart and none holds
-    /// an old note to come first once another is deleted.
+    /// edit that reached only some). The owner may have written that note on
+    /// purpose, so it is rewritten only by a note changed on this reader
+    /// since the last sync.
     pub stale: Vec<u64>,
 }
 
@@ -397,6 +397,9 @@ pub struct Plan {
     pub agreed: Vec<Mark>,
     /// Notes changed on both sides: this reader's note wins.
     pub conflicts: usize,
+    /// Copies with a note other than the first's that this sync leaves as
+    /// they are, since no edit made here says to rewrite them.
+    pub kept_apart: usize,
 }
 
 /// Compares `device` and `listed` against `record` (`None` when this book was
@@ -411,19 +414,35 @@ pub fn plan(device: &[Mark], listed: &Listed, record: Option<&Record>) -> Plan {
         match (there.get(key), was(key)) {
             (Some(held), last) => {
                 let (mine, theirs) = (mark.note(), held.mark.note());
+                // Whether the record shows the note was changed here: only
+                // then may a copy with its own note be rewritten.
+                let edited = last.is_some_and(|last| last != fingerprint(mine));
                 if mine == theirs {
                     plan.agreed.push((*mark).clone());
-                    plan.push_notes
-                        .extend(held.stale.iter().map(|id| (*id, (*mark).clone())));
+                    // Edited here, and the first copy has it already: an
+                    // edit that has not yet reached the others.
+                    if edited {
+                        plan.push_notes
+                            .extend(held.stale.iter().map(|id| (*id, (*mark).clone())));
+                    } else {
+                        plan.kept_apart += held.stale.len();
+                    }
                 } else if last == Some(fingerprint(mine)) {
                     plan.pull_notes.push(held.mark.clone());
+                    plan.kept_apart += held.stale.len();
                 } else {
                     if last != Some(fingerprint(theirs)) {
                         plan.conflicts += 1;
                     }
-                    // Every copy, so none keeps the old note.
-                    plan.push_notes
-                        .extend(held.ids().map(|id| (id, (*mark).clone())));
+                    // Every copy, so none keeps the old note; with no record
+                    // to show an edit, not the ones with their own.
+                    let apart = |id: &u64| !edited && held.stale.contains(id);
+                    plan.kept_apart += held.ids().filter(apart).count();
+                    plan.push_notes.extend(
+                        held.ids()
+                            .filter(|id| !apart(id))
+                            .map(|id| (id, (*mark).clone())),
+                    );
                 }
             }
             (None, Some(_)) => plan.remove_here.push((*mark).clone()),
@@ -657,6 +676,8 @@ pub struct Tally {
     pub failed: usize,
     pub foreign: usize,
     pub conflicts: usize,
+    /// Copies on pharos left with a note of their own.
+    pub kept_apart: usize,
 }
 
 /// The log line of one sync: the book, when it ran, the counts, the outcome
@@ -672,7 +693,7 @@ pub fn log_line(
     format!(
         "pharos: annotation sync book={book} trigger={} outcome={} pushed={} pulled={} \
          removed={} removed_here={} removed_there={} refused={} failed={} foreign={} \
-         conflicts={} reason={reason}",
+         conflicts={} kept_apart={} reason={reason}",
         trigger.label(),
         outcome.label(),
         tally.pushed,
@@ -684,6 +705,7 @@ pub fn log_line(
         tally.failed,
         tally.foreign,
         tally.conflicts,
+        tally.kept_apart,
     )
 }
 
@@ -895,25 +917,51 @@ mod tests {
     }
 
     /// A note changed here goes to every copy pharos holds of the mark, and
-    /// a copy left with another note is set to this reader's, so a stale
-    /// copy never comes first, once another is deleted, to be pulled over
-    /// the newer note.
+    /// still does when the first copy took it and another has not yet.
     #[test]
-    fn a_note_goes_to_every_copy_and_a_stale_copy_is_set_straight() {
+    fn a_note_edited_here_goes_to_every_copy() {
         let before = range((1, 0), (1, 5), "old");
         let mine = range((1, 0), (1, 5), "mine");
         let listed = Listed::from_entries(&[(9, Some(before.clone())), (12, Some(before.clone()))]);
         let p = plan(&[mine.clone()], &listed, Some(&record(&[&before])));
         assert_eq!(p.push_notes, vec![(9, mine.clone()), (12, mine.clone())]);
 
-        // Copy 12 kept the old note when 9 took this reader's.
+        // Copy 12 kept the old note when 9 took this reader's, and the
+        // record still holds the old one.
         let listed = Listed::from_entries(&[(9, Some(mine.clone())), (12, Some(before.clone()))]);
         assert_eq!(listed.held[0].stale, vec![12]);
-        let p = plan(&[mine.clone()], &listed, Some(&record(&[&mine])));
+        let p = plan(&[mine.clone()], &listed, Some(&record(&[&before])));
         assert_eq!(
-            (p.agreed, p.push_notes),
-            (vec![mine.clone()], vec![(12, mine)])
+            (p.agreed, p.push_notes, p.kept_apart),
+            (vec![mine.clone()], vec![(12, mine)], 0)
         );
+    }
+
+    /// V1589: another row with the same range and its own note is the
+    /// owner's to keep: with no edit here nothing rewrites it.
+    #[test]
+    fn a_copy_with_its_own_note_is_left_alone_without_an_edit_here() {
+        let mine = range((1, 0), (1, 5), "mine");
+        let other = range((1, 0), (1, 5), "written elsewhere");
+        let listed = Listed::from_entries(&[(9, Some(mine.clone())), (12, Some(other.clone()))]);
+        for last in [Some(record(&[&mine])), None] {
+            let p = plan(&[mine.clone()], &listed, last.as_ref());
+            assert_eq!((p.push_notes, p.kept_apart), (vec![], 1), "{last:?}");
+        }
+        // The first row changed elsewhere: it is pulled, the other kept.
+        let p = plan(
+            &[other.clone()],
+            &Listed::from_entries(&[(9, Some(mine.clone())), (12, Some(other.clone()))]),
+            Some(&record(&[&other])),
+        );
+        assert_eq!(
+            (p.pull_notes, p.push_notes, p.kept_apart),
+            (vec![mine.clone()], vec![], 1)
+        );
+        // Never synced: this reader's note wins the first row only.
+        let new = range((1, 0), (1, 5), "never synced");
+        let p = plan(&[new.clone()], &listed, None);
+        assert_eq!((p.push_notes, p.kept_apart), (vec![(9, new)], 1));
     }
 
     #[test]
@@ -1029,6 +1077,7 @@ mod tests {
             failed: 0,
             foreign: 5,
             conflicts: 0,
+            kept_apart: 2,
         };
         assert_eq!(
             log_line(
@@ -1040,7 +1089,7 @@ mod tests {
             ),
             "pharos: annotation sync book=b1 trigger=leave outcome=partial pushed=2 pulled=1 \
              removed=4 removed_here=1 removed_there=3 refused=1 failed=0 foreign=5 \
-             conflicts=0 reason=refused=1 by pharos"
+             conflicts=0 kept_apart=2 reason=refused=1 by pharos"
         );
         let labels: Vec<_> = Outcome::ALL.iter().map(|o| o.label()).collect();
         assert_eq!(

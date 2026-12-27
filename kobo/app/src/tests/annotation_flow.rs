@@ -794,7 +794,7 @@ mark 1
     assert!(logged(
         &commands,
         "outcome=failed pushed=0 pulled=0 removed=0 removed_here=0 removed_there=0 refused=0 \
-         failed=0 foreign=0 conflicts=0 reason=the list changed while it was read: 2 then 3"
+         failed=0 foreign=0 conflicts=0 kept_apart=0 reason=the list changed while it was read: 2 then 3"
     ));
 }
 
@@ -845,7 +845,7 @@ fn a_list_whose_revision_changes_between_pages_changes_nothing() {
     assert!(logged(
         &commands,
         "outcome=failed pushed=0 pulled=0 removed=0 removed_here=0 removed_there=0 refused=0 \
-         failed=0 foreign=0 conflicts=0 reason=the list changed while it was read: \
+         failed=0 foreign=0 conflicts=0 kept_apart=0 reason=the list changed while it was read: \
          revision r1 then r2"
     ));
 }
@@ -1055,7 +1055,7 @@ fn a_memory_past_the_cap_keeps_the_last_marks_and_deletes_nothing() {
         &commands,
         &format!(
             "trigger=leave outcome=skipped pushed=0 pulled=0 removed=0 removed_here=0 \
-             removed_there=0 refused=0 failed=0 foreign=0 conflicts=0 reason=the book's memory of \
+             removed_there=0 refused=0 failed=0 foreign=0 conflicts=0 kept_apart=0 reason=the book's memory of \
              {bytes} bytes passed {} and was not kept",
             books::MAX_MEMORY
         )
@@ -1408,4 +1408,89 @@ fn a_failed_handoff_write_keeps_the_other_accounts_record() {
         forget.is_some() && keep.is_some() && forget < keep,
         "forgotten, then this account's kept: {forget:?} {keep:?}"
     );
+}
+
+/// A memory with one highlight from 1.0 to 1.5 holding `note`.
+fn memory_with_note(note: &str) -> String {
+    let mut memory = kobo_read::Memory::default();
+    let at = |offset| kobo_read::TextPosition { block: 1, offset };
+    memory.annotations.insert(
+        1,
+        kobo_read::Annotation {
+            id: 1,
+            range: kobo_read::TextRange {
+                start: at(0),
+                end: at(5),
+            },
+            note: Some(note.to_owned()),
+        },
+    );
+    memory.next_annotation_id = 2;
+    String::from_utf8(memory.encode()).expect("text")
+}
+
+/// Pharos's rows 9 and 12 of the range 1.0 to 1.5, with these notes.
+fn two_rows(first: &str, second: &str) -> String {
+    let row = |id: u64, note: &str| {
+        format!(
+            r#"{{"Id":{id},"Kind":"Highlight","Locator":"kobo:r:1.0","EndLocator":"kobo:r:1.5","Note":"{note}"}}"#
+        )
+    };
+    format!(
+        r#"{{"Items":[{},{}],"TotalRecordCount":2}}"#,
+        row(9, first),
+        row(12, second)
+    )
+}
+
+/// A record holding the highlight of [`memory_with_note`] with `note`.
+fn record_with_note(note: &str) -> Vec<u8> {
+    let mut record = sync::Record::new("u1");
+    record
+        .keys
+        .insert("r:1.0-1.5".to_owned(), sync::fingerprint(note));
+    record.encode()
+}
+
+/// V1589: two rows of one range with different notes, the reader agreeing
+/// with the first and nothing edited here: neither row is written.
+#[test]
+fn another_rows_note_is_not_rewritten_without_an_edit_here() {
+    let (mut runner, commands) = open_with(&memory_with_note("mine"));
+    let (list, _) = asked(&commands, "/Annotations").expect("the list");
+    let _ = runner.store_result(StoreResult::Loaded {
+        key: "ann-b1".to_owned(),
+        value: Some(record_with_note("mine")),
+    });
+    let commands = runner.task_outcome(list, ok(&two_rows("mine", "written elsewhere")));
+    assert!(posted(&commands, "/Annotations").is_none(), "no note sent");
+    assert!(logged(&commands, "trigger=open outcome=synced pushed=0"));
+    assert!(logged(&commands, "conflicts=0 kept_apart=1 reason=in step"));
+}
+
+/// V1589: a note edited here that lands on the first row and fails on a
+/// copy keeps the record as it was, so the next sync still sends it.
+#[test]
+fn a_note_that_missed_a_copy_is_sent_to_it_again() {
+    let (mut runner, commands) = open_with(&memory_with_note("new"));
+    let (list, _) = asked(&commands, "/Annotations").expect("the list");
+    let _ = runner.store_result(StoreResult::Loaded {
+        key: "ann-b1".to_owned(),
+        value: Some(record_with_note("old")),
+    });
+    let commands = runner.task_outcome(list, ok(&two_rows("old", "old")));
+    let (first, _) = posted(&commands, "/Annotations/9").expect("the first row");
+    let commands = runner.task_outcome(first, ok("{}"));
+    let (copy, _) = posted(&commands, "/Annotations/12").expect("the copy");
+    let commands = runner.task_outcome(copy, TaskOutcome::Failed(TaskError::NotFound));
+    let all = settle(&mut runner, commands, None);
+    let record = saved_value(&all, "ann-b1").expect("the record");
+    assert_eq!(record.as_bytes(), record_with_note("old"));
+
+    let commands = runner.action(ActionId::BACK);
+    let (list, _) = asked(&commands, "/Annotations").expect("the leave sync");
+    let _ = settle(&mut runner, commands, Some(&record));
+    let commands = runner.task_outcome(list, ok(&two_rows("new", "old")));
+    let (_, body) = posted(&commands, "/Annotations/12").expect("sent again");
+    assert_eq!(body, r#"{"Note":"new"}"#);
 }

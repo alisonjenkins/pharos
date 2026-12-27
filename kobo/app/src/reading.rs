@@ -120,8 +120,9 @@ enum Job {
 enum SyncStep {
     /// Add this mark on pharos.
     Add(Mark),
-    /// Send this mark's note to annotation `id`.
-    Note(u64, Mark),
+    /// Send this mark's note to annotation `id`; with the fingerprint the
+    /// record had for the mark, kept there if this fails.
+    Note(u64, Mark, Option<u32>),
     /// Delete annotation `id`, held under this key in the record with this
     /// note's fingerprint.
     Delete(u64, String, Option<u32>),
@@ -148,8 +149,8 @@ struct SyncRun {
     in_flight: Option<(TaskId, SyncStep)>,
     /// What will be on both sides once the steps are done.
     after: Record,
-    /// Keys a delete of failed for: kept in the record, so the copies still
-    /// on pharos are deleted next time and never pulled back.
+    /// Keys a delete or a note failed for: the record keeps what it had, so
+    /// the copies still on pharos are deleted or edited next time.
     held_back: BTreeSet<String>,
     /// The shelf write that holds the marks this sync took here, when it
     /// took any: the record waits for it to land.
@@ -2601,6 +2602,7 @@ impl Reading {
         run.tally.foreign = listed.foreign();
         run.tally.refused += plan.refused;
         run.tally.conflicts = plan.conflicts;
+        run.tally.kept_apart = plan.kept_apart;
         if plan.refused > 0 {
             run.trouble = Some(format!(
                 "{} marks over pharos's {} per book",
@@ -2631,10 +2633,12 @@ impl Reading {
             }
         }
         for (id, mark) in &plan.push_notes {
-            if let Some(print) = was(&mark.key()) {
+            let print = was(&mark.key());
+            if let Some(print) = print {
                 run.after.keys.insert(mark.key(), print);
             }
-            run.steps.push_back(SyncStep::Note(*id, mark.clone()));
+            run.steps
+                .push_back(SyncStep::Note(*id, mark.clone(), print));
         }
         run.steps
             .extend(plan.push.iter().cloned().map(SyncStep::Add));
@@ -2658,7 +2662,7 @@ impl Reading {
                 sync::list_url(server, &run.user, &run.book),
                 mark.add_body(),
             ),
-            SyncStep::Note(id, mark) => (
+            SyncStep::Note(id, mark, _) => (
                 sync::edit_url(server, &run.user, &run.book, *id),
                 sync::note_body(mark.note()),
             ),
@@ -2689,14 +2693,21 @@ impl Reading {
     }
 
     /// A step that did not land: a delete's key stays in the record, so
-    /// the copy still on pharos is deleted next time, never pulled back.
+    /// the copy still on pharos is deleted next time, never pulled back. A
+    /// note's key keeps what the record had, though other copies took the
+    /// note, so the next sync still sees an edit made here and sends it.
     fn hold_back(run: &mut SyncRun, step: &SyncStep) {
-        if let SyncStep::Delete(_, key, print) = step {
-            run.held_back.insert(key.clone());
-            if let Some(print) = print {
-                run.after.keys.insert(key.clone(), *print);
-            }
+        let (key, print) = match step {
+            SyncStep::Delete(_, key, print) => (key.clone(), *print),
+            SyncStep::Note(_, mark, print) => (mark.key(), *print),
+            SyncStep::Add(_) => return,
+        };
+        if let Some(print) = print {
+            run.after.keys.insert(key.clone(), print);
+        } else {
+            run.after.keys.remove(&key);
         }
+        run.held_back.insert(key);
     }
 
     /// A page of the list came: ask for the next, or plan once it is whole.
@@ -2796,10 +2807,12 @@ impl Reading {
             return Some(Leave::Stay);
         };
         match (&step, outcome) {
-            (SyncStep::Add(mark) | SyncStep::Note(_, mark), TaskOutcome::Completed(_)) => {
-                run.after
-                    .keys
-                    .insert(mark.key(), sync::fingerprint(mark.note()));
+            (SyncStep::Add(mark) | SyncStep::Note(_, mark, _), TaskOutcome::Completed(_)) => {
+                if !run.held_back.contains(&mark.key()) {
+                    run.after
+                        .keys
+                        .insert(mark.key(), sync::fingerprint(mark.note()));
+                }
                 run.tally.pushed += 1;
             }
             (SyncStep::Delete(_, key, _), TaskOutcome::Completed(_)) => {
@@ -2830,9 +2843,10 @@ impl Reading {
             // Pharos answers a refusal (a limit, an invalid mark) with a 4xx,
             // which the runtime reports as not found.
             (
-                SyncStep::Add(mark) | SyncStep::Note(_, mark),
+                SyncStep::Add(mark) | SyncStep::Note(_, mark, _),
                 TaskOutcome::Failed(TaskError::NotFound),
             ) => {
+                Self::hold_back(run, &step);
                 run.tally.refused += 1;
                 run.trouble = Some(format!("pharos refused mark {}", mark.key()));
             }
