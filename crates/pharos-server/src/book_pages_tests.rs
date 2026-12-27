@@ -200,6 +200,34 @@ fn a_page_is_fitted_inside_the_box_and_the_edge_cap() {
     assert_eq!(fitted(0.0, 0.0, bx), (1264, 1264));
 }
 
+/// A transparent comic page is laid on white before it is re-encoded: its
+/// clear pixels come out as paper, not as the colour hidden under them, and
+/// hidden red does not make the page colour. A half-clear black pixel comes
+/// out mid-grey.
+#[test]
+fn a_transparent_comic_page_is_drawn_on_white() {
+    let (w, h) = (40u32, 60u32);
+    let mut page = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 0]));
+    page.put_pixel(0, 0, image::Rgba([0, 0, 0, 255]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(page)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    // Grey asked for, so the page is re-encoded even though it fits.
+    let (out, extension, colour) = draw_comic_page(&png, request(300, 400, true)).unwrap();
+    assert_eq!((extension, colour), ("png", Some(false)));
+    let drawn = image::load_from_memory(&out).unwrap().to_luma8();
+    assert_eq!(drawn.get_pixel(w / 2, h / 2).0, [255], "clear is paper");
+    assert_eq!(drawn.get_pixel(0, 0).0, [0], "opaque ink is kept");
+    // Not grey: the hidden red would otherwise make it a colour JPEG.
+    let (_, extension, colour) = draw_comic_page(&png, request(20, 30, false)).unwrap();
+    assert_eq!((extension, colour), ("png", Some(false)));
+
+    let mut half = [0u8, 0, 0, 128, 10, 200, 30, 255];
+    on_white(&mut half);
+    assert_eq!(half, [127, 127, 127, 255, 10, 200, 30, 255]);
+}
+
 #[test]
 fn faint_fringes_do_not_make_a_page_colour() {
     let mut rgba = vec![255u8; 1000 * 4 * 4];
