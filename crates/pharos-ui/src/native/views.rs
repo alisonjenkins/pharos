@@ -854,31 +854,67 @@ impl std::fmt::Display for StartFailure {
 /// back on close. The outcome is read back from the page and logged, with
 /// how long a dialog held it.
 async fn take_failure_focus(button: &'static str) {
-    let mut waits: u32 = 0;
-    while platform::modal_open(MODAL_OPEN).await {
-        if waits == 0 {
-            platform::info(&format!(
-                "pharos: playback failure focus to={button} outcome=waiting reason=dialog_open"
-            ));
+    let (mut waits, mut tries) = (0_u32, 0_u32);
+    loop {
+        // One step in the page: no focus while a dialog is open, so a
+        // dialog that opens between two looks still keeps it.
+        let outcome = platform::focus_first_unless(PLAYBACK_FAILURE_ID, MODAL_OPEN).await;
+        let waited_ms = u64::from(waits) * u64::from(FAILURE_FOCUS_WAIT_MS);
+        match outcome {
+            FocusTry::Focused => {
+                platform::info(&format!(
+                    "pharos: playback failure focus to={button} outcome=focused waited_ms={waited_ms} tries={}",
+                    tries.saturating_add(1)
+                ));
+                return;
+            }
+            FocusTry::DialogOpen => {
+                if waits == 0 {
+                    platform::info(&format!(
+                        "pharos: playback failure focus to={button} outcome=waiting reason=dialog_open"
+                    ));
+                }
+                waits = waits.saturating_add(1);
+                platform::sleep_ms(FAILURE_FOCUS_WAIT_MS).await;
+            }
+            // The page may not have drawn the panel yet, or the look
+            // failed: a few tries, a frame apart, never moving the focus.
+            FocusTry::Missing => {
+                tries = tries.saturating_add(1);
+                if tries >= FAILURE_FOCUS_TRIES {
+                    platform::warn(&format!(
+                        "pharos: playback failure focus to={button} outcome=failed waited_ms={waited_ms} tries={tries} reason=not_focusable"
+                    ));
+                    return;
+                }
+                platform::sleep_ms(FAILURE_FOCUS_RETRY_MS).await;
+            }
         }
-        waits = waits.saturating_add(1);
-        platform::sleep_ms(FAILURE_FOCUS_WAIT_MS).await;
     }
-    let waited_ms = u64::from(waits) * u64::from(FAILURE_FOCUS_WAIT_MS);
-    // The page may not have drawn the panel yet: a few tries, a frame apart.
-    for tries in 1..=FAILURE_FOCUS_TRIES {
-        platform::focus_first_in(PLAYBACK_FAILURE_ID);
-        if platform::focus_is_within(PLAYBACK_FAILURE_ID).await {
-            platform::info(&format!(
-                "pharos: playback failure focus to={button} outcome=focused waited_ms={waited_ms} tries={tries}"
-            ));
-            return;
+}
+
+/// What one try at focusing a panel's first control found (B1600).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTry {
+    /// The control took the focus.
+    Focused,
+    /// A modal dialog is open: nothing was focused.
+    DialogOpen,
+    /// No shown control, the focus did not stay, or the page did not
+    /// answer: nothing was focused.
+    Missing,
+}
+
+impl FocusTry {
+    /// The page's answer to `platform::focus_first_unless`'s script; any
+    /// other answer is `Missing`.
+    pub fn from_page(answer: &str) -> Self {
+        match answer {
+            "focused" => Self::Focused,
+            "dialog_open" => Self::DialogOpen,
+            _ => Self::Missing,
         }
-        platform::sleep_ms(FAILURE_FOCUS_RETRY_MS).await;
     }
-    platform::warn(&format!(
-        "pharos: playback failure focus to={button} outcome=failed waited_ms={waited_ms} tries={FAILURE_FOCUS_TRIES} reason=focus_elsewhere"
-    ));
 }
 
 /// How many times the panel tries to take the focus, and how far apart.
@@ -2793,6 +2829,16 @@ mod tests {
             "{html}"
         );
         assert!(html.contains(r#"role="alert""#), "{html}");
+    }
+
+    /// B1600/V1623: the page's answer to a focus try maps to its outcome,
+    /// and anything unknown (a failed eval) moved nothing.
+    #[test]
+    fn a_focus_try_reads_the_page_answer() {
+        assert_eq!(FocusTry::from_page("focused"), FocusTry::Focused);
+        assert_eq!(FocusTry::from_page("dialog_open"), FocusTry::DialogOpen);
+        assert_eq!(FocusTry::from_page("missing"), FocusTry::Missing);
+        assert_eq!(FocusTry::from_page(""), FocusTry::Missing);
     }
 
     /// B1600/V1623: the TV's player arrows reach the failure panel through

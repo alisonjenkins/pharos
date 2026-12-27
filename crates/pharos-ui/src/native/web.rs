@@ -2660,22 +2660,37 @@ impl Drop for ModalHold {
     }
 }
 
-/// Whether the focus is on `id` or inside it (B1600).
-pub async fn focus_is_within(id: &str) -> bool {
+/// Focus the first shown control inside `within`, unless a modal dialog
+/// (`modal`) is open, in one step (B1600).
+pub async fn focus_first_unless(within: &str, modal: &str) -> super::views::FocusTry {
+    use super::views::FocusTry;
+    use wasm_bindgen::JsCast;
     let Some(d) = document() else {
-        return false;
+        return FocusTry::Missing;
     };
-    match (d.get_element_by_id(id), d.active_element()) {
-        (Some(w), Some(at)) => w.contains(Some(&at)),
-        _ => false,
+    if d.query_selector(modal).ok().flatten().is_some() {
+        return FocusTry::DialogOpen;
     }
-}
-
-/// Whether a modal dialog (`selector`) is open in the page (B1600).
-pub async fn modal_open(selector: &str) -> bool {
-    document()
-        .and_then(|d| d.query_selector(selector).ok().flatten())
-        .is_some()
+    let Some(w) = d.get_element_by_id(within) else {
+        return FocusTry::Missing;
+    };
+    let Ok(all) = w.query_selector_all("button:not([disabled]), select:not([disabled])") else {
+        return FocusTry::Missing;
+    };
+    let shown = (0..all.length())
+        .filter_map(|i| all.item(i))
+        .filter_map(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
+        .find(|el| el.get_bounding_client_rect().width() > 0.0);
+    let Some(el) = shown else {
+        return FocusTry::Missing;
+    };
+    if el.focus().is_err() {
+        return FocusTry::Missing;
+    }
+    match d.active_element() {
+        Some(at) if w.contains(Some(&at)) => FocusTry::Focused,
+        _ => FocusTry::Missing,
+    }
 }
 
 /// Whether a dialog is open in the page, other than the key help.
