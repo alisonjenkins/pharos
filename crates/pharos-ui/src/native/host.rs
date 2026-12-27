@@ -440,14 +440,9 @@ pub fn dialog_open() -> bool {
     false
 }
 
-/// No page off the web: nothing has the focus.
-pub async fn focus_is_within(_id: &str) -> bool {
-    false
-}
-
-/// No page off the web: no dialog is ever open.
-pub async fn modal_open(_selector: &str) -> bool {
-    false
+/// No page off the web: nothing to focus.
+pub async fn focus_first_unless(_within: &str, _modal: &str) -> super::views::FocusTry {
+    super::views::FocusTry::Missing
 }
 
 /// There is no page to make inert off the web.
