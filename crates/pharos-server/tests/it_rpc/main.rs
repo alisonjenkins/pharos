@@ -9,6 +9,7 @@ mod common;
 #[path = "../common/store_calls.rs"]
 mod store_calls;
 
+mod annotations;
 mod avatar;
 mod bootstrap;
 mod client;
