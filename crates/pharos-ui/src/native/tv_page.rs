@@ -1135,6 +1135,93 @@ pub const REMOTE_PLAYERS: &str = "#pharos-player, .pharos-stage.is-full .pharos-
 /// player's own controls.
 pub const PLAYER_CARDS: &str = ".pharos-playback-failure";
 
+/// The remote's arrows in a remote player ([`REMOTE_PLAYERS`]) and on a
+/// card over it ([`PLAYER_CARDS`]), taken in the window's capture phase
+/// before the player's own handler hears them. Part of the Android bridge
+/// script; the B1600 test runs it in node.
+pub const PLAYER_ARROWS_JS: &str = r#"
+// The remote in the video player and the full music screen: Up and Down
+// move between the player itself and its controls (the remote has its own
+// volume keys), and Left and Right move between controls once one has the
+// focus; on the player itself and on the seek bar Left and Right seek. Taken here, before
+// the player's handler hears them. Not the volume slider: it would keep
+// Left and Right for itself, and the remote has volume keys.
+// A control scrolled out of a panel is no stop, nor is a lyrics line: the
+// panel follows the song, so a walk down its lines never left it.
+const inPanels = (el, player, r) => {
+  for (let p = el.parentElement; p && p !== player; p = p.parentElement) {
+    // The TV settings sheet scrolls under the remote (B1338): its clipped
+    // rows stay stops, and the focus scrolls them into view.
+    if (getComputedStyle(p).overflowY === "visible" || p.matches(".pharos-control-menus")) continue;
+    const b = p.getBoundingClientRect();
+    if (r.bottom <= b.top + 0.5 || r.top >= b.bottom - 0.5) return false;
+  }
+  return true;
+};
+const stopsSel = "button:not([disabled]), select:not([disabled]), a[href], __REMOTE_SLIDERS__";
+const controlsIn = (player) => [...player.querySelectorAll(stopsSel)].filter((el) => {
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && !el.matches('__REMOTE_SKIPS__') && inPanels(el, player, r);
+});
+// A card drawn over the player but outside it (the playback failure panel,
+// B1600): its buttons are stops too, and the one the arrows start from
+// when the focus is on the picture. Only one that is shown.
+const playerCard = () => [...document.querySelectorAll('__PLAYER_CARDS__')]
+  .find((c) => c.getClientRects().length > 0) || null;
+const cardStops = (card) => !card ? [] : [...card.querySelectorAll(stopsSel)].filter((el) => {
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+});
+const nearest = (from, els, key) => {
+  const f = from.getBoundingClientRect();
+  const fx = f.left + f.width / 2, fy = f.top + f.height / 2;
+  let best = null, score = Infinity;
+  for (const el of els) {
+    if (el === from) continue;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const sameRow = r.top < f.bottom - 0.5 && r.bottom > f.top + 0.5;
+    let s = null;
+    if (key === "ArrowDown" && r.top >= f.bottom - 0.5) s = (r.top - f.bottom) * 4 + Math.abs(cx - fx);
+    if (key === "ArrowUp" && r.bottom <= f.top + 0.5) s = (f.top - r.bottom) * 4 + Math.abs(cx - fx);
+    if (key === "ArrowRight" && sameRow && r.left >= f.right - 0.5) s = r.left - f.right + Math.abs(cy - fy);
+    if (key === "ArrowLeft" && sameRow && r.right <= f.left + 0.5) s = f.left - r.right + Math.abs(cy - fy);
+    if (s !== null && s < score) { score = s; best = el; }
+  }
+  return best;
+};
+addEventListener("keydown", (e) => {
+  if (!e.isTrusted || !e.key.startsWith("Arrow")) return;
+  const player = document.querySelector('__REMOTE_PLAYERS__');
+  const at = document.activeElement;
+  const card = player && playerCard();
+  const onCard = !!(card && at && card.contains(at));
+  if (!player || !at || !(player.contains(at) || onCard)) return;
+  const vertical = e.key === "ArrowUp" || e.key === "ArrowDown";
+  const onPicture = at === player;
+  if (!vertical && (onPicture || at.matches('__REMOTE_SLIDERS__'))) return;
+  e.preventDefault();
+  e.stopPropagation();
+  // Any key shows the controls; this one does nothing else.
+  player.dispatchEvent(new KeyboardEvent("keydown", { key: "Unidentified", bubbles: true }));
+  const inCard = cardStops(card);
+  const els = controlsIn(player).concat(inCard);
+  let to = null;
+  if (onPicture) {
+    to = inCard[0] || player.querySelector('__PLAYER_HOME__') || els[0] || null;
+  } else {
+    to = nearest(at, els, e.key);
+    if (!to && e.key === "ArrowUp" && !onCard) to = player;
+  }
+  if (to) to.focus({ preventScroll: true });
+  if (to && to !== player && to.closest(".pharos-control-menus")) to.scrollIntoView({ block: "nearest" });
+  if (to && card && card.contains(to) !== onCard) {
+    console.info("pharos: keys: player card " + (onCard ? "left" : "reached") + " key=" + e.key +
+      " card=" + String(card.className).split(" ")[0] + " to=" + (to === player ? "picture" : to.id || String(to.className).split(" ")[0] || to.tagName));
+  }
+}, true);
+"#;
+
 /// Where Up or Down from the player itself lands: the video's control row,
 /// or the music screen's play button.
 pub const PLAYER_HOME: &str = ".pharos-control-row button, .pharos-listen-play";
@@ -1343,6 +1430,8 @@ pub fn log_stray_arrival(stray: bool, arrived: bool, log: impl FnOnce(&str)) {
 
 pub fn bridge_script(template: &str) -> String {
     template
+        // First: it carries placeholders of its own.
+        .replace("__PLAYER_ARROWS__", PLAYER_ARROWS_JS)
         .replace("__BACK_CLOSE__", BACK_CLOSE_JS)
         .replace("__BAR_KEYS__", BAR_KEY_JS)
         .replace("__TILE_HOLD__", TILE_HOLD_JS)
@@ -3438,6 +3527,105 @@ const out = {};
 
 process.stdout.write(JSON.stringify(out));
 "#;
+
+    /// The page the B1600 test runs [`PLAYER_ARROWS_JS`] in: elements
+    /// that match the selectors listed as their tags, laid out as the TV
+    /// player is, with the failure panel beside `#pharos-player`.
+    const PLAYER_ARROWS_PAGE_JS: &str = r##"
+const keydowns = [];
+globalThis.addEventListener = (type, fn) => { if (type === "keydown") keydowns.push(fn); };
+globalThis.KeyboardEvent = class { constructor(type, init) { Object.assign(this, init, { type }); } };
+globalThis.getComputedStyle = () => ({ overflowY: "visible" });
+const logs = [];
+console.info = (line) => logs.push(line);
+let active = null;
+class El {
+  constructor(id, parent, rect, tags = [], cls = "") {
+    Object.assign(this, { id, parentElement: parent, rect, tags, className: cls, children: [] });
+    if (parent) parent.children.push(this);
+  }
+  getBoundingClientRect() {
+    const [left, top, width, height] = this.rect;
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  }
+  getClientRects() { return this.rect[2] > 0 ? [this.rect] : []; }
+  matches(sel) { return sel.split(",").map((s) => s.trim()).some((s) => this.tags.includes(s)); }
+  contains(o) { for (let e = o; e; e = e.parentElement) if (e === this) return true; return false; }
+  closest(sel) { for (let e = this; e; e = e.parentElement) if (e.matches(sel)) return e; return null; }
+  all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+  querySelectorAll(sel) { return this.all().filter((e) => e.matches(sel)); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  focus() { active = this; }
+  dispatchEvent() { return true; }
+}
+const root = new El("root", null, [0, 0, 1280, 720]);
+globalThis.document = {
+  get activeElement() { return active; },
+  querySelector: (s) => root.querySelector(s),
+  querySelectorAll: (s) => root.querySelectorAll(s),
+};
+const button = "button:not([disabled])";
+const player = new El("picture", root, [0, 0, 1280, 720], ["#pharos-player"]);
+new El("together", player, [1100, 20, 140, 40], [button], "pharos-together");
+new El("seek", player, [20, 600, 1240, 10], ["#pharos-seek"], "pharos-seek");
+const row = new El("row", player, [20, 640, 200, 60], [".pharos-control-row"]);
+new El("play", row, [20, 640, 60, 60], [button, ".pharos-control-row button"], "pharos-control");
+const panel = new El("panel", root, [440, 260, 400, 200], ["__PLAYER_CARDS__"], "__CARD_CLASS__");
+new El("retry", panel, [470, 380, 100, 40], [button], "pharos-playback-failure-retry");
+new El("back", panel, [590, 380, 100, 40], [button], "pharos-playback-failure-back");
+new El("report", panel, [710, 380, 100, 40], [button], "pharos-playback-failure-report");
+__PLAYER_ARROWS__
+const press = (key) => {
+  const e = { key, isTrusted: true, preventDefault() {}, stopPropagation() {} };
+  for (const f of keydowns) f(e);
+  return active.id;
+};
+const walk = (from, keys) => { from.focus(); return keys.map(press); };
+const shown = {
+  picture: walk(player, ["ArrowDown", "ArrowRight", "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowDown", "ArrowUp", "ArrowUp"]),
+  logs: logs.splice(0),
+};
+panel.rect = [0, 0, 0, 0];
+const hidden = { picture: walk(player, ["ArrowDown", "ArrowUp", "ArrowUp"]), logs: logs.splice(0) };
+process.stdout.write(JSON.stringify({ shown, hidden }));
+"##;
+
+    /// B1600 / V1623: the remote reaches the playback failure panel, which
+    /// is drawn beside the player, not in it. Run in node on the shipped
+    /// [`PLAYER_ARROWS_JS`]: Down from the picture lands on Try again,
+    /// Left and Right walk the panel, Down leaves it for the seek bar and
+    /// the play button, and Up comes back to it; each move in or out is
+    /// logged. With the panel hidden the arrows walk the player alone.
+    /// Disarm check: drop the card's buttons from the stops. Needs `node`
+    /// on PATH (the devShell and CI's test check carry it).
+    #[test]
+    fn the_remote_walks_into_and_out_of_the_failure_panel() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let script = bridge_script(PLAYER_ARROWS_PAGE_JS)
+            .replace("__CARD_CLASS__", PLAYER_CARDS.trim_start_matches('.'));
+        let run = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .map_err(|e| format!("node (needed for this test) did not start: {e}"))?;
+        let stdout = String::from_utf8(run.stdout)?;
+        assert!(
+            run.status.success(),
+            "node failed: {}\n{stdout}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            stdout,
+            concat!(
+                r#"{"shown":{"picture":["retry","back","report","back","seek","play","seek","back"],"#,
+                r#""logs":["pharos: keys: player card reached key=ArrowDown card=pharos-playback-failure to=retry","#,
+                r#""pharos: keys: player card left key=ArrowDown card=pharos-playback-failure to=seek","#,
+                r#""pharos: keys: player card reached key=ArrowUp card=pharos-playback-failure to=back"]},"#,
+                r#""hidden":{"picture":["play","seek","together"],"logs":[]}}"#,
+            )
+        );
+        Ok(())
+    }
 
     /// B1508 / V1507: the remote's Back, run in node on the shipped
     /// [`BACK_CLOSE_JS`] and [`OVERLAYS`]. With the music queue holding the
