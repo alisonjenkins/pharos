@@ -1259,28 +1259,25 @@ pub fn dialog_open() -> bool {
     false
 }
 
-/// Whether the focus is on `id` or inside it, once the page has applied
-/// the edits sent before this (B1600); a failed eval counts as no.
-pub async fn focus_is_within(id: &str) -> bool {
-    page_eval(&format!(
-        "const w = document.getElementById({}); return !!w && w.contains(document.activeElement);",
-        js_str(id)
+/// Focus the first shown control inside `within`, unless a modal dialog
+/// (`modal`) is open, in one eval so a dialog opening between a look and a
+/// focus still keeps the focus (B1600). It runs after the edits sent before
+/// it. A failed eval moved nothing and is `Missing`.
+pub async fn focus_first_unless(within: &str, modal: &str) -> super::views::FocusTry {
+    let answer: Result<String, _> = page_eval(&format!(
+        "const w = document.getElementById({}); \
+         if (document.querySelector({})) return 'dialog_open'; \
+         const t = w && [...w.querySelectorAll('button:not([disabled]), select:not([disabled])')] \
+           .find((el) => el.getBoundingClientRect().width > 0); \
+         if (!t) return 'missing'; \
+         t.focus({{preventScroll: true}}); \
+         return w.contains(document.activeElement) ? 'focused' : 'missing';",
+        js_str(within),
+        js_str(modal)
     ))
-    .join::<bool>()
-    .await
-    .unwrap_or(false)
-}
-
-/// Whether a modal dialog (`selector`) is open in the page; a failed eval
-/// counts as none, so nothing waits on it for ever (B1600).
-pub async fn modal_open(selector: &str) -> bool {
-    page_eval(&format!(
-        "return !!document.querySelector({});",
-        js_str(selector)
-    ))
-    .join::<bool>()
-    .await
-    .unwrap_or(false)
+    .join::<String>()
+    .await;
+    super::views::FocusTry::from_page(answer.as_deref().unwrap_or(""))
 }
 
 pub struct ModalHold;
