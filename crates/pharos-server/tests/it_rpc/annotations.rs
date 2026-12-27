@@ -22,11 +22,11 @@ use pharos_core::{
 use crate::common::Fixture;
 use crate::telemetry::{connect, counter, session_for, subscriber, Captured};
 
-const BOOK: u64 = 7101;
-const TRACK: u64 = 7102;
+pub(crate) const BOOK: u64 = 7101;
+pub(crate) const TRACK: u64 = 7102;
 
 /// A Books library holding one EPUB and one audiobook track.
-async fn seed(fx: &Fixture) {
+pub(crate) async fn seed(fx: &Fixture) {
     let stores = &fx.state.stores;
     stores
         .upsert_library("Reading", "/libBooks", LibraryKind::Books, &"e".repeat(32))
@@ -271,6 +271,101 @@ async fn only_the_owner_sees_or_changes_an_annotation() {
             assert_eq!(list(&owner, BOOK).await.unwrap().len(), 1);
         })
         .await;
+}
+
+/// V187 on V1587: a user whose access to an item was taken away (here the
+/// admin narrowed their libraries) can neither edit nor remove the marks
+/// they made on it; each refusal is counted and logged with the hidden
+/// reason, and the marks are unchanged. Given the library back, both work.
+///
+/// Disarm check: with the `check_item` in `services::annotations::held_on`
+/// removed, the edit answers its annotation and the test fails there.
+#[actix_web::test]
+async fn a_user_who_lost_the_item_cannot_edit_or_remove_its_marks() {
+    use pharos_core::{UserPolicy, UserStore as _};
+    let fx = crate::common::seed_rich().await;
+    seed(&fx).await;
+    let logs = Captured::default();
+    let _log = tracing::subscriber::set_default(subscriber(&logs));
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let client = connect(&fx);
+            let owner = session_for(&client, &fx.user_token).await;
+            let mark = add(
+                &owner,
+                Some(BOOK),
+                at(AnnotationKind::Bookmark, "epub1:3:0"),
+            )
+            .await
+            .unwrap();
+            let heard = add(&owner, Some(TRACK), at_time(2_000)).await.unwrap();
+
+            let narrowed = |enable_all_folders| UserPolicy {
+                enable_all_folders,
+                enabled_folders: vec![],
+                ..UserPolicy::default()
+            };
+            fx.state
+                .stores
+                .set_policy(fx.user_id, narrowed(false))
+                .await
+                .unwrap();
+            let owner = session_for(&client, &fx.user_token).await;
+            assert_eq!(
+                edit(&owner, mark.id, "after").await,
+                Err("not found: item".to_owned())
+            );
+            assert_eq!(
+                remove(&owner, mark.id).await,
+                Err("not found: item".to_owned())
+            );
+            assert_eq!(
+                remove(&owner, heard.id).await,
+                Err("not found: item".to_owned())
+            );
+
+            fx.state
+                .stores
+                .set_policy(fx.user_id, narrowed(true))
+                .await
+                .unwrap();
+            let owner = session_for(&client, &fx.user_token).await;
+            assert_eq!(
+                list(&owner, BOOK).await.unwrap(),
+                vec![mark.clone()],
+                "the refused calls changed nothing"
+            );
+            assert_eq!(edit(&owner, mark.id, "after").await.unwrap().note, "after");
+            remove(&owner, heard.id).await.unwrap();
+        })
+        .await;
+    let count = |action, outcome| {
+        counter(
+            &snapshotter,
+            "pharos_annotation_total",
+            &[
+                ("kind", "bookmark"),
+                ("action", action),
+                ("outcome", outcome),
+            ],
+        )
+    };
+    assert_eq!(count("edit", "not_found"), 1);
+    assert_eq!(count("remove", "not_found"), 2);
+    assert_eq!(count("edit", "ok"), 1);
+    assert_eq!(count("remove", "ok"), 1);
+    let text = logs.text();
+    let refused = text
+        .lines()
+        .find(|l| l.contains("annotation: remove not_found"))
+        .unwrap_or_else(|| panic!("no refused remove line:\n{text}"));
+    assert!(
+        refused.contains(&format!("media.id={BOOK}")) && refused.contains("item hidden: "),
+        "{refused}"
+    );
 }
 
 /// Sizes and the per-item count are capped, each refusal names the value
