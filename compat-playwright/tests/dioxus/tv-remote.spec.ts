@@ -295,9 +295,11 @@ test.describe("Android TV remote (B1332)", () => {
   // drawn beside #pharos-player rather than in it. Its leading button takes
   // the focus as it appears (autofocus did nothing over a player that held
   // the focus), Down leaves it for the player's controls, Up comes back to
-  // it, and OK on Back leaves the player. The player's arrows walked only
-  // its own controls, so no remote could press Try again, Back or Report.
-  test("the remote reaches the playback failure panel and OK on Back leaves the player (B1600)", async ({
+  // it, and OK on Try again brings the video back. The player's arrows
+  // walked only their own controls, so no remote could press Try again,
+  // Back or Report. (Back is not walked to here: it goes back a page, which
+  // the bridge's history guard keeps on this page off the TV.)
+  test("the remote reaches the playback failure panel and OK on Try again recovers (B1600)", async ({
     page,
     request,
   }) => {
@@ -329,7 +331,7 @@ test.describe("Android TV remote (B1332)", () => {
     await walkTo(page, "ArrowDown", "#pharos-player *", 3);
     await walkTo(page, "ArrowUp", ".pharos-playback-failure button");
     await walkTo(page, "ArrowLeft", lead);
-    await walkTo(page, "ArrowRight", ".pharos-playback-failure-back");
+    await walkTo(page, "ArrowRight", ".pharos-playback-failure-retry");
     expect(
       lines.some((l) => l.includes("keys: player card reached")),
       `a move into the panel is logged: ${lines.join(" | ")}`,
@@ -340,6 +342,6 @@ test.describe("Android TV remote (B1332)", () => {
     ).toBe(true);
 
     await page.keyboard.press("Enter");
-    await expect(page, "OK on Back left the player").not.toHaveURL(/\/ui\/watch\//, { timeout: 15_000 });
+    await expect(panel, "OK on Try again took the failure away").toHaveCount(0, { timeout: 15_000 });
   });
 });
