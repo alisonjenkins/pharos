@@ -125,7 +125,7 @@ test.describe("pharos Dioxus UI invite share", () => {
         await expect(link).toBeVisible({ timeout: 15_000 });
         const url = await link.inputValue();
 
-        await expect(a.page.getByRole("button", { name: "Copy link" })).toHaveCount(0);
+        await expect(a.page.getByRole("button", { name: "Copy link", exact: true })).toHaveCount(0);
         await a.page.getByRole("button", { name: "Share" }).click();
 
         await expect

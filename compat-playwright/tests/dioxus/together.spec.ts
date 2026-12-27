@@ -227,7 +227,7 @@ test.describe("pharos Dioxus UI watch together", () => {
       await expect(link).toBeVisible({ timeout: 10_000 });
       const url = await link.inputValue();
       expect(url).toMatch(new RegExp(`^${PHAROS_URL}/ui/together/[A-Za-z0-9_-]+$`));
-      await a.page.getByRole("button", { name: "Copy link" }).click();
+      await a.page.getByRole("button", { name: "Copy link", exact: true }).click();
       await expect(a.page.locator(".pharos-invite-note")).toHaveText(
         /^(Link copied|Press Ctrl\+C to copy the link)$/,
       );

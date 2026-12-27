@@ -6900,14 +6900,52 @@ fn use_gated_playback(
     shown_playback(id, state.as_ref().and_then(Option::as_ref), &seen).cloned()
 }
 
+/// The start a watch link's `?t=` asks for (FR-107), when `applies` (the
+/// first start of this page: no renegotiation, group start or start over)
+/// and the page is this item's watch page. Records the hold that keeps the
+/// saved place from being overwritten in `link_state`, and logs the start.
+fn linked_start(
+    id: ItemRef,
+    applies: bool,
+    runtime_ms: u64,
+    saved_ms: u64,
+    link_state: &RefCell<Option<Rc<super::watch_link::LinkHold>>>,
+) -> Option<u64> {
+    let at = (applies && Route::parse(&platform::current_path()) == Route::Watch(id))
+        .then(|| super::watch_link::start_from_query(&platform::current_search(), runtime_ms))
+        .flatten()?;
+    let hold = super::watch_link::LinkHold::new(at, runtime_ms);
+    platform::info(&format!(
+        "pharos: playback link start item={id} t_ms={at} hold_until_ms={} saved_ms={saved_ms}",
+        hold.until_ms
+    ));
+    link_state.replace(Some(Rc::new(hold)));
+    Some(at)
+}
+
+/// Where a downloaded copy's player starts: carried on from `resume_ms`
+/// (0: not yet played), asked to start over, or at a watch link's start.
+struct OfflineStart {
+    resume_ms: u64,
+    from_start: bool,
+    linked: Option<u64>,
+    link_hold: Option<Rc<super::watch_link::LinkHold>>,
+}
+
 /// A playback of a downloaded copy: the stored master playlist as it was
-/// negotiated, the stored position, and no call to the server.
+/// negotiated, the stored position, and no call to the server. A watch
+/// link's start (`linked`) wins over the stored position, and its hold
+/// keeps that position until playback runs past the minimum.
 fn offline_playing(
     copy: super::kept_video::KeptVideo,
     user: String,
     store: std::sync::Arc<dyn super::kept_video::VideoStore>,
-    resume_ms: u64,
-    from_start: bool,
+    OfflineStart {
+        resume_ms,
+        from_start,
+        linked,
+        link_hold,
+    }: OfflineStart,
     grant_gen: u32,
     session: String,
 ) -> Result<PlayingRef, StartFailure> {
@@ -6944,10 +6982,11 @@ fn offline_playing(
     if engine.reports_fragments() {
         platform::info(&verdict.line());
     }
-    let start_ms = match (resume_ms, from_start) {
-        (0, true) => 0,
-        (0, false) => offline_video::resume_ms(copy.position_ms, copy.runtime_ms),
-        (here, _) => here,
+    let start_ms = match (resume_ms, from_start, linked) {
+        (0, true, _) => 0,
+        (0, false, Some(at)) => at,
+        (0, false, None) => offline_video::resume_ms(copy.position_ms, copy.runtime_ms),
+        (here, _, _) => here,
     };
     platform::info(&format!(
         "pharos: playback offline item={} engine={engine:?} start_ms={start_ms} quality_bps={} url={}",
@@ -6970,6 +7009,7 @@ fn offline_playing(
         grant: RefCell::new(None),
         grant_gen: Cell::new(grant_gen),
         session_suspect: Cell::new(false),
+        link_hold,
         track_map,
         audio: copy.audio,
         subtitle: None,
@@ -6979,8 +7019,56 @@ fn offline_playing(
         version: copy.version.clone(),
         offline: Some(OfflineSave { store, user }),
         owner_gone: Cell::new(false),
+        end_sent: Cell::new(false),
         detail,
     })))
+}
+/// What the player's media handler sends for one media event.
+enum MediaSend {
+    /// Nothing: no report due, kept on the device, held, or no grant.
+    Nothing,
+    /// The stop the media's end owes, as a finish.
+    Finish { grant: NativeGrant, at: u64 },
+    /// A progress report.
+    Report {
+        grant: NativeGrant,
+        at: u64,
+        paused: bool,
+    },
+}
+
+/// The player's media handler past its page work: `event` goes to the
+/// report clock at `now`, and what the clock owes goes where `p` sends it
+/// from `at_ms`, the last place played. `Ended` stops the clock and
+/// answers [`Outgoing::Stop`], sent through [`Playing::end_route`].
+fn media_send(
+    p: &Playing,
+    clock: &RefCell<ReportClock>,
+    now: f64,
+    event: MediaEvent,
+    at_ms: u64,
+) -> MediaSend {
+    let Some(send) = clock.borrow_mut().on(now, event) else {
+        return MediaSend::Nothing;
+    };
+    let Outgoing::Report { paused } = send else {
+        // `on(Ended)` stopped the clock: the stop it owes goes here.
+        return match p.end_route(at_ms) {
+            Some(grant) => MediaSend::Finish { grant, at: at_ms },
+            None => MediaSend::Nothing,
+        };
+    };
+    if p.save_offline(at_ms) || p.link_held(at_ms) {
+        return MediaSend::Nothing;
+    }
+    match p.grant.borrow().clone() {
+        Some(grant) => MediaSend::Report {
+            grant,
+            at: at_ms,
+            paused,
+        },
+        None => MediaSend::Nothing,
+    }
 }
 
 /// A negotiated playback, ready for the player.
@@ -7008,6 +7096,10 @@ struct Playing {
     /// kept for them then, and the player's own stop (which carries the
     /// reset zero) must not save over it.
     owner_gone: Cell<bool>,
+    /// The finish went out: the stop the media's end owes ([`Self::end_route`])
+    /// or Up next's ([`Self::advance_route`]), whichever came first. The
+    /// other then sends nothing, so one end counts one play.
+    end_sent: Cell<bool>,
     /// Set for a downloaded copy: the position is kept on the device.
     offline: Option<OfflineSave>,
     /// The API generation `grant` was negotiated on.
@@ -7017,6 +7109,10 @@ struct Playing {
     /// until its grace runs out. Cleared by a renewal that adopts the
     /// session, or spent by the failure it renegotiates.
     session_suspect: Cell<bool>,
+    /// Opened by a link with a start time (FR-107): no progress goes to the
+    /// server until playback has run past the minimum resume point, so the
+    /// link does not overwrite the saved position.
+    link_hold: Option<Rc<super::watch_link::LinkHold>>,
     detail: Detail,
     /// The version playing, so a renewed grant stays on that file (empty: the primary).
     version: String,
@@ -7042,6 +7138,72 @@ struct OfflineSave {
 }
 
 impl Playing {
+    /// Whether progress at `at_ms` is held back because the player opened on
+    /// a watch link's start time and has not yet run past the minimum resume
+    /// point (FR-107). Logs the release once; a finish is never held.
+    fn link_held(&self, at_ms: u64) -> bool {
+        use super::watch_link::HoldState;
+        let Some(hold) = self.link_hold.as_ref() else {
+            return false;
+        };
+        match hold.check(at_ms) {
+            HoldState::Holding => true,
+            HoldState::Released => {
+                platform::info(&format!(
+                    "pharos: playback link released item={} at_ms={at_ms} t_ms={} hold_until_ms={}",
+                    self.detail.item.id, hold.start_ms, hold.until_ms
+                ));
+                false
+            }
+            HoldState::Open => false,
+        }
+    }
+
+    /// Where a stop at `at_ms` goes: kept on the device for a downloaded
+    /// copy, nowhere while a link's hold holds, else the grant to send it
+    /// with (`None`: no grant).
+    fn stop_route(&self, at_ms: u64) -> Option<NativeGrant> {
+        if self.stop_offline(at_ms) || self.link_held(at_ms) {
+            return None;
+        }
+        self.grant.borrow().clone()
+    }
+
+    /// Where the stop the media's `Ended` owes goes, once per playback (the
+    /// report clock has already stopped): a downloaded copy records the
+    /// finish on the device (place reset, a finished record queued), a
+    /// streamed one sends a stop with the grant. `None` when nothing is
+    /// sent: a copy, no grant, or the finish already went.
+    fn end_route(&self, at_ms: u64) -> Option<NativeGrant> {
+        if self.end_sent.replace(true) || self.finish_offline() {
+            return None;
+        }
+        self.link_finished(at_ms);
+        self.grant.borrow().clone()
+    }
+
+    /// Up next's finish when it moves on: as [`Self::end_route`], so an
+    /// end that already sent its stop sends none again.
+    fn advance_route(&self) -> Option<NativeGrant> {
+        if self.end_sent.replace(true) || self.finish_offline() {
+            return None;
+        }
+        self.grant.borrow().clone()
+    }
+
+    /// The media played to its end: a link's hold lets the stop that
+    /// follows through (a finish is never held, FR-107). Logs the release.
+    fn link_finished(&self, at_ms: u64) {
+        if let Some(hold) = self.link_hold.as_ref() {
+            if hold.finish() {
+                platform::info(&format!(
+                    "pharos: playback link released item={} at_ms={at_ms} t_ms={} hold_until_ms={} reason=ended",
+                    self.detail.item.id, hold.start_ms, hold.until_ms
+                ));
+            }
+        }
+    }
+
     /// Keep `at_ms` on the device when this is a downloaded copy; false when
     /// the server's grant reports it instead.
     fn save_offline(&self, at_ms: u64) -> bool {
@@ -7069,6 +7231,11 @@ impl Playing {
                 "pharos: playback offline item={} verdict=save_skipped reason=owner_gone at_ms={at_ms}",
                 self.detail.item.id
             ));
+            return true;
+        }
+        // Opened by a watch link: the saved place stands until playback has
+        // run past the minimum, as a streamed copy's reports wait (FR-107).
+        if !finished && self.link_held(at_ms) {
             return true;
         }
         let item = self.detail.item.id.to_string();
@@ -7111,7 +7278,16 @@ impl Playing {
             return false;
         };
         let stops = offline_reconnect_stops(id, &save.user, authorized, last_ms, |ms| {
-            self.save_for_departed_owner(ms)
+            // Opened by a watch link and not yet past the hold: the place
+            // the departed owner had saved stands, as the player's own
+            // saves would have left it (FR-107).
+            if self.link_held(ms) {
+                platform::info(&format!(
+                    "pharos: playback offline item={id} verdict=save_skipped reason=link_held at_ms={ms}"
+                ));
+            } else {
+                self.save_for_departed_owner(ms);
+            }
         });
         if stops {
             self.owner_gone.set(true);
@@ -7254,6 +7430,9 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
     // player's quality control.
     let mut manual_cap = use_signal(|| stored_bitrate(MAX_BITRATE_KEY, parse_max_bitrate));
     let resume_from = Rc::clone(&last_ms);
+    // The hold a watch link's start put on progress; it outlives a
+    // renegotiation, which would otherwise report from the link's position.
+    let link_state = use_hook(|| Rc::new(RefCell::new(None::<Rc<super::watch_link::LinkHold>>)));
     // The episodes either side follow the item, not the playback, so a track
     // change that renegotiates does not look them up again.
     let near = use_resource(move || {
@@ -7418,6 +7597,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
             negotiated_at.set(grant_gen);
         }
         let resume_from = Rc::clone(&resume_from);
+        let link_state = Rc::clone(&link_state);
         let notify = Rc::clone(&gap_notify);
         let picks_in_primary = Rc::clone(&carry_flag);
         let gap_told = Rc::clone(&gap_told);
@@ -7465,13 +7645,28 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
             }
             if let Some((copy, user, store)) = downloaded {
                 let resume = resume_from.get();
+                // A watch link's `?t=` applies to a downloaded copy too,
+                // with the same hold on its saved place.
+                let grouped = together.current().and_then(|s| s.start_for(id)).is_some();
+                let linked = linked_start(
+                    id,
+                    resume == 0 && !grouped && !from_start,
+                    copy.runtime_ms,
+                    copy.position_ms,
+                    &link_state,
+                );
+                let start = OfflineStart {
+                    resume_ms: resume,
+                    from_start,
+                    linked,
+                    link_hold: link_state.borrow().clone(),
+                };
                 // Stable across a reconnect's re-render, fresh after a
                 // failure so Try again mounts a new player.
                 let (n, failed) = offline_key.get();
                 let n = if failed { n.wrapping_add(1) } else { n };
                 let session = format!("{}-{n}", offline_video::OFFLINE_SESSION);
-                let started =
-                    offline_playing(copy, user, store, resume, from_start, grant_gen, session);
+                let started = offline_playing(copy, user, store, start, grant_gen, session);
                 offline_key.set((n, started.is_err()));
                 return Some(started);
             }
@@ -7613,6 +7808,17 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                             notify(versions::runtime_gap_notice(gap_ms));
                         }
                     }
+                    // A watch link's `?t=` applies to the page it was opened
+                    // on, once: never to a renegotiation (the position is
+                    // known then) nor to an item other than the URL's.
+                    let linked = linked_start(
+                        id,
+                        resume_from.get() == 0 && group_start.is_none() && !from_start,
+                        detail.item.runtime_ms,
+                        detail.item.position_ms,
+                        &link_state,
+                    );
+                    let link_hold = link_state.borrow().clone();
                     let start_ms = match (resume_from.get(), group_start) {
                         (0, Some(at)) => {
                             platform::info(&format!(
@@ -7628,6 +7834,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                             ));
                             0
                         }
+                        (0, None) if linked.is_some() => linked.unwrap_or_default(),
                         (0, None) => start_ms(detail.item.position_ms, detail.item.played),
                         (here, _) => here,
                     };
@@ -7645,6 +7852,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                         offline: None,
                         grant_gen: Cell::new(grant_gen),
                         session_suspect: Cell::new(false),
+                        link_hold,
                         detail,
                         version,
                         track_map,
@@ -7657,6 +7865,7 @@ fn WatchScreen(id: ItemRef, slot: Slot) -> Element {
                         method: decision.method,
                         asked_subtitle: asked.subtitle,
                         owner_gone: Cell::new(false),
+                        end_sent: Cell::new(false),
                     })))
                 }),
             )
@@ -8992,17 +9201,13 @@ fn Player(
         }
     });
 
-    let stop = {
-        let (p, clock, last_ms) = (Rc::clone(&p), Rc::clone(&clock), Rc::clone(&last_ms.0));
-        move || {
-            if !clock.borrow_mut().stop() {
-                return;
-            }
-            let at = last_ms.get();
-            if p.stop_offline(at) {
-                return;
-            }
-            let Some(grant) = p.grant.borrow().clone() else {
+    // Sends the stop the clock owes: its caller has already moved the clock
+    // to stopped, so this never asks it again (the media's `Ended` stops the
+    // clock itself, and asking again sent nothing at the end).
+    let send_stop = {
+        let p = Rc::clone(&p);
+        move |at: u64| {
+            let Some(grant) = p.stop_route(at) else {
                 return;
             };
             platform::spawn_detached(async move {
@@ -9016,6 +9221,15 @@ fn Player(
                     Err(e) => platform::warn(&format!("pharos: playback stop failed: {e}")),
                 }
             });
+        }
+    };
+    let stop = {
+        let (clock, last_ms) = (Rc::clone(&clock), Rc::clone(&last_ms.0));
+        move || {
+            if !clock.borrow_mut().stop() {
+                return;
+            }
+            send_stop(last_ms.get());
         }
     };
     use_hook({
@@ -9053,6 +9267,9 @@ fn Player(
                     };
                     let at = last_ms.get();
                     if p.stop_offline(at) {
+                        return;
+                    }
+                    if p.link_held(at) {
                         return;
                     }
                     let Some(grant) = p.grant.borrow().clone() else {
@@ -9792,12 +10009,7 @@ fn Player(
             // A stop at the end is how the server marks an item watched,
             // once, whether or not an earlier stop (page hide) went first.
             let at = total_ms(&media.peek(), p.detail.item.runtime_ms);
-            let grant = if p.finish_offline() {
-                None
-            } else {
-                p.grant.borrow().clone()
-            };
-            if let Some(grant) = grant {
+            if let Some(grant) = p.advance_route() {
                 platform::spawn_detached(async move {
                     if let Err(e) = grant.stop(&call("watch", "finish"), at).await {
                         platform::warn(&format!("pharos: marking watched failed: {e}"));
@@ -10258,23 +10470,19 @@ fn Player(
             if at > 0 {
                 last_ms.set(at);
             }
-            let Some(send) = clock.borrow_mut().on(platform::now_ms(), event) else {
-                return;
-            };
-            if send == Outgoing::Stop {
-                stop();
-                return;
-            }
-            let Outgoing::Report { paused } = send else {
-                return;
-            };
-            let at = last_ms.get();
-            if p.save_offline(at) {
-                return;
-            }
-            let Some(grant) = p.grant.borrow().clone() else {
-                return;
-            };
+            let (grant, at, paused) =
+                match media_send(&p, &clock, platform::now_ms(), event, last_ms.get()) {
+                    MediaSend::Nothing => return,
+                    MediaSend::Finish { grant, at } => {
+                        platform::spawn_detached(async move {
+                            if let Err(e) = grant.stop(&call("watch", "finish"), at).await {
+                                platform::warn(&format!("pharos: marking watched failed: {e}"));
+                            }
+                        });
+                        return;
+                    }
+                    MediaSend::Report { grant, at, paused } => (grant, at, paused),
+                };
             let tracks = reported_tracks(
                 p.asked_audio,
                 p.audio,
@@ -10726,6 +10934,24 @@ fn Player(
                     let (mut invite_for, mut note) = (invite_for, invite_note);
                     note.set(None);
                     invite_for.set(if open { group_id.clone() } else { None });
+                }
+                Control::CopyLinkAt(at) => {
+                    let url =
+                        super::watch_link::link(&platform::link_origin(), p.detail.item.id, at);
+                    spawn(async move {
+                        let copied = platform::copy_text(&url).await;
+                        platform::info(&format!(
+                            "pharos: link copy scope=player at_ms={at} copied={copied}"
+                        ));
+                        on_notice.call(
+                            if copied {
+                                "Link copied"
+                            } else {
+                                "Could not copy the link"
+                            }
+                            .to_owned(),
+                        );
+                    });
                 }
                 Control::SendInvite => {
                     let Some(url) = invite_link.clone() else {
@@ -11568,6 +11794,10 @@ fn Player(
                 on_leave,
                 autoplay: autoplay_after(grouped, start_paused) && !slot.is_next(),
                 can_start_together: can_watch_together(p.kind) && !compact,
+                can_copy_link: p.offline.is_none()
+                    && p.kind != ItemKind::Audio
+                    && !compact
+                    && platform::can_copy_links(),
                 invite,
                 invite_open,
                 invite_note: invite_note(),
@@ -11927,17 +12157,31 @@ mod tests {
                 0
             }
         }
-        offline_player_in(user, std::sync::Arc::new(NoStore))
+        offline_player_in(user, std::sync::Arc::new(NoStore), None)
     }
 
     /// As [`offline_player_for`], over `store`.
     fn offline_player_in(
         user: &str,
         store: std::sync::Arc<dyn super::super::kept_video::VideoStore>,
+        link_hold: Option<Rc<super::super::watch_link::LinkHold>>,
+    ) -> PlayingRef {
+        offline_player_with(user, store, link_hold, None)
+    }
+
+    /// As [`offline_player_in`], with the copy's runtime set (0: unknown).
+    fn offline_player_with(
+        user: &str,
+        store: std::sync::Arc<dyn super::super::kept_video::VideoStore>,
+        link_hold: Option<Rc<super::super::watch_link::LinkHold>>,
+        runtime_ms: Option<u64>,
     ) -> PlayingRef {
         use super::super::kept_video::KeptState;
         let mut copy = offline_video::tests::video("7", "", KeptState::Ready);
         copy.user = user.into();
+        if let Some(runtime_ms) = runtime_ms {
+            copy.runtime_ms = runtime_ms;
+        }
         let detail = offline_video::offline_detail(&copy).unwrap();
         let tracks = (&detail.audio_tracks[..], &detail.subtitle_tracks[..]);
         let track_map = track_follow::TrackMap::new(tracks, tracks);
@@ -11964,8 +12208,10 @@ mod tests {
                 user: user.into(),
             }),
             owner_gone: Cell::new(false),
+            end_sent: Cell::new(false),
             renegotiation: 0,
             session_suspect: Cell::new(false),
+            link_hold,
             detail,
         }))
     }
@@ -12003,7 +12249,7 @@ mod tests {
             }
         }
         let store = std::sync::Arc::new(Recording::default());
-        let p = offline_player_in("A", store.clone());
+        let p = offline_player_in("A", store.clone(), None);
         // A finished video saves 0 legitimately, before any retirement.
         assert!(p.0.save_offline(0));
         let id: ItemRef = "7".parse().unwrap();
@@ -12018,6 +12264,153 @@ mod tests {
             vec![("A".to_owned(), 0), ("A".to_owned(), 90_000)],
             "the retired player's stop saved over A's place"
         );
+    }
+
+    /// CR #1620 (5065382080): a downloaded copy opened by a watch link, its
+    /// owner fenced by a reconnect before the hold released, keeps the place
+    /// they had saved: neither the device's position nor an offline record
+    /// gets the link's start. After the release the departed owner's place
+    /// is kept as before.
+    /// Disarm check: with the `link_held` test removed from
+    /// `retire_if_owner_lost`, the held position is saved for A.
+    #[test]
+    fn a_reconnect_before_a_links_hold_releases_keeps_the_saved_place() {
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<(String, u64)>>);
+        impl super::super::kept_video::VideoStore for Recording {
+            fn videos(&self, _: &str) -> Vec<super::super::kept_video::KeptVideo> {
+                Vec::new()
+            }
+            fn start(
+                &self,
+                _: super::super::kept_video::KeepVideoRequest,
+            ) -> Result<(), super::super::kept_video::KeepVideoRefusal> {
+                Ok(())
+            }
+            fn remove(&self, _: &str, _: &str) {}
+            fn save_position(&self, user: &str, _: &str, at: u64) {
+                self.0.lock().unwrap().push((user.to_owned(), at));
+            }
+            fn cap_bytes(&self) -> u64 {
+                0
+            }
+            fn used_bytes(&self, _: &str) -> u64 {
+                0
+            }
+            fn free_bytes(&self) -> u64 {
+                0
+            }
+        }
+        let id: ItemRef = "7".parse().unwrap();
+        // Linked at 5:00 into a 20-minute episode: held until 6:00.
+        let hold = || {
+            Some(Rc::new(super::super::watch_link::LinkHold::new(
+                300_000, 1_200_000,
+            )))
+        };
+        let store = std::sync::Arc::new(Recording::default());
+        let p = offline_player_in("A", store.clone(), hold());
+        let carried = Cell::new(320_000u64);
+        assert!(p.0.retire_if_owner_lost(id, Some("B"), &carried));
+        assert!(
+            store.0.lock().unwrap().is_empty(),
+            "the link's start was saved over A's place"
+        );
+        let store = std::sync::Arc::new(Recording::default());
+        let p = offline_player_in("A", store.clone(), hold());
+        let carried = Cell::new(400_000u64);
+        assert!(p.0.retire_if_owner_lost(id, Some("B"), &carried));
+        assert_eq!(*store.0.lock().unwrap(), vec![("A".to_owned(), 400_000)]);
+    }
+
+    /// CR #1620 (5065648855): the media's `Ended` stops the report clock
+    /// itself, and the stop it owes then goes through `end_route`: the
+    /// player's own `stop()` asked the clock again and sent nothing at the
+    /// end (older than FR-107). A downloaded copy records a finish there,
+    /// whatever its runtime: the place resets to the start and a finished
+    /// record is queued (`finish_offline`), never the end position as an
+    /// unfinished one. Once per playback: Up next moving on afterwards
+    /// sends no second finish. A link's hold never holds it.
+    #[test]
+    fn a_stop_at_the_end_reaches_its_route_after_the_clock_stopped() {
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<u64>>);
+        impl super::super::kept_video::VideoStore for Recording {
+            fn videos(&self, _: &str) -> Vec<super::super::kept_video::KeptVideo> {
+                Vec::new()
+            }
+            fn start(
+                &self,
+                _: super::super::kept_video::KeepVideoRequest,
+            ) -> Result<(), super::super::kept_video::KeepVideoRefusal> {
+                Ok(())
+            }
+            fn remove(&self, _: &str, _: &str) {}
+            fn save_position(&self, _: &str, _: &str, at: u64) {
+                self.0.lock().unwrap().push(at);
+            }
+            fn cap_bytes(&self) -> u64 {
+                0
+            }
+            fn used_bytes(&self, _: &str) -> u64 {
+                0
+            }
+            fn free_bytes(&self) -> u64 {
+                0
+            }
+        }
+        // Linked 30 s from the end of a 20-minute episode: held past it.
+        let hold = || {
+            Some(Rc::new(super::super::watch_link::LinkHold::new(
+                1_170_000, 1_200_000,
+            )))
+        };
+        // The queue of places for the server, as the device keeps it.
+        let queued = || {
+            let text = platform::stored_theme(super::super::offline_progress::KEY)
+                .unwrap()
+                .unwrap_or_default();
+            pharos_client::offline_progress::PendingPlays::parse(&text)
+                .0
+                .for_user("A")
+                .into_iter()
+                .map(|q| (q.position_ms, q.finished))
+                .collect::<Vec<_>>()
+        };
+        let store = std::sync::Arc::new(Recording::default());
+        let p = offline_player_in("A", store.clone(), hold());
+        let clock = RefCell::new(ReportClock::new());
+        media_send(&p.0, &clock, 0.0, MediaEvent::Playing, 1_170_000);
+        // Closed short of the end: held, nothing kept over the saved place.
+        assert!(p.0.stop_route(1_190_000).is_none());
+        assert!(store.0.lock().unwrap().is_empty());
+        assert!(queued().is_empty());
+        // Played to the end, through the player's own media handler.
+        assert!(matches!(
+            media_send(&p.0, &clock, 1.0, MediaEvent::Ended, 1_200_000),
+            MediaSend::Nothing
+        ));
+        assert!(!clock.borrow_mut().stop(), "the end stopped the clock");
+        assert_eq!(*store.0.lock().unwrap(), vec![0], "the place resets");
+        assert_eq!(queued(), vec![(0, true)], "a finish is queued");
+        // Once: a second end, or Up next moving on, records nothing more.
+        assert!(p.0.end_route(1_200_000).is_none());
+        assert!(p.0.advance_route().is_none());
+        assert_eq!(*store.0.lock().unwrap(), vec![0]);
+        assert_eq!(queued(), vec![(0, true)]);
+        // A copy whose runtime is unknown finishes the same way.
+        platform::store_theme(super::super::offline_progress::KEY, "").unwrap();
+        let store = std::sync::Arc::new(Recording::default());
+        let p = offline_player_with("A", store.clone(), None, Some(0));
+        assert_eq!(p.0.detail.item.runtime_ms, 0);
+        let clock = RefCell::new(ReportClock::new());
+        clock.borrow_mut().on(0.0, MediaEvent::Playing);
+        assert!(matches!(
+            media_send(&p.0, &clock, 1.0, MediaEvent::Ended, 3_000),
+            MediaSend::Nothing
+        ));
+        assert_eq!(*store.0.lock().unwrap(), vec![0]);
+        assert_eq!(queued(), vec![(0, true)]);
     }
 
     /// Mounts A's downloaded copy behind a negotiation as the watch screen
