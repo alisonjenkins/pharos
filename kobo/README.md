@@ -52,11 +52,29 @@ its pages, drawn by Pharos to fit this reader's screen (in colour on a colour
 panel), and opens in Cobalt's page viewer. Pages turn as in any book, and
 **Reading** holds zoom, fit width, the page list and Go to page. Pages
 are read off the card one at a time, with the next ones read ahead, so a long
-PDF opens as quickly as a short one (ADR-0144). Comic books (CBZ, CBR) show
-"This reader can't open comic books yet" and download nothing.
+PDF opens as quickly as a short one (ADR-0144). Comic books open the same
+way: CBZ, CBT and CB7 download as their pages and read like a PDF. A CBR
+does not open: its detail page says Pharos can't read it and that a CBZ copy
+would, and nothing downloads.
 Reading progress is kept on the reader only; it is not reported to Pharos.
 Books no client can open, such as a Kindle book locked with DRM, are left
 out of the grid altogether.
+
+**Search** in the top bar of Books, Music or Audiobooks opens the reader's
+keyboard: type part of a title or an author (or artist), and the grid shows
+what Pharos found, a page at a time; Back shows the whole grid again. When the
+reader is offline, only what is on it is searched, and a notice says so.
+
+Bookmarks, highlights and notes made in a book are kept with your account:
+opening a book and leaving it sends what was marked here and takes what was
+marked elsewhere, and a mark deleted on one side goes from the other. The
+marks on the reader belong to the account that made them: if another account
+signs in on the same reader, it opens the book without them and syncs only
+its own. A book downloaded before marks were kept with the account does not
+say whose its marks are, so it opens without them for every account. Marks
+made on the Kobo show in the web reader's Notes as "From the Kobo", without a
+jump, since the two readers place text differently; the web reader's own
+marks stay on the web. PDFs and comics keep their marks on the reader.
 
 **Filter** above the grid narrows it as the web Books sheet does: sort by
 Name, Published or Added; Unread, Reading or Read; one subject; and
