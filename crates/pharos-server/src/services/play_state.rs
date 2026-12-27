@@ -82,10 +82,15 @@ pub enum StopOutcome {
     ItemMissing,
     /// The item could not be read, so its runtime is unknown.
     ItemReadFailed,
-    /// The user's stored play state could not be read.
+    /// The user's stored play state could not be read. No longer recorded
+    /// (the stop is one conditional write, with no read before it); the
+    /// label stays so a dashboard reading it is not broken.
     UserDataReadFailed,
     /// The new play state could not be written.
     UserDataWriteFailed,
+    /// The row holds a play stored after the stop was taken (an offline
+    /// place sent meanwhile): nothing written, that play stands (ADR-0167).
+    NewerHeld,
     /// The position was under the minimum resume point (FR-107): nothing
     /// stored, so an earlier resume point or played mark stands.
     BelowMinimum(BelowMinimum),
@@ -99,7 +104,7 @@ pub enum StopOutcome {
 }
 
 impl StopOutcome {
-    pub const ALL: [StopOutcome; 11] = [
+    pub const ALL: [StopOutcome; 12] = [
         StopOutcome::Saved,
         StopOutcome::Finished,
         StopOutcome::NoItem,
@@ -107,6 +112,7 @@ impl StopOutcome {
         StopOutcome::ItemReadFailed,
         StopOutcome::UserDataReadFailed,
         StopOutcome::UserDataWriteFailed,
+        StopOutcome::NewerHeld,
         StopOutcome::BelowMinimum(BelowMinimum::Video),
         StopOutcome::BelowMinimum(BelowMinimum::Song),
         StopOutcome::Superseded,
@@ -123,6 +129,7 @@ impl StopOutcome {
             StopOutcome::ItemReadFailed => ("store_error", "item_read"),
             StopOutcome::UserDataReadFailed => ("store_error", "user_data_read"),
             StopOutcome::UserDataWriteFailed => ("store_error", "user_data_write"),
+            StopOutcome::NewerHeld => ("skipped", "newer_play"),
             StopOutcome::BelowMinimum(which) => ("below_minimum", which.label()),
             StopOutcome::Superseded => ("skipped", "superseded"),
             StopOutcome::SessionEndFailed => ("store_error", "session_end"),
@@ -554,33 +561,35 @@ pub async fn stop_at(
         state.progress_writes.forget(&progress_key);
         return Ok(true);
     }
-    let mut data = match state.stores.get_user_data(user.id, item_id).await {
-        Ok(data) => data,
-        Err(error) => {
-            StopOutcome::UserDataReadFailed.record();
-            tracing::warn!(%error, item = item_id, position, "playback stop: user data read failed, nothing stored");
-            return Err(ReportError::Store {
-                step: "user data read",
-                source: error,
-            });
-        }
+    // One conditional write: a finished stop adds its play to whatever is
+    // stored then, and a stop never undoes a play stored after it was taken
+    // (an offline place sent meanwhile; ADR-0167).
+    let stop = pharos_core::PlaybackStop {
+        position_ticks: position,
+        finished,
+        at: now_unix_secs(),
+        audio_stream_index: r.audio_stream_index,
+        subtitle_stream_index: r.subtitle_stream_index,
     };
-    if finished {
-        data.played = true;
-        data.play_count = data.play_count.saturating_add(1);
-        data.last_played_position_ticks = 0;
-    } else {
-        data.last_played_position_ticks = position;
-    }
-    data.last_played_at = now_unix_secs();
-    if r.audio_stream_index.is_some() {
-        data.audio_stream_index = r.audio_stream_index;
-    }
-    if r.subtitle_stream_index.is_some() {
-        data.subtitle_stream_index = r.subtitle_stream_index;
-    }
-    match state.stores.set_user_data(user.id, item_id, data).await {
-        Ok(()) => {
+    match state
+        .stores
+        .record_playback_stop(user.id, item_id, stop)
+        .await
+    {
+        Ok(None) => {
+            // The final word on this session either way: a held report is
+            // older still.
+            state.progress_writes.forget(&progress_key);
+            StopOutcome::NewerHeld.record();
+            tracing::info!(
+                item = item_id,
+                position,
+                finished,
+                stop_at = stop.at,
+                "playback stop: a newer play is stored, nothing written"
+            );
+        }
+        Ok(Some(data)) => {
             // The stop is this session's final write; a report still held
             // for it is older. On a failed stop it stays held, so the
             // background flush still saves the last reported position.

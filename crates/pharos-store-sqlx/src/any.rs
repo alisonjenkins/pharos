@@ -1974,6 +1974,18 @@ impl UserDataStore for AnyStore {
         }
     }
 
+    async fn record_playback_stop(
+        &self,
+        user: UserId,
+        item: MediaId,
+        stop: pharos_core::PlaybackStop,
+    ) -> DomainResult<Option<UserItemData>> {
+        match self {
+            AnyStore::Sqlite(s) => s.record_playback_stop(user, item, stop).await,
+            AnyStore::Postgres(p) => p.record_playback_stop(user, item, stop).await,
+        }
+    }
+
     async fn record_offline_play(
         &self,
         user: UserId,
