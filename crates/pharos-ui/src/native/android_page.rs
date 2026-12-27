@@ -1060,32 +1060,37 @@ pub fn focus_out_of(within: &str, to: &str) {
     ));
 }
 
+/// Ends the watch for a heading still loading, if one runs.
+pub fn stop_page_focus_watch() {
+    run("if (window.__pharosHeadingWatch) { window.__pharosHeadingWatch.disconnect(); window.__pharosHeadingWatch = null; }".to_owned());
+}
+
 /// See the browser's `focus_page_start`. The WebView answers later, so this
-/// says only that it asked (`asked`); the page itself looks again for a
-/// heading still loading (every 150 ms, about 3 s), while the focus stays
-/// on `main`. The phone uses it, never the TV. `again` is not used: the
-/// page's own retries take its place.
-pub fn focus_page_start(main_id: &str, again: bool) -> &'static str {
-    if again {
-        return "asked";
-    }
+/// says only that it asked (`asked`). A page still loading has no heading
+/// yet: a watch on `main` moves the focus to the heading when one is added,
+/// while the focus stays on `main`; the next page change ends it. The phone
+/// uses it, never the TV.
+pub fn focus_page_start(main_id: &str) -> &'static str {
     run(format!(
-        "const m = document.getElementById({}); \
+        "if (window.__pharosHeadingWatch) {{ window.__pharosHeadingWatch.disconnect(); window.__pharosHeadingWatch = null; }} \
+         const m = document.getElementById({}); \
          const a = document.activeElement; \
+         const go = (h) => {{ \
+           if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
+           h.focus({{preventScroll: true}}); \
+         }}; \
          if (m && !(a && a !== m && m.contains(a))) {{ \
-           const go = (n) => {{ \
-             const h = m.querySelector('h1, h2'); \
-             if (h) {{ \
-               if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
-               h.focus({{preventScroll: true}}); \
-             }} else {{ \
-               if (n === 0) m.focus({{preventScroll: true}}); \
-               if (n < 20) setTimeout(() => {{ \
-                 if (document.activeElement === m) go(n + 1); \
-               }}, 150); \
-             }} \
-           }}; \
-           go(0); \
+           const h = m.querySelector('h1, h2'); \
+           if (h) go(h); else {{ \
+             m.focus({{preventScroll: true}}); \
+             const o = new MutationObserver(() => {{ \
+               if (document.activeElement !== m) {{ o.disconnect(); return; }} \
+               const h = m.querySelector('h1, h2'); \
+               if (h) {{ o.disconnect(); go(h); }} \
+             }}); \
+             o.observe(m, {{childList: true, subtree: true}}); \
+             window.__pharosHeadingWatch = o; \
+           }} \
          }}",
         js_str(main_id)
     ));

@@ -1418,57 +1418,127 @@ pub fn focus_by_id(id: &str) {
     }
 }
 
+/// A watch on the page for a heading still loading, after a page change
+/// whose page had none yet. Dropping it stops the watch.
+struct HeadingWatch {
+    observer: web_sys::MutationObserver,
+    _on_change: Closure<dyn FnMut()>,
+}
+
+impl Drop for HeadingWatch {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
+thread_local! {
+    static HEADING_WATCH: RefCell<Option<HeadingWatch>> = const { RefCell::new(None) };
+}
+
+/// Ends the watch for a heading still loading, if one runs.
+pub fn stop_page_focus_watch() {
+    HEADING_WATCH.with(|w| w.borrow_mut().take());
+}
+
+/// Gives `h` the focus without scrolling, made focusable first.
+fn focus_heading(h: &web_sys::Element) -> Result<(), JsValue> {
+    if !h.has_attribute("tabindex") {
+        let _ = h.set_attribute("tabindex", "-1");
+    }
+    focus_without_scroll(h)
+}
+
+fn focus_without_scroll(el: &web_sys::Element) -> Result<(), JsValue> {
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"preventScroll".into(), &JsValue::TRUE);
+    let focus = js_sys::Reflect::get(el, &"focus".into())?.dyn_into::<js_sys::Function>()?;
+    focus.call1(el, &opts).map(|_| ())
+}
+
 /// After a page change (spec 051 FR-704): the focus goes to the first
-/// heading in `main_id`, or to `main_id` itself when it has none, unless the
-/// new page already put the focus inside it. Says which: `heading`, `main`,
-/// `kept_in_page`, `left` or `none` (no such element). Never scrolls.
-/// `again`: a later look for a heading still loading, which acts only while
-/// the focus is still on `main_id` itself (else `left`).
-pub fn focus_page_start(main_id: &str, again: bool) -> &'static str {
-    use wasm_bindgen::JsCast;
+/// heading in `main_id`, unless the new page already put the focus inside
+/// it. Says which: `heading`, `kept_in_page`, `waiting` or `none` (no such
+/// element). Never scrolls. A page still loading has no heading yet: the
+/// focus waits on `main_id`, and a watch on its content moves it to the
+/// heading when one is added, for as long as the focus stays on `main_id`
+/// itself; the next page change ends the watch.
+pub fn focus_page_start(main_id: &str) -> &'static str {
+    // The last page's watch, if it still runs, ends here.
+    stop_page_focus_watch();
     let Some(doc) = document() else {
         return "none";
     };
     let Some(main) = doc.get_element_by_id(main_id) else {
         return "none";
     };
-    let active = doc.active_element();
-    if again && active.as_ref() != Some(&main) {
-        return "left";
-    }
-    if active
-        .as_ref()
-        .is_some_and(|a| *a != main && main.contains(Some(a)))
+    if doc
+        .active_element()
+        .is_some_and(|a| a != main && main.contains(Some(&*a)))
     {
         return "kept_in_page";
     }
-    let (target, verdict) = match main.query_selector("h1, h2").ok().flatten() {
-        Some(h) => {
-            if !h.has_attribute("tabindex") {
-                let _ = h.set_attribute("tabindex", "-1");
+    if let Some(h) = main.query_selector("h1, h2").ok().flatten() {
+        return match focus_heading(&h) {
+            Ok(()) => "heading",
+            Err(e) => {
+                warn(&format!(
+                    "pharos: page focus refused target=heading error={e:?}"
+                ));
+                "none"
             }
-            (h, "heading")
-        }
-        // Already on `main`: nothing to move until a heading shows.
-        None if again => return "main",
-        None => (main, "main"),
-    };
-    let opts = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&opts, &"preventScroll".into(), &JsValue::TRUE);
-    let focused = js_sys::Reflect::get(&target, &"focus".into())
-        .ok()
-        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-        .map(|f| f.call1(&target, &opts));
-    match focused {
-        Some(Ok(_)) => verdict,
-        Some(Err(e)) => {
-            warn(&format!(
-                "pharos: page focus refused target={verdict} error={e:?}"
-            ));
-            "none"
-        }
-        None => "none",
+        };
     }
+    if let Err(e) = focus_without_scroll(&main) {
+        warn(&format!(
+            "pharos: page focus refused target=main error={e:?}"
+        ));
+        return "none";
+    }
+    let observer_slot = Rc::new(RefCell::new(None::<web_sys::MutationObserver>));
+    let watched = main.clone();
+    let slot = observer_slot.clone();
+    let on_change = Closure::<dyn FnMut()>::new(move || {
+        let stop = || {
+            if let Some(o) = slot.borrow().as_ref() {
+                o.disconnect();
+            }
+        };
+        let Some(doc) = document() else {
+            return stop();
+        };
+        // The visitor moved the focus: theirs to keep.
+        if doc.active_element().as_ref() != Some(&watched) {
+            info("pharos: page focus late verdict=left");
+            return stop();
+        }
+        let Some(h) = watched.query_selector("h1, h2").ok().flatten() else {
+            return;
+        };
+        stop();
+        match focus_heading(&h) {
+            Ok(()) => info("pharos: page focus late verdict=heading"),
+            Err(e) => warn(&format!(
+                "pharos: page focus refused target=heading error={e:?}"
+            )),
+        }
+    });
+    let Ok(observer) = web_sys::MutationObserver::new(on_change.as_ref().unchecked_ref()) else {
+        return "main";
+    };
+    let init = web_sys::MutationObserverInit::new();
+    init.set_child_list(true);
+    init.set_subtree(true);
+    if observer.observe_with_options(&main, &init).is_err() {
+        return "main";
+    }
+    *observer_slot.borrow_mut() = Some(observer.clone());
+    HEADING_WATCH.with(|w| {
+        *w.borrow_mut() = Some(HeadingWatch {
+            observer,
+            _on_change: on_change,
+        })
+    });
+    "waiting"
 }
 
 /// Whether the page-wide key layer has its own use for Escape: the key
