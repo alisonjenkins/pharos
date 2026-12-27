@@ -1128,6 +1128,13 @@ pub const AUDIO_TICK_MS: u32 = 250;
 /// window, whose controls are the stage bar's.
 pub const REMOTE_PLAYERS: &str = "#pharos-player, .pharos-stage.is-full .pharos-listen";
 
+/// Cards drawn over a remote player but outside its element, whose buttons
+/// the player's arrows reach and land on first from the picture: the
+/// playback failure panel (B1600, V1623). Its Try again, Back and Report a
+/// problem sat out of the remote's reach, as the arrows walked only the
+/// player's own controls.
+pub const PLAYER_CARDS: &str = ".pharos-playback-failure";
+
 /// Where Up or Down from the player itself lands: the video's control row,
 /// or the music screen's play button.
 pub const PLAYER_HOME: &str = ".pharos-control-row button, .pharos-listen-play";
@@ -1348,6 +1355,7 @@ pub fn bridge_script(template: &str) -> String {
         .replace("__VIDEO_TICK_MS__", &VIDEO_TICK_MS.to_string())
         .replace("__AUDIO_TICK_MS__", &AUDIO_TICK_MS.to_string())
         .replace("__REMOTE_PLAYERS__", REMOTE_PLAYERS)
+        .replace("__PLAYER_CARDS__", PLAYER_CARDS)
         .replace("__PLAYER_HOME__", PLAYER_HOME)
         .replace("__REMOTE_SKIPS__", REMOTE_SKIPS)
         .replace("__OK_PRESSES__", OK_PRESSES)
@@ -3076,6 +3084,8 @@ mod tests {
         assert!(!bridge_script("__REMOTE_SKIPS__").contains("__"));
         assert_eq!(bridge_script("__OK_PRESSES__"), OK_PRESSES);
         assert_eq!(bridge_script("__OVERLAYS__"), OVERLAYS);
+        // B1600/V1623: the failure panel is a card the player's arrows reach.
+        assert_eq!(bridge_script("__PLAYER_CARDS__"), PLAYER_CARDS);
         // B1330: the seek bar is a remote stop that scrubs.
         assert_eq!(bridge_script("__REMOTE_SLIDERS__"), REMOTE_SLIDERS);
         assert_eq!(

@@ -2549,11 +2549,19 @@ const inPanels = (el, player, r) => {
   }
   return true;
 };
-const controlsIn = (player) => [...player.querySelectorAll(
-  "button:not([disabled]), select:not([disabled]), a[href], __REMOTE_SLIDERS__"
-)].filter((el) => {
+const stopsSel = "button:not([disabled]), select:not([disabled]), a[href], __REMOTE_SLIDERS__";
+const controlsIn = (player) => [...player.querySelectorAll(stopsSel)].filter((el) => {
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0 && !el.matches('__REMOTE_SKIPS__') && inPanels(el, player, r);
+});
+// A card drawn over the player but outside it (the playback failure panel,
+// B1600): its buttons are stops too, and the one the arrows start from
+// when the focus is on the picture. Only one that is shown.
+const playerCard = () => [...document.querySelectorAll('__PLAYER_CARDS__')]
+  .find((c) => c.getClientRects().length > 0) || null;
+const cardStops = (card) => !card ? [] : [...card.querySelectorAll(stopsSel)].filter((el) => {
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
 });
 const nearest = (from, els, key) => {
   const f = from.getBoundingClientRect();
@@ -2577,7 +2585,9 @@ addEventListener("keydown", (e) => {
   if (!e.isTrusted || !e.key.startsWith("Arrow")) return;
   const player = document.querySelector('__REMOTE_PLAYERS__');
   const at = document.activeElement;
-  if (!player || !at || !player.contains(at)) return;
+  const card = player && playerCard();
+  const onCard = !!(card && at && card.contains(at));
+  if (!player || !at || !(player.contains(at) || onCard)) return;
   const vertical = e.key === "ArrowUp" || e.key === "ArrowDown";
   const onPicture = at === player;
   if (!vertical && (onPicture || at.matches('__REMOTE_SLIDERS__'))) return;
@@ -2585,16 +2595,21 @@ addEventListener("keydown", (e) => {
   e.stopPropagation();
   // Any key shows the controls; this one does nothing else.
   player.dispatchEvent(new KeyboardEvent("keydown", { key: "Unidentified", bubbles: true }));
-  const els = controlsIn(player);
+  const inCard = cardStops(card);
+  const els = controlsIn(player).concat(inCard);
   let to = null;
   if (onPicture) {
-    to = player.querySelector('__PLAYER_HOME__') || els[0] || null;
+    to = inCard[0] || player.querySelector('__PLAYER_HOME__') || els[0] || null;
   } else {
     to = nearest(at, els, e.key);
-    if (!to && e.key === "ArrowUp") to = player;
+    if (!to && e.key === "ArrowUp" && !onCard) to = player;
   }
   if (to) to.focus({ preventScroll: true });
   if (to && to !== player && to.closest(".pharos-control-menus")) to.scrollIntoView({ block: "nearest" });
+  if (to && card && card.contains(to) !== onCard) {
+    console.info("pharos: keys: player card " + (onCard ? "left" : "reached") + " key=" + e.key +
+      " card=" + String(card.className).split(" ")[0] + " to=" + (to === player ? "picture" : to.id || String(to.className).split(" ")[0] || to.tagName));
+  }
 }, true);
 const bridgeKey = (e) => {
   // An arrow the focused field does not keep leaves it: it is no longer

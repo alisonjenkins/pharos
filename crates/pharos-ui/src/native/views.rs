@@ -842,6 +842,23 @@ impl std::fmt::Display for StartFailure {
 /// A playback failure over the picture: what happened in plain words, a way
 /// to try again from the last position, a way out, a way to report it, and
 /// the raw reason and trace id in a small details line (B806, 038 FR-403).
+/// Puts the focus on the failure panel's leading button as it appears.
+/// `autofocus` alone does not: a browser honours it only for the first
+/// such element in a document that has no focus yet, and the panel comes
+/// in over a player that holds it, so on the TV the remote stayed on the
+/// player and could not reach the panel (B1600, V1623). The outcome is
+/// logged either way, with the button and the reason a focus failed.
+async fn take_failure_focus(e: MountedEvent, button: &'static str) {
+    match e.set_focus(true).await {
+        Ok(()) => platform::info(&format!(
+            "pharos: playback failure focus to={button} outcome=focused"
+        )),
+        Err(err) => platform::warn(&format!(
+            "pharos: playback failure focus to={button} outcome=failed reason={err}"
+        )),
+    }
+}
+
 #[component]
 pub fn PlaybackFailure(
     failure: PlayFailure,
@@ -857,6 +874,7 @@ pub fn PlaybackFailure(
     let skip = failure.skip_to_ms.zip(on_skip);
     // The way forward leads: Skip past damage when offered (B1160), else
     // Try again (B1364).
+    let leads_with_skip = skip.is_some();
     let retry_class = if skip.is_some() {
         "pharos-playback-failure-retry pharos-button is-on-video"
     } else {
@@ -873,6 +891,7 @@ pub fn PlaybackFailure(
                         r#type: "button",
                         // Trying again only breaks at the same place.
                         autofocus: true,
+                        onmounted: move |e: MountedEvent| take_failure_focus(e, "skip"),
                         onclick: move |_| on_skip.call(to_ms),
                         "Skip to {super::playback::clock(to_ms)}"
                     }
@@ -882,6 +901,11 @@ pub fn PlaybackFailure(
                     r#type: "button",
                     // A remote or keyboard lands on the way forward (TV, Quest).
                     autofocus: skip.is_none(),
+                    onmounted: move |e: MountedEvent| async move {
+                        if !leads_with_skip {
+                            take_failure_focus(e, "retry").await;
+                        }
+                    },
                     onclick: move |_| on_retry.call(()),
                     "Try again"
                 }
@@ -2736,6 +2760,30 @@ mod tests {
             "{html}"
         );
         assert!(html.contains(r#"role="alert""#), "{html}");
+    }
+
+    /// B1600/V1623: the TV's player arrows reach the failure panel through
+    /// `tv_page::PLAYER_CARDS`, which must name the class the panel is
+    /// drawn with: it sits outside the player's own element, so a renamed
+    /// class leaves its buttons out of the remote's reach again. Disarm
+    /// check: rename the panel's class.
+    #[test]
+    fn the_failure_panel_is_a_card_the_tv_remote_reaches() {
+        let html = render(|| {
+            rsx! {
+                PlaybackFailure {
+                    failure: PlayFailure::stream(FailureKind::Server, "the stream failed"),
+                    on_retry: |_| {},
+                    on_back: |_| {},
+                    on_report: |_| {},
+                }
+            }
+        });
+        let class = crate::native::tv_page::PLAYER_CARDS
+            .strip_prefix('.')
+            .expect("a class selector");
+        assert!(html.contains(&format!(r#"class="{class}""#)), "{html}");
+        assert!(!html.contains(r#"id="pharos-player""#), "{html}");
     }
 
     /// B1364/V1335: a playback failure leads with one primary button, the
