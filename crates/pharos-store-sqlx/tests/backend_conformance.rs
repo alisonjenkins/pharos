@@ -4757,6 +4757,854 @@ where
     );
 }
 
+/// `AnnotationStore` (spec 051, V1587): one user's bookmarks, highlights and
+/// notes, scoped by owner, capped per item, and gone with their user or item.
+async fn run_annotation_conformance<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::AnnotationStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{AddedAnnotation, AnnotationKind, AnnotationStore, NewAnnotation};
+    let mut ids = Vec::new();
+    for name in ["annotator", "stranger"] {
+        let rec = user_record(name);
+        ids.push(rec.id);
+        UserStore::create(&store, rec).await.unwrap();
+    }
+    let (owner, stranger) = (ids[0], ids[1]);
+    let (book, track, folded): (MediaId, MediaId, MediaId) = (8_201, 8_202, 8_203);
+    for (id, title) in [
+        (book, "Synthetic Book"),
+        (track, "Synthetic Track"),
+        (folded, "Synthetic Book copy"),
+    ] {
+        MediaStore::put(
+            &store,
+            MediaItem {
+                path: format!("/media/annotations/{id}.bin").into(),
+                ..media_item(id, title)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let added = |r: AddedAnnotation| match r {
+        AddedAnnotation::Added(a) => a,
+        AddedAnnotation::Full { held } => panic!("full at {held}"),
+    };
+    let new = |kind, locator: &str| NewAnnotation {
+        kind,
+        locator: locator.into(),
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: None,
+    };
+
+    assert!(store.annotations(owner, book).await.unwrap().is_empty());
+    let mark = added(
+        store
+            .add_annotation(
+                owner,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:2:0"),
+                1_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    let highlight = added(
+        store
+            .add_annotation(
+                owner,
+                book,
+                NewAnnotation {
+                    end_locator: Some("epub1:2:40".into()),
+                    quote: Some("synthetic quoted words".into()),
+                    note: Some("first thought".into()),
+                    ..new(AnnotationKind::Highlight, "epub1:2:10")
+                },
+                2_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    let at_time = added(
+        store
+            .add_annotation(
+                owner,
+                track,
+                NewAnnotation {
+                    position_ms: Some(61_500),
+                    ..new(AnnotationKind::Bookmark, "")
+                },
+                3_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        (mark.item, mark.kind, mark.created_at_ms, mark.updated_at_ms),
+        (book, AnnotationKind::Bookmark, 1_000, 1_000)
+    );
+    assert_eq!(highlight.quote.as_deref(), Some("synthetic quoted words"));
+    assert_eq!(highlight.end_locator.as_deref(), Some("epub1:2:40"));
+    assert_eq!(
+        (at_time.position_ms, at_time.locator.as_str()),
+        (Some(61_500), "")
+    );
+    // Oldest first, one item's only.
+    assert_eq!(
+        store.annotations(owner, book).await.unwrap(),
+        vec![mark.clone(), highlight.clone()]
+    );
+
+    // The cap counts one user's rows on one item.
+    added(
+        store
+            .add_annotation(
+                owner,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:3:0"),
+                4_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        store
+            .add_annotation(
+                owner,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:4:0"),
+                5_000,
+                3
+            )
+            .await
+            .unwrap(),
+        AddedAnnotation::Full { held: 3 }
+    );
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 3);
+    added(
+        store
+            .add_annotation(
+                stranger,
+                book,
+                new(AnnotationKind::Bookmark, "epub1:9:0"),
+                5_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+
+    // Only the owner reads, edits or removes one.
+    assert_eq!(
+        store.annotation(stranger, highlight.id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .edit_annotation_note(stranger, highlight.id, Some("taken".into()), 6_000)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .remove_annotation(stranger, highlight.id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.annotation(owner, highlight.id).await.unwrap(),
+        Some(highlight.clone())
+    );
+    let edited = store
+        .edit_annotation_note(owner, highlight.id, Some("second thought".into()), 7_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            edited.note.as_deref(),
+            edited.created_at_ms,
+            edited.updated_at_ms
+        ),
+        (Some("second thought"), 2_000, 7_000)
+    );
+    let cleared = store
+        .edit_annotation_note(owner, highlight.id, None, 8_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.note, None);
+    assert_eq!(
+        store
+            .remove_annotation(owner, mark.id)
+            .await
+            .unwrap()
+            .map(|a| a.id),
+        Some(mark.id)
+    );
+    assert_eq!(store.remove_annotation(owner, mark.id).await.unwrap(), None);
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
+
+    // A fold that carries the resume point copies the annotations once, and
+    // two that differ only in their note (same kind, place and time) both.
+    added(
+        store
+            .add_annotation(owner, folded, new(AnnotationKind::Note, "pdf1:4"), 9_000, 3)
+            .await
+            .unwrap(),
+    );
+    added(
+        store
+            .add_annotation(
+                owner,
+                folded,
+                NewAnnotation {
+                    note: Some("a second note at the same place".into()),
+                    ..new(AnnotationKind::Note, "pdf1:4")
+                },
+                9_000,
+                3,
+            )
+            .await
+            .unwrap(),
+    );
+    MediaStore::merge_user_data(&store, folded, book, FoldResume::Drop)
+        .await
+        .unwrap();
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
+    for _ in 0..2 {
+        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+            .await
+            .unwrap();
+    }
+    let kinds: Vec<_> = store
+        .annotations(owner, book)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.kind, a.locator))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (AnnotationKind::Highlight, "epub1:2:10".to_owned()),
+            (AnnotationKind::Bookmark, "epub1:3:0".to_owned()),
+            (AnnotationKind::Note, "pdf1:4".to_owned()),
+            (AnnotationKind::Note, "pdf1:4".to_owned()),
+        ]
+    );
+
+    // A copy keeps its identity: once its note is edited, folding again
+    // copies its source a second time no more than it did before the edit.
+    let copy = store
+        .annotations(owner, book)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == AnnotationKind::Note)
+        .unwrap();
+    store
+        .edit_annotation_note(owner, copy.id, Some("edited after the fold".into()), 9_100)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+            .await
+            .unwrap();
+    }
+    let notes: Vec<_> = store
+        .annotations(owner, book)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == AnnotationKind::Note)
+        .map(|a| a.note)
+        .collect();
+    assert_eq!(
+        notes.len(),
+        2,
+        "a repeat fold copied an edited note again: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_deref() == Some("edited after the fold")),
+        "{notes:?}"
+    );
+
+    // One already on the item in every field but its id is not copied.
+    for item in [folded, book] {
+        added(
+            store
+                .add_annotation(
+                    owner,
+                    item,
+                    new(AnnotationKind::Bookmark, "epub1:9:0"),
+                    9_200,
+                    6,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+        .await
+        .unwrap();
+    let marks = store.annotations(owner, book).await.unwrap();
+    assert_eq!(
+        marks.iter().filter(|a| a.locator == "epub1:9:0").count(),
+        1,
+        "{marks:?}"
+    );
+    assert_eq!(marks.len(), 5, "{marks:?}");
+    // Tidy the extra rows so the counts below hold as before.
+    for a in marks.iter().filter(|a| a.locator == "epub1:9:0") {
+        store.remove_annotation(owner, a.id).await.unwrap();
+    }
+
+    // A note edited on the source after an earlier fold reaches its copy on
+    // the next one; a copy edited since stays as it is.
+    let source = store
+        .annotations(owner, folded)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.note.as_deref() == Some("a second note at the same place"))
+        .unwrap();
+    store
+        .edit_annotation_note(owner, source.id, Some("edited at the source".into()), 9_300)
+        .await
+        .unwrap()
+        .unwrap();
+    MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+        .await
+        .unwrap();
+    let notes: Vec<_> = store
+        .annotations(owner, book)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == AnnotationKind::Note)
+        .map(|a| a.note)
+        .collect();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_deref() == Some("edited at the source")),
+        "the source's edit did not reach its copy: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_deref() == Some("edited after the fold")),
+        "{notes:?}"
+    );
+
+    // Two different notes at one place and one creation time, one on the
+    // source and one on the destination, are two notes: both stay after two
+    // folds, and the source's is carried once.
+    for (item, text) in [
+        (folded, "a source note at a shared place"),
+        (book, "a destination note at a shared place"),
+    ] {
+        added(
+            store
+                .add_annotation(
+                    owner,
+                    item,
+                    NewAnnotation {
+                        note: Some(text.into()),
+                        ..new(AnnotationKind::Note, "pdf1:7")
+                    },
+                    9_350,
+                    10_000,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    for _ in 0..2 {
+        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+            .await
+            .unwrap();
+    }
+    let mut shared: Vec<_> = store
+        .annotations(owner, book)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.locator == "pdf1:7")
+        .map(|a| (a.created_at_ms, a.note))
+        .collect();
+    shared.sort();
+    assert_eq!(
+        shared,
+        vec![
+            (
+                9_350,
+                Some("a destination note at a shared place".to_owned())
+            ),
+            (9_350, Some("a source note at a shared place".to_owned())),
+        ]
+    );
+
+    // A fold carries no more than the room the item has left under the
+    // per-item cap.
+    let held = store.annotations(owner, book).await.unwrap().len();
+    let cap = pharos_core::ANNOTATIONS_PER_ITEM as usize;
+    for i in 0..cap {
+        added(
+            store
+                .add_annotation(
+                    owner,
+                    folded,
+                    new(AnnotationKind::Bookmark, &format!("epub1:50:{i}")),
+                    9_400 + i as i64,
+                    10_000,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.annotations(owner, book).await.unwrap().len(),
+        cap,
+        "a fold onto {held} marks went past the cap"
+    );
+
+    // The cap holds when adds race on several connections: of eight adds at
+    // one under the cap, one lands.
+    let racing = futures_util::future::join_all((0..8).map(|i| {
+        store.add_annotation(
+            owner,
+            track,
+            NewAnnotation {
+                position_ms: Some(i),
+                ..new(AnnotationKind::Bookmark, "")
+            },
+            10_000,
+            2,
+        )
+    }))
+    .await;
+    let landed = racing
+        .into_iter()
+        .filter(|r| matches!(r, Ok(AddedAnnotation::Added(_))))
+        .count();
+    assert_eq!(landed, 1, "the per-item cap let {landed} racing adds in");
+    assert_eq!(store.annotations(owner, track).await.unwrap().len(), 2);
+
+    // Deleting a user or an item leaves none of their rows behind.
+    UserStore::delete(&store, stranger).await.unwrap();
+    assert!(store.annotations(stranger, book).await.unwrap().is_empty());
+    let root = std::path::Path::new("/media/annotations");
+    let scan = MediaStore::begin_scan(&store, root).await.unwrap();
+    let swept = MediaStore::sweep_unseen(&store, scan, "/media/annotations")
+        .await
+        .unwrap();
+    assert!(swept.contains(&book) && swept.contains(&track), "{swept:?}");
+    assert!(store.annotations(owner, book).await.unwrap().is_empty());
+    assert!(store.annotations(owner, track).await.unwrap().is_empty());
+    assert_eq!(store.annotation(owner, at_time.id).await.unwrap(), None);
+}
+
+/// V1587 — a fold and adds racing for the last room on an item never take
+/// more than the per-item cap between them: the fold counts and inserts
+/// under the same per-(user, item) lock as an add (postgres; SQLite has one
+/// writer at a time).
+async fn run_annotation_fold_race_conformance<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::AnnotationStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{AnnotationKind, NewAnnotation};
+    let rec = user_record("racer");
+    let owner = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let cap = pharos_core::ANNOTATIONS_PER_ITEM;
+    let bookmark = |locator: String| NewAnnotation {
+        kind: AnnotationKind::Bookmark,
+        locator,
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: None,
+    };
+    for round in 0..3_u64 {
+        let (into, from): (MediaId, MediaId) = (8_301 + 2 * round, 8_302 + 2 * round);
+        for (id, title) in [(into, "Synthetic Race Book"), (from, "Synthetic Race Copy")] {
+            MediaStore::put(
+                &store,
+                MediaItem {
+                    path: format!("/media/annotation-race/{id}.bin").into(),
+                    ..media_item(id, title)
+                },
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..cap - 2 {
+            store
+                .add_annotation(owner, into, bookmark(format!("epub1:1:{i}")), 1, cap)
+                .await
+                .unwrap();
+        }
+        for i in 0..4 {
+            store
+                .add_annotation(owner, from, bookmark(format!("epub1:9:{i}")), 1, cap)
+                .await
+                .unwrap();
+        }
+        let adds =
+            futures_util::future::join_all((0..6).map(|i| {
+                store.add_annotation(owner, into, bookmark(format!("epub1:5:{i}")), 2, cap)
+            }));
+        let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
+        let (adds, fold) = futures_util::join!(adds, fold);
+        fold.unwrap();
+        for a in adds {
+            a.unwrap();
+        }
+        let held = store.annotations(owner, into).await.unwrap().len();
+        assert_eq!(
+            held, cap as usize,
+            "round {round}: a fold and adds took {held}"
+        );
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_annotation_fold_race_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_annotation_fold_race_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_annotation_fold_race_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_annotation_fold_race_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "annotation_fold_race").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_annotation_fold_race_conformance(p).await;
+}
+
+/// The add lock's key, as `annotation_postgres` makes it.
+#[cfg(feature = "postgres")]
+fn add_lock_objid(user: UserId, item: MediaId) -> i32 {
+    let mut objid: u32 = 0x811c_9dc5;
+    for b in user.0.as_bytes().iter().chain(item.to_le_bytes().iter()) {
+        objid ^= u32::from(*b);
+        objid = objid.wrapping_mul(0x0100_0193);
+    }
+    objid as i32
+}
+
+// V1587: a user whose first mark on the source lands after the fold last
+// read the users (here while its note update waits on a row lock) is seen by
+// the copy itself, which then copies nothing and starts over with them locked,
+// so they are carried rather than left on a source the sweep removes.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_fold_carries_a_user_who_arrives_during_the_copy() {
+    use pharos_core::{AddedAnnotation, AnnotationKind, AnnotationStore as _, NewAnnotation};
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_fold_carries_a_user_who_arrives_during_the_copy: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "fold_copy_newcomer").await;
+    let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    let (first, late) = (user_record("first"), user_record("late"));
+    let (first, late) = (first.id, {
+        let id = late.id;
+        UserStore::create(&store, first).await.unwrap();
+        UserStore::create(&store, late).await.unwrap();
+        id
+    });
+    let (into, from): (MediaId, MediaId) = (8_421, 8_422);
+    for (id, title) in [
+        (into, "Synthetic Arrival Book"),
+        (from, "Synthetic Arrival Copy"),
+    ] {
+        MediaStore::put(
+            &store,
+            MediaItem {
+                path: format!("/media/annotation-arrival/{id}.bin").into(),
+                ..media_item(id, title)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mark = |note: Option<&str>| NewAnnotation {
+        kind: AnnotationKind::Highlight,
+        locator: "epub1:1:0".into(),
+        position_ms: None,
+        end_locator: Some("epub1:1:9".into()),
+        quote: None,
+        note: note.map(str::to_owned),
+    };
+    let AddedAnnotation::Added(source) = store
+        .add_annotation(first, from, mark(Some("one")), 1, 2000)
+        .await
+        .unwrap()
+    else {
+        panic!("not added");
+    };
+    // A first fold copies it; a later note edit on the source gives the next
+    // fold a copy to update.
+    MediaStore::merge_user_data(&store, from, into, FoldResume::Carry)
+        .await
+        .unwrap();
+    store
+        .edit_annotation_note(first, source.id, Some("two".into()), 5)
+        .await
+        .unwrap();
+    let mut rows = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT id FROM annotations WHERE item_id = $1 FOR UPDATE")
+        .bind(i64::try_from(into).unwrap())
+        .execute(&mut *rows)
+        .await
+        .unwrap();
+    let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
+    tokio::pin!(fold);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut fold).await;
+    assert!(
+        waited.is_err(),
+        "the fold did not wait on the copy's row lock"
+    );
+    store
+        .add_annotation(late, from, mark(None), 6, 2000)
+        .await
+        .unwrap();
+    rows.commit().await.unwrap();
+    fold.await.unwrap();
+    let carried = store.annotations(late, into).await.unwrap();
+    assert_eq!(
+        carried.len(),
+        1,
+        "the late user's mark was left on the source"
+    );
+    let first_marks = store.annotations(first, into).await.unwrap();
+    assert_eq!(first_marks.len(), 1);
+    assert_eq!(first_marks[0].note.as_deref(), Some("two"));
+}
+
+// V1587: a user who gains a mark on the source while the fold is taking its
+// locks is locked too before anything of theirs is carried.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_fold_locks_a_user_who_arrives_while_it_waits() {
+    use pharos_core::{AnnotationKind, AnnotationStore as _, NewAnnotation};
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_fold_locks_a_user_who_arrives_while_it_waits: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "fold_newcomer_lock").await;
+    let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    let (first, late) = (user_record("first"), user_record("late"));
+    let (first, late) = (
+        {
+            let id = first.id;
+            UserStore::create(&store, first).await.unwrap();
+            id
+        },
+        {
+            let id = late.id;
+            UserStore::create(&store, late).await.unwrap();
+            id
+        },
+    );
+    let (into, from): (MediaId, MediaId) = (8_411, 8_412);
+    for (id, title) in [
+        (into, "Synthetic Newcomer Book"),
+        (from, "Synthetic Newcomer Copy"),
+    ] {
+        MediaStore::put(
+            &store,
+            MediaItem {
+                path: format!("/media/annotation-newcomer/{id}.bin").into(),
+                ..media_item(id, title)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mark = || NewAnnotation {
+        kind: AnnotationKind::Bookmark,
+        locator: "epub1:1:0".into(),
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: None,
+    };
+    store
+        .add_annotation(first, from, mark(), 1, 2000)
+        .await
+        .unwrap();
+    let lock = |user: UserId| {
+        let pool = store.pool().clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                .bind(0x414E_4E4F_i32)
+                .bind(add_lock_objid(user, into))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx
+        }
+    };
+    let first_lock = lock(first).await;
+    let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
+    tokio::pin!(fold);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut fold).await;
+    assert!(
+        waited.is_err(),
+        "the fold did not wait for the first user's lock"
+    );
+    // The fold has read the users and waits; a second user arrives.
+    store
+        .add_annotation(late, from, mark(), 2, 2000)
+        .await
+        .unwrap();
+    let late_lock = lock(late).await;
+    first_lock.commit().await.unwrap();
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut fold).await;
+    assert!(
+        waited.is_err(),
+        "the fold carried a user who arrived while it waited without their lock"
+    );
+    late_lock.commit().await.unwrap();
+    fold.await.unwrap();
+    assert_eq!(store.annotations(first, into).await.unwrap().len(), 1);
+    assert_eq!(store.annotations(late, into).await.unwrap().len(), 1);
+}
+
+/// V1587 — on postgres the fold waits for the add lock of each user it
+/// carries marks for on the destination, so a fold cannot count and insert
+/// between an add's count and insert. A session holding that lock (as an add
+/// does) keeps the fold waiting until it lets go.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_fold_waits_for_the_add_lock() {
+    use pharos_core::{AnnotationKind, AnnotationStore as _, NewAnnotation};
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_fold_waits_for_the_add_lock: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "fold_add_lock").await;
+    let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    let rec = user_record("locker");
+    let owner = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let (into, from): (MediaId, MediaId) = (8_401, 8_402);
+    for (id, title) in [(into, "Synthetic Lock Book"), (from, "Synthetic Lock Copy")] {
+        MediaStore::put(
+            &store,
+            MediaItem {
+                path: format!("/media/annotation-lock/{id}.bin").into(),
+                ..media_item(id, title)
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mark = NewAnnotation {
+        kind: AnnotationKind::Bookmark,
+        locator: "epub1:1:0".into(),
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: None,
+    };
+    store
+        .add_annotation(owner, from, mark, 1, 2000)
+        .await
+        .unwrap();
+    // The add lock's key, as `annotation_postgres` makes it.
+    let mut objid: u32 = 0x811c_9dc5;
+    for b in owner.0.as_bytes().iter().chain(into.to_le_bytes().iter()) {
+        objid ^= u32::from(*b);
+        objid = objid.wrapping_mul(0x0100_0193);
+    }
+    let mut holder = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(0x414E_4E4F_i32)
+        .bind(objid as i32)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
+    tokio::pin!(fold);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut fold).await;
+    assert!(waited.is_err(), "the fold did not wait for the add lock");
+    holder.commit().await.unwrap();
+    fold.await.unwrap();
+    assert_eq!(store.annotations(owner, into).await.unwrap().len(), 1);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_annotation_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_annotation_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_annotation_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_annotation_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "annotation").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_annotation_conformance(p).await;
+}
+
 /// A database of its own for one postgres conformance arm, dropped and
 /// recreated each run. The arms run side by side (nextest runs each test in its
 /// own process) and each asserts on whole-table state, such as "newest three

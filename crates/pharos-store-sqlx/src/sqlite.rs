@@ -1435,6 +1435,76 @@ impl MediaStore for SqliteStore {
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Backend(e.to_string()))?;
+            // V1587 — bookmarks, highlights and notes go with the reading
+            // place. Copied, not moved. A copy records where it came from
+            // (`origin_id`), and a row is skipped where its origin is already
+            // on the item (as itself or as a copy), so a second fold adds
+            // nothing; it is also skipped where the very same one (every
+            // field but its id and updated time) is already there, while two
+            // marks that differ only in their end, quote or note both carry.
+            // A note edited on the source since an earlier fold is carried
+            // onto its copy. Each user's copies stop at the room the item has
+            // left under ANNOTATIONS_PER_ITEM, oldest first.
+            sqlx::query(
+                "UPDATE annotations SET note = a.note, updated_at = a.updated_at FROM annotations a \
+                 WHERE annotations.item_id = ?2 AND a.item_id = ?1 \
+                 AND annotations.user_id = a.user_id \
+                 AND annotations.origin_id = COALESCE(a.origin_id, a.id) \
+                 AND a.updated_at > annotations.updated_at",
+            )
+            .bind(from)
+            .bind(into)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DomainError::Backend(e.to_string()))?;
+            let carried = "SELECT a.user_id AS user_id, a.kind AS kind, a.locator AS locator, \
+                 a.position_ms AS position_ms, a.end_locator AS end_locator, a.quote AS quote, \
+                 a.note AS note, a.created_at AS created_at, a.updated_at AS updated_at, \
+                 COALESCE(a.origin_id, a.id) AS origin, \
+                 ROW_NUMBER() OVER (PARTITION BY a.user_id ORDER BY a.created_at, a.id) AS rn, \
+                 (SELECT COUNT(*) FROM annotations c WHERE c.user_id = a.user_id \
+                 AND c.item_id = ?2) AS held \
+                 FROM annotations a \
+                 WHERE a.item_id = ?1 AND EXISTS (SELECT 1 FROM media_items WHERE id = ?2) \
+                 AND NOT EXISTS (SELECT 1 FROM annotations b WHERE b.user_id = a.user_id \
+                 AND b.item_id = ?2 AND (b.id = COALESCE(a.origin_id, a.id) \
+                 OR b.origin_id = COALESCE(a.origin_id, a.id) \
+                 OR (b.kind = a.kind AND b.locator = a.locator \
+                 AND b.position_ms IS a.position_ms \
+                 AND b.end_locator IS a.end_locator AND b.quote IS a.quote \
+                 AND b.note IS a.note AND b.created_at = a.created_at)))";
+            let cap = i64::from(pharos_core::ANNOTATIONS_PER_ITEM);
+            let left_out: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM ({carried}) s WHERE s.rn > ?3 - s.held"
+            )))
+            .bind(from)
+            .bind(into)
+            .bind(cap)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| DomainError::Backend(e.to_string()))?;
+            if left_out > 0 {
+                tracing::warn!(
+                    from,
+                    into,
+                    left_out,
+                    cap,
+                    "fold: annotations past the per-item cap not carried"
+                );
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, \
+                 end_locator, quote, note, created_at, updated_at, origin_id) \
+                 SELECT s.user_id, ?2, s.kind, s.locator, s.position_ms, s.end_locator, \
+                 s.quote, s.note, s.created_at, s.updated_at, s.origin \
+                 FROM ({carried}) s WHERE s.rn <= ?3 - s.held"
+            )))
+            .bind(from)
+            .bind(into)
+            .bind(cap)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DomainError::Backend(e.to_string()))?;
         }
         Ok(())
     }
