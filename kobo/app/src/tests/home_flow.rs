@@ -50,12 +50,16 @@ fn record(memory: &str) -> Vec<u8> {
                 file: "book-b1.txt".to_owned(),
                 size: PROSE.len(),
                 memory: memory.to_owned(),
+                owner: String::new(),
+                aside: String::new(),
             },
             books::Saved {
                 id: "b2".to_owned(),
                 file: "book-b2.txt".to_owned(),
                 size: 10,
                 memory: String::new(),
+                owner: String::new(),
+                aside: String::new(),
             },
         ],
     }

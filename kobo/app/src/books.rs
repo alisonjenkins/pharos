@@ -8,7 +8,9 @@
 
 use crate::api::{query_escape, Account, PAGE};
 use crate::filters::Narrow;
+use crate::sync;
 use kobo_json::{ObjectBuilder, Value};
+use kobo_read::Memory;
 
 /// The store key of the downloaded-books record.
 pub const KEY: &str = "books-v1";
@@ -31,7 +33,7 @@ pub const PROGRESS_STEP: u64 = 1024 * 1024;
 /// Downloaded books kept at once, so the record below stays small.
 pub const MAX_DOWNLOADED: usize = 64;
 /// The largest a reading position may be and still be kept.
-const MAX_MEMORY: usize = 16 * 1024;
+pub const MAX_MEMORY: usize = 16 * 1024;
 /// The largest the whole downloaded-books record may be.
 const RECORD_LIMIT: usize = 192 * 1024;
 
@@ -88,7 +90,8 @@ impl Kind {
 }
 
 /// Why a CBR comic does not open: the server has no RAR reader (R7).
-pub const CBR_CANNOT: &str = "This comic is a CBR, which Pharos can't open. A CBZ copy of it would open.";
+pub const CBR_CANNOT: &str =
+    "This comic is a CBR, which Pharos can't open. A CBZ copy of it would open.";
 
 /// Which readable kind the item's `Path` names. Pharos hands a Kindle book
 /// over as the EPUB it converted, and `Path` says so, so those read as EPUB.
@@ -350,6 +353,44 @@ pub struct Saved {
     pub file: String,
     pub size: usize,
     pub memory: String,
+    /// The account whose bookmarks, highlights and notes `memory` holds (its
+    /// user id), so another account signed in on this reader neither sees
+    /// them nor syncs them into its own (V1589). Empty for a record written
+    /// before marks were kept with the account: whose those marks are is
+    /// not known, so they are no account's.
+    pub owner: String,
+    /// The memory holding marks of no account on record, as it was when an
+    /// account first saved its own over it (V1589). Kept so the marks,
+    /// which are nowhere else, are not lost: never shown, synced or given to
+    /// the reader, and every later save carries it forward untouched. Empty
+    /// when there is none.
+    pub aside: String,
+}
+
+impl Saved {
+    /// Whether the marks in `memory` are `user`'s to show and sync: made by
+    /// that account. Marks of no account on record (a download from before
+    /// marks were kept with the account) are never any account's: on a
+    /// shared reader the next to open the book would otherwise take them
+    /// and push them into its own.
+    #[must_use]
+    pub fn marks_are(&self, user: &str) -> bool {
+        !self.owner.is_empty() && self.owner == user
+    }
+
+    /// Replaces the memory with `owner`'s, first setting aside one that
+    /// holds marks of no account on record.
+    fn put(&mut self, memory: String, owner: &str) {
+        if self.owner.is_empty()
+            && !owner.is_empty()
+            && self.aside.is_empty()
+            && !sync::device_marks(&Memory::decode(self.memory.as_bytes())).is_empty()
+        {
+            self.aside = std::mem::take(&mut self.memory);
+        }
+        self.memory = memory;
+        owner.clone_into(&mut self.owner);
+    }
 }
 
 /// Every downloaded book, as kept across restarts.
@@ -368,8 +409,11 @@ impl Shelf {
     /// where the reader had stopped. Refuses past [`MAX_DOWNLOADED`].
     pub fn insert(&mut self, mut saved: Saved) -> bool {
         if let Some(old) = self.saved.iter_mut().find(|old| old.id == saved.id) {
+            // Kept even for another file: the marks in it are nowhere else.
+            saved.aside.clone_from(&old.aside);
             if old.file == saved.file {
                 saved.memory.clone_from(&old.memory);
+                saved.owner.clone_from(&old.owner);
             }
             *old = saved;
             true
@@ -385,20 +429,39 @@ impl Shelf {
         self.saved.retain(|saved| saved.file != file);
     }
 
-    /// Keeps where the reader stopped, and moves the book to the end, where
-    /// the most recently read one is (V1445). A position too big to keep is
-    /// dropped rather than the record being refused.
-    pub fn remember(&mut self, id: &str, memory: String) {
+    /// Keeps where the reader stopped, with `owner`'s marks, and moves the
+    /// book to the end, where the most recently read one is (V1445).
+    /// `false`, with the book left as it was, when it is not here or the
+    /// memory passes [`MAX_MEMORY`]: the memory kept before, and its marks,
+    /// stay, never an empty one that a sync would take as every mark
+    /// deleted (V1589).
+    pub fn remember(&mut self, id: &str, memory: String, owner: &str) -> bool {
+        if memory.len() > MAX_MEMORY {
+            return false;
+        }
         let Some(at) = self.saved.iter().position(|saved| saved.id == id) else {
-            return;
+            return false;
         };
         let mut saved = self.saved.remove(at);
-        saved.memory = if memory.len() <= MAX_MEMORY {
-            memory
-        } else {
-            String::new()
-        };
+        saved.put(memory, owner);
         self.saved.push(saved);
+        true
+    }
+
+    /// Puts `memory` in for book `id` where it stands, without moving it
+    /// among the recently read: a sync changed its marks, not its reading.
+    /// `false` when the book is not here or the memory is too big to keep.
+    pub fn set_memory(&mut self, id: &str, memory: String, owner: &str) -> bool {
+        if memory.len() > MAX_MEMORY {
+            return false;
+        }
+        match self.saved.iter_mut().find(|saved| saved.id == id) {
+            Some(saved) => {
+                saved.put(memory, owner);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The books opened on this reader, the most recently read first. A book
@@ -416,12 +479,18 @@ impl Shelf {
             .saved
             .iter()
             .map(|saved| {
-                ObjectBuilder::new()
+                let record = ObjectBuilder::new()
                     .set("id", saved.id.as_str())
                     .set("file", saved.file.as_str())
                     .set("size", saved.size.to_string())
                     .set("memory", saved.memory.as_str())
-                    .build()
+                    .set("owner", saved.owner.as_str());
+                // Left out when there is none, so such a record reads as before.
+                if saved.aside.is_empty() {
+                    record.build()
+                } else {
+                    record.set("aside", saved.aside.as_str()).build()
+                }
             })
             .collect();
         ObjectBuilder::new()
@@ -455,6 +524,8 @@ impl Shelf {
                 file: text("file")?.to_owned(),
                 size: text("size")?.parse().ok()?,
                 memory: text("memory")?.to_owned(),
+                owner: text("owner").unwrap_or_default().to_owned(),
+                aside: text("aside").unwrap_or_default().to_owned(),
             };
             if !kobo_sdk::is_valid_key(&saved.file)
                 || saved.size == 0
@@ -505,6 +576,8 @@ mod tests {
             file: format!("book-{id}.epub"),
             size: 10,
             memory: memory.to_owned(),
+            owner: String::new(),
+            aside: String::new(),
         }
     }
 
@@ -727,13 +800,74 @@ mod tests {
         assert!(shelf.fits());
     }
 
+    /// V1589: the marks kept with a book name the account that made them,
+    /// across a restart; a record from before reads as no account's, and
+    /// so is not any account's to show or sync.
     #[test]
-    fn removing_forgets_the_book_and_a_huge_place_is_dropped_not_kept() {
+    fn a_books_marks_name_their_account() {
         let mut shelf = Shelf::default();
         assert!(shelf.insert(saved("a", "")));
-        shelf.remember("a", "x".repeat(MAX_MEMORY + 1));
-        assert_eq!(shelf.get("a").map(|saved| saved.memory.len()), Some(0));
-        shelf.remember("a", "at 3\n".to_owned());
+        shelf.remember("a", "at 1\nmark 4\n".to_owned(), "u1");
+        let back = Shelf::decode(&shelf.encode()).unwrap_or_default();
+        let a = back.get("a").cloned().unwrap_or_else(|| saved("x", ""));
+        assert_eq!(a.owner, "u1");
+        assert!(a.marks_are("u1") && !a.marks_are("u2"));
+        assert!(shelf.set_memory("a", "at 1\n".to_owned(), "u2"));
+        assert_eq!(shelf.get("a").map(|s| s.owner.as_str()), Some("u2"));
+        let old = String::from_utf8(shelf.encode())
+            .unwrap_or_default()
+            .replace(",\"owner\":\"u2\"", "");
+        let old = Shelf::decode(old.as_bytes()).unwrap_or_default();
+        assert!(old
+            .get("a")
+            .is_some_and(|s| s.owner.is_empty() && !s.marks_are("u9") && !s.marks_are("")));
+    }
+
+    /// V1589: marks of no account on record are set aside by the first
+    /// account to save over them, and every later save, restart and download
+    /// again carries them; a record from before has nothing aside.
+    #[test]
+    fn ownerless_marks_are_set_aside_and_carried_forward() {
+        let mut shelf = Shelf::default();
+        assert!(shelf.insert(saved("a", "at 1\nmark 4\n")));
+        assert!(shelf.insert(saved("b", "at 1\n")));
+        let old = shelf.encode();
+        assert!(!String::from_utf8_lossy(&old).contains("aside"));
+        let mut shelf = Shelf::decode(&old).unwrap_or_default();
+        assert_eq!(shelf.get("a").map(|s| s.aside.as_str()), Some(""));
+        assert!(shelf.remember("a", "at 2\n".to_owned(), "u1"));
+        assert!(shelf.remember("b", "at 2\n".to_owned(), "u1"));
+        assert!(shelf.set_memory("a", "at 3\nmark 9\n".to_owned(), "u1"));
+        assert!(shelf.remember("a", "at 4\n".to_owned(), "u2"));
+        assert!(shelf.insert(Saved {
+            file: "book-a.txt".to_owned(),
+            ..saved("a", "")
+        }));
+        let back = Shelf::decode(&shelf.encode()).unwrap_or_default();
+        assert_eq!(
+            back.get("a").map(|s| s.aside.as_str()),
+            Some("at 1\nmark 4\n")
+        );
+        assert_eq!(
+            back.get("b").map(|s| s.aside.as_str()),
+            Some(""),
+            "a place with no marks has nothing to keep"
+        );
+    }
+
+    #[test]
+    fn removing_forgets_the_book_and_a_huge_place_leaves_the_last_kept() {
+        let mut shelf = Shelf::default();
+        assert!(shelf.insert(saved("a", "at 1\nmark 1\n")));
+        assert!(!shelf.remember("a", "x".repeat(MAX_MEMORY + 1), "u1"));
+        assert_eq!(
+            shelf
+                .get("a")
+                .map(|saved| (saved.memory.as_str(), saved.owner.as_str())),
+            Some(("at 1\nmark 1\n", "")),
+            "the memory kept before, and its owner, stay"
+        );
+        assert!(shelf.remember("a", "at 3\n".to_owned(), "u1"));
         assert_eq!(
             shelf.get("a").map(|saved| saved.memory.as_str()),
             Some("at 3\n")
@@ -755,7 +889,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(order(&shelf), ["b", "a"]);
-        shelf.remember("a", "at 3\n".to_owned());
+        shelf.remember("a", "at 3\n".to_owned(), "u1");
         assert_eq!(order(&shelf), ["a", "b"]);
         // The order is the record's, so it survives a restart.
         assert_eq!(

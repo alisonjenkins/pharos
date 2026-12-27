@@ -421,6 +421,8 @@ fn a_downloaded_book_reopens_from_the_shelf_and_its_menu_removes_it() {
             file: "book-b1.txt".to_owned(),
             size: PROSE.len(),
             memory: String::new(),
+            owner: "u1".to_owned(),
+            aside: String::new(),
         }],
     }
     .encode();
@@ -451,6 +453,11 @@ fn a_downloaded_book_reopens_from_the_shelf_and_its_menu_removes_it() {
     let screen = screen_text(&reader);
     assert!(screen.contains("Some prose to read"), "{screen}");
     assert!(reader.owns_back, "Back in a book must stay in Pharos");
+    // Opening it asked for its annotation sync record (V1589).
+    let _ = runner.store_result(StoreResult::Loaded {
+        key: "ann-b1".to_owned(),
+        value: None,
+    });
     let commands = runner.action(ActionId::BACK);
     let screen = screen_text(&last_screen(&commands).expect("a screen"));
     assert!(
@@ -486,6 +493,8 @@ fn a_damaged_saved_copy_is_downloaded_again_on_the_next_open() {
             file: "book-b1.txt".to_owned(),
             size: 99,
             memory: String::new(),
+            owner: String::new(),
+            aside: String::new(),
         }],
     }
     .encode();
@@ -666,6 +675,8 @@ fn a_downloaded_book_s_detail_page_reads_and_removes() {
             file: "book-b1.txt".to_owned(),
             size: PROSE.len(),
             memory: String::new(),
+            owner: String::new(),
+            aside: String::new(),
         }],
     }
     .encode();
@@ -1165,6 +1176,8 @@ fn a_download_that_cannot_be_asked_for_removes_what_it_wrote() {
             file: "book-b9.txt".to_owned(),
             size: PROSE.len(),
             memory: String::new(),
+            owner: String::new(),
+            aside: String::new(),
         }],
     }
     .encode();

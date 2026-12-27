@@ -130,6 +130,8 @@ fn books_with_one_here() -> AppRunner<Pharos> {
             file: "book-b1.txt".to_owned(),
             size: 10,
             memory: String::new(),
+            owner: String::new(),
+            aside: String::new(),
         }],
     }
     .encode();
