@@ -1162,14 +1162,13 @@ fn flush(core: &RefCell<Option<Rc<Core>>>) {
     }
 }
 
-/// Device-local: the last list of annotations loaded, for the book last
-/// opened, so the Notes panel shows them with no connection.
-const NOTES_KEY: &str = "pharos.annotations.reader";
-
 /// A note being written: on a new highlight (`selected`) or on a stored
 /// annotation (`editing`).
 #[derive(Debug, Clone, PartialEq)]
 struct Draft {
+    /// The account the note is being written as; a draft is shown and saved
+    /// only while that account is the one signed in (V1587).
+    owner: Option<annotate::CacheScope>,
     editing: Option<u64>,
     selected: Option<Selected>,
     text: String,
@@ -1242,7 +1241,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let core = use_hook(|| Rc::new(RefCell::new(None::<Rc<Core>>)));
     let started = use_hook(|| Rc::new(Cell::new(false)));
     let outbox = use_context::<OutboxCtx>().0;
-    let notes = use_hook(|| Notes::new(id, &ctx, "read", NOTES_KEY, kept_web::is_offline));
+    let notes = use_hook(|| Notes::new(id, &ctx, "read", annotate::READER_CACHE_KEY, kept_web::is_offline));
     let selection = use_signal(|| None::<Selected>);
     let mut draft = use_signal(|| None::<Draft>);
     let mut query = use_signal(String::new);
@@ -1252,8 +1251,22 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
 
     // The list comes from the server once the connection is up; until then
     // (and with none) the device's copy shows.
+    // A change of account drops the list for the new one's (V1587).
     use_effect(move || {
-        if ctx.api.read().is_some() {
+        let connected = ctx.api.read().is_some();
+        let now = notes.own();
+        // A note half written as another account goes with that account.
+        let kept = draft
+            .peek()
+            .as_ref()
+            .is_none_or(|d| annotate::owned_by(d.owner.as_ref(), now.as_ref()));
+        if !kept {
+            platform::info(&format!(
+                "pharos: annotation draft item={id:?} verdict=dropped reason=account_changed"
+            ));
+            draft.set(None);
+        }
+        if connected {
             notes.load();
         }
     });
@@ -1263,7 +1276,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     use_effect({
         let core = core.clone();
         move || {
-            let ranges = mark_ranges(&notes.list.read());
+            let ranges = mark_ranges(&notes.shown());
             if *phase.read() != Phase::Reading {
                 return;
             }
@@ -1934,7 +1947,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
         }
     });
     let shown_notes = {
-        let list = notes.list.read();
+        let list = notes.shown();
         let toc = toc.read();
         let fits = |a: &Annotation| match annotate::spot(a) {
             annotate::Spot::Text(_) => !pdf,
@@ -1971,7 +1984,10 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let selected = selection.read().clone();
     let problem = notes.problem.read().clone();
     let stale = *notes.stale.read();
-    let writing = draft.read().clone();
+    let writing = draft
+        .read()
+        .clone()
+        .filter(|d| annotate::owned_by(d.owner.as_ref(), annotate::current_scope().as_ref()));
     let toggle = EventHandler::new(move |which: Panel| {
         let next = if *panel.peek() == Some(which) {
             None
@@ -2066,7 +2082,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                             title: if online { "Add a note to the selected text" } else { annotate::NEEDS_CONNECTION },
                             onmousedown: move |e| e.prevent_default(),
                             onclick: move |_| {
-                                draft.set(Some(Draft { editing: None, selected: Some(sel.clone()), text: String::new() }));
+                                draft.set(Some(Draft { owner: notes.own(), editing: None, selected: Some(sel.clone()), text: String::new() }));
                                 panel.set(Some(Panel::Notes));
                             },
                             "Add note"
@@ -2329,7 +2345,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                         disabled: !online || busy,
                                         onclick: {
                                             let (aid, text) = (a.id, a.note.clone());
-                                            move |_| draft.set(Some(Draft { editing: Some(aid), selected: None, text: text.clone() }))
+                                            move |_| draft.set(Some(Draft { owner: notes.own(), editing: Some(aid), selected: None, text: text.clone() }))
                                         },
                                         if a.note.is_empty() { "Add note" } else { "Edit note" }
                                     }
