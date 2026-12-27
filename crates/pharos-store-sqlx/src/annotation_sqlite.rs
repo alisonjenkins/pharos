@@ -1,6 +1,6 @@
 //! `AnnotationStore` impl for `SqliteStore` (spec 051).
 //!
-//! Schema: `migrations/sqlite/0085_annotations.sql`. Every statement is
+//! Schema: `migrations/sqlite/0086_annotations.sql`. Every statement is
 //! scoped by `user_id`, so an id another user owns reads as absent.
 
 use crate::annotation_row::{AnnotationRow, COLUMNS};

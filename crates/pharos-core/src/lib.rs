@@ -5004,7 +5004,7 @@ pub enum AddedAnnotation {
 /// is refused, and a fold (V1391) carries no more than the room it leaves.
 pub const ANNOTATIONS_PER_ITEM: u32 = 2000;
 
-/// A user's bookmarks, highlights and notes (spec 051, migration 0085). Every
+/// A user's bookmarks, highlights and notes (spec 051, migration 0086). Every
 /// call is scoped by the user: an id another user owns reads as absent.
 /// Deleting the user or the item deletes their rows.
 pub trait AnnotationStore: Send + Sync {
