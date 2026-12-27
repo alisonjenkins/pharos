@@ -357,6 +357,24 @@ impl MediaStore for AnyStore {
         }
     }
 
+    async fn annotations_left_out(&self, from: MediaId, into: &[MediaId]) -> DomainResult<u64> {
+        match self {
+            AnyStore::Sqlite(s) => s.annotations_left_out(from, into).await,
+            AnyStore::Postgres(p) => p.annotations_left_out(from, into).await,
+        }
+    }
+
+    async fn retire_folded_copy(
+        &self,
+        from: MediaId,
+        into: &[MediaId],
+    ) -> DomainResult<pharos_core::RetiredCopy> {
+        match self {
+            AnyStore::Sqlite(s) => s.retire_folded_copy(from, into).await,
+            AnyStore::Postgres(p) => p.retire_folded_copy(from, into).await,
+        }
+    }
+
     async fn merge_user_data(
         &self,
         from: MediaId,

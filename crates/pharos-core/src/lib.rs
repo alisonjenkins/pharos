@@ -4183,6 +4183,19 @@ pub enum FoldResume {
     Drop,
 }
 
+/// What [`MediaStore::retire_folded_copy`] did with a folded copy's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredCopy {
+    /// Its marks were carried and its row deleted, in one step.
+    Retired,
+    /// Nothing changed: `left_out` of its marks would not fit under
+    /// [`ANNOTATIONS_PER_ITEM`] on an item it folds into, so the copy stays
+    /// its own item with its marks.
+    Kept { left_out: u64 },
+    /// The store keeps no marks and left the row for the sweep.
+    LeftToSweep,
+}
+
 pub trait MediaStore: Send + Sync {
     fn get(&self, id: MediaId)
         -> impl std::future::Future<Output = DomainResult<MediaItem>> + Send;
@@ -4491,9 +4504,12 @@ pub trait MediaStore: Send + Sync {
     /// episode folded into one of its episodes). Stored audio and subtitle
     /// choices are not copied: their stream indexes name the other file's
     /// streams. A book's reading place follows its resume point: with
-    /// [`FoldResume::Carry`] the newer save of the two is kept (V1391), and
-    /// the user's annotations are copied over, once (V1587). Used
+    /// [`FoldResume::Carry`] the newer save of the two is kept (V1391).
+    /// Annotations are not copied here: [`retire_folded_copy`] carries them
+    /// in the same step that deletes the copy (V1587). Used
     /// when a file's row is folded into another item as one of its versions.
+    ///
+    /// [`retire_folded_copy`]: Self::retire_folded_copy
     /// Idempotent; a no-op when `into` has no row. Stores
     /// without user data keep the default.
     fn merge_user_data(
@@ -4504,6 +4520,41 @@ pub trait MediaStore: Send + Sync {
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send {
         let _ = (from, into, resume);
         async { Ok(()) }
+    }
+
+    /// How many of the folded copy `from`'s annotations would not fit under
+    /// [`ANNOTATIONS_PER_ITEM`] on the items in `into` (those it folds into
+    /// with [`FoldResume::Carry`]), counting each user apart. Read before a
+    /// fold, so a copy whose marks do not fit is kept as its own item before
+    /// any state is merged (V1587). Stores without annotations answer 0.
+    fn annotations_left_out(
+        &self,
+        from: MediaId,
+        into: &[MediaId],
+    ) -> impl std::future::Future<Output = DomainResult<u64>> + Send {
+        let _ = (from, into);
+        async { Ok(0) }
+    }
+
+    /// Retires the folded copy `from` once [`merge_user_data`] has run for
+    /// each item it folds into: in one transaction, with the copy's row and
+    /// its annotations locked against adds, edits and deletes, each user's
+    /// annotations are copied onto every item in `into` (once, as
+    /// [`merge_user_data`] used to: by origin, and a note edited since an
+    /// earlier copy carried) and the copy's row is deleted. So a mark added,
+    /// edited or deleted on the copy is either in the copy or refused as on a
+    /// missing item, and a pass that stops never leaves a copy to be made
+    /// again. When the marks would not all fit it changes nothing and
+    /// answers [`RetiredCopy::Kept`] (V1587).
+    ///
+    /// [`merge_user_data`]: Self::merge_user_data
+    fn retire_folded_copy(
+        &self,
+        from: MediaId,
+        into: &[MediaId],
+    ) -> impl std::future::Future<Output = DomainResult<RetiredCopy>> + Send {
+        let _ = (from, into);
+        async { Ok(RetiredCopy::LeftToSweep) }
     }
 
     /// LIB-D4 — upsert one artwork row for `(item_id, role)`. `role` is an

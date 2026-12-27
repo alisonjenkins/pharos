@@ -57,26 +57,6 @@ use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
-/// A fold that kept finding users without a held add lock: returned as an
-/// error so the scan stops before its sweep and the source, marks and all,
-/// stays for the next pass (V1587).
-fn fold_unsettled(from: i64, into: i64, newcomers: usize, attempt: u32) -> DomainError {
-    tracing::warn!(
-        from,
-        into,
-        newcomers,
-        attempt,
-        "fold: users kept gaining marks on the source; not folded this pass"
-    );
-    DomainError::Backend(format!(
-        "fold {from} -> {into}: {newcomers} users gained marks during the fold after {attempt} tries"
-    ))
-}
-
-/// How many times a fold reads the source's users again under their add
-/// locks before it carries only the users it holds locks for (V1587).
-const FOLD_LOCK_ATTEMPTS: u32 = 4;
-
 /// Rows per transaction in [`backfill_sort_names`]: small enough that row
 /// locks are released between batches on a large library.
 const SORT_NAME_BACKFILL_BATCH: i64 = 500;
@@ -840,6 +820,86 @@ impl PostgresStore {
     }
 }
 
+/// A media id as PostgreSQL stores it.
+fn fold_id(m: MediaId) -> DomainResult<i64> {
+    i64::try_from(m).map_err(|e| DomainError::Backend(format!("id overflow: {e}")))
+}
+
+fn map_backend(e: sqlx::Error) -> DomainError {
+    DomainError::Backend(e.to_string())
+}
+
+/// The folded copy's annotations not yet on `into`, numbered per user, oldest
+/// first, with the count each user already holds there (V1587). A row is
+/// skipped where its origin is already on the item (as itself or as a copy)
+/// or the very same one (every field but its id and updated time) is there,
+/// while two marks that differ only in their end, quote or note both carry.
+const FOLD_CARRIED: &str = "SELECT a.user_id AS user_id, a.kind AS kind, a.locator AS locator, \
+     a.position_ms AS position_ms, a.end_locator AS end_locator, a.quote AS quote, \
+     a.note AS note, a.created_at AS created_at, a.updated_at AS updated_at, \
+     COALESCE(a.origin_id, a.id) AS origin, \
+     ROW_NUMBER() OVER (PARTITION BY a.user_id ORDER BY a.created_at, a.id) AS rn, \
+     (SELECT COUNT(*) FROM annotations c WHERE c.user_id = a.user_id \
+     AND c.item_id = $2) AS held \
+     FROM annotations a \
+     WHERE a.item_id = $1 AND EXISTS (SELECT 1 FROM media_items WHERE id = $2) \
+     AND NOT EXISTS (SELECT 1 FROM annotations b WHERE b.user_id = a.user_id \
+     AND b.item_id = $2 AND (b.id = COALESCE(a.origin_id, a.id) \
+     OR b.origin_id = COALESCE(a.origin_id, a.id) \
+     OR (b.kind = a.kind AND b.locator = a.locator \
+     AND b.position_ms IS NOT DISTINCT FROM a.position_ms \
+     AND b.end_locator IS NOT DISTINCT FROM a.end_locator AND b.quote IS NOT DISTINCT FROM a.quote \
+     AND b.note IS NOT DISTINCT FROM a.note AND b.created_at = a.created_at)))";
+
+/// How many of `from`'s annotations would not fit on `into`.
+async fn fold_left_out(conn: &mut sqlx::PgConnection, from: i64, into: i64) -> DomainResult<u64> {
+    let left_out: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM ({FOLD_CARRIED}) s WHERE s.rn > $3 - s.held"
+    )))
+    .bind(from)
+    .bind(into)
+    .bind(i64::from(pharos_core::ANNOTATIONS_PER_ITEM))
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_backend)?;
+    Ok(u64::try_from(left_out).unwrap_or(0))
+}
+
+/// Copies `from`'s annotations onto `into` (V1587): a note edited on the
+/// copy since an earlier copy reaches it, and each new one records the
+/// annotation it came from (`origin_id`).
+async fn carry_annotations(
+    conn: &mut sqlx::PgConnection,
+    from: i64,
+    into: i64,
+) -> DomainResult<()> {
+    sqlx::query(
+        "UPDATE annotations SET note = a.note, updated_at = a.updated_at FROM annotations a \
+         WHERE annotations.item_id = $2 AND a.item_id = $1 \
+         AND annotations.user_id = a.user_id \
+         AND annotations.origin_id = COALESCE(a.origin_id, a.id) \
+         AND a.updated_at > annotations.updated_at",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_backend)?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, \
+         end_locator, quote, note, created_at, updated_at, origin_id) \
+         SELECT s.user_id, $2, s.kind, s.locator, s.position_ms, s.end_locator, \
+         s.quote, s.note, s.created_at, s.updated_at, s.origin \
+         FROM ({FOLD_CARRIED}) s"
+    )))
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_backend)?;
+    Ok(())
+}
+
 impl MediaStore for PostgresStore {
     #[tracing::instrument(skip(self), fields(media.id = %id))]
     async fn get(&self, id: MediaId) -> DomainResult<MediaItem> {
@@ -1423,176 +1483,104 @@ impl MediaStore for PostgresStore {
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Backend(e.to_string()))?;
-            // V1587 — bookmarks, highlights and notes go with the reading
-            // place. Copied, not moved. A copy records where it came from
-            // (`origin_id`), and a row is skipped where its origin is already
-            // on the item (as itself or as a copy), so a second fold adds
-            // nothing; it is also skipped where the very same one (every
-            // field but its id and updated time) is already there, while two
-            // marks that differ only in their end, quote or note both carry.
-            // A note edited on the source since an earlier fold is carried
-            // onto its copy. Each user's copies stop at the room the item has
-            // left under ANNOTATIONS_PER_ITEM, oldest first.
-            // The fold and an add count and insert as one step per (user,
-            // item), whichever runs first: the fold takes each destination
-            // user's add lock (`annotation_postgres`), in one fixed order so
-            // two folds cannot deadlock, for the whole of its count and insert.
-            // A user who gains a mark on the source after the users are read
-            // would be carried without their lock, so the users are read
-            // again under the locks: a newcomer restarts the transaction with
-            // the larger set (locks always taken in one sorted pass), and only
-            // the users whose locks are held are carried.
-            let map = |e: sqlx::Error| DomainError::Backend(e.to_string());
-            let into_id = MediaId::try_from(into)
-                .map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
-            let users_on = "SELECT DISTINCT user_id FROM annotations WHERE item_id = $1";
-            let mut locked: Vec<Vec<u8>> = sqlx::query_scalar(users_on)
-                .bind(from)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map)?;
-            let mut attempt = 0_u32;
-            loop {
-                let mut tx = loop {
-                    attempt += 1;
-                    let mut tx = self.pool.begin().await.map_err(map)?;
-                    let mut locks: Vec<i32> = locked
-                        .iter()
-                        .filter_map(|b| uuid::Uuid::from_slice(b).ok())
-                        .map(|u| crate::annotation_postgres::add_lock_objid(UserId(u), into_id))
-                        .collect();
-                    locks.sort_unstable();
-                    locks.dedup();
-                    for objid in locks {
-                        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-                            .bind(crate::annotation_postgres::ADD_LOCK_CLASS)
-                            .bind(objid)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(map)?;
-                    }
-                    let now: Vec<Vec<u8>> = sqlx::query_scalar(users_on)
-                        .bind(from)
-                        .fetch_all(&mut *tx)
-                        .await
-                        .map_err(map)?;
-                    let newcomers: Vec<Vec<u8>> =
-                        now.into_iter().filter(|u| !locked.contains(u)).collect();
-                    if newcomers.is_empty() {
-                        break tx;
-                    }
-                    if attempt >= FOLD_LOCK_ATTEMPTS {
-                        return Err(fold_unsettled(from, into, newcomers.len(), attempt));
-                    }
-                    tracing::info!(
-                        from,
-                        into,
-                        newcomers = newcomers.len(),
-                        attempt,
-                        "fold: users gained marks while locking, locking again"
-                    );
-                    tx.rollback().await.map_err(map)?;
-                    locked.extend(newcomers);
-                };
-                sqlx::query(
-                "UPDATE annotations SET note = a.note, updated_at = a.updated_at FROM annotations a \
-                 WHERE annotations.item_id = $2 AND a.item_id = $1 \
-                 AND annotations.user_id = a.user_id \
-                 AND annotations.origin_id = COALESCE(a.origin_id, a.id) \
-                 AND a.updated_at > annotations.updated_at",
-            )
-            .bind(from)
-            .bind(into)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-                let carried = "SELECT a.user_id AS user_id, a.kind AS kind, a.locator AS locator, \
-                 a.position_ms AS position_ms, a.end_locator AS end_locator, a.quote AS quote, \
-                 a.note AS note, a.created_at AS created_at, a.updated_at AS updated_at, \
-                 COALESCE(a.origin_id, a.id) AS origin, \
-                 ROW_NUMBER() OVER (PARTITION BY a.user_id ORDER BY a.created_at, a.id) AS rn, \
-                 (SELECT COUNT(*) FROM annotations c WHERE c.user_id = a.user_id \
-                 AND c.item_id = $2) AS held \
-                 FROM annotations a \
-                 WHERE a.item_id = $1 AND a.user_id = ANY($4) \
-                 AND EXISTS (SELECT 1 FROM media_items WHERE id = $2) \
-                 AND NOT EXISTS (SELECT 1 FROM annotations b WHERE b.user_id = a.user_id \
-                 AND b.item_id = $2 AND (b.id = COALESCE(a.origin_id, a.id) \
-                 OR b.origin_id = COALESCE(a.origin_id, a.id) \
-                 OR (b.kind = a.kind AND b.locator = a.locator \
-                 AND b.position_ms IS NOT DISTINCT FROM a.position_ms \
-                 AND b.end_locator IS NOT DISTINCT FROM a.end_locator AND b.quote IS NOT DISTINCT FROM a.quote \
-                 AND b.note IS NOT DISTINCT FROM a.note AND b.created_at = a.created_at)))";
-                let cap = i64::from(pharos_core::ANNOTATIONS_PER_ITEM);
-                let left_out: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT COUNT(*) FROM ({carried}) s WHERE s.rn > $3 - s.held"
-                )))
-                .bind(from)
-                .bind(into)
-                .bind(cap)
-                .bind(&locked)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| DomainError::Backend(e.to_string()))?;
-                if left_out > 0 {
-                    tracing::warn!(
-                        from,
-                        into,
-                        left_out,
-                        cap,
-                        "fold: annotations past the per-item cap not carried"
-                    );
-                }
-                // The copy and the check that no user without a held lock has
-                // marks on the source are one statement, so one snapshot: a user
-                // whose first mark lands after the users were read is seen here,
-                // nothing is copied, and the fold starts over with them locked.
-                let stray: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "WITH stray AS (SELECT COUNT(*) AS n FROM annotations \
-                 WHERE item_id = $1 AND NOT (user_id = ANY($4))), \
-                 copied AS (INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, \
-                 end_locator, quote, note, created_at, updated_at, origin_id) \
-                 SELECT s.user_id, $2, s.kind, s.locator, s.position_ms, s.end_locator, \
-                 s.quote, s.note, s.created_at, s.updated_at, s.origin \
-                 FROM ({carried}) s WHERE s.rn <= $3 - s.held \
-                 AND (SELECT n FROM stray) = 0 RETURNING 1) \
-                 SELECT n FROM stray"
-                )))
-                .bind(from)
-                .bind(into)
-                .bind(cap)
-                .bind(&locked)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| DomainError::Backend(e.to_string()))?;
-                if stray > 0 {
-                    tx.rollback().await.map_err(map)?;
-                    let now: Vec<Vec<u8>> = sqlx::query_scalar(users_on)
-                        .bind(from)
-                        .fetch_all(&self.pool)
-                        .await
-                        .map_err(map)?;
-                    let newcomers: Vec<Vec<u8>> =
-                        now.into_iter().filter(|u| !locked.contains(u)).collect();
-                    tracing::info!(
-                        from,
-                        into,
-                        stray,
-                        newcomers = newcomers.len(),
-                        attempt,
-                        "fold: users gained marks during the copy, copying again"
-                    );
-                    if attempt >= FOLD_LOCK_ATTEMPTS {
-                        return Err(fold_unsettled(from, into, newcomers.len(), attempt));
-                    }
-                    locked.extend(newcomers);
-                    continue;
-                }
-                tx.commit().await.map_err(map)?;
-                break;
-            }
         }
         Ok(())
+    }
+
+    async fn annotations_left_out(&self, from: MediaId, into: &[MediaId]) -> DomainResult<u64> {
+        let from = fold_id(from)?;
+        let mut conn = self.pool.acquire().await.map_err(map_backend)?;
+        let mut left_out = 0;
+        for &into in into {
+            left_out += fold_left_out(&mut conn, from, fold_id(into)?).await?;
+        }
+        Ok(left_out)
+    }
+
+    async fn retire_folded_copy(
+        &self,
+        from: MediaId,
+        into: &[MediaId],
+    ) -> DomainResult<pharos_core::RetiredCopy> {
+        let into_ids = into.to_vec();
+        let from_id = from;
+        let from = fold_id(from)?;
+        let into = into
+            .iter()
+            .map(|&i| fold_id(i))
+            .collect::<DomainResult<Vec<i64>>>()?;
+        let mut tx = self.pool.begin().await.map_err(map_backend)?;
+        // The copy's row, locked for update, holds off every add on it (an
+        // add's foreign-key check takes a share lock on the row) until this
+        // commits, when the add finds no item. Its annotations, locked too,
+        // hold off edits and deletes. So the set of users and marks read next
+        // is the set carried, and nothing lands on the copy before it goes.
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE id = $1 FOR UPDATE")
+                .bind(from)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_backend)?;
+        if held.is_none() {
+            tx.rollback().await.map_err(map_backend)?;
+            return Ok(pharos_core::RetiredCopy::Retired);
+        }
+        sqlx::query("SELECT id FROM annotations WHERE item_id = $1 FOR UPDATE")
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_backend)?;
+        // Each destination user's add lock, in one sorted order so two folds
+        // cannot deadlock: a fold and an add count and insert as one step.
+        let users: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT DISTINCT user_id FROM annotations WHERE item_id = $1")
+                .bind(from)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_backend)?;
+        let mut locks: Vec<i32> = users
+            .iter()
+            .filter_map(|b| uuid::Uuid::from_slice(b).ok())
+            .flat_map(|u| {
+                into_ids
+                    .iter()
+                    .map(move |&i| crate::annotation_postgres::add_lock_objid(UserId(u), i))
+            })
+            .collect();
+        locks.sort_unstable();
+        locks.dedup();
+        for objid in locks {
+            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                .bind(crate::annotation_postgres::ADD_LOCK_CLASS)
+                .bind(objid)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_backend)?;
+        }
+        let mut left_out = 0;
+        for &into in &into {
+            left_out += fold_left_out(&mut tx, from, into).await?;
+        }
+        if left_out > 0 {
+            tx.rollback().await.map_err(map_backend)?;
+            return Ok(crate::kept_over_cap(from, &into, left_out));
+        }
+        for &into in &into {
+            carry_annotations(&mut tx, from, into).await?;
+        }
+        sqlx::query("DELETE FROM media_items WHERE id = $1")
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_backend)?;
+        tx.commit().await.map_err(map_backend)?;
+        if let Err(e) = sqlx::query(crate::translations::DELETE_ORPHAN_ITEM_ROWS)
+            .execute(&self.pool)
+            .await
+        {
+            tracing::warn!(error = %e, from = from_id, "could not clear a retired copy's translation rows");
+        }
+        Ok(pharos_core::RetiredCopy::Retired)
     }
 
     #[tracing::instrument(skip(self, locator), fields(media.id = %item_id, artwork.role = %role))]

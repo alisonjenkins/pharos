@@ -919,6 +919,90 @@ impl SqliteStore {
     }
 }
 
+/// A media id as SQLite stores it.
+fn fold_id(m: MediaId) -> DomainResult<i64> {
+    i64::try_from(m).map_err(|e| DomainError::Backend(format!("id overflow: {e}")))
+}
+
+fn map_backend(e: sqlx::Error) -> DomainError {
+    DomainError::Backend(e.to_string())
+}
+
+/// The folded copy's annotations not yet on `into`, numbered per user, oldest
+/// first, with the count each user already holds there (V1587). A row is
+/// skipped where its origin is already on the item (as itself or as a copy)
+/// or the very same one (every field but its id and updated time) is there,
+/// while two marks that differ only in their end, quote or note both carry.
+const FOLD_CARRIED: &str = "SELECT a.user_id AS user_id, a.kind AS kind, a.locator AS locator, \
+     a.position_ms AS position_ms, a.end_locator AS end_locator, a.quote AS quote, \
+     a.note AS note, a.created_at AS created_at, a.updated_at AS updated_at, \
+     COALESCE(a.origin_id, a.id) AS origin, \
+     ROW_NUMBER() OVER (PARTITION BY a.user_id ORDER BY a.created_at, a.id) AS rn, \
+     (SELECT COUNT(*) FROM annotations c WHERE c.user_id = a.user_id \
+     AND c.item_id = ?2) AS held \
+     FROM annotations a \
+     WHERE a.item_id = ?1 AND EXISTS (SELECT 1 FROM media_items WHERE id = ?2) \
+     AND NOT EXISTS (SELECT 1 FROM annotations b WHERE b.user_id = a.user_id \
+     AND b.item_id = ?2 AND (b.id = COALESCE(a.origin_id, a.id) \
+     OR b.origin_id = COALESCE(a.origin_id, a.id) \
+     OR (b.kind = a.kind AND b.locator = a.locator \
+     AND b.position_ms IS a.position_ms \
+     AND b.end_locator IS a.end_locator AND b.quote IS a.quote \
+     AND b.note IS a.note AND b.created_at = a.created_at)))";
+
+/// How many of `from`'s annotations would not fit on `into`.
+async fn fold_left_out(
+    conn: &mut sqlx::SqliteConnection,
+    from: i64,
+    into: i64,
+) -> DomainResult<u64> {
+    let left_out: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM ({FOLD_CARRIED}) s WHERE s.rn > ?3 - s.held"
+    )))
+    .bind(from)
+    .bind(into)
+    .bind(i64::from(pharos_core::ANNOTATIONS_PER_ITEM))
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_backend)?;
+    Ok(u64::try_from(left_out).unwrap_or(0))
+}
+
+/// Copies `from`'s annotations onto `into` (V1587): a note edited on the
+/// copy since an earlier copy reaches it, and each new one records the
+/// annotation it came from (`origin_id`).
+async fn carry_annotations(
+    conn: &mut sqlx::SqliteConnection,
+    from: i64,
+    into: i64,
+) -> DomainResult<()> {
+    sqlx::query(
+        "UPDATE annotations SET note = a.note, updated_at = a.updated_at FROM annotations a \
+         WHERE annotations.item_id = ?2 AND a.item_id = ?1 \
+         AND annotations.user_id = a.user_id \
+         AND annotations.origin_id = COALESCE(a.origin_id, a.id) \
+         AND a.updated_at > annotations.updated_at",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_backend)?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, \
+         end_locator, quote, note, created_at, updated_at, origin_id) \
+         SELECT s.user_id, ?2, s.kind, s.locator, s.position_ms, s.end_locator, \
+         s.quote, s.note, s.created_at, s.updated_at, s.origin \
+         FROM ({FOLD_CARRIED}) s"
+    )))
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_backend)?;
+    Ok(())
+}
+
 impl MediaStore for SqliteStore {
     #[tracing::instrument(skip(self), fields(media.id = %id))]
     async fn get(&self, id: MediaId) -> DomainResult<MediaItem> {
@@ -1500,78 +1584,63 @@ impl MediaStore for SqliteStore {
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Backend(e.to_string()))?;
-            // V1587 — bookmarks, highlights and notes go with the reading
-            // place. Copied, not moved. A copy records where it came from
-            // (`origin_id`), and a row is skipped where its origin is already
-            // on the item (as itself or as a copy), so a second fold adds
-            // nothing; it is also skipped where the very same one (every
-            // field but its id and updated time) is already there, while two
-            // marks that differ only in their end, quote or note both carry.
-            // A note edited on the source since an earlier fold is carried
-            // onto its copy. Each user's copies stop at the room the item has
-            // left under ANNOTATIONS_PER_ITEM, oldest first.
-            sqlx::query(
-                "UPDATE annotations SET note = a.note, updated_at = a.updated_at FROM annotations a \
-                 WHERE annotations.item_id = ?2 AND a.item_id = ?1 \
-                 AND annotations.user_id = a.user_id \
-                 AND annotations.origin_id = COALESCE(a.origin_id, a.id) \
-                 AND a.updated_at > annotations.updated_at",
-            )
-            .bind(from)
-            .bind(into)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-            let carried = "SELECT a.user_id AS user_id, a.kind AS kind, a.locator AS locator, \
-                 a.position_ms AS position_ms, a.end_locator AS end_locator, a.quote AS quote, \
-                 a.note AS note, a.created_at AS created_at, a.updated_at AS updated_at, \
-                 COALESCE(a.origin_id, a.id) AS origin, \
-                 ROW_NUMBER() OVER (PARTITION BY a.user_id ORDER BY a.created_at, a.id) AS rn, \
-                 (SELECT COUNT(*) FROM annotations c WHERE c.user_id = a.user_id \
-                 AND c.item_id = ?2) AS held \
-                 FROM annotations a \
-                 WHERE a.item_id = ?1 AND EXISTS (SELECT 1 FROM media_items WHERE id = ?2) \
-                 AND NOT EXISTS (SELECT 1 FROM annotations b WHERE b.user_id = a.user_id \
-                 AND b.item_id = ?2 AND (b.id = COALESCE(a.origin_id, a.id) \
-                 OR b.origin_id = COALESCE(a.origin_id, a.id) \
-                 OR (b.kind = a.kind AND b.locator = a.locator \
-                 AND b.position_ms IS a.position_ms \
-                 AND b.end_locator IS a.end_locator AND b.quote IS a.quote \
-                 AND b.note IS a.note AND b.created_at = a.created_at)))";
-            let cap = i64::from(pharos_core::ANNOTATIONS_PER_ITEM);
-            let left_out: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM ({carried}) s WHERE s.rn > ?3 - s.held"
-            )))
-            .bind(from)
-            .bind(into)
-            .bind(cap)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
-            if left_out > 0 {
-                tracing::warn!(
-                    from,
-                    into,
-                    left_out,
-                    cap,
-                    "fold: annotations past the per-item cap not carried"
-                );
-            }
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, \
-                 end_locator, quote, note, created_at, updated_at, origin_id) \
-                 SELECT s.user_id, ?2, s.kind, s.locator, s.position_ms, s.end_locator, \
-                 s.quote, s.note, s.created_at, s.updated_at, s.origin \
-                 FROM ({carried}) s WHERE s.rn <= ?3 - s.held"
-            )))
-            .bind(from)
-            .bind(into)
-            .bind(cap)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| DomainError::Backend(e.to_string()))?;
         }
         Ok(())
+    }
+
+    async fn annotations_left_out(&self, from: MediaId, into: &[MediaId]) -> DomainResult<u64> {
+        let from = fold_id(from)?;
+        let mut conn = self.pool.acquire().await.map_err(map_backend)?;
+        let mut left_out = 0;
+        for &into in into {
+            left_out += fold_left_out(&mut conn, from, fold_id(into)?).await?;
+        }
+        Ok(left_out)
+    }
+
+    async fn retire_folded_copy(
+        &self,
+        from: MediaId,
+        into: &[MediaId],
+    ) -> DomainResult<pharos_core::RetiredCopy> {
+        let from = fold_id(from)?;
+        let into = into
+            .iter()
+            .map(|&i| fold_id(i))
+            .collect::<DomainResult<Vec<i64>>>()?;
+        let mut tx = self.pool.begin().await.map_err(map_backend)?;
+        // The first statement writes, so the transaction holds SQLite's one
+        // write lock from here on: no add, edit or delete on the copy's marks
+        // lands between the count, the copy and the delete.
+        sqlx::query("UPDATE media_items SET id = id WHERE id = ?")
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_backend)?;
+        let mut left_out = 0;
+        for &into in &into {
+            left_out += fold_left_out(&mut tx, from, into).await?;
+        }
+        if left_out > 0 {
+            tx.rollback().await.map_err(map_backend)?;
+            return Ok(crate::kept_over_cap(from, &into, left_out));
+        }
+        for &into in &into {
+            carry_annotations(&mut tx, from, into).await?;
+        }
+        sqlx::query("DELETE FROM media_items WHERE id = ?")
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_backend)?;
+        tx.commit().await.map_err(map_backend)?;
+        if let Err(e) = sqlx::query(crate::translations::DELETE_ORPHAN_ITEM_ROWS)
+            .execute(&self.pool)
+            .await
+        {
+            tracing::warn!(error = %e, from, "could not clear a retired copy's translation rows");
+        }
+        Ok(pharos_core::RetiredCopy::Retired)
     }
 
     #[tracing::instrument(skip(self, locator), fields(media.id = %item_id, artwork.role = %role))]
