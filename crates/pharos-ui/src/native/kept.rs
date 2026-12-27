@@ -42,6 +42,8 @@ pub fn book_key(id: ItemRef) -> String {
 pub enum KeptFormat {
     Epub,
     Pdf,
+    /// The pictures CBZ the server makes of a comic, not the comic's own file.
+    Comic,
 }
 
 impl KeptFormat {
@@ -49,7 +51,8 @@ impl KeptFormat {
         match format {
             BookFormat::Epub => Some(Self::Epub),
             BookFormat::Pdf => Some(Self::Pdf),
-            BookFormat::Comic | BookFormat::Unreadable => None,
+            BookFormat::Comic => Some(Self::Comic),
+            BookFormat::Unreadable => None,
         }
     }
 
@@ -57,6 +60,7 @@ impl KeptFormat {
         match self {
             Self::Epub => BookFormat::Epub,
             Self::Pdf => BookFormat::Pdf,
+            Self::Comic => BookFormat::Comic,
         }
     }
 
@@ -64,6 +68,7 @@ impl KeptFormat {
         match self {
             Self::Epub => "EPUB",
             Self::Pdf => "PDF",
+            Self::Comic => "Comic",
         }
     }
 }
@@ -559,7 +564,17 @@ mod tests {
     fn only_the_formats_the_reader_opens_can_be_kept() {
         assert_eq!(KeptFormat::of(BookFormat::Epub), Some(KeptFormat::Epub));
         assert_eq!(KeptFormat::of(BookFormat::Pdf), Some(KeptFormat::Pdf));
-        assert_eq!(KeptFormat::of(BookFormat::Comic), None);
+        assert_eq!(KeptFormat::of(BookFormat::Comic), Some(KeptFormat::Comic));
+        assert_eq!(KeptFormat::Comic.book_format(), BookFormat::Comic);
+        assert_eq!(KeptFormat::Comic.label(), "Comic");
+        assert_eq!(
+            serde_json::to_string(&KeptFormat::Comic).ok().as_deref(),
+            Some("\"comic\"")
+        );
+        assert_eq!(
+            serde_json::from_str::<KeptFormat>("\"comic\"").ok(),
+            Some(KeptFormat::Comic)
+        );
         assert_eq!(KeptFormat::of(BookFormat::Unreadable), None);
     }
 
