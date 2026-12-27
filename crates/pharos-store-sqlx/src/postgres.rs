@@ -121,6 +121,57 @@ pub(crate) async fn backfill_sort_names(pool: &PgPool) -> Result<u64, sqlx::Erro
     }
 }
 
+/// V1588 — fill `media_items.book_author_fold` for books that predate
+/// migration 0087, in batches. Keyset-paged on `id` and idempotent
+/// (`book_author_fold IS NULL`), like [`backfill_sort_names`]. Until it has
+/// run, those rows match an author word by ASCII `LOWER(book_author)`.
+pub(crate) async fn backfill_author_folds(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut after = -1_i64;
+    let mut filled = 0_u64;
+    loop {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, book_author FROM media_items \
+             WHERE book_author IS NOT NULL AND book_author_fold IS NULL AND id > $1 \
+             ORDER BY id LIMIT $2",
+        )
+        .bind(after)
+        .bind(SORT_NAME_BACKFILL_BATCH)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = rows.last().map(|(id, _)| *id) else {
+            return Ok(filled);
+        };
+        let mut tx = pool.begin().await?;
+        for (id, author) in &rows {
+            let folded = fold_author_read(&mut tx, *id, author).await?;
+            filled = filled.saturating_add(folded);
+        }
+        tx.commit().await?;
+        after = last;
+    }
+}
+
+/// Writes the fold of `author`, the author read for book `id`, only while
+/// the row still has that author and no fold: a put since the read may have
+/// changed or cleared the author (and written its own fold), and a fold of
+/// the author read would then be stale. Answers the rows written (0 or 1).
+pub(crate) async fn fold_author_read(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i64,
+    author: &str,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE media_items SET book_author_fold = $1 \
+         WHERE id = $2 AND book_author_fold IS NULL AND book_author = $3",
+    )
+    .bind(author.to_lowercase())
+    .bind(id)
+    .bind(author)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 /// LIB-B4 — `MEDIA_COLUMNS` with each column qualified by a table alias,
 /// for the search join (so the FromRow still maps the plain column names).
 fn media_columns_prefixed_pg(alias: &str) -> String {
@@ -264,6 +315,14 @@ impl PostgresStore {
             if let Some(rows) = filled.filter(|n| *n > 0) {
                 tracing::info!(rows, "backfilled media_items.sort_name");
             }
+            match backfill_author_folds(&pool).await {
+                Ok(0) => {}
+                Ok(rows) => tracing::info!(rows, "backfilled media_items.book_author_fold"),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "book_author_fold backfill failed; those books match an author by ASCII LOWER until the next start"
+                ),
+            }
         });
     }
 
@@ -271,6 +330,12 @@ impl PostgresStore {
     /// returns the rows filled by this call.
     pub async fn backfill_sort_names(&self) -> Result<u64, StoreError> {
         Ok(backfill_sort_names(&self.pool).await?)
+    }
+
+    /// Fill `book_author_fold` for every book still NULL (V1588). Idempotent;
+    /// returns the rows filled by this call.
+    pub async fn backfill_author_folds(&self) -> Result<u64, StoreError> {
+        Ok(backfill_author_folds(&self.pool).await?)
     }
 
     pub fn pool(&self) -> &PgPool {

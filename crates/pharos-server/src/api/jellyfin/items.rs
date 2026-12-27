@@ -4002,7 +4002,37 @@ async fn maybe_list_music(
     let contributing_ids = id_set(q.contributing_artist_ids.as_deref());
     let any_artist_ids = id_set(q.artist_ids.as_deref());
     let exclude_ids = id_set(q.exclude_item_ids.as_deref());
-
+    // V1588 — `searchTerm` on the album grid (the Kobo's Music and
+    // Audiobooks search): every word of it is in the album's name, its album
+    // artist or its artist, in any order, as the SQL path matches a title.
+    let search_words: Vec<String> = q
+        .search_term
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let words = pharos_core::search_tokens(t);
+            if words.is_empty() || words.len() > pharos_core::fuzzy::MAX_WORDS {
+                vec![t.to_lowercase()]
+            } else {
+                words
+            }
+        })
+        .unwrap_or_default();
+    let track_matches = |i: &MediaItem| -> bool {
+        let fields: Vec<String> = [
+            i.probe.album.as_deref(),
+            i.probe.album_artist.as_deref(),
+            i.probe.artist.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_lowercase)
+        .collect();
+        search_words
+            .iter()
+            .all(|w| fields.iter().any(|f| f.contains(w.as_str())))
+    };
     let keep = |i: &MediaItem| -> bool {
         let aa_hash = i
             .probe
@@ -4053,9 +4083,33 @@ async fn maybe_list_music(
         Some(wire_id) => library_parent_id(state, i).as_deref() == Some(wire_id),
         None => true,
     };
+    // A match on one track keeps its whole album, so the tile's counts and
+    // length are the album's, not the matching tracks'. Only a track the
+    // listing would show counts as a match: one in another library, or by an
+    // artist the filters leave out, must not bring in a listed album that
+    // merely shares its album name. Nor does an item that is not a track
+    // (a music video or a film carrying an album tag): the listing only
+    // ever lists audio.
+    let found_albums: Option<std::collections::HashSet<&str>> =
+        (!search_words.is_empty()).then(|| {
+            all.iter()
+                .filter(|i| {
+                    i.kind == MediaKind::Audio && in_scope(i) && keep(i) && track_matches(i)
+                })
+                .filter_map(|i| i.probe.album.as_deref())
+                .collect()
+        });
+    let searched = |i: &MediaItem| -> bool {
+        found_albums.as_ref().is_none_or(|found| {
+            i.probe
+                .album
+                .as_deref()
+                .is_some_and(|album| found.contains(album))
+        })
+    };
     let mut aggs = aggregate_albums(
         all.iter(),
-        |i| in_scope(i) && keep(i),
+        |i| in_scope(i) && keep(i) && searched(i),
         |i| state.is_audiobook(i),
     );
     tracing::debug!(

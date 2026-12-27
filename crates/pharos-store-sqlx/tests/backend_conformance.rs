@@ -7134,3 +7134,99 @@ async fn postgres_disable_user_waits_for_the_admin_lock() {
             .is_disabled
     );
 }
+
+/// V1588 — a book's author is searched by its full Unicode fold, not
+/// SQLite's ASCII `LOWER()`: an author stored with a capital accented
+/// letter is found by the lowercase word. A book from before migration 0087
+/// (no fold yet) is found again once the startup backfill has filled it.
+async fn run_author_fold_conformance<S, B, F>(store: S, exec: RawExec, backfill: B)
+where
+    S: MediaStore,
+    B: Fn() -> F,
+    F: std::future::Future<Output = u64>,
+{
+    let mut book = media_item(9301, "Synthetic Volume");
+    book.kind = MediaKind::Book;
+    book.path = "/media/conformance/books/synthetic-volume.epub".into();
+    book.book = Some(pharos_core::BookMeta {
+        format: pharos_core::BookFormat::Epub,
+        author: Some("Émile Ödegaard".into()),
+        ..Default::default()
+    });
+    MediaStore::put(&store, book).await.unwrap();
+    let search = |term: &str| MediaQuery {
+        kinds: vec![MediaKind::Book],
+        search_term: Some(term.into()),
+        ..Default::default()
+    };
+    for term in ["émile", "ödegaard", "ÉMILE", "emile ödegaard"] {
+        let (found, _) = MediaStore::query(&store, &search(term)).await.unwrap();
+        let want = usize::from(term != "emile ödegaard");
+        assert_eq!(found.len(), want, "search {term:?} found {found:?}");
+    }
+    // A row from before 0087 has no fold until the backfill fills it.
+    exec("UPDATE media_items SET book_author_fold = NULL".into()).await;
+    assert_eq!(backfill().await, 1);
+    assert_eq!(backfill().await, 0, "the backfill is idempotent");
+    let (found, _) = MediaStore::query(&store, &search("ödegaard"))
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_author_fold_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect_without_backfill("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    let (pool, again) = (s.pool().clone(), s.clone());
+    run_author_fold_conformance(
+        s,
+        Box::new(move |sql| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            })
+        }),
+        || {
+            let s = again.clone();
+            async move { s.backfill_author_folds().await.unwrap() }
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_author_fold_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_author_fold_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "author_fold").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect_without_backfill(&url)
+        .await
+        .expect("connect postgres");
+    let (pool, again) = (p.pool().clone(), p.clone());
+    run_author_fold_conformance(
+        p,
+        Box::new(move |sql| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            })
+        }),
+        || {
+            let p = again.clone();
+            async move { p.backfill_author_folds().await.unwrap() }
+        },
+    )
+    .await;
+}
