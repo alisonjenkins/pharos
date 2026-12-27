@@ -13046,10 +13046,13 @@ mod tests {
     }
 
     /// The Android apps' page has no origin of its own, so their invite
-    /// points at the server: a link someone else can open (B1579).
+    /// points at the server: a link someone else can open (B1579). The
+    /// server is the stored one (V1609): a build may name none.
     #[test]
     fn an_invite_from_the_android_apps_is_a_whole_address() {
-        let url = invite_url(&crate::native::tv_page::server_base(None), "g1");
+        let base = crate::native::tv_page::server_base(Some("https://pharos.example"));
+        assert_eq!(base.as_deref(), Some("https://pharos.example"));
+        let url = invite_url(base.as_deref().unwrap_or_default(), "g1");
         assert!(url.starts_with("https://"), "{url}");
         assert!(url.ends_with("/ui/together/g1"), "{url}");
     }
