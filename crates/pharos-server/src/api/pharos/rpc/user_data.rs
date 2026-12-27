@@ -15,7 +15,7 @@ use super::library::{
     item_denial, read_item_id, set_item_id, wire_denial, write_read_state, write_user_state,
 };
 use super::session::Session;
-use crate::services::annotations::{self, Action, AnnotationError, Draft, Place};
+use crate::services::annotations::{self, Action, AnnotationError, Draft, Place, Surface};
 use crate::services::library::DetailError;
 use crate::services::offline_progress::{self, RecordError, Verdict};
 use crate::services::user_data::{self, Mark, ReadError, ResumeError};
@@ -257,12 +257,20 @@ impl server::user_data::Handler for UserData {
         let id = read_item_id(params.get()?.get_id()?)?;
         let listed = match (self.session.current_user().await, id) {
             (Err(denial), _) => Err(denial),
-            (Ok(user), WireId::Real(id)) => annotations::list(&self.session.state, &user, id)
-                .await
-                .map_err(|e| annotation_denial(Some(id), &e, "annotations")),
+            (Ok(user), WireId::Real(id)) => {
+                annotations::list(Surface::Rpc, &self.session.state, &user, id)
+                    .await
+                    .map_err(|e| annotation_denial(Some(id), &e, "annotations"))
+            }
             (Ok(user), synth @ WireId::Synth(_)) => Err(annotation_denial(
                 None,
-                &annotations::refuse_group(&user, &synth.to_string(), None, Action::List),
+                &annotations::refuse_group(
+                    Surface::Rpc,
+                    &user,
+                    &synth.to_string(),
+                    None,
+                    Action::List,
+                ),
                 "annotations",
             )),
         };
@@ -292,12 +300,20 @@ impl server::user_data::Handler for UserData {
         let kind = draft.kind;
         let added = match (self.session.current_user().await, id) {
             (Err(denial), _) => Err(denial),
-            (Ok(user), WireId::Real(id)) => annotations::add(&self.session.state, &user, id, draft)
-                .await
-                .map_err(|e| annotation_denial(Some(id), &e, "add_annotation")),
+            (Ok(user), WireId::Real(id)) => {
+                annotations::add(Surface::Rpc, &self.session.state, &user, id, draft)
+                    .await
+                    .map_err(|e| annotation_denial(Some(id), &e, "add_annotation"))
+            }
             (Ok(user), synth @ WireId::Synth(_)) => Err(annotation_denial(
                 None,
-                &annotations::refuse_group(&user, &synth.to_string(), Some(kind), Action::Add),
+                &annotations::refuse_group(
+                    Surface::Rpc,
+                    &user,
+                    &synth.to_string(),
+                    Some(kind),
+                    Action::Add,
+                ),
                 "add_annotation",
             )),
         };
@@ -315,9 +331,16 @@ impl server::user_data::Handler for UserData {
         let note = params.get_note()?.to_str()?;
         let edited = match self.session.current_user().await {
             Err(denial) => Err(denial),
-            Ok(user) => annotations::edit_note(&self.session.state, &user, annotation_id, note)
-                .await
-                .map_err(|e| annotation_denial(None, &e, "edit_annotation")),
+            Ok(user) => annotations::edit_note(
+                Surface::Rpc,
+                &self.session.state,
+                &user,
+                annotation_id,
+                None,
+                note,
+            )
+            .await
+            .map_err(|e| annotation_denial(None, &e, "edit_annotation")),
         };
         write_one(results.get().init_result(), edited);
         Ok(())
@@ -331,10 +354,16 @@ impl server::user_data::Handler for UserData {
         let annotation_id = params.get()?.get_annotation_id();
         let removed = match self.session.current_user().await {
             Err(denial) => Err(denial),
-            Ok(user) => annotations::remove(&self.session.state, &user, annotation_id)
-                .await
-                .map(|_| ())
-                .map_err(|e| annotation_denial(None, &e, "remove_annotation")),
+            Ok(user) => annotations::remove(
+                Surface::Rpc,
+                &self.session.state,
+                &user,
+                annotation_id,
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| annotation_denial(None, &e, "remove_annotation")),
         };
         let mut out = results.get().init_result();
         match removed {
@@ -363,7 +392,9 @@ fn annotation_denial(item: Option<u64>, e: &AnnotationError, call: &'static str)
                 _ => Denial::NotFound { what: "item" },
             },
         },
-        AnnotationError::NotFound { .. } => Denial::NotFound { what: "annotation" },
+        AnnotationError::NotFound { .. } | AnnotationError::NotOnItem { .. } => {
+            Denial::NotFound { what: "annotation" }
+        }
         AnnotationError::Invalid { field, .. } => Denial::Invalid { field },
         AnnotationError::TooLarge { name, value, max } => Denial::Limit {
             name,
