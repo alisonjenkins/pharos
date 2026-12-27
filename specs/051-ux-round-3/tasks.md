@@ -29,7 +29,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [x] T051-105 Send on reconnect and refresh the rails (FR-102, FR-104).
 - [ ] T051-106 Kobo reports reading position and marks read (FR-105). Install on a Kobo only on Alison's go.
 - [ ] T051-107 "Furthest place" offer when opening a book (FR-106).
-- [x] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
+- [ ] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
 
 ## G2 — Playback with nobody watching
 
@@ -73,6 +73,7 @@ panel from spec 038; T051-302 added only its `from` label (T051-300).
 - [ ] T051-508 Record on a Kobo whether Cobalt's reader can make, store and list highlights and notes (FR-905). Same device visit as T051-500; needs Alison's go. Answered from Cobalt's source only (see [kobo-cobalt-findings.md](kobo-cobalt-findings.md)); open until it is seen on a Kobo.
 - [ ] T051-507 Highlights and notes (FR-905): web reader always, Kobo only if T051-508 says it can. L Kobo part built: the app syncs a book's kobo-read bookmarks, highlights and notes with the account over `/Users/{userId}/Items/{itemId}/Annotations` on opening and leaving it, with `kobo:` locators the web reader lists "From the Kobo" (V1589); a device check is still open.
 - [ ] T051-509 CBR comics open in the web reader and on the Kobo (FR-501's CBR part). Both refuse a CBR today and say why: the server has no RAR reader.
+- [ ] T051-510 Marks on a retiring copy of a book (V1587 follow-up, from review of batch C1). A scan fold copies a copy's marks onto the item it is now a version of, and the sweep then removes the copy. Settle three cases: a mark the owner deletes on the copy between the fold and the sweep stays on the successor; marks past the 2000 cap are not carried and go with the copy (logged with the count); a scan that folds and then stops before its sweep folds again next pass, so a copy the owner deleted on the successor in between comes back. Likely shape: move the marks instead of copying them where the copy folds into one item, and keep the copy as its own item when its marks do not fit. M.
 
 ## G6 — Phone and TV
 
