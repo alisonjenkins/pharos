@@ -328,3 +328,14 @@ fn the_drawing_is_published_in_the_blocking_task_only_if_the_source_held_still()
     assert_eq!(stats.pages, 1);
     assert!(copy.exists() && !tmp.exists());
 }
+
+#[test]
+fn a_comic_never_waits_in_the_pdf_slot() {
+    // A comic held in its slot leaves a PDF's slot free, and the other way
+    // round, so neither keeps the other's reader past the queue timeout.
+    for comic in ["a.cbz", "a.cbt", "a.cb7"] {
+        let comic = slots_for(Path::new(comic));
+        let pdf = slots_for(Path::new("a.pdf"));
+        assert!(!Arc::ptr_eq(comic, pdf), "a comic shares the PDF slot");
+    }
+}
