@@ -1479,6 +1479,7 @@ impl<P: Prober> FsScanner<P> {
         // incomplete walk — sweeping would prune every not-yet-seen file. Skip
         // it; a later full scan reconciles genuine deletions.
         let cancelled = is_cancelled();
+        let mut retired = Vec::new();
         // A fold is final only on the pass whose sweep removes the copy's row;
         // folding on a pass that keeps the row would repeat the merge next
         // pass and re-mark watched what a viewer since marked unwatched.
@@ -1486,7 +1487,7 @@ impl<P: Prober> FsScanner<P> {
             self.settle_series_identity(store, series_plan.as_ref(), &root_prefix)
                 .instrument(tracing::info_span!("scan.series_identity"))
                 .await;
-            settle_copies(store, scan_id, &folded).await?;
+            retired = settle_copies(store, scan_id, &folded).await?;
         } else if !folded.is_empty() {
             tracing::info!(
                 scan_id,
@@ -1522,6 +1523,8 @@ impl<P: Prober> FsScanner<P> {
             );
             Vec::new()
         };
+        let mut swept = swept;
+        swept.extend(retired);
         let removed = swept.len();
         if removed > 0 {
             tracing::info!(scan_id, removed, ids = ?swept, "swept rows for files removed from disk");
@@ -3332,15 +3335,18 @@ fn folded_copies(groups: &[(PathBuf, Vec<(String, PathBuf)>)]) -> Vec<Fold> {
 /// Settle each file now grouped as a version of another before the sweep.
 /// When every item it is now a version of was written this pass, the copy's
 /// old row hands each viewer's played, resume and favourite state to each of
-/// them (idempotent: the store keeps the furthest state) and is then swept.
-/// When one was not (its probe failed, or it is known bad), the copy keeps
-/// its own row, so a playable copy never vanishes behind an unplayable
-/// primary.
+/// them (idempotent: the store keeps the furthest state) and is then retired
+/// by the store, its annotations carried in the same step (V1587); the ids
+/// retired are returned, for the scan's removed list. When one was not (its
+/// probe failed, or it is known bad), or its annotations would not fit on an
+/// item it carries its place to, the copy keeps its own row, so a playable
+/// copy never vanishes behind an unplayable primary and no mark is lost.
 async fn settle_copies<S: MediaStore>(
     store: &S,
     scan_id: i64,
     folded: &[Fold],
-) -> DomainResult<()> {
+) -> DomainResult<Vec<MediaId>> {
+    let mut retired = Vec::new();
     for fold in folded {
         let Some(from) = store.id_at_path(&fold.copy).await? else {
             continue;
@@ -3362,21 +3368,45 @@ async fn settle_copies<S: MediaStore>(
             }
         }
         if let Some(primary) = unwritten {
-            let Ok(meta) = tokio::fs::metadata(&fold.copy).await else {
-                continue;
-            };
-            store
-                .mark_seen(from, scan_id, mtime_secs(&meta), meta.len())
-                .await?;
-            tracing::warn!(
-                row = %from,
-                version = %fold.copy.display(),
-                primary = %primary.display(),
-                "kept a copy as its own item: the file it groups under was not written this pass",
-            );
+            if keep_copy(store, scan_id, from, &fold.copy).await? {
+                tracing::warn!(
+                    row = %from,
+                    version = %fold.copy.display(),
+                    primary = %primary.display(),
+                    "kept a copy as its own item: the file it groups under was not written this pass",
+                );
+            }
             continue;
         }
-        for (into, resume) in written.into_iter().filter(|(into, _)| *into != from) {
+        let written: Vec<_> = written
+            .into_iter()
+            .filter(|(into, _)| *into != from)
+            .collect();
+        if written.is_empty() {
+            continue;
+        }
+        // V1587 — the copy's marks go with it to every item it carries its
+        // place to. Marks that would not fit there keep the copy as its own
+        // item, decided before any state is merged.
+        let carry: Vec<MediaId> = written
+            .iter()
+            .filter(|(_, r)| *r == pharos_core::FoldResume::Carry)
+            .map(|(into, _)| *into)
+            .collect();
+        let left_out = store.annotations_left_out(from, &carry).await?;
+        if left_out > 0 {
+            if keep_copy(store, scan_id, from, &fold.copy).await? {
+                tracing::warn!(
+                    row = %from,
+                    version = %fold.copy.display(),
+                    left_out,
+                    cap = pharos_core::ANNOTATIONS_PER_ITEM,
+                    "kept a copy as its own item: its annotations do not fit on the item it groups under",
+                );
+            }
+            continue;
+        }
+        for &(into, resume) in &written {
             store.merge_user_data(from, into, resume).await?;
             tracing::info!(
                 from = %from,
@@ -3386,8 +3416,50 @@ async fn settle_copies<S: MediaStore>(
                 "folded a copy's row into the item it is now a version of",
             );
         }
+        match store.retire_folded_copy(from, &carry).await? {
+            pharos_core::RetiredCopy::Retired => {
+                tracing::info!(
+                    row = %from,
+                    version = %fold.copy.display(),
+                    into = ?carry,
+                    "retired a folded copy's row, its annotations carried",
+                );
+                retired.push(from);
+            }
+            pharos_core::RetiredCopy::Kept { left_out } => {
+                // Marks added since the check above: the merged state is the
+                // furthest of the two, so the next pass merging again is safe.
+                if keep_copy(store, scan_id, from, &fold.copy).await? {
+                    tracing::warn!(
+                        row = %from,
+                        version = %fold.copy.display(),
+                        left_out,
+                        cap = pharos_core::ANNOTATIONS_PER_ITEM,
+                        "kept a copy as its own item: its annotations do not fit on the item it groups under",
+                    );
+                }
+            }
+            pharos_core::RetiredCopy::LeftToSweep => {}
+        }
     }
-    Ok(())
+    Ok(retired)
+}
+
+/// Stamps the copy's row seen, so this pass's sweep keeps it as its own item.
+/// `false` when the file has gone since, and the sweep takes it after all.
+async fn keep_copy<S: MediaStore>(
+    store: &S,
+    scan_id: i64,
+    from: MediaId,
+    copy: &Path,
+) -> DomainResult<bool> {
+    let Ok(meta) = tokio::fs::metadata(copy).await else {
+        return Ok(false);
+    };
+    store
+        .mark_seen(from, scan_id, mtime_secs(&meta), meta.len())
+        .await?;
+    Ok(true)
 }
 
 /// P41 — group walk output into `(primary, Vec<(edition_label, alt_path)>)`
@@ -5786,6 +5858,11 @@ mod tests {
         alternate_sources_calls: AtomicUsize,
         // Every `merge_user_data(from, into, resume)` call, in order.
         merged: Mutex<Vec<(MediaId, MediaId, pharos_core::FoldResume)>>,
+        // What `annotations_left_out` answers (V1587).
+        annotations_left_out: Mutex<u64>,
+        // What `retire_folded_copy` answers, and every call to it in order.
+        retire_answer: Mutex<Option<pharos_core::RetiredCopy>>,
+        retired: Mutex<Vec<(MediaId, Vec<MediaId>)>>,
         // Spec 033 — series_overrides mirror.
         overrides: Mutex<Vec<pharos_core::SeriesOverride>>,
         /// Paths `mark_reconcile_paths` marked, in order.
@@ -6083,6 +6160,41 @@ mod tests {
                 .map_err(|e| DomainError::Backend(e.to_string()))?
                 .push((from, into, resume));
             Ok(())
+        }
+
+        async fn annotations_left_out(
+            &self,
+            _from: MediaId,
+            _into: &[MediaId],
+        ) -> DomainResult<u64> {
+            Ok(*self
+                .annotations_left_out
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?)
+        }
+
+        async fn retire_folded_copy(
+            &self,
+            from: MediaId,
+            into: &[MediaId],
+        ) -> DomainResult<pharos_core::RetiredCopy> {
+            let lock = |e: std::sync::PoisonError<_>| DomainError::Backend(format!("{e}"));
+            self.retired
+                .lock()
+                .map_err(lock)?
+                .push((from, into.to_vec()));
+            let answer = self
+                .retire_answer
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .unwrap_or(pharos_core::RetiredCopy::LeftToSweep);
+            if answer == pharos_core::RetiredCopy::Retired {
+                self.inner
+                    .lock()
+                    .map_err(|e| DomainError::Backend(e.to_string()))?
+                    .remove(&from);
+            }
+            Ok(answer)
         }
 
         async fn rebind_path(&self, id: MediaId, new_path: &Path) -> DomainResult<()> {
@@ -11520,6 +11632,70 @@ mod tests {
             *store.merged.lock().unwrap(),
             vec![(old_id, item.id, pharos_core::FoldResume::Carry)]
         );
+    }
+
+    /// V1587: a copy whose marks do not fit on the item it groups under is
+    /// kept as its own item before anything is merged.
+    #[tokio::test]
+    async fn a_copy_whose_marks_do_not_fit_keeps_its_row() {
+        let td = TempDir::new().unwrap();
+        let older = "Show/Season 1/Show - S01E02 - Pilot.mkv";
+        let newer = "Show/Season 01/Show - S01E02 - Pilot.mkv";
+        write_file(td.path(), older, b"first copy").await;
+        let store = MemStore::default();
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        *store.annotations_left_out.lock().unwrap() = 3;
+        write_file(td.path(), newer, b"second copy").await;
+        scanner.scan_into(td.path(), &store).await.unwrap();
+
+        assert_eq!(store.list().await.unwrap().len(), 2, "the copy is kept");
+        assert!(store.merged.lock().unwrap().is_empty());
+        assert!(store.retired.lock().unwrap().is_empty());
+    }
+
+    /// V1587: a folded copy is retired by the store, its marks carried, in
+    /// one step; the scan reports it removed.
+    #[tokio::test]
+    async fn a_folded_copy_is_retired_with_its_marks() {
+        let td = TempDir::new().unwrap();
+        let older = "Show/Season 1/Show - S01E02 - Pilot.mkv";
+        let newer = "Show/Season 01/Show - S01E02 - Pilot.mkv";
+        write_file(td.path(), older, b"first copy").await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let old_id = store.list().await.unwrap()[0].id;
+        write_file(td.path(), newer, b"second copy").await;
+        let outcome = scanner.scan_into(td.path(), &store).await.unwrap();
+
+        let items = store.list().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            *store.retired.lock().unwrap(),
+            vec![(old_id, vec![items[0].id])]
+        );
+        assert_eq!(outcome.removed, vec![old_id]);
+    }
+
+    /// V1587: marks added on the copy between the check and the retire keep
+    /// the copy as its own item; its merged state is the furthest of the two.
+    #[tokio::test]
+    async fn a_copy_the_store_keeps_stays_its_own_item() {
+        let td = TempDir::new().unwrap();
+        let older = "Show/Season 1/Show - S01E02 - Pilot.mkv";
+        let newer = "Show/Season 01/Show - S01E02 - Pilot.mkv";
+        write_file(td.path(), older, b"first copy").await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Kept { left_out: 1 });
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        write_file(td.path(), newer, b"second copy").await;
+        scanner.scan_into(td.path(), &store).await.unwrap();
+
+        assert_eq!(store.list().await.unwrap().len(), 2, "the copy is kept");
+        assert_eq!(store.merged.lock().unwrap().len(), 1);
     }
 
     /// V844: a double that is still the item for E02 keeps its row and is
