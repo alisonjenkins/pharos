@@ -685,6 +685,13 @@ async fn seed_raw(store: &SqliteStore) {
          ('g1', 1700000003000, '{\"state\":\"paused\"}', 1700000003)",
         "INSERT INTO read_positions (user_id, item_id, locator, fraction, updated_at) \
          SELECT id, 1, 'epubcfi(/6/4)', 0.25, 1700000004 FROM users LIMIT 1",
+        "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, end_locator, \
+         quote, note, created_at, updated_at) SELECT id, 1, 'highlight', 'epub1:2:0', NULL, \
+         'epub1:2:9', 'Synthetic words.', 'A note.', 1700000014000, 1700000015000 \
+         FROM users LIMIT 1",
+        "INSERT INTO annotations (user_id, item_id, kind, locator, position_ms, created_at, \
+         updated_at) SELECT id, 2, 'bookmark', '', 61500, 1700000016000, 1700000016000 \
+         FROM users LIMIT 1",
         "INSERT INTO reader_passwords (id, user_id, label, hash, created_at, last_used_at, \
          revoked_at) SELECT 'abcdef', id, 'E-reader', '$argon2id$x', 1700000012, 1700000013, \
          NULL FROM users LIMIT 1",
