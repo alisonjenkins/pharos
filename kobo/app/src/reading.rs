@@ -138,7 +138,7 @@ pub struct Reading {
     damaged: Option<String>,
     job: Job,
     view: BookView,
-    /// A book of page pictures, a PDF, read off the shelf a page at a time
+    /// A book of page pictures, a PDF or a comic, read off the shelf a page at a time
     /// (V1461).
     comic: ShelfComic,
     opened: bool,
@@ -853,8 +853,8 @@ impl Reading {
         if matches!(teaser, Some((_, true))) {
             screen = screen.button("book-about", "About this book");
         }
-        // Pharos reads an opening out of an EPUB's text; a PDF has none it
-        // can give.
+        // Pharos reads an opening out of an EPUB's text; a PDF or a comic
+        // has none it can give.
         if matches!(book.support, Support::Reads(kind) if kind != Kind::Pages) {
             screen = screen.button("book-opening", "Read the opening");
         }
