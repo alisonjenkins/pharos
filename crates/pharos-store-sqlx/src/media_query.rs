@@ -137,11 +137,13 @@ pub(crate) fn build(
     // --- search term (B624/V558) ---
     // Every word of the term must be a substring of the title, the SERIES
     // name (so searching a show name like "Show U" finds its episodes),
-    // the artist or the album, any word in any column, in any order: "go
-    // moby" finds the tracks of "Go: The Very Best of Moby". Matched against
+    // the artist, the album or a book's author (V1588: the Kobo searches its
+    // Books grid by title and author), any word in any column, in any order:
+    // "go moby" finds the tracks of "Go: The Very Best of Moby". Matched against
     // the Rust-folded `title_fold` (full Unicode lowercase), falling back to
     // ASCII `LOWER(title)` for rows scanned before the 0028 column; the
-    // needles are lowercased in Rust to the same fold. A term with no words
+    // needles are lowercased in Rust to the same fold. The author is matched
+    // the same way against `book_author_fold` (0087). A term with no words
     // (all punctuation) is matched whole, as before.
     if let Some(term) = q.search_term.as_deref() {
         let trimmed = term.trim();
@@ -157,6 +159,7 @@ pub(crate) fn build(
                 "LOWER(COALESCE(series_name, ''))",
                 "LOWER(COALESCE(artist, ''))",
                 "LOWER(COALESCE(album, ''))",
+                "COALESCE(book_author_fold, LOWER(book_author), '')",
             ];
             for word in &words {
                 let needles: Vec<String> = if q.search_loose {

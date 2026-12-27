@@ -12,6 +12,7 @@ mod book_read_progress;
 mod book_slim;
 mod course_lessons;
 mod item_download;
+mod kobo_search;
 mod library_watch_fallback;
 mod opds;
 mod remote_end_to_end;

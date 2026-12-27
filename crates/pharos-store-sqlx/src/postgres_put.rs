@@ -25,12 +25,13 @@ pub(crate) const PUT_COLUMNS: &str = "id, path, title, kind, \
     production_locations_json, trailers_json, \
     synopsis, content_rating, network, release_date, original_language, \
     book_format, book_page_count, book_author, book_publisher, \
-    book_series, book_series_index, book_isbn, sort_name, alternate_sources_json, video_3d_format, has_3d";
+    book_series, book_series_index, book_isbn, sort_name, alternate_sources_json, video_3d_format, has_3d, \
+    book_author_fold";
 
-pub(crate) const PUT_COLUMN_COUNT: usize = 66;
+pub(crate) const PUT_COLUMN_COUNT: usize = 67;
 
 /// Rows per `INSERT`. Postgres caps bound parameters at 65535 per statement.
-pub(crate) const MAX_ROWS_PER_STATEMENT: usize = 990;
+pub(crate) const MAX_ROWS_PER_STATEMENT: usize = 978;
 const _: () = assert!(MAX_ROWS_PER_STATEMENT * PUT_COLUMN_COUNT <= 65_535);
 
 /// `created_at` keeps the value already stored (rows that predate migration
@@ -92,6 +93,7 @@ pub(crate) const PUT_CONFLICT_UPDATE: &str = "path = EXCLUDED.path,
     book_format = EXCLUDED.book_format,
     book_page_count = EXCLUDED.book_page_count,
     book_author = EXCLUDED.book_author,
+    book_author_fold = EXCLUDED.book_author_fold,
     book_publisher = EXCLUDED.book_publisher,
     book_series = EXCLUDED.book_series,
     book_series_index = EXCLUDED.book_series_index,
@@ -247,7 +249,15 @@ pub(crate) fn bind_item<'q>(q: Q<'q>, item: &'q MediaItem) -> DomainResult<Q<'q>
         .bind(pharos_core::sort_name(&item.title))
         .bind(crate::alternate_source_json::encode(&p.alternate_sources))
         .bind(p.video_3d_format.map(pharos_core::Video3DFormat::wire_name))
-        .bind(i64::from(has_3d)))
+        .bind(i64::from(has_3d))
+        // V1588 — the author folded in Rust (full Unicode lowercase) for
+        // search, as `title_fold` is; SQLite's LOWER() folds only ASCII.
+        .bind(
+            item.book
+                .as_ref()
+                .and_then(|b| b.author.as_deref())
+                .map(str::to_lowercase),
+        ))
 }
 
 #[cfg(test)]
