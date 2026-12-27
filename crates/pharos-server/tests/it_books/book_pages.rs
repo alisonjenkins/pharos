@@ -276,3 +276,59 @@ async fn with_no_book_cache_pictures_are_unavailable() {
     let (status, _, _) = download!(app, f.token, ASK);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+fn reader_count(
+    snapshotter: &pharos_test_metrics::CumulativeSnapshotter,
+    format: &str,
+    outcome: &str,
+) -> u64 {
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(k, ..)| {
+            k.key().name() == "pharos_reader_open_total"
+                && k.key()
+                    .labels()
+                    .any(|l| l.key() == "format" && l.value() == format)
+                && k.key()
+                    .labels()
+                    .any(|l| l.key() == "outcome" && l.value() == outcome)
+        })
+        .map(|(.., v)| match v {
+            DebugValue::Counter(n) => n,
+            other => panic!("{other:?}"),
+        })
+        .sum()
+}
+
+/// V1586 — every book file sent to a reader, and every one refused, lands
+/// on `pharos_reader_open_total{format,outcome}`. Disarm check: drop the
+/// `record` calls in `serve_item_file` and every count here is 0.
+#[actix_web::test]
+async fn each_book_file_sent_or_refused_is_counted_by_format_and_outcome() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+
+    let f = seed(pdf(1), "Synthetic.pdf", BookFormat::Pdf, true).await;
+    let app = app!(f.state);
+    let (status, ..) = download!(app, f.token, "");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reader_count(&snapshotter, "pdf", "served"), 1);
+    let (status, ..) = download!(app, f.token, ASK);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reader_count(&snapshotter, "pdf_pages", "served"), 1);
+
+    let broken = seed(
+        b"not a pdf".to_vec(),
+        "Synthetic.pdf",
+        BookFormat::Pdf,
+        true,
+    )
+    .await;
+    let app = app!(broken.state);
+    let (status, ..) = download!(app, broken.token, ASK);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reader_count(&snapshotter, "pdf_pages", "failed"), 1);
+}
