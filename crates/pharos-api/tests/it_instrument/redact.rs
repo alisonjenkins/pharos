@@ -9,7 +9,8 @@ use std::rc::Rc;
 use capnp::introspect::{Introspect, TypeVariant};
 use capnp::schema::StructSchema;
 use pharos_api::pharos_capnp::{
-    bootstrap, playback, playback_grant, session, telemetry, telemetry_event, EventKind, Level,
+    bootstrap, playback, playback_grant, session, telemetry, telemetry_event, user_data,
+    AnnotationKind, EventKind, Level,
 };
 use pharos_api::redact::{is_secret, REDACTED};
 use pharos_api::server::{self, SECRET_METHODS};
@@ -28,6 +29,8 @@ const READER_PASSWORD: &str = "readerpw-abcdef-ghjk-secret";
 const PLAY_SESSION: &str = "playsession-24680-secret";
 const REPORT_NOTE: &str = "reportnote-secret-subtitles-vanished";
 const REPORT_BUNDLE: &str = "{\"breadcrumbs\":[\"reportbundle-secret\"]}";
+const ANNOTATION_NOTE: &str = "annotationnote-secret-my-own-words";
+const ANNOTATION_QUOTE: &str = "annotationquote-secret-their-words";
 
 /// Echoes secrets back in its results so both directions are exercised.
 struct Boot;
@@ -46,6 +49,48 @@ struct PlaybackBoot;
 /// `Session.manageToken` with a token, and `Session.createReaderPassword`
 /// with a password, so every call's payload is logged.
 struct SessionBoot;
+
+/// Answers each `UserData` annotation call with an annotation carrying
+/// `ANNOTATION_NOTE` and `ANNOTATION_QUOTE`, so results are exercised too.
+struct UserDataBoot;
+
+fn fill_annotation(mut a: pharos_api::pharos_capnp::annotation::Builder<'_>) {
+    a.set_id(7);
+    a.set_kind(AnnotationKind::Highlight);
+    a.reborrow().init_place().set_locator("epub1:2:0");
+    a.set_end_locator("epub1:2:9");
+    a.set_quote(ANNOTATION_QUOTE);
+    a.set_note(ANNOTATION_NOTE);
+}
+
+impl server::user_data::Handler for UserDataBoot {
+    fn annotations(
+        self: Rc<Self>,
+        _params: user_data::AnnotationsParams,
+        results: &mut user_data::AnnotationsResults,
+    ) -> impl Future<Output = Result<(), capnp::Error>> {
+        fill_annotation(results.get().init_result().init_annotations(1).get(0));
+        std::future::ready(Ok(()))
+    }
+
+    fn add_annotation(
+        self: Rc<Self>,
+        _params: user_data::AddAnnotationParams,
+        results: &mut user_data::AddAnnotationResults,
+    ) -> impl Future<Output = Result<(), capnp::Error>> {
+        fill_annotation(results.get().init_result().init_annotation());
+        std::future::ready(Ok(()))
+    }
+
+    fn edit_annotation(
+        self: Rc<Self>,
+        _params: user_data::EditAnnotationParams,
+        results: &mut user_data::EditAnnotationResults,
+    ) -> impl Future<Output = Result<(), capnp::Error>> {
+        fill_annotation(results.get().init_result().init_annotation());
+        std::future::ready(Ok(()))
+    }
+}
 
 impl server::session::Handler for SessionBoot {
     fn change_password(
@@ -301,6 +346,28 @@ fn call_all() -> Observed {
             fill_ctx(r.get().init_ctx());
             r.get().set_label("tablet");
             r.send().promise.await.unwrap();
+
+            let ud: user_data::Client = server::user_data::client(UserDataBoot, &Connection::new());
+            let mut r = ud.annotations_request();
+            fill_ctx(r.get().init_ctx());
+            r.get().init_id().set_real(1);
+            r.send().promise.await.unwrap();
+
+            let mut r = ud.add_annotation_request();
+            fill_ctx(r.get().init_ctx());
+            r.get().init_id().set_real(1);
+            let mut new = r.get().init_annotation();
+            new.set_kind(AnnotationKind::Highlight);
+            new.reborrow().init_place().set_locator("epub1:2:0");
+            new.set_quote(ANNOTATION_QUOTE);
+            new.set_note(ANNOTATION_NOTE);
+            r.send().promise.await.unwrap();
+
+            let mut r = ud.edit_annotation_request();
+            fill_ctx(r.get().init_ctx());
+            r.get().set_annotation_id(7);
+            r.get().set_note(ANNOTATION_NOTE);
+            r.send().promise.await.unwrap();
         });
     });
     o
@@ -308,7 +375,7 @@ fn call_all() -> Observed {
 
 /// Each method listed here is called by `call_all`. A `$secret` added to
 /// another method fails this until the test calls it too.
-const COVERED: [(&str, &str); 14] = [
+const COVERED: [(&str, &str); 17] = [
     ("bootstrap", "resume"),
     ("bootstrap", "login"),
     ("bootstrap", "quick_connect_initiate"),
@@ -323,6 +390,9 @@ const COVERED: [(&str, &str); 14] = [
     ("session", "media_token"),
     ("session", "manage_token"),
     ("session", "create_reader_password"),
+    ("user_data", "annotations"),
+    ("user_data", "add_annotation"),
+    ("user_data", "edit_annotation"),
 ];
 
 #[test]
@@ -347,6 +417,8 @@ fn secrets_never_reach_logs_or_spans() {
         PLAY_SESSION,
         REPORT_NOTE,
         "reportbundle-secret",
+        ANNOTATION_NOTE,
+        ANNOTATION_QUOTE,
     ] {
         assert!(
             !o.logs.contains(secret),
@@ -363,7 +435,7 @@ fn secrets_never_reach_logs_or_spans() {
         .collect();
     assert_eq!(
         payloads.len(),
-        28,
+        34,
         "a request and a response per call:\n{}",
         o.logs
     );
