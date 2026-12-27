@@ -290,4 +290,56 @@ test.describe("Android TV remote (B1332)", () => {
     await expect(page, "a held OK played").toHaveURL(new RegExp(`/ui/watch/${film}$`), { timeout: 15_000 });
     await page.keyboard.up("Enter");
   });
+
+  // B1600 / V1623: the remote reaches the playback failure panel, which is
+  // drawn beside #pharos-player rather than in it. Its leading button takes
+  // the focus as it appears (autofocus did nothing over a player that held
+  // the focus), Down leaves it for the player's controls, Up comes back to
+  // it, and OK on Back leaves the player. The player's arrows walked only
+  // its own controls, so no remote could press Try again, Back or Report.
+  test("the remote reaches the playback failure panel and OK on Back leaves the player (B1600)", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+    const lines: string[] = [];
+    page.on("console", (m) => {
+      if (/^pharos: (playback failure focus|keys: player card)/.test(m.text())) lines.push(m.text());
+    });
+    const api = await signIn(page, request);
+    await openPlayer(page, api);
+    // A stand-in decode error on the playing element, as a broken file gives.
+    await page.evaluate(() => {
+      const v = document.getElementById("pharos-video") as HTMLVideoElement;
+      Object.defineProperty(v, "error", {
+        configurable: true,
+        get: () => ({ code: 3, message: "stand-in decode error" }),
+      });
+      v.dispatchEvent(new Event("error"));
+    });
+    const panel = page.locator(".pharos-playback-failure");
+    await expect(panel, "the failure panel shows").toBeVisible({ timeout: 30_000 });
+    const lead = ".pharos-playback-failure-skip, .pharos-playback-failure-retry";
+    await expect
+      .poll(() => focusMatches(page, lead), { message: "the panel's leading button takes the focus" })
+      .toBe(true);
+
+    // Down leaves the panel for the player's controls (the first press may
+    // only bring the controls up).
+    await walkTo(page, "ArrowDown", "#pharos-player *", 3);
+    await walkTo(page, "ArrowUp", ".pharos-playback-failure button");
+    await walkTo(page, "ArrowLeft", lead);
+    await walkTo(page, "ArrowRight", ".pharos-playback-failure-back");
+    expect(
+      lines.some((l) => l.includes("keys: player card reached")),
+      `a move into the panel is logged: ${lines.join(" | ")}`,
+    ).toBe(true);
+    expect(
+      lines.some((l) => l.includes("playback failure focus") && l.includes("outcome=focused")),
+      `the panel's focus is logged: ${lines.join(" | ")}`,
+    ).toBe(true);
+
+    await page.keyboard.press("Enter");
+    await expect(page, "OK on Back left the player").not.toHaveURL(/\/ui\/watch\//, { timeout: 15_000 });
+  });
 });
