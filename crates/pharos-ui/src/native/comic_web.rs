@@ -51,8 +51,12 @@ pub struct ComicView {
     /// Bumped by every resize and turn, so a delayed task can tell it is stale.
     generation: Cell<u64>,
     resize: RefCell<Option<Closure<dyn FnMut()>>>,
-    /// The page being loaded is to be shown from its foot.
-    land_at_foot: Cell<bool>,
+    /// Bumped by every turn and jump (not by a resize), so a picture's
+    /// load can tell whether the turn that asked for it is still current.
+    turn: Cell<u64>,
+    /// The turn that asked for the page being loaded to be shown from its
+    /// foot (going back at fit-width), if any.
+    land_at_foot: Cell<Option<u64>>,
     loaded: RefCell<Option<Closure<dyn FnMut()>>>,
     /// The picture could not be decoded: its page says so in its place.
     failed: RefCell<Option<Closure<dyn FnMut()>>>,
@@ -106,7 +110,8 @@ impl ComicView {
             fit: Cell::new(fit),
             generation: Cell::new(0),
             resize: RefCell::new(None),
-            land_at_foot: Cell::new(false),
+            turn: Cell::new(0),
+            land_at_foot: Cell::new(None),
             loaded: RefCell::new(None),
             failed: RefCell::new(None),
         });
@@ -161,13 +166,16 @@ impl ComicView {
             return Ok(false);
         };
         self.generation.set(self.generation.get().wrapping_add(1));
+        let turn = self.turn.get().wrapping_add(1);
+        self.turn.set(turn);
         self.show(to)?;
         self.index.set(to);
         // Going back lands at the foot of a tall page, where the reader left
         // it; going forward starts at the head. The new picture has no
-        // height until it has loaded, so the foot is set then.
+        // height until it has loaded, so the foot is set then, and only if
+        // no later turn has come in between.
         self.land_at_foot
-            .set(!forward && self.fit.get() == PdfFit::Width);
+            .set((!forward && self.fit.get() == PdfFit::Width).then_some(turn));
         self.host.set_scroll_top(0);
         Ok(true)
     }
@@ -181,8 +189,9 @@ impl ComicView {
         }
         self.generation.set(self.generation.get().wrapping_add(1));
         self.show(to)?;
+        self.turn.set(self.turn.get().wrapping_add(1));
         self.index.set(to);
-        self.land_at_foot.set(false);
+        self.land_at_foot.set(None);
         self.host.set_scroll_top(0);
         Ok(true)
     }
@@ -291,7 +300,17 @@ impl ComicView {
     /// way the landing asked for is done with.
     fn settled(&self, decoded: bool) {
         let page = self.index.get();
-        let (to_foot, alt) = comic_page_settled(page, self.land_at_foot.replace(false), decoded);
+        let Some((to_foot, alt)) = comic_page_settled(
+            page,
+            self.land_at_foot.get(),
+            self.turn.get(),
+            self.img.complete(),
+            decoded,
+        ) else {
+            // An earlier picture's event: the current one is still loading.
+            return;
+        };
+        self.land_at_foot.set(None);
         self.img.set_alt(&alt);
         if to_foot {
             self.host.set_scroll_top(self.host.scroll_height());

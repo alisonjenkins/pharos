@@ -707,19 +707,31 @@ pub fn comic_page_mime(name: &str) -> Option<&'static str> {
     }
 }
 
-/// A comic page's picture once it has loaded (`decoded`) or failed to: whether
-/// to scroll to its foot (asked for by going back, `land_at_foot`), and the
-/// text shown in its place. A picture that cannot be decoded has no height,
+/// A comic page's picture once it has loaded (`decoded`) or failed to, or
+/// `None` when the event is stale: the element is still busy with a newer
+/// picture (`complete` is false), so the event was the earlier one's. Else:
+/// whether to scroll to its foot, and the text shown in its place. Going back
+/// asks for the foot in the turn it was made (`asked_in`); the foot is landed
+/// at only while that turn is still `turn`, so a picture of an older turn
+/// never scrolls the page. A picture that cannot be decoded has no height,
 /// so it is never landed at, and it says which page failed.
-pub fn comic_page_settled(page: usize, land_at_foot: bool, decoded: bool) -> (bool, String) {
-    if decoded {
-        (land_at_foot, String::new())
-    } else {
-        (
-            false,
-            format!("Page {} cannot be shown.", page.saturating_add(1)),
-        )
+pub fn comic_page_settled(
+    page: usize,
+    asked_in: Option<u64>,
+    turn: u64,
+    complete: bool,
+    decoded: bool,
+) -> Option<(bool, String)> {
+    if !complete {
+        return None;
     }
+    let to_foot = decoded && asked_in == Some(turn);
+    let alt = if decoded {
+        String::new()
+    } else {
+        format!("Page {} cannot be shown.", page.saturating_add(1))
+    };
+    Some((to_foot, alt))
 }
 
 /// A version id as it goes in a URL: the server issues ASCII letters, digits
@@ -990,14 +1002,52 @@ pub struct TextHit {
 const SNIPPET_BEFORE: usize = 40;
 const SNIPPET_AFTER: usize = 60;
 
-fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+/// `c` as it is matched, case folded: down, up, down. One character may fold
+/// to several ('ß' to "ss"); a final sigma folds as any sigma.
+///
+/// This is not Unicode's case folding (CaseFolding.txt) character for
+/// character: the table folds Cherokee to its capitals ('ꭰ' to 'Ꭰ') where
+/// this gives the small letter ('Ꭰ' to 'ꭰ'). What a search needs is that two
+/// spellings that differ only in case fold alike, and this does that for the
+/// same pairs as the C+F fold, Cherokee included, since text and query fold
+/// the same way. Two characters are kept apart by hand: 'İ' is matched as a
+/// plain 'i', as it is typed (the table's T fold, not its F fold "i̇"), and
+/// dotless 'ı' folds to itself, as in the table (up and down again would
+/// make it 'i').
+fn fold(c: char) -> impl Iterator<Item = char> {
+    let c = if c == 'İ' { 'i' } else { c };
+    let kept = (c == 'ı').then_some(c);
+    let rest = kept.is_none().then(|| {
+        c.to_lowercase()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+    });
+    kept.into_iter().chain(rest.into_iter().flatten())
 }
 
-/// The query as it is matched: trimmed, one character per character, case
-/// folded. Empty when there is nothing to look for.
+/// The query as it is matched: trimmed and case folded. Empty when there is
+/// nothing to look for.
 pub fn search_query(query: &str) -> Vec<char> {
-    query.trim().chars().map(fold).collect()
+    query.trim().chars().flat_map(fold).collect()
+}
+
+/// Which search is running: a later one makes an earlier one stale.
+#[derive(Debug, Default)]
+pub struct SearchRun(std::cell::Cell<u32>);
+
+impl SearchRun {
+    /// Starts a search for `query`: its number and the folded query. The
+    /// number moves on even for an empty query, so a search still running
+    /// cannot put its results over the cleared list.
+    pub fn start(&self, query: &str) -> (u32, Vec<char>) {
+        let run = self.0.get().wrapping_add(1);
+        self.0.set(run);
+        (run, search_query(query))
+    }
+
+    pub fn is_current(&self, run: u32) -> bool {
+        self.0.get() == run
+    }
 }
 
 /// Up to `cap` matches of `query` (from [`search_query`]) in `text`, case
@@ -1008,7 +1058,13 @@ pub fn find_in_text(text: &str, query: &[char], cap: usize) -> Vec<TextHit> {
         return hits;
     }
     let chars: Vec<char> = text.chars().collect();
-    let folded: Vec<char> = chars.iter().copied().map(fold).collect();
+    // The folded text, and for each of its characters the one of `chars` it
+    // came from: folding can change the length.
+    let (folded, from_char): (Vec<char>, Vec<usize>) = chars
+        .iter()
+        .enumerate()
+        .flat_map(|(at, c)| fold(*c).map(move |f| (f, at)))
+        .unzip();
     let mut units = 0usize;
     let mut unit_at = Vec::with_capacity(chars.len());
     for c in &chars {
@@ -1018,8 +1074,10 @@ pub fn find_in_text(text: &str, query: &[char], cap: usize) -> Vec<TextHit> {
     let mut i = 0usize;
     while i + query.len() <= folded.len() {
         if folded.get(i..i + query.len()) == Some(query) {
-            let from = i.saturating_sub(SNIPPET_BEFORE);
-            let to = (i + query.len() + SNIPPET_AFTER).min(chars.len());
+            let start = from_char.get(i).copied().unwrap_or(0);
+            let last = from_char.get(i + query.len() - 1).copied().unwrap_or(start);
+            let from = start.saturating_sub(SNIPPET_BEFORE);
+            let to = (last + 1 + SNIPPET_AFTER).min(chars.len());
             let piece: String = chars.get(from..to).unwrap_or_default().iter().collect();
             let mut snippet = piece.split_whitespace().collect::<Vec<_>>().join(" ");
             if from > 0 {
@@ -1029,13 +1087,17 @@ pub fn find_in_text(text: &str, query: &[char], cap: usize) -> Vec<TextHit> {
                 snippet.push('…');
             }
             hits.push(TextHit {
-                offset: u32::try_from(unit_at.get(i).copied().unwrap_or(0)).unwrap_or(u32::MAX),
+                offset: u32::try_from(unit_at.get(start).copied().unwrap_or(0)).unwrap_or(u32::MAX),
                 snippet,
             });
             if hits.len() >= cap {
                 break;
             }
+            // Past the whole of the last character matched.
             i += query.len();
+            while from_char.get(i) == Some(&last) {
+                i += 1;
+            }
         } else {
             i += 1;
         }
@@ -1856,16 +1918,42 @@ mod tests {
 
     #[test]
     fn a_comic_page_that_cannot_be_decoded_says_so_and_is_not_landed_at() {
-        assert_eq!(comic_page_settled(0, true, true), (true, String::new()));
-        assert_eq!(comic_page_settled(0, false, true), (false, String::new()));
         assert_eq!(
-            comic_page_settled(4, true, false),
-            (false, "Page 5 cannot be shown.".to_owned())
+            comic_page_settled(0, Some(3), 3, true, true),
+            Some((true, String::new()))
         );
         assert_eq!(
-            comic_page_settled(usize::MAX, false, false),
-            (false, format!("Page {} cannot be shown.", usize::MAX))
+            comic_page_settled(0, None, 3, true, true),
+            Some((false, String::new()))
         );
+        assert_eq!(
+            comic_page_settled(4, Some(3), 3, true, false),
+            Some((false, "Page 5 cannot be shown.".to_owned()))
+        );
+        assert_eq!(
+            comic_page_settled(usize::MAX, None, 0, true, false),
+            Some((false, format!("Page {} cannot be shown.", usize::MAX)))
+        );
+    }
+
+    /// Rapid turns: going back asks for the foot in its turn; a load that
+    /// lands after a later turn (forward, or back again) does not scroll, and
+    /// an event for a picture the element has since replaced is ignored.
+    #[test]
+    fn only_the_current_turns_picture_lands_at_its_foot() {
+        // Back (turn 5), then forward (turn 6) before the picture loaded.
+        assert_eq!(
+            comic_page_settled(2, Some(5), 6, true, true),
+            Some((false, String::new()))
+        );
+        // Back twice (turns 5, 6): only turn 6's picture lands.
+        assert_eq!(
+            comic_page_settled(1, Some(6), 6, true, true),
+            Some((true, String::new()))
+        );
+        // The earlier picture's load fires while the newer one is loading.
+        assert_eq!(comic_page_settled(1, Some(6), 6, false, true), None);
+        assert_eq!(comic_page_settled(1, Some(6), 6, false, false), None);
     }
 
     #[test]
@@ -1890,6 +1978,62 @@ mod tests {
         assert_eq!(find_in_text("aaaa", &search_query("aa"), 10).len(), 2);
         assert_eq!(search_summary(0, false), "No matches in this book.");
         assert!(search_summary(200, true).starts_with("The first 200"));
+    }
+
+    /// Cherokee small and capital letters match each other either way
+    /// round, though the fold lands on the small letter where Unicode's
+    /// table lands on the capital.
+    #[test]
+    fn cherokee_matches_across_case() {
+        let found = |text: &str, query: &str| find_in_text(text, &search_query(query), 10).len();
+        assert_eq!(search_query("Ꭰ"), vec!['ꭰ']);
+        assert_eq!(search_query("ꭰ"), vec!['ꭰ']);
+        assert_eq!(found("ᏣᎳᎩ", "ꮳꮃꭹ"), 1);
+        assert_eq!(found("ꮳꮃꭹ", "ᏣᎳᎩ"), 1);
+        assert_eq!(found("ᏣᎳᎩ", "ᏣᎳᎪ"), 0);
+    }
+
+    /// Dotless 'ı' folds to itself, as the Unicode table has it: it does not
+    /// match 'i' or 'I', while 'İ' still matches 'i' and 'I' matches 'i'.
+    #[test]
+    fn dotless_i_is_not_i() {
+        let found = |text: &str, query: &str| find_in_text(text, &search_query(query), 10).len();
+        assert_eq!(found("kitap", "kıtap"), 0);
+        assert_eq!(found("kıtap", "kitap"), 0);
+        assert_eq!(found("KITAP", "kıtap"), 0);
+        assert_eq!(found("kıtap", "kıtap"), 1);
+        assert_eq!(found("İstanbul", "istanbul"), 1);
+        assert_eq!(found("ISTANBUL", "istanbul"), 1);
+        assert_eq!(search_query("ı"), vec!['ı']);
+    }
+
+    #[test]
+    fn search_folds_final_sigma_and_length_changing_letters() {
+        let offsets = |text: &str, query: &str| -> Vec<u32> {
+            find_in_text(text, &search_query(query), 10)
+                .iter()
+                .map(|h| h.offset)
+                .collect()
+        };
+        for query in ["λόγος", "ΛΌΓΟΣ", "λόγοσ"] {
+            assert_eq!(offsets("λόγος ΛΌΓΟΣ λόγοσ", query), [0, 6, 12], "{query}");
+        }
+        // "ß" matches "SS" and the reverse; offsets stay the text's own.
+        assert_eq!(offsets("😀 Straße STRASSE STRAẞE", "strasse"), [3, 10, 18]);
+        assert_eq!(offsets("Straße words", "WORDS"), [7]);
+        // Both halves of a folded "ß" are one match.
+        assert_eq!(offsets("aß b", "s"), [1]);
+        assert_eq!(offsets("İİ İstanbul", "istanbul"), [3]);
+    }
+
+    #[test]
+    fn a_cleared_search_overtakes_the_one_running() {
+        let run = SearchRun::default();
+        let (first, wanted) = run.start("words");
+        assert!(!wanted.is_empty() && run.is_current(first));
+        let (second, wanted) = run.start("  ");
+        assert!(wanted.is_empty());
+        assert!(!run.is_current(first) && run.is_current(second));
     }
 
     #[test]
