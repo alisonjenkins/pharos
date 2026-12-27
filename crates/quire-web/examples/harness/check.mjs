@@ -195,6 +195,21 @@ await l.evaluate(() => window.q.mount_links(18));
 const web = await l.locator("#host a#to-web").evaluate((a) => [a.target, a.rel].join(" "));
 check(web === "_blank noopener noreferrer", `a web link opens in a new tab without an opener (${web})`);
 
+// The highlight registry is the document's: a view deletes only its own, and
+// a second teardown deletes nothing.
+const m = await open(1000, 700, 18);
+await m.evaluate(() => window.q.mount_second());
+const marked = () => m.evaluate(() => CSS.highlights.has("quire-mark"));
+check(await m.evaluate(() => window.q.mark(false)), "marks are drawn");
+await m.evaluate(() => window.q.mark(true));
+await m.evaluate(() => window.q.unmount(false));
+check(await marked(), "unmounting the first view leaves the second's marks");
+await m.evaluate(() => window.q.unmount(false));
+check(await marked(), "and so does unmounting it again");
+check((await m.evaluate(() => window.q.mark(false))) === false, "an unmounted view draws no marks");
+await m.evaluate(() => window.q.unmount(true));
+check(!(await marked()), "the second view takes its own marks with it");
+
 await browser.close();
 server.close();
 process.exit(failed ? 1 : 0);
