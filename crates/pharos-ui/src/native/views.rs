@@ -846,18 +846,38 @@ impl std::fmt::Display for StartFailure {
 /// `autofocus` alone does not: a browser honours it only for the first
 /// such element in a document that has no focus yet, and the panel comes
 /// in over a player that holds it, so on the TV the remote stayed on the
-/// player and could not reach the panel (B1600, V1623). The outcome is
-/// logged either way, with the button and the reason a focus failed.
+/// player and could not reach the panel (B1600, V1623). A modal dialog
+/// open over it ("Report a problem") keeps the focus: the panel waits for
+/// it to close and takes the focus then, as the TV's dialogs give nothing
+/// back on close. The outcome is logged either way, with the button, how
+/// long a dialog held it, and the reason a focus failed.
 async fn take_failure_focus(e: MountedEvent, button: &'static str) {
+    let mut waits: u32 = 0;
+    while platform::modal_open(MODAL_OPEN).await {
+        if waits == 0 {
+            platform::info(&format!(
+                "pharos: playback failure focus to={button} outcome=waiting reason=dialog_open"
+            ));
+        }
+        waits = waits.saturating_add(1);
+        platform::sleep_ms(FAILURE_FOCUS_WAIT_MS).await;
+    }
+    let waited_ms = u64::from(waits) * u64::from(FAILURE_FOCUS_WAIT_MS);
     match e.set_focus(true).await {
         Ok(()) => platform::info(&format!(
-            "pharos: playback failure focus to={button} outcome=focused"
+            "pharos: playback failure focus to={button} outcome=focused waited_ms={waited_ms}"
         )),
         Err(err) => platform::warn(&format!(
-            "pharos: playback failure focus to={button} outcome=failed reason={err}"
+            "pharos: playback failure focus to={button} outcome=failed waited_ms={waited_ms} reason={err}"
         )),
     }
 }
+
+/// How often a failure panel waiting on a dialog looks again.
+const FAILURE_FOCUS_WAIT_MS: u32 = 250;
+
+/// The selector a modal dialog open in the page matches.
+pub const MODAL_OPEN: &str = "[aria-modal='true']";
 
 #[component]
 pub fn PlaybackFailure(
