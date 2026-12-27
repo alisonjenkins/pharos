@@ -146,6 +146,36 @@ fn a_book_downloads_saves_opens_and_is_marked_downloaded() {
     assert!(screen.contains("Held"), "the downloaded mark: {screen}");
 }
 
+/// A book downloaded in this session is found by a search made offline,
+/// though the list loaded before it was downloaded.
+#[test]
+fn a_book_just_downloaded_is_found_offline() {
+    let (mut runner, _) = books();
+    let commands = downloaded(&mut runner, PROSE);
+    let (file, _) = wrote(&commands).expect("the book goes to the shelf");
+    let _ = runner.store_result(StoreResult::ShelfWritten {
+        name: file,
+        size: u32::try_from(PROSE.len()).expect("small"),
+    });
+    let _ = runner.store_result(StoreResult::Saved {
+        key: books::KEY.to_owned(),
+    });
+    let _ = runner.store_result(StoreResult::ShelfRead {
+        name: "book-b1.txt".to_owned(),
+        offset: 0,
+        size: u32::try_from(PROSE.len()).expect("small"),
+        bytes: PROSE.as_bytes().to_vec(),
+    });
+    let _ = runner.action(ActionId::BACK);
+    let _ = runner.action(action_id("books-search"));
+    let commands = runner.type_text("author a");
+    let (found, _) = asked(&commands, "searchTerm=").expect("a search");
+    let commands = runner.task_outcome(found, TaskOutcome::Failed(TaskError::Offline));
+    let screen = screen_text(&last_screen(&commands).expect("the results"));
+    assert!(screen.contains("Book One"), "{screen}");
+    assert!(logged(&commands, "results=1 outcome=offline"));
+}
+
 const PDF_LIST: &str =
     r#"{"Items":[{"Id":"b1","Name":"Book One","Path":"/b/one.pdf"}],"TotalRecordCount":1}"#;
 

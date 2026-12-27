@@ -1454,6 +1454,7 @@ mod about_flow;
 mod book_flow;
 mod filter_flow;
 mod home_flow;
+mod search_flow;
 
 /// `count` albums with covers from `start`, out of `total` on the server.
 fn album_block(start: usize, count: usize, total: usize) -> String {
