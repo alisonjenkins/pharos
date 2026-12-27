@@ -1259,6 +1259,18 @@ pub fn dialog_open() -> bool {
     false
 }
 
+/// Whether the focus is on `id` or inside it, once the page has applied
+/// the edits sent before this (B1600); a failed eval counts as no.
+pub async fn focus_is_within(id: &str) -> bool {
+    page_eval(&format!(
+        "const w = document.getElementById({}); return !!w && w.contains(document.activeElement);",
+        js_str(id)
+    ))
+    .join::<bool>()
+    .await
+    .unwrap_or(false)
+}
+
 /// Whether a modal dialog (`selector`) is open in the page; a failed eval
 /// counts as none, so nothing waits on it for ever (B1600).
 pub async fn modal_open(selector: &str) -> bool {

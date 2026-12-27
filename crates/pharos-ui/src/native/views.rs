@@ -846,12 +846,14 @@ impl std::fmt::Display for StartFailure {
 /// `autofocus` alone does not: a browser honours it only for the first
 /// such element in a document that has no focus yet, and the panel comes
 /// in over a player that holds it, so on the TV the remote stayed on the
-/// player and could not reach the panel (B1600, V1623). A modal dialog
+/// player and could not reach the panel (B1600, V1623). Run from an effect,
+/// after the render that drew the panel, by the panel's id: the leading
+/// button is the panel's first (Skip to …, else Try again). A modal dialog
 /// open over it ("Report a problem") keeps the focus: the panel waits for
 /// it to close and takes the focus then, as the TV's dialogs give nothing
-/// back on close. The outcome is logged either way, with the button, how
-/// long a dialog held it, and the reason a focus failed.
-async fn take_failure_focus(e: MountedEvent, button: &'static str) {
+/// back on close. The outcome is read back from the page and logged, with
+/// how long a dialog held it.
+async fn take_failure_focus(button: &'static str) {
     let mut waits: u32 = 0;
     while platform::modal_open(MODAL_OPEN).await {
         if waits == 0 {
@@ -863,15 +865,28 @@ async fn take_failure_focus(e: MountedEvent, button: &'static str) {
         platform::sleep_ms(FAILURE_FOCUS_WAIT_MS).await;
     }
     let waited_ms = u64::from(waits) * u64::from(FAILURE_FOCUS_WAIT_MS);
-    match e.set_focus(true).await {
-        Ok(()) => platform::info(&format!(
-            "pharos: playback failure focus to={button} outcome=focused waited_ms={waited_ms}"
-        )),
-        Err(err) => platform::warn(&format!(
-            "pharos: playback failure focus to={button} outcome=failed waited_ms={waited_ms} reason={err}"
-        )),
+    // The page may not have drawn the panel yet: a few tries, a frame apart.
+    for tries in 1..=FAILURE_FOCUS_TRIES {
+        platform::focus_first_in(PLAYBACK_FAILURE_ID);
+        if platform::focus_is_within(PLAYBACK_FAILURE_ID).await {
+            platform::info(&format!(
+                "pharos: playback failure focus to={button} outcome=focused waited_ms={waited_ms} tries={tries}"
+            ));
+            return;
+        }
+        platform::sleep_ms(FAILURE_FOCUS_RETRY_MS).await;
     }
+    platform::warn(&format!(
+        "pharos: playback failure focus to={button} outcome=failed waited_ms={waited_ms} tries={FAILURE_FOCUS_TRIES} reason=focus_elsewhere"
+    ));
 }
+
+/// How many times the panel tries to take the focus, and how far apart.
+const FAILURE_FOCUS_TRIES: u32 = 5;
+const FAILURE_FOCUS_RETRY_MS: u32 = 50;
+
+/// The failure panel's id, which its focus on mount finds it by.
+pub const PLAYBACK_FAILURE_ID: &str = "pharos-playback-failure";
 
 /// How often a failure panel waiting on a dialog looks again.
 const FAILURE_FOCUS_WAIT_MS: u32 = 250;
@@ -894,14 +909,18 @@ pub fn PlaybackFailure(
     let skip = failure.skip_to_ms.zip(on_skip);
     // The way forward leads: Skip past damage when offered (B1160), else
     // Try again (B1364).
-    let leads_with_skip = skip.is_some();
+    let lead = if skip.is_some() { "skip" } else { "retry" };
+    // Once, as the panel appears; the task goes with the panel.
+    use_effect(move || {
+        spawn(take_failure_focus(lead));
+    });
     let retry_class = if skip.is_some() {
         "pharos-playback-failure-retry pharos-button is-on-video"
     } else {
         "pharos-playback-failure-retry pharos-button"
     };
     rsx! {
-        div { class: "pharos-playback-failure", role: "alert", "data-kind": failure.kind.label(),
+        div { id: PLAYBACK_FAILURE_ID, class: "pharos-playback-failure", role: "alert", "data-kind": failure.kind.label(),
             p { class: "pharos-playback-failure-title", "{failure.headline}" }
             p { class: "pharos-playback-failure-hint", "{failure.hint()}" }
             div { class: "pharos-playback-failure-actions",
@@ -911,7 +930,6 @@ pub fn PlaybackFailure(
                         r#type: "button",
                         // Trying again only breaks at the same place.
                         autofocus: true,
-                        onmounted: move |e: MountedEvent| take_failure_focus(e, "skip"),
                         onclick: move |_| on_skip.call(to_ms),
                         "Skip to {super::playback::clock(to_ms)}"
                     }
@@ -921,11 +939,6 @@ pub fn PlaybackFailure(
                     r#type: "button",
                     // A remote or keyboard lands on the way forward (TV, Quest).
                     autofocus: skip.is_none(),
-                    onmounted: move |e: MountedEvent| async move {
-                        if !leads_with_skip {
-                            take_failure_focus(e, "retry").await;
-                        }
-                    },
                     onclick: move |_| on_retry.call(()),
                     "Try again"
                 }

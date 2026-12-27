@@ -2660,6 +2660,17 @@ impl Drop for ModalHold {
     }
 }
 
+/// Whether the focus is on `id` or inside it (B1600).
+pub async fn focus_is_within(id: &str) -> bool {
+    let Some(d) = document() else {
+        return false;
+    };
+    match (d.get_element_by_id(id), d.active_element()) {
+        (Some(w), Some(at)) => w.contains(Some(&at)),
+        _ => false,
+    }
+}
+
 /// Whether a modal dialog (`selector`) is open in the page (B1600).
 pub async fn modal_open(selector: &str) -> bool {
     document()
