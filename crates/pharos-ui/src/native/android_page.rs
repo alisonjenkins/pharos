@@ -1259,6 +1259,18 @@ pub fn dialog_open() -> bool {
     false
 }
 
+/// Whether a modal dialog (`selector`) is open in the page; a failed eval
+/// counts as none, so nothing waits on it for ever (B1600).
+pub async fn modal_open(selector: &str) -> bool {
+    page_eval(&format!(
+        "return !!document.querySelector({});",
+        js_str(selector)
+    ))
+    .join::<bool>()
+    .await
+    .unwrap_or(false)
+}
+
 pub struct ModalHold;
 
 impl ModalHold {

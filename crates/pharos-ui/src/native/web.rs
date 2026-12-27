@@ -2660,6 +2660,13 @@ impl Drop for ModalHold {
     }
 }
 
+/// Whether a modal dialog (`selector`) is open in the page (B1600).
+pub async fn modal_open(selector: &str) -> bool {
+    document()
+        .and_then(|d| d.query_selector(selector).ok().flatten())
+        .is_some()
+}
+
 /// Whether a dialog is open in the page, other than the key help.
 pub fn dialog_open() -> bool {
     document()
