@@ -310,7 +310,15 @@ test.describe("Android TV remote (B1332)", () => {
     });
     const api = await signIn(page, request);
     await openPlayer(page, api);
-    // A stand-in decode error on the playing element, as a broken file gives.
+    // A dialog open as the panel comes keeps the focus until it closes: a
+    // stand-in modal, then a stand-in decode error on the playing element,
+    // as a broken file gives.
+    await page.evaluate(() => {
+      const d = document.createElement("div");
+      d.id = "pw-stand-in-dialog";
+      d.setAttribute("aria-modal", "true");
+      document.body.append(d);
+    });
     await page.evaluate(() => {
       const v = document.getElementById("pharos-video") as HTMLVideoElement;
       Object.defineProperty(v, "error", {
@@ -322,6 +330,13 @@ test.describe("Android TV remote (B1332)", () => {
     const panel = page.locator(".pharos-playback-failure");
     await expect(panel, "the failure panel shows").toBeVisible({ timeout: 30_000 });
     const lead = ".pharos-playback-failure-skip, .pharos-playback-failure-retry";
+    await expect
+      .poll(() => lines.some((l) => l.includes("outcome=waiting reason=dialog_open")), {
+        message: "the panel waits on the open dialog",
+      })
+      .toBe(true);
+    expect(await focusMatches(page, lead), `the dialog keeps the focus: ${await focused(page)}`).toBe(false);
+    await page.evaluate(() => document.getElementById("pw-stand-in-dialog")?.remove());
     await expect
       .poll(() => focusMatches(page, lead), { message: "the panel's leading button takes the focus" })
       .toBe(true);
