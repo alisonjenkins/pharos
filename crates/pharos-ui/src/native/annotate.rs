@@ -298,9 +298,55 @@ pub fn when_label(ms: i64) -> String {
     crate::views::admin::date_label(ms.div_euclid(1000))
 }
 
+/// Where the reader keeps its device copy.
+pub const READER_CACHE_KEY: &str = "pharos.annotations.reader";
+/// Where the audiobook controls keep theirs.
+pub const AUDIOBOOK_CACHE_KEY: &str = "pharos.annotations.audiobook";
+
+/// Whose a device copy is: the account and the server it was loaded from. A
+/// copy is shown only to the scope that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheScope {
+    pub server: String,
+    pub user: String,
+}
+
+/// The scope for `user` on `server`; none with nobody confirmed signed in,
+/// when no device copy is read or written.
+pub fn cache_scope(server: String, user: Option<String>) -> Option<CacheScope> {
+    let user = user.filter(|u| !u.is_empty())?;
+    Some(CacheScope { server, user })
+}
+
+/// The account signed in now: the server and the user.
+pub fn current_scope() -> Option<CacheScope> {
+    cache_scope(platform::link_origin(), super::offline_video::last_user())
+}
+
+/// Whether an answer to a call sent as `asked` may be written to the device
+/// while `now` is signed in.
+pub fn may_cache<'a>(
+    asked: Option<&'a CacheScope>,
+    now: Option<&CacheScope>,
+) -> Option<&'a CacheScope> {
+    asked.filter(|a| Some(*a) == now)
+}
+
+/// Drops every device copy, as signing out forgets what is kept.
+pub fn forget_cache() {
+    for key in [READER_CACHE_KEY, AUDIOBOOK_CACHE_KEY] {
+        if let Err(e) = platform::store_theme(key, "") {
+            platform::warn(&format!(
+                "pharos: annotation cache clear failed key={key} error={e}"
+            ));
+        }
+    }
+}
+
 /// The device copy of a list, for showing it with no connection.
 #[derive(Debug, Serialize, Deserialize)]
 struct Cached {
+    scope: CacheScope,
     item: String,
     list: Vec<CachedAnnotation>,
 }
@@ -324,9 +370,10 @@ struct CachedAnnotation {
 }
 
 /// `list` (in reading order, at most [`CACHE_CAP`]) as the text kept on the
-/// device for `item`.
-pub fn cache_text(item: ItemRef, list: &[Annotation]) -> String {
+/// device for `scope`'s `item`.
+pub fn cache_text(scope: &CacheScope, item: ItemRef, list: &[Annotation]) -> String {
     let cached = Cached {
+        scope: scope.clone(),
         item: item.to_string(),
         list: list
             .iter()
@@ -353,11 +400,11 @@ pub fn cache_text(item: ItemRef, list: &[Annotation]) -> String {
     serde_json::to_string(&cached).unwrap_or_default()
 }
 
-/// The list kept for `item`, if the text holds one for it. An entry of a
-/// kind or place this version does not know is left out.
-pub fn from_cache(text: &str, item: ItemRef) -> Option<Vec<Annotation>> {
+/// The list kept for `scope`'s `item`, if the text holds one for both. An
+/// entry of a kind or place this version does not know is left out.
+pub fn from_cache(text: &str, scope: &CacheScope, item: ItemRef) -> Option<Vec<Annotation>> {
     let cached: Cached = serde_json::from_str(text).ok()?;
-    if cached.item != item.to_string() {
+    if cached.scope != *scope || cached.item != item.to_string() {
         return None;
     }
     let mut list: Vec<Annotation> = cached
@@ -393,6 +440,79 @@ pub fn from_cache(text: &str, item: ItemRef) -> Option<Vec<Annotation>> {
     Some(list)
 }
 
+/// Whether a list asked for when `asked_at` changes had been stored is
+/// older than what is now held: showing it would undo the later change.
+pub fn overtaken(asked_at: u64, changes: u64) -> bool {
+    asked_at != changes
+}
+
+/// Whether a list held for `held` may be shown or changed while `now` is
+/// signed in: only by the account, on the server, it was loaded for. A list
+/// held for nobody is never shown.
+pub fn owned_by(held: Option<&CacheScope>, now: Option<&CacheScope>) -> bool {
+    held.is_some() && held == now
+}
+
+/// What a list held for `held` becomes once `now` is signed in: `None` while
+/// it is still theirs, else `now`'s device copy (from `device_text`, the
+/// key's stored text) or nothing, and whether that is a device copy. The
+/// list held before is never carried over.
+pub fn reowned(
+    held: Option<&CacheScope>,
+    now: Option<&CacheScope>,
+    device_text: Option<&str>,
+    item: ItemRef,
+) -> Option<(Vec<Annotation>, bool)> {
+    if held == now {
+        return None;
+    }
+    let copy = now.and_then(|scope| from_cache(device_text?, scope, item));
+    let stale = copy.is_some();
+    Some((copy.unwrap_or_default(), stale))
+}
+
+/// Why a held list was reset, for its log line.
+pub fn reowned_reason(held: Option<&CacheScope>, now: Option<&CacheScope>) -> &'static str {
+    match (held, now) {
+        (_, None) => "signed_out",
+        (None, Some(_)) => "account_known",
+        (Some(h), Some(n)) if h.server != n.server => "server_changed",
+        _ => "account_changed",
+    }
+}
+
+/// Waits between asks while the signed-in account is not known yet.
+pub const OWNER_WAIT_MS: u32 = 500;
+/// How many waits a load makes for it (a minute) before it gives up until
+/// the connection next changes.
+pub const OWNER_WAIT_TRIES: u32 = 120;
+
+/// Waits for the account a list is to be loaded for: a first sign-in learns
+/// who it is after the page opens. Asks `now` before each wait, while
+/// `still` holds, at most `tries` times. The account and the waits it took,
+/// or the waits made once `still` failed or the tries ran out.
+pub async fn wait_for_owner<F: std::future::Future<Output = ()>>(
+    mut now: impl FnMut() -> Option<CacheScope>,
+    mut still: impl FnMut() -> bool,
+    mut sleep: impl FnMut(u32) -> F,
+    tries: u32,
+) -> Result<(CacheScope, u32), u32> {
+    let mut waits = 0;
+    loop {
+        if !still() {
+            return Err(waits);
+        }
+        if let Some(scope) = now() {
+            return Ok((scope, waits));
+        }
+        if waits >= tries {
+            return Err(waits);
+        }
+        sleep(OWNER_WAIT_MS).await;
+        waits += 1;
+    }
+}
+
 /// Logs one call's end: `info` on success, `warn` on anything else.
 pub fn note_log(
     action: Action,
@@ -412,6 +532,11 @@ pub fn note_log(
 /// A user's bookmarks, highlights and notes on one item (a book, or an
 /// audiobook's track), and the calls that change them. Every field is a
 /// signal (or plain data), so it is `Copy`.
+///
+/// The list is the account's it was loaded for ([`owned_by`]): a screen kept
+/// open across a sign-out, a sign-in as someone else or a change of server
+/// shows nothing of the account before, and [`Self::own`] swaps in the new
+/// account's device copy and asks again.
 #[derive(Clone, Copy)]
 pub struct Notes {
     /// The call's `ui_route`, and the device copy's key.
@@ -423,13 +548,21 @@ pub struct Notes {
     offline_now: fn() -> bool,
     pub id: ItemRef,
     api: Signal<Option<NativeApi>>,
-    pub list: Signal<Vec<Annotation>>,
+    /// Read through [`Self::shown`], which checks [`Self::owner`].
+    list: Signal<Vec<Annotation>>,
+    /// Whose `list` is: the account and server it was loaded for.
+    owner: Signal<Option<CacheScope>>,
     /// The list is the device's copy: the server could not be asked.
     pub stale: Signal<bool>,
     /// The last call's failure, shown as an alert.
     pub problem: Signal<Option<String>>,
     pub busy: Signal<bool>,
     loaded: Signal<bool>,
+    /// Counts loads started: an older one's answer is not shown.
+    ticket: Signal<u64>,
+    /// Counts stored adds, edits and removes: a list asked for before the
+    /// latest one is out of date ([`overtaken`]).
+    changes: Signal<u64>,
 }
 
 impl Notes {
@@ -443,11 +576,10 @@ impl Notes {
         offline_now: fn() -> bool,
     ) -> Self {
         let api = ctx.api;
-        let cached = platform::stored_theme(key)
-            .ok()
-            .flatten()
-            .and_then(|text| from_cache(&text, id));
-        let stale = cached.is_some();
+        let owner = current_scope();
+        let text = platform::stored_theme(key).ok().flatten();
+        let (cached, stale) =
+            reowned(None, owner.as_ref(), text.as_deref(), id).unwrap_or_default();
         Self {
             route,
             key,
@@ -455,11 +587,25 @@ impl Notes {
             offline_now,
             id,
             api,
-            list: Signal::new(cached.unwrap_or_default()),
+            list: Signal::new(cached),
+            owner: Signal::new(owner),
             stale: Signal::new(stale),
             problem: Signal::new(None),
             busy: Signal::new(false),
             loaded: Signal::new(false),
+            ticket: Signal::new(0),
+            changes: Signal::new(0),
+        }
+    }
+
+    /// The list, while it is the signed-in account's; else nothing.
+    /// Subscribes.
+    pub fn shown(&self) -> Vec<Annotation> {
+        let list = self.list.read();
+        if owned_by(self.owner.read().as_ref(), current_scope().as_ref()) {
+            list.clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -475,13 +621,56 @@ impl Notes {
         self.api.peek().clone()
     }
 
-    /// Keeps `list` as the shown and the device's copy.
-    fn set(mut self, list: Vec<Annotation>) {
-        if let Err(e) = platform::store_theme(self.key, &cache_text(self.id, &list)) {
-            platform::warn(&format!(
-                "pharos: annotation cache write failed item={} error={e}",
-                self.id
+    /// Ties the list to who is signed in now, and returns them. When that
+    /// is not who it was loaded for, the list held is dropped for the new
+    /// account's device copy (or nothing), and is to be asked for again.
+    /// Call when the connection changes, and before any call.
+    pub fn own(mut self) -> Option<CacheScope> {
+        let now = current_scope();
+        let held = self.owner.peek().clone();
+        let text = platform::stored_theme(self.key).ok().flatten();
+        if let Some((list, stale)) = reowned(held.as_ref(), now.as_ref(), text.as_deref(), self.id)
+        {
+            platform::info(&format!(
+                "pharos: annotation owner item={} verdict=reset reason={} dropped={} from_device={}",
+                self.id,
+                reowned_reason(held.as_ref(), now.as_ref()),
+                self.list.peek().len(),
+                list.len()
             ));
+            self.list.set(list);
+            self.stale.set(stale);
+            self.problem.set(None);
+            self.owner.set(now.clone());
+            // A load in flight was for the account before: ask again.
+            self.loaded.set(false);
+            self.ticket += 1;
+        }
+        now
+    }
+
+    /// Whether the list is still `asked`'s, the account a call was sent as.
+    fn still_owned(&self, asked: &CacheScope) -> bool {
+        self.owner.peek().as_ref() == Some(asked) && current_scope().as_ref() == Some(asked)
+    }
+
+    /// Keeps `list` as the shown copy, and as the device's while the
+    /// account that asked for it is still the one signed in.
+    fn set(mut self, list: Vec<Annotation>, asked: &CacheScope) {
+        match may_cache(Some(asked), current_scope().as_ref()) {
+            Some(scope) => {
+                let text = cache_text(scope, self.id, &list);
+                if let Err(e) = platform::store_theme(self.key, &text) {
+                    platform::warn(&format!(
+                        "pharos: annotation cache write failed item={} error={e}",
+                        self.id
+                    ));
+                }
+            }
+            None => platform::info(&format!(
+                "pharos: annotation cache item={} verdict=not_written reason=account_changed",
+                self.id,
+            )),
         }
         self.list.set(list);
     }
@@ -491,12 +680,55 @@ impl Notes {
         self.problem.set(Some(problem(action, e)));
     }
 
-    /// Asks the server for the list, once the connection is up.
+    /// The account a change is to be sent as, or a problem shown when none
+    /// is known yet.
+    fn sender(mut self, action: Action, kind: Option<AnnotationKind>) -> Option<CacheScope> {
+        let asked = self.own();
+        if asked.is_none() {
+            note_log(
+                action,
+                self.id,
+                kind,
+                Outcome::Invalid,
+                "not_sent reason=no_signed_in_user",
+            );
+            self.problem.set(Some(
+                "Your account is still being checked; try again in a moment.".to_owned(),
+            ));
+        }
+        asked
+    }
+
+    /// A change stored as `asked` after the account changed is not put on
+    /// the new account's list.
+    fn stored_elsewhere(
+        &self,
+        action: Action,
+        kind: Option<AnnotationKind>,
+        asked: &CacheScope,
+        id: u64,
+    ) -> bool {
+        if self.still_owned(asked) {
+            return false;
+        }
+        note_log(
+            action,
+            self.id,
+            kind,
+            Outcome::Ok,
+            &format!("id={id} shown=no reason=account_changed"),
+        );
+        true
+    }
+
+    /// Asks the server for the list, once the connection is up and the
+    /// signed-in account is known; it waits for that (a first sign-in
+    /// learns it after the page opens).
     pub fn load(mut self) {
         if *self.loaded.peek() {
             return;
         }
-        let Some(api) = self.api() else {
+        if self.api().is_none() {
             note_log(
                 Action::Load,
                 self.id,
@@ -505,29 +737,123 @@ impl Notes {
                 "no connection; showing the device copy",
             );
             return;
-        };
+        }
         self.loaded.set(true);
+        self.ticket += 1;
+        let mine = *self.ticket.peek();
         spawn(async move {
-            let ui = call(self.route, Action::Load.ui_action());
-            match api.annotations(&ui, self.id).await {
-                Ok(mut list) => {
-                    sort_reading_order(&mut list);
+            let current = move || *self.ticket.peek() == mine;
+            let asked = match self.own() {
+                Some(asked) => asked,
+                None => {
                     note_log(
                         Action::Load,
                         self.id,
                         None,
-                        Outcome::Ok,
-                        &format!("held={}", list.len()),
+                        Outcome::Offline,
+                        "deferred reason=no_signed_in_user",
                     );
-                    self.stale.set(false);
-                    self.problem.set(None);
-                    self.set(list);
+                    let still = move || current() && self.api().is_some();
+                    match wait_for_owner(current_scope, still, platform::sleep_ms, OWNER_WAIT_TRIES)
+                        .await
+                    {
+                        Ok((asked, waits)) => {
+                            platform::info(&format!(
+                                "pharos: annotation owner item={} verdict=known waits={waits}",
+                                self.id
+                            ));
+                            // Its device copy shows while the server is asked.
+                            self.own();
+                            asked
+                        }
+                        Err(waits) => {
+                            if current() {
+                                self.loaded.set(false);
+                                note_log(
+                                    Action::Load,
+                                    self.id,
+                                    None,
+                                    Outcome::Offline,
+                                    &format!("gave_up reason=no_signed_in_user waits={waits}"),
+                                );
+                            }
+                            return;
+                        }
+                    }
                 }
-                Err(e) => {
+            };
+            // A reset by `own` above cleared the flag and moved the ticket:
+            // this task is the load for the account now known.
+            self.loaded.set(true);
+            let mine = *self.ticket.peek();
+            let current = move || *self.ticket.peek() == mine;
+            let Some(api) = self.api() else {
+                if current() {
                     self.loaded.set(false);
-                    self.stale.set(true);
-                    self.fail(Action::Load, None, &e);
                 }
+                return;
+            };
+            let ui = call(self.route, Action::Load.ui_action());
+            loop {
+                let asked_at = *self.changes.peek();
+                let answer = api.annotations(&ui, self.id).await;
+                let dropped = if !current() {
+                    Some("superseded")
+                } else if !self.still_owned(&asked) {
+                    Some("account_changed")
+                } else {
+                    None
+                };
+                if let Some(why) = dropped {
+                    // Asked by a load since, or for the account before.
+                    let outcome = match &answer {
+                        Ok(_) => Outcome::Ok,
+                        Err(e) => Outcome::of(e),
+                    };
+                    note_log(
+                        Action::Load,
+                        self.id,
+                        None,
+                        outcome,
+                        &format!("dropped={why}"),
+                    );
+                    break;
+                }
+                match answer {
+                    Ok(mut list) => {
+                        if overtaken(asked_at, *self.changes.peek()) {
+                            // Older than a change made meanwhile: ask again.
+                            note_log(
+                                Action::Load,
+                                self.id,
+                                None,
+                                Outcome::Ok,
+                                &format!(
+                                    "dropped=overtaken asked_at={asked_at} changes={}",
+                                    *self.changes.peek()
+                                ),
+                            );
+                            continue;
+                        }
+                        sort_reading_order(&mut list);
+                        note_log(
+                            Action::Load,
+                            self.id,
+                            None,
+                            Outcome::Ok,
+                            &format!("held={}", list.len()),
+                        );
+                        self.stale.set(false);
+                        self.problem.set(None);
+                        self.set(list, &asked);
+                    }
+                    Err(e) => {
+                        self.loaded.set(false);
+                        self.stale.set(true);
+                        self.fail(Action::Load, None, &e);
+                    }
+                }
+                break;
             }
         });
     }
@@ -546,6 +872,9 @@ impl Notes {
             self.problem.set(Some(NEEDS_CONNECTION.to_owned()));
             return;
         };
+        let Some(asked) = self.sender(Action::Add, kind) else {
+            return;
+        };
         self.busy.set(true);
         spawn(async move {
             let ui = call(self.route, Action::Add.ui_action());
@@ -553,6 +882,10 @@ impl Notes {
             self.busy.set(false);
             match answer {
                 Ok(stored) => {
+                    if self.stored_elsewhere(Action::Add, kind, &asked, stored.id) {
+                        done();
+                        return;
+                    }
                     note_log(
                         Action::Add,
                         self.id,
@@ -568,7 +901,8 @@ impl Notes {
                     self.problem.set(None);
                     let mut list = self.list.peek().clone();
                     upsert(&mut list, stored);
-                    self.set(list);
+                    self.changes += 1;
+                    self.set(list, &asked);
                     done();
                 }
                 Err(e) => self.fail(Action::Add, kind, &e),
@@ -595,6 +929,9 @@ impl Notes {
                 .set(Some("Saving a note needs the connection.".to_owned()));
             return;
         };
+        let Some(asked) = self.sender(Action::Edit, kind) else {
+            return;
+        };
         self.busy.set(true);
         spawn(async move {
             let ui = call(self.route, Action::Edit.ui_action());
@@ -602,6 +939,10 @@ impl Notes {
             self.busy.set(false);
             match answer {
                 Ok(stored) => {
+                    if self.stored_elsewhere(Action::Edit, kind, &asked, annotation) {
+                        done();
+                        return;
+                    }
                     note_log(
                         Action::Edit,
                         self.id,
@@ -612,7 +953,8 @@ impl Notes {
                     self.problem.set(None);
                     let mut list = self.list.peek().clone();
                     upsert(&mut list, stored);
-                    self.set(list);
+                    self.changes += 1;
+                    self.set(list, &asked);
                     done();
                 }
                 Err(e) => self.fail(Action::Edit, kind, &e),
@@ -639,6 +981,9 @@ impl Notes {
                 .set(Some("Removing needs the connection.".to_owned()));
             return;
         };
+        let Some(asked) = self.sender(Action::Remove, kind) else {
+            return;
+        };
         self.busy.set(true);
         spawn(async move {
             let ui = call(self.route, Action::Remove.ui_action());
@@ -646,6 +991,9 @@ impl Notes {
             self.busy.set(false);
             match answer {
                 Ok(()) => {
+                    if self.stored_elsewhere(Action::Remove, kind, &asked, annotation) {
+                        return;
+                    }
                     note_log(
                         Action::Remove,
                         self.id,
@@ -656,7 +1004,8 @@ impl Notes {
                     self.problem.set(None);
                     let mut list = self.list.peek().clone();
                     remove(&mut list, annotation);
-                    self.set(list);
+                    self.changes += 1;
+                    self.set(list, &asked);
                 }
                 Err(e) => self.fail(Action::Remove, kind, &e),
             }
@@ -855,15 +1204,156 @@ mod tests {
         a.quote = "Synthetic quote".into();
         a.note = "Synthetic note".into();
         let list = vec![a, timed(2, 500)];
-        let text = cache_text(ItemRef::Real(7), &list);
-        assert_eq!(from_cache(&text, ItemRef::Real(7)).unwrap(), list);
-        assert_eq!(from_cache(&text, ItemRef::Real(8)), None);
-        assert_eq!(from_cache("not json", ItemRef::Real(7)), None);
+        let s = scope("s", "synthetic-a");
+        let text = cache_text(&s, ItemRef::Real(7), &list);
+        assert_eq!(from_cache(&text, &s, ItemRef::Real(7)).unwrap(), list);
+        assert_eq!(from_cache(&text, &s, ItemRef::Real(8)), None);
+        assert_eq!(from_cache("not json", &s, ItemRef::Real(7)), None);
         let many: Vec<_> = (0..CACHE_CAP as u64 + 50)
             .map(|i| at(i, &format!("epub1:0:{i}"), 0))
             .collect();
-        let back = from_cache(&cache_text(ItemRef::Real(7), &many), ItemRef::Real(7)).unwrap();
+        let text = cache_text(&s, ItemRef::Real(7), &many);
+        let back = from_cache(&text, &s, ItemRef::Real(7)).unwrap();
         assert_eq!(back.len(), CACHE_CAP);
+    }
+
+    fn scope(server: &str, user: &str) -> CacheScope {
+        CacheScope {
+            server: server.into(),
+            user: user.into(),
+        }
+    }
+
+    #[test]
+    fn a_device_copy_is_only_its_own_accounts_and_servers() {
+        let mine = scope("https://one.example", "synthetic-a");
+        let item = ItemRef::Real(7);
+        let mut quoted = at(1, "epub1:0:1", 0);
+        quoted.quote = "Synthetic quote".into();
+        let text = cache_text(&mine, item, &[quoted]);
+        assert_eq!(from_cache(&text, &mine, item).map(|l| l.len()), Some(1));
+        for other in [
+            scope("https://one.example", "synthetic-b"),
+            scope("https://two.example", "synthetic-a"),
+        ] {
+            assert_eq!(from_cache(&text, &other, item), None, "{other:?}");
+        }
+        assert_eq!(from_cache(&text, &mine, ItemRef::Real(8)), None);
+        // A record with no scope (written before there was one) is nobody's.
+        assert_eq!(from_cache(r#"{"item":"7","list":[]}"#, &mine, item), None);
+    }
+
+    #[test]
+    fn nothing_is_cached_without_the_account_that_asked() {
+        let a = scope("s", "synthetic-a");
+        let b = scope("s", "synthetic-b");
+        assert_eq!(cache_scope("s".into(), None), None);
+        assert_eq!(cache_scope("s".into(), Some(String::new())), None);
+        assert_eq!(
+            cache_scope("s".into(), Some("synthetic-a".into())),
+            Some(a.clone())
+        );
+        assert_eq!(may_cache(Some(&a), Some(&a)), Some(&a));
+        assert_eq!(may_cache(Some(&a), Some(&b)), None);
+        assert_eq!(may_cache(Some(&a), None), None);
+        assert_eq!(may_cache(None, Some(&a)), None);
+    }
+
+    #[test]
+    fn a_list_is_shown_only_to_the_account_it_was_loaded_for() {
+        let a = scope("https://one.example", "synthetic-a");
+        let b = scope("https://one.example", "synthetic-b");
+        let a_elsewhere = scope("https://two.example", "synthetic-a");
+        assert!(owned_by(Some(&a), Some(&a)));
+        assert!(!owned_by(Some(&a), Some(&b)));
+        assert!(!owned_by(Some(&a), Some(&a_elsewhere)));
+        assert!(!owned_by(Some(&a), None));
+        assert!(!owned_by(None, None));
+        assert!(!owned_by(None, Some(&a)));
+    }
+
+    #[test]
+    fn a_change_of_account_drops_the_list_for_the_new_ones_copy() {
+        let item = ItemRef::Real(7);
+        let a = scope("https://one.example", "synthetic-a");
+        let b = scope("https://one.example", "synthetic-b");
+        let b_copy = cache_text(&b, item, &[at(2, "b", 1)]);
+        let a_copy = cache_text(&a, item, &[at(1, "a", 1)]);
+        // Still theirs: kept as it is.
+        assert_eq!(reowned(Some(&a), Some(&a), Some(&a_copy), item), None);
+        assert_eq!(reowned(None, None, None, item), None);
+        // Someone else signed in: their copy, never the one before.
+        assert_eq!(
+            reowned(Some(&a), Some(&b), Some(&b_copy), item),
+            Some((vec![at(2, "b", 1)], true))
+        );
+        // The device holds the account before's copy: nothing is shown.
+        assert_eq!(
+            reowned(Some(&a), Some(&b), Some(&a_copy), item),
+            Some((Vec::new(), false))
+        );
+        // Signed out: nothing.
+        assert_eq!(
+            reowned(Some(&a), None, Some(&a_copy), item),
+            Some((Vec::new(), false))
+        );
+        // Known at last (a first sign-in): theirs.
+        assert_eq!(
+            reowned(None, Some(&a), Some(&a_copy), item),
+            Some((vec![at(1, "a", 1)], true))
+        );
+        assert_eq!(reowned_reason(Some(&a), None), "signed_out");
+        assert_eq!(reowned_reason(None, Some(&a)), "account_known");
+        assert_eq!(reowned_reason(Some(&a), Some(&b)), "account_changed");
+        let elsewhere = scope("https://two.example", "synthetic-a");
+        assert_eq!(reowned_reason(Some(&a), Some(&elsewhere)), "server_changed");
+    }
+
+    #[test]
+    fn a_first_sign_in_waits_for_the_account_then_caches_under_it() {
+        use futures_util::FutureExt as _;
+        use std::cell::Cell;
+        let a = scope("https://one.example", "synthetic-a");
+        // Unknown for the first two asks, as a sign-in straight into
+        // /read/{id} is until `me` answers.
+        let asks = Cell::new(0u32);
+        let slept = Cell::new(0u32);
+        let now = || {
+            asks.set(asks.get() + 1);
+            (asks.get() > 2).then(|| a.clone())
+        };
+        let waited = wait_for_owner(
+            now,
+            || true,
+            |_| {
+                slept.set(slept.get() + 1);
+                async {}
+            },
+            OWNER_WAIT_TRIES,
+        )
+        .now_or_never()
+        .expect("ready");
+        assert_eq!(waited, Ok((a.clone(), 2)));
+        assert_eq!(slept.get(), 2);
+        // The list asked for as them is written to the device.
+        let (asked, _) = waited.unwrap();
+        assert_eq!(may_cache(Some(&asked), Some(&a)), Some(&asked));
+
+        // It stops once the load is no longer wanted, or the tries run out.
+        let gone = wait_for_owner(|| None, || false, |_| async {}, OWNER_WAIT_TRIES)
+            .now_or_never()
+            .expect("ready");
+        assert_eq!(gone, Err(0));
+        let never = wait_for_owner(|| None, || true, |_| async {}, 3)
+            .now_or_never()
+            .expect("ready");
+        assert_eq!(never, Err(3));
+    }
+
+    #[test]
+    fn a_list_asked_before_a_change_is_overtaken() {
+        assert!(!overtaken(0, 0));
+        assert!(overtaken(0, 1));
     }
 
     #[test]

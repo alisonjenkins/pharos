@@ -1473,6 +1473,7 @@ fn park_ended(end: &SessionEnded) {
 /// Returns [`restart_warning`] for what happened to the token.
 fn tear_down_session(end: SessionEnded) -> Option<String> {
     forget_pref();
+    super::annotate::forget_cache();
     let Some(token) = end.token.and_then(|t| t.0) else {
         super::platform::info("pharos: token forget verdict=none reason=no_session_token");
         return None;
@@ -1600,6 +1601,7 @@ pub fn forget_user() {
     let end = fence_signed_out(false);
     park_ended(&end);
     forget_pref();
+    super::annotate::forget_cache();
 }
 
 fn forget_pref() {
