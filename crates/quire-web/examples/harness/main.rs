@@ -18,6 +18,7 @@ use wasm_bindgen::prelude::*;
 
 thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+    static SECOND: RefCell<Option<View>> = const { RefCell::new(None) };
 }
 
 fn view() -> View {
@@ -193,6 +194,48 @@ pub async fn mount(font_px: f64) -> Result<(), JsValue> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A second view in a host of its own, beside the one [`mount`] made, so a
+/// script can check that one view's teardown leaves the other's marks.
+#[wasm_bindgen]
+pub async fn mount_second() -> Result<(), JsValue> {
+    let doc = web_sys::window().unwrap().document().unwrap();
+    let host = doc.create_element("div")?;
+    host.set_attribute("style", "width:400px;height:300px")?;
+    doc.body().unwrap().append_child(&host)?;
+    let book = Rc::new(Publication::open_epub(book(1)).map_err(|e| e.to_string())?);
+    let v = View::mount(&host, book, Settings::default()).map_err(|e| e.to_string())?;
+    v.open(0, Start::Beginning)
+        .await
+        .map_err(|e| e.to_string())?;
+    SECOND.with(|cell| *cell.borrow_mut() = Some(v));
+    Ok(())
+}
+
+/// Marks the start of the first section in the first or the second view.
+#[wasm_bindgen]
+pub fn mark(second: bool) -> bool {
+    let v = if second {
+        SECOND.with(|v| v.borrow().clone()).expect("mounted")
+    } else {
+        view()
+    };
+    let at = |offset| Locator { spine: 0, offset };
+    v.set_marks(vec![(at(0), at(20))])
+}
+
+/// Unmounts the first or the second view, leaving its handle held.
+#[wasm_bindgen]
+pub fn unmount(second: bool) {
+    if second {
+        SECOND
+            .with(|v| v.borrow().clone())
+            .expect("mounted")
+            .unmount();
+    } else {
+        view().unmount();
+    }
 }
 
 #[wasm_bindgen]
