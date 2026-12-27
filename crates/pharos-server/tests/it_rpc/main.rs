@@ -10,6 +10,7 @@ mod common;
 mod store_calls;
 
 mod annotations;
+mod annotations_rest;
 mod avatar;
 mod bootstrap;
 mod client;
