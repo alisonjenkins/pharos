@@ -73,7 +73,8 @@ async fn channel_image_primary(
     .await
     {
         Ok(user) => user,
-        Err(detail) => {
+        Err(crate::api::jellyfin::BearerFailure::Denied(e)) => return e.error_response(),
+        Err(crate::api::jellyfin::BearerFailure::Unavailable(detail)) => {
             metrics::counter!("pharos_live_tv_logo_unchecked_total").increment(1);
             tracing::warn!(
                 channel = %id,
