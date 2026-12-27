@@ -440,6 +440,11 @@ pub fn dialog_open() -> bool {
     false
 }
 
+/// No page off the web: no dialog is ever open.
+pub async fn modal_open(_selector: &str) -> bool {
+    false
+}
+
 /// There is no page to make inert off the web.
 pub struct ModalHold;
 
