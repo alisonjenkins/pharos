@@ -984,6 +984,7 @@ pub fn place_label(spot: super::annotate::Spot, toc: &[TocRow]) -> String {
         ),
         Spot::Page(p) => format!("Page {}", p.page()),
         Spot::Time(ms) => super::playback::clock(ms),
+        Spot::Kobo => "From the Kobo".to_owned(),
         Spot::Other => "Another reader's place".to_owned(),
     }
 }
@@ -2059,5 +2060,6 @@ mod tests {
             "Page 7"
         );
         assert_eq!(place_label(Spot::Time(61_000), &[]), "1:01");
+        assert_eq!(place_label(Spot::Kobo, &[]), "From the Kobo");
     }
 }

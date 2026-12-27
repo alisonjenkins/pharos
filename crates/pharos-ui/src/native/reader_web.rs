@@ -1241,7 +1241,15 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let core = use_hook(|| Rc::new(RefCell::new(None::<Rc<Core>>)));
     let started = use_hook(|| Rc::new(Cell::new(false)));
     let outbox = use_context::<OutboxCtx>().0;
-    let notes = use_hook(|| Notes::new(id, &ctx, "read", annotate::READER_CACHE_KEY, kept_web::is_offline));
+    let notes = use_hook(|| {
+        Notes::new(
+            id,
+            &ctx,
+            "read",
+            annotate::READER_CACHE_KEY,
+            kept_web::is_offline,
+        )
+    });
     let selection = use_signal(|| None::<Selected>);
     let mut draft = use_signal(|| None::<Draft>);
     let mut query = use_signal(String::new);
@@ -1977,10 +1985,14 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
             .filter(|a| a.kind != AnnotationKind::Bookmark && fits(a))
             .map(row)
             .collect();
-        let elsewhere = list.iter().filter(|a| !fits(a)).count();
-        (bookmarks, marked, elsewhere)
+        // Made on the Kobo (V1589): listed, with no jump, since its places
+        // are the Kobo reader's own.
+        let kobo = |a: &Annotation| annotate::spot(a) == annotate::Spot::Kobo;
+        let from_kobo: Vec<_> = list.iter().filter(|a| kobo(a)).map(row).collect();
+        let elsewhere = list.iter().filter(|a| !fits(a) && !kobo(a)).count();
+        (bookmarks, marked, from_kobo, elsewhere)
     };
-    let (bookmarks, marked, elsewhere) = shown_notes;
+    let (bookmarks, marked, from_kobo, elsewhere) = shown_notes;
     let selected = selection.read().clone();
     let problem = notes.problem.read().clone();
     let stale = *notes.stale.read();
@@ -2356,6 +2368,19 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                         disabled: !online || busy,
                                         onclick: move |_| notes.remove(a.id),
                                         "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !from_kobo.is_empty() {
+                        p { class: "pharos-muted", "From the Kobo" }
+                        ul {
+                            for (a, _locator, place, when) in from_kobo {
+                                li { key: "{a.id}", class: "pharos-reader-note-row",
+                                    span { class: "pharos-muted", "{annotate::kind_title(a.kind)} · {place} · {when}" }
+                                    if !a.note.is_empty() {
+                                        span { class: "pharos-reader-note-text", "{a.note}" }
                                     }
                                 }
                             }
