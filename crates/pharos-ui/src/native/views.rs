@@ -1784,6 +1784,50 @@ pub fn ArtPlaceholder(kind: ItemKind, name: String) -> Element {
 /// The id of a page's main action, focused when the page opens.
 pub const MAIN_ACTION: &str = "pharos-main-action";
 
+/// "Copy link" on a title page: this page's address, for another device or
+/// person, and, where the viewer is part-way through, a link that opens the
+/// player at that point (FR-107). The player offers the link at its time.
+#[component]
+fn CopyTitleLink(id: ItemRef, at_ms: Option<u64>) -> Element {
+    // The TV and phone apps have no page address or clipboard to share.
+    if !platform::can_copy_links() {
+        return rsx! {};
+    }
+    let mut note = use_signal(|| None::<&'static str>);
+    let copy = move |url: String, scope: &'static str| {
+        spawn(async move {
+            let copied = platform::copy_text(&url).await;
+            platform::info(&format!(
+                "pharos: link copy scope={scope} item={id} copied={copied}"
+            ));
+            note.set(Some(if copied {
+                "Link copied"
+            } else {
+                "Could not copy the link"
+            }));
+        });
+    };
+    rsx! {
+        button {
+            class: "pharos-button pharos-button-secondary pharos-copy-link",
+            r#type: "button",
+            onclick: move |_| copy(super::watch_link::title_link(&platform::link_origin(), id), "title"),
+            "Copy link"
+        }
+        if let Some(ms) = at_ms {
+            button {
+                class: "pharos-button pharos-button-secondary pharos-copy-link",
+                r#type: "button",
+                onclick: move |_| copy(super::watch_link::link(&platform::link_origin(), id, ms), "title_at"),
+                "Copy link at {super::playback::clock(ms)}"
+            }
+        }
+        if let Some(note) = note() {
+            span { class: "pharos-muted", role: "status", "{note}" }
+        }
+    }
+}
+
 #[component]
 pub fn TitleView(
     detail: Detail,
@@ -2045,6 +2089,9 @@ pub fn TitleView(
                             Icon { path: ICON_DOWNLOAD }
                             span { class: "pharos-button-label", "Download file" }
                         }
+                    }
+                    if item.kind.playable() && !offline {
+                        CopyTitleLink { id: item.id, at_ms: saved_link_at(item) }
                     }
                     if item.kind.playable() && !offline {
                         WatchedToggle {
@@ -2423,6 +2470,13 @@ fn together_starts(
             "together",
         )]
     }
+}
+
+/// The saved place a "Copy link at" on the title page offers: an
+/// unfinished item's position, a second in or more. Known whether or not the
+/// runtime is (a percentage needs it; a link does not).
+pub fn saved_link_at(item: &Item) -> Option<u64> {
+    (!item.played && item.position_ms >= 1000).then_some(item.position_ms)
 }
 
 /// How far into an unfinished item the user is, 1–99.
@@ -5233,5 +5287,19 @@ mod tests {
         let trail = vec![library(1, LibraryKind::Movies, "Movies")];
         let html = render(move || rsx! { Crumbs { trail: trail.clone() } });
         assert!(!html.contains("pharos-crumbs"), "{html}");
+    }
+
+    #[test]
+    fn the_saved_place_link_needs_no_runtime() {
+        let item = |position_ms, runtime_ms, played| Item {
+            position_ms,
+            runtime_ms,
+            played,
+            ..item(ItemKind::Movie)
+        };
+        assert_eq!(saved_link_at(&item(90_000, 0, false)), Some(90_000));
+        assert_eq!(saved_link_at(&item(90_000, 600_000, false)), Some(90_000));
+        assert_eq!(saved_link_at(&item(90_000, 0, true)), None);
+        assert_eq!(saved_link_at(&item(900, 0, false)), None);
     }
 }

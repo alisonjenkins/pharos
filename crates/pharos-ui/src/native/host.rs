@@ -336,6 +336,11 @@ pub async fn copy_text(_text: &str) -> bool {
     false
 }
 
+/// No clipboard and no page address to share here: Copy link is not offered.
+pub fn can_copy_links() -> bool {
+    false
+}
+
 pub fn exit_page_fullscreen() {}
 
 pub fn leave_fullscreen_on_escape() -> bool {
@@ -636,7 +641,17 @@ pub async fn set_opted_in(_api: &NativeApi, _on: bool) -> Result<(), String> {
     Err("no server to store the choice on".to_owned())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The small store on this thread, so tests read back what was kept.
+    static SMALL_STORE: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 pub fn stored_theme(_key: &str) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    return Ok(SMALL_STORE.with(|s| s.borrow().get(_key).cloned()));
+    #[cfg(not(test))]
     Ok(None)
 }
 
@@ -645,6 +660,8 @@ pub fn apply_tokens(_declarations: &[(String, String)]) -> Result<(), String> {
 }
 
 pub fn store_theme(_key: &str, _value: &str) -> Result<(), String> {
+    #[cfg(test)]
+    SMALL_STORE.with(|s| s.borrow_mut().insert(_key.to_owned(), _value.to_owned()));
     Ok(())
 }
 

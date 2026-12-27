@@ -516,6 +516,9 @@ pub enum Control {
     /// Send the group's invite link: the share sheet where there is one,
     /// else the clipboard (FR-604).
     SendInvite,
+    /// Put a link to this item at this position (ms) on the clipboard: the
+    /// time the button showed when pressed (FR-107).
+    CopyLinkAt(u64),
     /// Open (`true`) or close the video queue (V853).
     ShowQueue(bool),
     /// Something the viewer did in the video queue.
@@ -606,6 +609,9 @@ pub fn WatchView(
     /// while not in one.
     #[props(default)]
     can_start_together: bool,
+    /// Whether "Copy link at" shows: a streamed video has a link to share.
+    #[props(default)]
+    can_copy_link: bool,
     /// The group's invite link, once in a group that has one.
     #[props(default)]
     invite: Option<String>,
@@ -1135,6 +1141,9 @@ pub fn WatchView(
                             span { class: "pharos-control-label", "Watch together" }
                         }
                     }
+                    if can_copy_link {
+                        CopyLinkAt { pos, on_control }
+                    }
                     if let Some(q) = queue.as_ref() {
                         {
                             let (count, open) = (q.entries.len(), q.open);
@@ -1410,6 +1419,23 @@ pub fn WatchView(
                     }
                 }
             }
+        }
+    }
+}
+
+/// "Copy link at 12:34": a link to this item that opens at the current time
+/// (FR-107). Its own component, so the ticking position re-renders only it.
+/// The link carries the time the label shows, read at the press.
+#[component]
+fn CopyLinkAt(pos: Position, on_control: EventHandler<Control>) -> Element {
+    let label = format!("Copy link at {}", super::playback::clock(pos.now()));
+    rsx! {
+        button {
+            class: "pharos-button pharos-button-quiet pharos-copy-link",
+            r#type: "button",
+            title: "Copy a link that opens this at the current time",
+            onclick: move |_| on_control.call(Control::CopyLinkAt(pos.now())),
+            "{label}"
         }
     }
 }
