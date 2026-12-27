@@ -590,7 +590,7 @@ impl UserDataStore for Wrapped {
         user: UserId,
         item: pharos_core::MediaId,
         play: pharos_core::OfflinePlay,
-    ) -> pharos_core::DomainResult<Option<pharos_core::UserItemData>> {
+    ) -> pharos_core::DomainResult<pharos_core::OfflineWrite> {
         self.inner.record_offline_play(user, item, play).await
     }
     async fn set_user_data(

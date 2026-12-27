@@ -1571,7 +1571,9 @@ where
         finished,
         at,
         at_moved: false,
+        record_id: 0,
     };
+    use pharos_core::OfflineWrite::{NotNewer, Repeat, Stored};
     let first = UserDataStore::record_offline_play(
         &store,
         uid,
@@ -1585,7 +1587,7 @@ where
         last_played_at: 1_700_000_200,
         ..Default::default()
     };
-    assert_eq!(first, Some(first_row), "no row yet: the play is the row");
+    assert_eq!(first, Stored(first_row), "no row yet: the play is the row");
     let held = UserItemData {
         play_count: 2,
         last_played_position_ticks: 8_000,
@@ -1603,7 +1605,7 @@ where
                 .await
                 .unwrap();
         assert_eq!(
-            older, None,
+            older, NotNewer,
             "a play at {at} is not newer than the stored one"
         );
     }
@@ -1626,7 +1628,7 @@ where
         last_played_at: 1_700_000_700,
         ..held
     };
-    assert_eq!(kept, Some(kept_row));
+    assert_eq!(kept, Stored(kept_row));
     let done = UserDataStore::record_offline_play(
         &store,
         uid,
@@ -1642,7 +1644,7 @@ where
         last_played_at: 1_700_000_800,
         ..held
     };
-    assert_eq!(done, Some(done_row));
+    assert_eq!(done, Stored(done_row));
     // CR review 15: a finished record put at the server's now, retried on
     // another replica after the first write, is not written over the
     // finished row it left: the play counts once, and the guard is in the
@@ -1659,7 +1661,7 @@ where
     )
     .await
     .unwrap();
-    assert_eq!(retried, None, "a moved retry counted a second play");
+    assert_eq!(retried, NotNewer, "a moved retry counted a second play");
     let watched_again = UserDataStore::record_offline_play(
         &store,
         uid,
@@ -1673,7 +1675,7 @@ where
         last_played_at: 1_700_000_806,
         ..done_row
     };
-    assert_eq!(watched_again, Some(watched_again_row));
+    assert_eq!(watched_again, Stored(watched_again_row));
     UserDataStore::set_user_data(&store, uid, offline_id, done_row)
         .await
         .unwrap();
@@ -1682,6 +1684,79 @@ where
             .await
             .unwrap(),
         done_row
+    );
+
+    // A record with an id (schema 62) is told from its retry by the id the
+    // row keeps, whatever time the retry carries: a finished one put at now
+    // over a finished row is a new play, and its retry, on any replica and at
+    // any later time, is refused as a repeat. Each id is the row's until
+    // another record writes it; the full 64 bits round-trip.
+    let with_id = |position_ticks, finished, at, record_id| pharos_core::OfflinePlay {
+        at_moved: true,
+        record_id,
+        ..offline(position_ticks, finished, at)
+    };
+    let again = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(0, true, 1_700_000_900, 77),
+    )
+    .await
+    .unwrap();
+    let again_row = UserItemData {
+        play_count: 4,
+        last_played_at: 1_700_000_900,
+        ..done_row
+    };
+    assert_eq!(again, Stored(again_row), "a second watch with an id counts");
+    for at in [1_700_000_900, 1_700_000_905] {
+        let retry =
+            UserDataStore::record_offline_play(&store, uid, offline_id, with_id(0, true, at, 77))
+                .await
+                .unwrap();
+        assert_eq!(retry, Repeat, "the retry at {at} counted a second play");
+    }
+    for record_id in [78, u64::MAX] {
+        let next = UserDataStore::record_offline_play(
+            &store,
+            uid,
+            offline_id,
+            with_id(
+                4_000,
+                false,
+                1_700_000_910 + i64::from(record_id == u64::MAX),
+                record_id,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(next, Stored(_)), "record {record_id}: {next:?}");
+    }
+    let retry = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(4_000, false, 1_700_000_990, u64::MAX),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry, Repeat, "the full 64 bits are kept");
+    let older = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(4_000, false, 1_700_000_100, 79),
+    )
+    .await
+    .unwrap();
+    assert_eq!(older, NotNewer);
+    assert_eq!(
+        UserDataStore::get_user_data(&store, uid, offline_id)
+            .await
+            .unwrap()
+            .play_count,
+        4
     );
 
     // Folding a copy's row into its item keeps the furthest state of the

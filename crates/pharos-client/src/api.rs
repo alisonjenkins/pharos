@@ -1295,7 +1295,11 @@ impl NativeApi {
     /// told (spec 051 FR-102, ADR-0167): `at_ms` is when it was played, unix
     /// milliseconds on this device's clock. The server keeps it only when it
     /// is newer than the item's last play it holds and answers what it did.
-    /// A server older than schema 54 answers unimplemented.
+    /// `record_id` is the record's own id, the same on every send of it
+    /// ([`crate::offline_progress::PendingPlay::record_id`]), so a retry the
+    /// server already stored is answered `Repeat` and not stored twice (a
+    /// server older than schema 62 ignores it). A server older than schema
+    /// 54 answers unimplemented.
     pub async fn record_progress(
         &self,
         call: &CallInfo,
@@ -1303,6 +1307,7 @@ impl NativeApi {
         position_ms: u64,
         finished: bool,
         at_ms: i64,
+        record_id: u64,
     ) -> Result<crate::offline_progress::Verdict, ClientError> {
         use crate::offline_progress::Verdict;
         use pharos_api::pharos_capnp::{recorded_progress_result, ProgressVerdict as W};
@@ -1314,6 +1319,7 @@ impl NativeApi {
             p.set_position_ms(position_ms);
             p.set_finished(finished);
             p.set_at(at_ms);
+            p.set_record_id(record_id);
         }
         let reply = req.send().promise.await?;
         match reply
@@ -1327,6 +1333,7 @@ impl NativeApi {
                     W::Kept => Verdict::Kept,
                     W::Finished => Verdict::Finished,
                     W::Older => Verdict::Older,
+                    W::Repeat => Verdict::Repeat,
                     W::BelowMinimum => Verdict::BelowMinimum,
                 })
             }

@@ -28,6 +28,22 @@ pub struct PendingPlay {
 }
 
 impl PendingPlay {
+    /// The record's id for `recordProgress`: a hash of everything it holds,
+    /// so every send of one record (a retry after a lost answer, on any
+    /// connection) carries the same id with nothing more to store, and two
+    /// records differ unless they are the same play. FNV-1a, fixed here so
+    /// an app update between two sends keeps the id. Never 0, which means
+    /// "no id" on the wire.
+    pub fn record_id(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let hash = self
+            .line()
+            .bytes()
+            .fold(OFFSET, |h, b| (h ^ u64::from(b)).wrapping_mul(PRIME));
+        hash.max(1)
+    }
+
     fn line(&self) -> String {
         format!(
             "{}\t{}\t{}\t{}\t{}",
@@ -146,6 +162,8 @@ pub enum Verdict {
     Finished,
     Older,
     BelowMinimum,
+    /// The server had already stored this very record (schema 62).
+    Repeat,
 }
 
 impl Verdict {
@@ -155,6 +173,7 @@ impl Verdict {
             Verdict::Finished => "finished",
             Verdict::Older => "older",
             Verdict::BelowMinimum => "below_minimum",
+            Verdict::Repeat => "repeat",
         }
     }
 }
@@ -206,11 +225,16 @@ pub fn next(answer: &Result<Verdict, ClientError>) -> Next {
 }
 
 /// The client log line for one record (spec 051 §Signal): its item, when it
-/// was played, and the verdict or what is done with it.
+/// was played, its id (the server's `offline progress` line carries the same
+/// `record_id`, so the two join), and the verdict or what is done with it.
 pub fn log_line(play: &PendingPlay, verdict: &str) -> String {
     format!(
-        "pharos: offline progress item={} at={} position_ms={} finished={} verdict={verdict}",
-        play.item, play.at_ms, play.position_ms, play.finished
+        "pharos: offline progress item={} at={} position_ms={} finished={} record_id={} verdict={verdict}",
+        play.item,
+        play.at_ms,
+        play.position_ms,
+        play.finished,
+        play.record_id()
     )
 }
 
@@ -227,6 +251,42 @@ mod tests {
             position_ms: 61_000,
             finished: false,
             at_ms,
+        }
+    }
+
+    #[test]
+    fn the_log_line_names_the_record_id_the_server_logs() {
+        let a = play("a", 10);
+        assert!(log_line(&a, "repeat")
+            .ends_with(&format!("record_id={} verdict=repeat", a.record_id())));
+    }
+
+    #[test]
+    fn a_record_keeps_its_id_and_another_record_has_its_own() {
+        let a = play("a", 10);
+        // Fixed: a change to the hash would give an unsent record a new id
+        // across an app update, and its retry would count twice.
+        assert_eq!(a.record_id(), 0x00d4_241a_4768_ba5c);
+        let (back, _) = PendingPlays::parse(&PendingPlays(vec![a.clone()]).encode());
+        assert_eq!(back.all()[0].record_id(), a.record_id());
+        for other in [
+            play("b", 10),
+            play("a", 11),
+            PendingPlay {
+                finished: true,
+                ..play("a", 10)
+            },
+            PendingPlay {
+                position_ms: 61_001,
+                ..play("a", 10)
+            },
+            PendingPlay {
+                user: "u2".into(),
+                ..play("a", 10)
+            },
+        ] {
+            assert_ne!(other.record_id(), a.record_id(), "{other:?}");
+            assert_ne!(other.record_id(), 0);
         }
     }
 
