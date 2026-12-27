@@ -12,7 +12,7 @@ annotation secret(field, param) :Void;
 
 # Bumped when the schema changes; served as ServerInfo.schemaVersion so a client
 # can tell which methods a server knows (FR-009).
-const schemaVersion :UInt32 = 56;
+const schemaVersion :UInt32 = 57;
 
 # ---- ids and shared types -------------------------------------------------
 struct ItemId {                # mirrors pharos_jellyfin_api::WireId
@@ -517,6 +517,27 @@ interface UserData {
   # when `at` is newer than the item's last play it holds; otherwise the verdict is `older` and the state is the one it holds.
   # An item the user cannot see, or that is gone, is refused with Error (notFound): the client drops that record. Since schemaVersion 54.
   recordProgress @4 (ctx :CallContext, id :ItemId, positionMs :UInt64, finished :Bool, at :Int64) -> (result :RecordedProgressResult);
+  # The caller's own bookmarks, highlights and notes on one book or audiobook
+  # track, oldest first; no other user's ever. Since schemaVersion 57.
+  annotations @5 (ctx :CallContext, id :ItemId) -> (result :AnnotationsResult);
+  # Adds one on a readable book (a `locator` place) or an audiobook's track (a
+  # `positionMs` place, bookmarks only: else invalid on `kind`). Any other item
+  # answers invalid on `id`, the other place invalid on `place`, an empty
+  # locator invalid on `locator`. A highlight needs `endLocator`, a note kind a
+  # non-empty `note` (invalid on that field). A locator, end locator or quote
+  # over 1024 bytes or a note over 4096 answers a limit named `locator_bytes`,
+  # `end_locator_bytes`, `quote_bytes` or `note_bytes` whose value is the size
+  # sent; 2000 already held on the item a limit named `annotations_per_item`.
+  # Since schemaVersion 57.
+  addAnnotation @6 (ctx :CallContext, id :ItemId, annotation :NewAnnotation) -> (result :AnnotationResult);
+  # Replaces the note on one of the caller's annotations; empty clears it (a
+  # `note` kind cannot be emptied: invalid on `note`; over 4096 bytes a limit
+  # named `note_bytes`). An id the caller holds no annotation by answers
+  # notFound. Since schemaVersion 57.
+  editAnnotation @7 (ctx :CallContext, annotationId :UInt64, note :Text $secret) -> (result :AnnotationResult);
+  # Removes one of the caller's annotations; an id they hold none by answers
+  # notFound. Since schemaVersion 57.
+  removeAnnotation @8 (ctx :CallContext, annotationId :UInt64) -> (result :Done);
 }
 # What a Remove from Continue watching cleared: the position, and the title's last played time (unix seconds, 0 = never) that an Undo checks has not moved on. Since schemaVersion 52.
 struct ResumeRemoval { positionMs @0 :UInt64; lastPlayedAt @1 :Int64; played @2 :Bool; playCount @3 :UInt32; }
@@ -527,6 +548,36 @@ struct UserStateResult { union { state @0 :UserState; error @1 :Error; } }
 enum ProgressVerdict { kept @0; finished @1; older @2; belowMinimum @3; }
 struct RecordedProgress { verdict @0 :ProgressVerdict; state @1 :UserState; }
 struct RecordedProgressResult { union { recorded @0 :RecordedProgress; error @1 :Error; } }
+# Spec 051 (FR-504, FR-505, FR-905). Since schemaVersion 57.
+enum AnnotationKind { bookmark @0; highlight @1; note @2; }
+# A book's place is the reader's opaque locator (the readLocator format); an
+# audiobook track's is a time in the track. Empty text means none.
+struct Annotation {
+  id @0 :UInt64;
+  item @1 :ItemId;
+  kind @2 :AnnotationKind;
+  place :union {
+    locator @3 :Text;
+    positionMs @4 :UInt64;
+  }
+  endLocator @5 :Text;          # where a highlight ends
+  quote @6 :Text $secret;       # the highlighted text
+  note @7 :Text $secret;
+  createdAtMs @8 :Int64;
+  updatedAtMs @9 :Int64;
+}
+struct NewAnnotation {
+  kind @0 :AnnotationKind;
+  place :union {
+    locator @1 :Text;
+    positionMs @2 :UInt64;
+  }
+  endLocator @3 :Text;
+  quote @4 :Text $secret;
+  note @5 :Text $secret;
+}
+struct AnnotationsResult { union { annotations @0 :List(Annotation); error @1 :Error; } }
+struct AnnotationResult { union { annotation @0 :Annotation; error @1 :Error; } }
 
 # ---- playback -------------------------------------------------------------
 # `copySurface`: the player takes the H.264 copy surface (spec 041), so a transcode's stream URL may ask for it with `copy=1`. Since schemaVersion 45.
