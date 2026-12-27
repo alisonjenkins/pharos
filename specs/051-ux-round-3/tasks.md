@@ -29,7 +29,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [x] T051-105 Send on reconnect and refresh the rails (FR-102, FR-104).
 - [ ] T051-106 Kobo reports reading position and marks read (FR-105). Install on a Kobo only on Alison's go.
 - [ ] T051-107 "Furthest place" offer when opening a book (FR-106).
-- [ ] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
+- [x] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
 
 ## G2 — Playback with nobody watching
 
@@ -63,15 +63,16 @@ panel from spec 038; T051-302 added only its `from` label (T051-300).
 
 ## G5 — Books, audiobooks and the Kobo
 
-- [ ] T051-500 Record on a Kobo what Cobalt's player offers an audiobook (FR-503). Needs Alison's go for the device.
-- [ ] T051-501 Add `pharos_reader_open_total{format,outcome}` as its own commit, tested and disarmed once; then comics in the web reader (FR-501).
-- [ ] T051-502 Comics on the Kobo through the page path of ADR-0144 (FR-501).
-- [ ] T051-503 Kobo search (FR-502).
-- [ ] T051-504 Kobo audiobook controls found missing by T051-500 (FR-503).
+- [ ] T051-500 Record on a Kobo what Cobalt's player offers an audiobook (FR-503). Needs Alison's go for the device. Answered from Cobalt's source at the pinned commit only (see [kobo-cobalt-findings.md](kobo-cobalt-findings.md)); open until it is seen on a Kobo.
+- [x] T051-501 Add `pharos_reader_open_total{format,outcome}` as its own commit, tested and disarmed once; then comics in the web reader (FR-501).
+- [x] T051-502 Comics on the Kobo through the page path of ADR-0144 (FR-501). CBZ, CBT and CB7 open; a CBR is still refused with its reason (Pharos has no RAR reader), so FR-501's CBR part stays open as T051-509.
+- [x] T051-503 Kobo search (FR-502). Search on the Books, Music and Audiobooks grids by title and author, offline within what is on the reader (V1588).
+- [x] T051-504 Kobo audiobook controls found missing by T051-500 (FR-503). None missing: the SDK player has speed, sleep timer and chapters.
 - [ ] T051-505 Reader bookmarks and search in the book (FR-504).
 - [ ] T051-506 Audiobook bookmarks (FR-505).
-- [ ] T051-508 Record on a Kobo whether Cobalt's reader can make, store and list highlights and notes (FR-905). Same device visit as T051-500; needs Alison's go.
-- [ ] T051-507 Highlights and notes (FR-905): web reader always, Kobo only if T051-508 says it can. L
+- [ ] T051-508 Record on a Kobo whether Cobalt's reader can make, store and list highlights and notes (FR-905). Same device visit as T051-500; needs Alison's go. Answered from Cobalt's source only (see [kobo-cobalt-findings.md](kobo-cobalt-findings.md)); open until it is seen on a Kobo.
+- [ ] T051-507 Highlights and notes (FR-905): web reader always, Kobo only if T051-508 says it can. L Kobo part built: the app syncs a book's kobo-read bookmarks, highlights and notes with the account over `/Users/{userId}/Items/{itemId}/Annotations` on opening and leaving it, with `kobo:` locators the web reader lists "From the Kobo" (V1589); a device check is still open.
+- [ ] T051-509 CBR comics open in the web reader and on the Kobo (FR-501's CBR part). Both refuse a CBR today and say why: the server has no RAR reader.
 
 ## G6 — Phone and TV
 
