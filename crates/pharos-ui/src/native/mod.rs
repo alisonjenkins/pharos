@@ -116,6 +116,8 @@ pub fn log_warn(message: &str) {
     platform::warn(message);
 }
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
+mod comic_web;
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod pdf_web;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 mod sw_web;
