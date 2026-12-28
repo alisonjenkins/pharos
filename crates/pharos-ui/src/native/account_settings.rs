@@ -4,7 +4,7 @@
 //! show descriptions are shown in (ADR-0062).
 
 use dioxus::prelude::*;
-use pharos_client::api::{Me, PASSWORD_CHANGED_REVOKE_FAILED};
+use pharos_client::api::{HeldLanguage, LibraryLanguages, Me, PASSWORD_CHANGED_REVOKE_FAILED};
 use pharos_client::ClientError;
 
 use super::account::Avatar;
@@ -98,6 +98,52 @@ pub const DESCRIPTION_LANGUAGES: [(&str, &str); 10] = [
     ("zho", "Chinese"),
     ("OriginalLanguage", "Original language"),
 ];
+
+/// The description languages offered, as (stored value, label): the fixed
+/// nine first, then every other language the library holds (`held`, by
+/// name; 051 FR-405), then the show's original language. A provider can be
+/// asked for a description in any of them. A `stored` value none of them
+/// names is added last under its code, so the select never shows another
+/// language as the one in use while the library's list loads, or if it can't.
+pub fn description_language_options(stored: &str, held: &[HeldLanguage]) -> Vec<(String, String)> {
+    let (original, fixed) = DESCRIPTION_LANGUAGES
+        .split_last()
+        .unwrap_or((&("", ""), &[]));
+    let mut out: Vec<(String, String)> = fixed
+        .iter()
+        .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+        .collect();
+    for l in held {
+        // English is the default, stored empty.
+        if l.code != "eng" && !out.iter().any(|(v, _)| *v == l.code) {
+            out.push((l.code.clone(), l.name.clone()));
+        }
+    }
+    out.push((original.0.to_owned(), original.1.to_owned()));
+    let stored = description_language_option(stored).trim();
+    if !out.iter().any(|(v, _)| v.eq_ignore_ascii_case(stored)) {
+        out.push((stored.to_owned(), stored.to_owned()));
+    }
+    out
+}
+
+/// The languages the description select adds from the library: every one a
+/// track or a stored description is in, once each, by name.
+pub fn held_description_languages(held: &LibraryLanguages) -> Vec<HeldLanguage> {
+    let mut all: Vec<HeldLanguage> = Vec::new();
+    for l in held
+        .audio
+        .iter()
+        .chain(&held.subtitle)
+        .chain(&held.description)
+    {
+        if !all.iter().any(|a| a.code == l.code) {
+            all.push(l.clone());
+        }
+    }
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all
+}
 
 /// The selector value for a stored description language. jellyfin-web saves
 /// the field unchecked, so it may hold an alias the server accepts (`fr`,
@@ -194,7 +240,16 @@ pub fn AccountView(
     /// shows the value kept (FR-211).
     #[props(default)]
     description_language_failed: Option<String>,
+    /// The languages the library holds, offered after the fixed nine
+    /// (051 FR-405); empty until they load, or if they cannot.
+    #[props(default)]
+    held_languages: Vec<HeldLanguage>,
 ) -> Element {
+    let description_languages =
+        description_language_options(&description_language, &held_languages);
+    let description_selected = description_language_option(&description_language)
+        .trim()
+        .to_owned();
     let name = me.as_ref().map(|me| me.name.clone());
     let has_avatar = me.as_ref().is_some_and(|me| me.avatar_url.is_some());
     let mut current = use_signal(String::new);
@@ -257,10 +312,10 @@ pub fn AccountView(
                         aria_labelledby: "description-language-label",
                         aria_describedby: "description-language-help",
                         onchange: move |e| on_description_language.call(e.value()),
-                        for (value, label) in DESCRIPTION_LANGUAGES {
+                        for (value, label) in description_languages {
                             option {
                                 value: "{value}",
-                                selected: value == description_language,
+                                selected: value.eq_ignore_ascii_case(&description_selected),
                                 "{label}"
                             }
                         }
@@ -345,6 +400,97 @@ mod tests {
     use super::*;
 
     /// An alias jellyfin-web stored selects its option.
+    /// V1585: the fixed nine first, then the library's other languages by
+    /// name, then the show's original; English, the default, not twice.
+    #[test]
+    fn the_description_languages_add_the_librarys_after_the_fixed_nine() {
+        let held = |code: &str, name: &str| HeldLanguage {
+            code: code.to_owned(),
+            name: name.to_owned(),
+        };
+        let got = description_language_options(
+            "",
+            &[
+                held("nld", "Dutch"),
+                held("eng", "English"),
+                held("jpn", "Japanese"),
+            ],
+        );
+        let values: Vec<&str> = got.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "",
+                "jpn",
+                "fra",
+                "deu",
+                "spa",
+                "ita",
+                "por",
+                "kor",
+                "zho",
+                "nld",
+                "OriginalLanguage"
+            ]
+        );
+        assert_eq!(got[9].1, "Dutch");
+        assert_eq!(
+            description_language_options("", &[]).len(),
+            DESCRIPTION_LANGUAGES.len()
+        );
+    }
+
+    /// A stored language outside the fixed nine stays in the select while the
+    /// library's list loads or fails, and takes its name once it is listed.
+    #[test]
+    fn a_stored_description_language_is_offered_before_the_library_list_loads() {
+        let has = |options: &[(String, String)], code: &str| {
+            options
+                .iter()
+                .filter(|(v, _)| v == code)
+                .map(|(_, label)| label.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            has(&description_language_options("nld", &[]), "nld"),
+            ["nld"]
+        );
+        let held = [HeldLanguage {
+            code: "nld".to_owned(),
+            name: "Dutch".to_owned(),
+        }];
+        assert_eq!(
+            has(&description_language_options("nld", &held), "nld"),
+            ["Dutch"]
+        );
+        // Values that name a fixed option add nothing.
+        for stored in ["", "eng", "fr", "OriginalLanguage"] {
+            assert_eq!(
+                description_language_options(stored, &[]).len(),
+                DESCRIPTION_LANGUAGES.len(),
+                "{stored}"
+            );
+        }
+        let html = render_with_language(None, false, "nld".into());
+        assert!(html.contains("<option value=\"nld\" selected"), "{html}");
+    }
+
+    /// A language only a description is in reaches the description select.
+    #[test]
+    fn description_only_languages_join_the_track_languages() {
+        let l = |code: &str, name: &str| HeldLanguage {
+            code: code.to_owned(),
+            name: name.to_owned(),
+        };
+        let got = held_description_languages(&LibraryLanguages {
+            audio: vec![l("nld", "Dutch")],
+            subtitle: vec![l("nld", "Dutch"), l("swe", "Swedish")],
+            description: vec![l("ell", "Greek"), l("swe", "Swedish")],
+        });
+        let names: Vec<&str> = got.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Dutch", "Greek", "Swedish"]);
+    }
+
     #[test]
     fn a_stored_alias_selects_its_description_language_option() {
         assert_eq!(description_language_option("fr"), "fra");

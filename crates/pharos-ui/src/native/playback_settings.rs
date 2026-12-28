@@ -3,6 +3,7 @@
 //! handlers, so it renders under `dioxus-ssr`.
 
 use dioxus::prelude::*;
+use pharos_client::api::{HeldLanguage, LibraryLanguages};
 
 use super::account_settings::DESCRIPTION_LANGUAGES;
 use super::appearance::Notice;
@@ -23,9 +24,14 @@ const ORIGINAL_LANGUAGE: &str = "OriginalLanguage";
 
 /// The languages a track preference offers, as (stored value, label): no
 /// preference first, then English and the languages the description
-/// selector offers. The audio preference alone may also be the title's
-/// original language.
-pub fn track_language_options(with_original: bool, stored: &str) -> Vec<(String, String)> {
+/// selector offers, then every other language the library holds a track in
+/// (`held`, by name; 051 FR-405). The audio preference alone may also be
+/// the title's original language.
+pub fn track_language_options(
+    with_original: bool,
+    stored: &str,
+    held: &[HeldLanguage],
+) -> Vec<(String, String)> {
     let mut out = vec![
         (String::new(), "No preference".to_owned()),
         ("eng".to_owned(), "English".to_owned()),
@@ -36,6 +42,11 @@ pub fn track_language_options(with_original: bool, stored: &str) -> Vec<(String,
             .filter(|(value, _)| !value.is_empty() && *value != ORIGINAL_LANGUAGE)
             .map(|(value, label)| ((*value).to_owned(), (*label).to_owned())),
     );
+    for l in held {
+        if !out.iter().any(|(v, _)| *v == l.code) {
+            out.push((l.code.clone(), l.name.clone()));
+        }
+    }
     if with_original {
         out.push((
             ORIGINAL_LANGUAGE.to_owned(),
@@ -107,14 +118,18 @@ pub fn PlaybackView(
     #[props(default)]
     next_episode: String,
     #[props(default)] on_next_episode: EventHandler<String>,
+    /// The languages the library holds tracks in, offered after the fixed
+    /// ones (051 FR-405); empty until they load, or if they cannot.
+    #[props(default)]
+    held: LibraryLanguages,
 ) -> Element {
     let next_episode_choices = vec![
         ("true".to_owned(), "On".to_owned()),
         ("false".to_owned(), "Off".to_owned()),
     ];
     let next_episode_on = super::unattended::plays_next_by_itself(&next_episode);
-    let audio_languages = track_language_options(true, &audio_language);
-    let subtitle_languages = track_language_options(false, &subtitle_language);
+    let audio_languages = track_language_options(true, &audio_language, &held.audio);
+    let subtitle_languages = track_language_options(false, &subtitle_language, &held.subtitle);
     let modes = SUBTITLE_MODES
         .iter()
         .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
@@ -425,8 +440,8 @@ mod tests {
 
     #[test]
     fn only_the_audio_language_offers_the_titles_original() {
-        let audio = track_language_options(true, "");
-        let subtitles = track_language_options(false, "");
+        let audio = track_language_options(true, "", &[]);
+        let subtitles = track_language_options(false, "", &[]);
         assert_eq!(audio[0], (String::new(), "No preference".to_owned()));
         assert_eq!(subtitles[0], audio[0]);
         assert!(audio.iter().any(|(v, _)| v == ORIGINAL_LANGUAGE));
@@ -441,10 +456,44 @@ mod tests {
 
     #[test]
     fn a_stored_language_outside_the_list_is_still_offered() {
-        let audio = track_language_options(true, "swe");
+        let audio = track_language_options(true, "swe", &[]);
         assert_eq!(audio.last(), Some(&("swe".to_owned(), "swe".to_owned())));
-        let known = track_language_options(false, "eng");
-        assert_eq!(known.len(), track_language_options(false, "").len());
+        let known = track_language_options(false, "eng", &[]);
+        assert_eq!(known.len(), track_language_options(false, "", &[]).len());
+    }
+
+    fn held(code: &str, name: &str) -> HeldLanguage {
+        HeldLanguage {
+            code: code.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    /// V1585: the library's languages follow the fixed ones, by name, each
+    /// once; the title's original stays last.
+    #[test]
+    fn the_librarys_languages_follow_the_fixed_ones() {
+        let library = [
+            held("nld", "Dutch"),
+            held("deu", "German"),
+            held("swe", "Swedish"),
+        ];
+        let audio = track_language_options(true, "", &library);
+        let fixed = track_language_options(true, "", &[]);
+        let values: Vec<&str> = audio.iter().map(|(v, _)| v.as_str()).collect();
+        // German is one of the fixed nine, so it is not offered twice.
+        assert_eq!(values.iter().filter(|v| **v == "deu").count(), 1);
+        assert_eq!(audio.len(), fixed.len() + 2);
+        assert_eq!(
+            audio[fixed.len() - 1],
+            ("nld".to_owned(), "Dutch".to_owned())
+        );
+        assert_eq!(audio[fixed.len()], ("swe".to_owned(), "Swedish".to_owned()));
+        assert_eq!(values.last(), Some(&ORIGINAL_LANGUAGE));
+        // A stored Swedish now reads by its name, not its code.
+        let stored = track_language_options(false, "swe", &library);
+        assert!(stored.contains(&("swe".to_owned(), "Swedish".to_owned())));
+        assert!(!stored.contains(&("swe".to_owned(), "swe".to_owned())));
     }
 
     #[test]
