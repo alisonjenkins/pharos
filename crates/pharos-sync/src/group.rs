@@ -7087,7 +7087,10 @@ mod tests {
     /// not the sender; a second one inside `REACTION_MIN_GAP` is dropped, and
     /// each outcome counts under `pharos_group_reaction_total{outcome,reaction}`.
     /// Disarm check: with the gap check removed, the second reaction arrives.
-    #[tokio::test]
+    /// Paused time: each empty wait below advances the clock 300 ms, so the
+    /// second reaction lands 300 ms after the first, inside the 750 ms gap,
+    /// however busy the runner is.
+    #[tokio::test(start_paused = true)]
     async fn a_reaction_reaches_the_others_and_a_flood_is_dropped() {
         use crate::messages::Reaction;
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
