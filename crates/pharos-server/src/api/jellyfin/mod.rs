@@ -20,6 +20,7 @@ pub(crate) mod opening;
 pub(crate) mod output_size;
 pub mod play_capability;
 pub mod playlists;
+pub(crate) mod read_position;
 pub mod remote_subtitles;
 pub mod search;
 pub mod seek;
@@ -65,6 +66,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     metadata_edit::register(cfg);
     download::register(cfg);
     opening::register(cfg);
+    read_position::register(cfg);
     playlists::register(cfg);
     live_tv::register(cfg);
     channels::register(cfg);
