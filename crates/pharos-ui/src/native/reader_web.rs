@@ -25,18 +25,19 @@ use wasm_bindgen::JsCast as _;
 use super::annotate::{self, note_log, Notes};
 use super::app::{call, this_device, Ctx};
 use super::comic_web::ComicView;
-use super::kept::{resume_place, server_place_to_adopt, KeptFormat};
+use super::kept::{resume_place, server_place_to_offer, KeptFormat};
 use super::kept_web;
 use super::keymap::Mode;
 use super::pdf_web::PdfView;
 use super::platform;
 use super::reader::SearchRun;
 use super::reader::{
-    check_size, flatten_toc, key_action, link_key, margin_label, pdf_key, pdf_locator,
-    pdf_progress, pdf_saved_index, progress_label, retry_delay_ms, retryable, save_is_news,
-    save_key, saved_fraction, saved_locator, size_cap, swipe_action, tap_action, too_big_message,
-    HostScroll, JumpVia, KeyAction, KeyPress, KeyTarget, PageTheme, PdfFit, PdfKey, PendingSave,
-    PendingSaves, ReaderSettings, SaveGate, SizeVerdict, TocRow, Typeface, LINE_HEIGHTS, MARGINS,
+    answered_in, check_size, flatten_toc, go_read_at, key_action, link_key, margin_label,
+    offer_label, pdf_key, pdf_locator, pdf_progress, pdf_saved_index, progress_label,
+    resume_target, retry_delay_ms, retryable, save_is_news, save_key, saved_fraction,
+    saved_locator, size_cap, swipe_action, tap_action, too_big_message, with_answer, HostScroll,
+    JumpVia, KeyAction, KeyPress, KeyTarget, PageTheme, PdfFit, PdfKey, PendingSave, PendingSaves,
+    Place, ReaderSettings, SaveGate, SizeVerdict, TocRow, Typeface, LINE_HEIGHTS, MARGINS,
     OFFLINE_NOTE, PENDING_KEY, SETTINGS_KEY,
 };
 use super::reader::{comic_href, kept_copy_serves, version_book, version_for_format, version_href};
@@ -129,6 +130,32 @@ fn store_pending(queue: &PendingSaves) {
             queue.len()
         ));
     }
+}
+
+/// Opens this reader's own place `at`. A section with no text has no
+/// offset to name a page by (its locator's offset is always 0), so there
+/// the place is `share` of the book, saved beside it (CR #1626).
+/// `Ok(false)`: a later open took over, and this place was not shown.
+async fn go_to_saved(view: &View, at: Locator, share: f64) -> Result<bool, quire_web::ViewError> {
+    let mine = view.opens().wrapping_add(1);
+    view.go_to(at).await?;
+    if view.opens() != mine {
+        // A later open (a Contents pick, a turn across sections) took over
+        // while this one waited: it stands, and the share is not applied
+        // over it.
+        return Ok(false);
+    }
+    if !view.has_text() && share > 0.0 {
+        // In the locator's own section: at its last page the share is its
+        // end, which `go_to_fraction` would take for the next one's start.
+        let mine = view.opens().wrapping_add(1);
+        view.go_to_fraction_in(at.spine as usize, share).await?;
+        // The same again for the open that places the share.
+        if view.opens() != mine {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// When the reader read the page now in front of them, on this clock.
@@ -344,6 +371,12 @@ impl Saver {
     fn send(&self, locator: &str, fraction: f32, read_at_ms: i64, forced: bool) {
         let key = save_key(locator, fraction);
         let now = platform::now_ms();
+        // The kept copy's record follows every place, whatever the server
+        // was last sent: a Go there notes its place there, and a turn back
+        // to the page last sent must note that one again (CR #1626).
+        if self.kept.get() {
+            kept_web::note_position(self.id, locator, fraction, read_at_ms);
+        }
         // While a save is queued the server is out of reach and a save costs
         // one local write, so the newest place is kept at every turn.
         let forced = forced || load_pending().contains(self.id);
@@ -355,9 +388,6 @@ impl Saver {
             "pharos: reader save item={} locator={locator} fraction={fraction:.3} forced={forced}",
             self.id
         ));
-        if self.kept.get() {
-            kept_web::note_position(self.id, locator, fraction, read_at_ms);
-        }
         self.outbox.submit(
             self.id,
             PendingSave {
@@ -614,32 +644,38 @@ impl Core {
     }
 
     /// Moves a kept book to the place another device read since this one
-    /// noted its own, and records it as read when that device read it. A
-    /// reader who turned a page meanwhile is left where they are.
-    async fn adopt(&self, place: &ReadPosition) -> Result<(), String> {
+    /// noted its own, and records it as read when that device read it: the
+    /// reader's Go there on the offer (FR-106). `Ok(false)`: a later open
+    /// took over before it showed, so nothing is kept or answered.
+    async fn adopt(&self, place: &ReadPosition) -> Result<bool, String> {
         match &self.engine {
-            Engine::Epub(view) => {
-                let at = saved_locator(&place.locator)
-                    .ok_or_else(|| format!("{} is not an EPUB place", place.locator))?;
-                view.go_to(at).await.map_err(|e| e.to_string())?;
-            }
+            Engine::Epub(view) => match resume_target(&place.locator, place.fraction) {
+                Some(Place::At(at, share)) => {
+                    if !go_to_saved(view, at, share)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(false);
+                    }
+                }
+                // Another reader's kind of place (a Kobo's): its share of the book.
+                Some(Place::Fraction(f)) => {
+                    view.go_to_fraction(f).await.map_err(|e| e.to_string())?
+                }
+                None => return Err(format!("{} is not an EPUB place", place.locator)),
+            },
             Engine::Pages(pdf) => {
                 pdf.go_to(pdf_saved_index(&place.locator, usize::MAX))?;
             }
         }
-        if self.turned.get() {
-            return Ok(());
-        }
-        self.read_at.set(place.read_at_ms);
+        // Only the reader's own Go there moves here (FR-106), so the move
+        // stands even after a page turn, and is kept as newer than it.
+        let read_at = go_read_at(place.read_at_ms, self.turned.get(), read_now());
+        self.read_at.set(read_at);
         self.at_end.set(false);
         self.set_fraction(self.engine.progress());
-        kept_web::note_position(
-            self.saver.id,
-            &place.locator,
-            place.fraction,
-            place.read_at_ms,
-        );
-        Ok(())
+        kept_web::note_position(self.saver.id, &place.locator, place.fraction, read_at);
+        Ok(true)
     }
 
     fn apply_settings(&self, settings: ReaderSettings) {
@@ -655,7 +691,8 @@ impl Core {
 struct Head {
     title: String,
     format: Option<BookFormat>,
-    saved: Option<String>,
+    /// The saved place and how far through the book it is.
+    saved: Option<(String, f32)>,
     /// The version (another format, V1391) to fetch; `""` is the book's own
     /// file, and a kept book is always its kept bytes.
     version: String,
@@ -791,6 +828,7 @@ fn check_place_later(
     api: Signal<Option<NativeApi>>,
     alive: Rc<Cell<bool>>,
     core: Rc<RefCell<Option<Rc<Core>>>>,
+    mut offer: Signal<Option<ReadPosition>>,
 ) {
     platform::spawn_detached(async move {
         let Some(api) = api.peek().clone() else {
@@ -832,24 +870,56 @@ fn check_place_later(
             .into_iter()
             .find(|(queued, _)| *queued == id)
             .map(|(_, save)| save);
-        let Some(place) = server_place_to_adopt(
+        let Some(place) = server_place_to_offer(
             book,
             queued.as_ref(),
             detail.read_position.as_ref(),
             c.turned.get(),
+            answered_offer(&store.user, id),
         ) else {
             return;
         };
-        match c.adopt(place).await {
-            Ok(()) => platform::info(&format!(
-                "pharos: reader moved to the server place item={id} at={} read_at={}",
-                place.locator, place.read_at_ms
-            )),
-            Err(e) => platform::warn(&format!(
-                "pharos: reader could not move to the server place item={id} error={e}"
-            )),
-        }
+        // Never moved without asking (spec 051 FR-106): the reader chooses.
+        platform::info(&format!(
+            "pharos: reader offered the server place item={id} at={} fraction={:.3} read_at={}",
+            place.locator, place.fraction, place.read_at_ms
+        ));
+        offer.set(Some(place.clone()));
     });
+}
+
+/// Where the readings already offered and answered are kept, one
+/// `user/id=read_at_ms` line per account and book, so each is offered once.
+const OFFERS_KEY: &str = "pharos.reader.offers";
+
+/// The reading `user` last answered in book `id` (Go or Stay).
+fn answered_offer(user: &str, id: ItemRef) -> Option<i64> {
+    let text = platform::stored_theme(OFFERS_KEY).ok().flatten()?;
+    answered_in(&text, user, &id.to_string())
+}
+
+/// The account a kept book's offer is answered for: the one that kept it.
+fn offer_user() -> String {
+    kept_web::read().map(|store| store.user).unwrap_or_default()
+}
+
+/// Notes that `user` answered the offer of `place` in book `id`, and how,
+/// for the log. Keeps the 50 latest.
+fn answer_offer(user: &str, id: ItemRef, place: &ReadPosition, went: bool) {
+    let text = platform::stored_theme(OFFERS_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let kept = with_answer(&text, user, &id.to_string(), place.read_at_ms, 50);
+    if let Err(e) = platform::store_theme(OFFERS_KEY, &kept) {
+        platform::warn(&format!(
+            "pharos: reader offer answer not kept item={id} error={e}"
+        ));
+    }
+    platform::info(&format!(
+        "pharos: reader offer answered item={id} went={went} fraction={:.3} read_at={}",
+        place.fraction, place.read_at_ms
+    ));
 }
 
 fn check_user_later(
@@ -985,7 +1055,7 @@ async fn open_book(
     outbox: Rc<Outbox>,
     kept: bool,
     id: ItemRef,
-    saved: Option<Locator>,
+    saved: Option<Place>,
     settings: ReaderSettings,
     fraction: Signal<f64>,
     page: Signal<Option<(usize, usize)>>,
@@ -1005,8 +1075,18 @@ async fn open_book(
         .map_err(|e| format!("The reader could not start: {e}"))?;
     view.on_action(on_action);
     let opened = match saved {
-        Some(at) => match view.go_to(at).await {
-            Ok(()) => Ok(()),
+        Some(Place::Fraction(f)) => {
+            platform::info(&format!(
+                "pharos: reader opened another reader's place item={id} fraction={f:.3}"
+            ));
+            match view.go_to_fraction(f).await {
+                Ok(()) => Ok(()),
+                Err(_) => view.open(0, Start::Beginning).await,
+            }
+        }
+        Some(Place::At(at, share)) => match go_to_saved(&view, at, share).await {
+            // Superseded or shown, the book is open.
+            Ok(_) => Ok(()),
             // A book replaced by one with fewer sections leaves a place that
             // is not in it; open at the start rather than never.
             Err(e) => {
@@ -1231,6 +1311,10 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
     let fraction = use_signal(|| 0.0f64);
     let page = use_signal(|| None::<(usize, usize)>);
     let back = use_signal(|| None::<Locator>);
+    // Another device's further place, offered once (spec 051 FR-106).
+    let offer = use_signal(|| None::<ReadPosition>);
+    // The last Go there failed: the offer stays, with a line saying so.
+    let offer_failed = use_signal(|| false);
     let mut is_pdf = use_signal(|| false);
     let mut book_version = use_signal(String::new);
     let swipe_from = use_hook(|| Rc::new(Cell::new(f64::NAN)));
@@ -1384,7 +1468,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         Head {
                             title: book.title.clone(),
                             format: Some(book.format.book_format()),
-                            saved: resume_place(book, queued.as_ref()).map(|(locator, _)| locator),
+                            saved: resume_place(book, queued.as_ref()),
                             version: String::new(),
                         }
                     }
@@ -1404,7 +1488,10 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                         .book
                                         .as_ref()
                                         .map(|b| version_book(b, &d.versions, &version).format),
-                                    saved: d.read_position.as_ref().map(|p| p.locator.clone()),
+                                    saved: d
+                                        .read_position
+                                        .as_ref()
+                                        .map(|p| (p.locator.clone(), p.fraction)),
                                     version,
                                 }
                             }
@@ -1471,7 +1558,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     let length = bytes.length();
                     let auto = (!kept && from == "network" && kept_web::wants_auto())
                         .then(|| bytes.clone());
-                    let saved = head.saved.clone();
+                    let saved = head.saved.as_ref().map(|(locator, _)| locator.clone());
                     let opened = open_pdf(
                         outbox,
                         kept,
@@ -1507,7 +1594,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                             *core.borrow_mut() = Some(o.core);
                             phase.set(Phase::Reading);
                             if kept {
-                                check_place_later(id, live_api, alive.clone(), core.clone());
+                                check_place_later(id, live_api, alive.clone(), core.clone(), offer);
                             }
                             after_open(
                                 id,
@@ -1563,7 +1650,10 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                     (!kept && from == "network" && kept_web::wants_auto()).then(|| bytes.clone());
                 let bytes = js_sys::Uint8Array::to_vec(&bytes);
                 let length = bytes.len();
-                let saved = head.saved.as_deref().and_then(saved_locator);
+                let saved = head
+                    .saved
+                    .as_ref()
+                    .and_then(|(locator, fraction)| resume_target(locator, *fraction));
                 // The view calls back from outside the runtime; it holds the
                 // core weakly so the two cannot keep each other alive.
                 let weak = Rc::new(RefCell::new(std::rc::Weak::<Core>::new()));
@@ -1614,7 +1704,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         *core.borrow_mut() = Some(o.core);
                         phase.set(Phase::Reading);
                         if kept {
-                            check_place_later(id, live_api, alive.clone(), core.clone());
+                            check_place_later(id, live_api, alive.clone(), core.clone(), offer);
                         }
                         after_open(
                             id,
@@ -2107,6 +2197,73 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         aria_pressed: "{open == Some(Panel::Text)}",
                         onclick: move |_| toggle.call(Panel::Text),
                         "Aa"
+                    }
+                }
+            }
+            if let Some(place) = offer.read().clone() {
+                div { class: "pharos-reader-offer", role: "status",
+                    span { "{offer_label(place.fraction)}" }
+                    if offer_failed() {
+                        span { class: "pharos-reader-offer-error", role: "alert",
+                            "Couldn't go there in this copy. Try again, or stay."
+                        }
+                    }
+                    button {
+                        class: "pharos-control",
+                        r#type: "button",
+                        onclick: {
+                            let (core, place) = (core.clone(), place.clone());
+                            move |_| {
+                                let mut offer = offer;
+                                let mut offer_failed = offer_failed;
+                                let held = core.borrow().clone();
+                                let Some(c) = held else {
+                                    return;
+                                };
+                                offer.set(None);
+                                offer_failed.set(false);
+                                let place = place.clone();
+                                platform::spawn_detached(async move {
+                                    match c.adopt(&place).await {
+                                        // Answered once it went: a Go that
+                                        // failed stays on offer.
+                                        // A later open (Contents) took over:
+                                        // the reader chose elsewhere, so the
+                                        // offer is neither kept nor answered.
+                                        Ok(false) => platform::info(&format!(
+                                            "pharos: reader move to the server place superseded item={id}"
+                                        )),
+                                        Ok(true) => {
+                                            answer_offer(&offer_user(), id, &place, true);
+                                            platform::info(&format!(
+                                                "pharos: reader moved to the server place item={id} fraction={:.3} read_at={}",
+                                                place.fraction, place.read_at_ms
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            platform::warn(&format!(
+                                                "pharos: reader could not move to the server place item={id} error={e}"
+                                            ));
+                                            offer.set(Some(place));
+                                            offer_failed.set(true);
+                                        }
+                                    }
+                                });
+                            }
+                        },
+                        "Go there"
+                    }
+                    button {
+                        class: "pharos-control",
+                        r#type: "button",
+                        onclick: move |_| {
+                            let mut offer = offer;
+                            offer.set(None);
+                            let mut offer_failed = offer_failed;
+                            offer_failed.set(false);
+                            answer_offer(&offer_user(), id, &place, false);
+                        },
+                        "Stay"
                     }
                 }
             }

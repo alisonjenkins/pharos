@@ -829,6 +829,81 @@ pub fn book_action(book: &Book, position: Option<&ReadPosition>) -> BookAction {
 }
 
 /// The saved locator, if it is one this reader wrote.
+/// Where to open an EPUB from a saved place: its locator when this reader
+/// wrote it, else the share of the book another reader saved with it (a
+/// Kobo's `kobo1:` place, spec 051 FR-105/FR-106). Nothing for the start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    /// This reader's locator, with the share saved beside it: a section
+    /// with no text (pictures) has no offset to name a page by, so it opens
+    /// at the share instead (CR #1626).
+    At(Locator, f64),
+    Fraction(f64),
+}
+
+pub fn resume_target(locator: &str, fraction: f32) -> Option<Place> {
+    let f = f64::from(fraction);
+    if let Some(at) = saved_locator(locator) {
+        let share = if f.is_finite() {
+            f.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        return Some(Place::At(at, share));
+    }
+    (f.is_finite() && f > 0.0).then_some(Place::Fraction(f.min(1.0)))
+}
+
+/// When a Go there is kept as read: at the offered reading's own time,
+/// unless the reader turned a page since opening, whose save is newer;
+/// then now, so the chosen place is the newest choice and the kept store
+/// takes it over that turn (CR #1626).
+pub fn go_read_at(offered_at_ms: i64, turned: bool, now_ms: i64) -> i64 {
+    if turned {
+        offered_at_ms.max(now_ms)
+    } else {
+        offered_at_ms
+    }
+}
+
+/// The offers answered, as kept: one `user/id=read_at_ms` line per
+/// account and book. The reading `user` last answered in book `id`, so
+/// each is offered once to that account, never kept from another
+/// (CR #1626).
+pub fn answered_in(text: &str, user: &str, id: &str) -> Option<i64> {
+    let key = format!("{user}/{id}");
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, at)| at.parse().ok())
+}
+
+/// `text` with `user`'s answer to the reading at `read_at_ms` in book `id`,
+/// replacing their earlier one there; the latest `keep` lines stay. A line
+/// of no account (kept before answers had one) goes.
+pub fn with_answer(text: &str, user: &str, id: &str, read_at_ms: i64, keep: usize) -> String {
+    let key = format!("{user}/{id}");
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.split_once('=')
+                .is_some_and(|(k, _)| k != key && k.contains('/'))
+        })
+        .collect();
+    let line = format!("{key}={read_at_ms}");
+    lines.push(&line);
+    let skip = lines.len().saturating_sub(keep);
+    lines[skip..].join("\n")
+}
+
+/// The offer of another device's further place (spec 051 FR-106).
+pub fn offer_label(fraction: f32) -> String {
+    format!(
+        "Another device reached {}. Go there?",
+        percent_label(f64::from(fraction))
+    )
+}
+
 pub fn saved_locator(text: &str) -> Option<Locator> {
     text.parse().ok()
 }
@@ -1130,6 +1205,35 @@ mod tests {
     use super::*;
     use quire::Target;
 
+    #[test]
+    fn a_go_after_a_turn_is_newer_than_the_turn() {
+        assert_eq!(go_read_at(9_000, false, 50_000), 9_000);
+        assert_eq!(go_read_at(9_000, true, 50_000), 50_000);
+        assert_eq!(go_read_at(9_000, true, 0), 9_000, "no clock: never older");
+    }
+
+    #[test]
+    fn an_offer_answered_by_one_account_is_not_another_s() {
+        let text = with_answer("", "u1", "7", 9_000, 50);
+        assert_eq!(answered_in(&text, "u1", "7"), Some(9_000));
+        assert_eq!(answered_in(&text, "u2", "7"), None);
+        let text = with_answer(&text, "u2", "7", 5_000, 50);
+        let text = with_answer(&text, "u1", "7", 12_000, 50);
+        assert_eq!(answered_in(&text, "u1", "7"), Some(12_000));
+        assert_eq!(answered_in(&text, "u2", "7"), Some(5_000));
+        // A line of no account is nobody's, and goes at the next answer.
+        assert_eq!(answered_in("7=9000", "u1", "7"), None);
+        assert_eq!(with_answer("7=9000", "u1", "8", 1, 50), "u1/8=1");
+        // The latest stay.
+        let mut text = String::new();
+        for n in 0..60 {
+            text = with_answer(&text, "u1", &n.to_string(), n, 50);
+        }
+        assert_eq!(text.lines().count(), 50);
+        assert_eq!(answered_in(&text, "u1", "9"), None);
+        assert_eq!(answered_in(&text, "u1", "59"), Some(59));
+    }
+
     fn pending(locator: &str, read_at_ms: i64) -> PendingSave {
         PendingSave {
             locator: locator.into(),
@@ -1285,6 +1389,33 @@ mod tests {
         assert!((ReaderSettings::default().line_height() - 1.5).abs() < f64::EPSILON);
         let names: Vec<&str> = MARGINS.iter().map(|m| margin_label(*m)).collect();
         assert_eq!(names, ["None", "Narrow", "Medium", "Wide"]);
+    }
+
+    #[test]
+    fn a_place_this_reader_cannot_read_opens_at_its_fraction() {
+        assert_eq!(
+            resume_target("epub1:3:40", 0.5),
+            Some(Place::At(
+                Locator {
+                    spine: 3,
+                    offset: 40
+                },
+                0.5
+            ))
+        );
+        assert_eq!(
+            resume_target("kobo1:40:300", 0.63),
+            Some(Place::Fraction(f64::from(0.63f32)))
+        );
+        assert_eq!(resume_target("kobo1:0:0", 0.0), None);
+        assert_eq!(resume_target("", f32::NAN), None);
+        // The share rides with this reader's own place, for a section with
+        // no text to place an offset in.
+        assert!(matches!(
+            resume_target("epub1:0:0", f32::NAN),
+            Some(Place::At(_, share)) if share == 0.0
+        ));
+        assert_eq!(offer_label(0.63), "Another device reached 63%. Go there?");
     }
 
     #[test]

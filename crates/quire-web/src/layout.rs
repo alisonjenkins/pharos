@@ -112,10 +112,118 @@ pub fn first_true(len: usize, mut on_or_after: impl FnMut(usize) -> bool) -> usi
     lo
 }
 
+/// The page `share` millionths of the way through `pages` pages: a
+/// section with no text to place a share by, such as one of pictures, is
+/// placed by its pages (0 to the last).
+#[must_use]
+pub fn within_pages(pages: u32, share: u64) -> u32 {
+    let last = u64::from(pages.saturating_sub(1));
+    let page = last
+        .saturating_mul(share.min(1_000_000))
+        .saturating_add(500_000)
+        / 1_000_000;
+    u32::try_from(page).unwrap_or(0)
+}
+
+/// How far through `pages` pages `page` is, in millionths (0 for the
+/// first page and for a section of one): the place [`within_pages`] turns
+/// back into a page after a relayout changes the count.
+#[must_use]
+pub fn share_of_page(page: u32, pages: u32) -> u64 {
+    let last = u64::from(pages.saturating_sub(1));
+    if last == 0 {
+        return 0;
+    }
+    u64::from(page)
+        .min(last)
+        .saturating_mul(1_000_000)
+        .checked_div(last)
+        .unwrap_or(0)
+}
+
+/// The place in a section with no text after showing `page` of `pages`:
+/// `kept` when the place stays what it was (a relayout, an open at a
+/// share), else the page shown, which the reader moved to.
+#[must_use]
+pub fn share_after(page: u32, pages: u32, kept: Option<u64>) -> u64 {
+    kept.map_or_else(|| share_of_page(page, pages), |share| share.min(1_000_000))
+}
+
+/// A share in millionths as a fraction from 0 to 1.
+#[must_use]
+pub fn share_fraction(share: u64) -> f64 {
+    // At most a million, which an f64 holds exactly.
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = share.min(1_000_000) as f64 / 1_000_000.0;
+    fraction
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn a_relayout_to_one_page_and_back_keeps_the_place() {
+        // CR #1626: at the end of 5 pages, a layout of 1 page and back.
+        let share = share_after(4, 5, None);
+        let page = within_pages(1, share);
+        assert_eq!(page, 0);
+        let share = share_after(page, 1, Some(share));
+        assert_eq!(share, 1_000_000, "the place outlives the single page");
+        assert_eq!(within_pages(5, share), 4, "back at the end, not page one");
+        // A page the reader moves to is the place.
+        assert_eq!(share_after(1, 5, None), 250_000);
+        // An open at a share keeps it exactly.
+        assert_eq!(
+            share_after(within_pages(5, 600_000), 5, Some(600_000)),
+            600_000
+        );
+    }
+
+    #[test]
+    fn a_page_of_a_section_without_text_reports_its_share() {
+        // Page index 3 of 5 is three quarters through the section.
+        let share = share_of_page(within_pages(5, 750_000), 5);
+        assert!((share_fraction(share) - 0.75).abs() < 1e-9);
+        assert!(share_fraction(share_of_page(0, 5)).abs() < 1e-9);
+        assert!((share_fraction(2_000_000) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_place_by_pages_outlives_a_relayout() {
+        // Opened at the end of a 5-page section of pictures; a relayout to 9
+        // pages and back keeps the end, and the middle stays the middle.
+        let page = within_pages(5, 1_000_000);
+        assert_eq!(page, 4);
+        let share = share_of_page(page, 5);
+        assert_eq!(within_pages(9, share), 8);
+        let share = share_of_page(within_pages(9, share), 9);
+        assert_eq!(within_pages(5, share), 4);
+        let middle = share_of_page(2, 5);
+        assert_eq!(within_pages(9, middle), 4);
+        assert_eq!(
+            within_pages(5, share_of_page(within_pages(9, middle), 9)),
+            2
+        );
+        // Repeated relayouts at the same size never drift.
+        let mut page = 3;
+        for _ in 0..10 {
+            page = within_pages(7, share_of_page(page, 7));
+        }
+        assert_eq!(page, 3);
+        assert_eq!(share_of_page(0, 1), 0);
+        assert_eq!(share_of_page(9, 5), 1_000_000, "past the end is the end");
+    }
+
+    #[test]
+    fn a_share_of_a_section_without_text_is_a_share_of_its_pages() {
+        assert_eq!(within_pages(5, 1_000_000), 4, "the end is the last page");
+        assert_eq!(within_pages(5, 0), 0);
+        assert_eq!(within_pages(5, 500_000), 2);
+        assert_eq!(within_pages(0, 1_000_000), 0);
+        assert_eq!(within_pages(1, 2_000_000), 0);
+    }
 
     const COLS: Columns = Columns {
         width: 600.0,

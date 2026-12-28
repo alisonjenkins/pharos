@@ -347,6 +347,43 @@ fn progress_weighs_sections_by_size() {
     assert_eq!(p.progress(0, f64::NAN), 0.0);
 }
 
+/// Spec 051 FR-106: a fraction another reader saved comes back to the place
+/// `progress` would have called it.
+#[test]
+fn place_at_is_the_inverse_of_progress() {
+    let p = book3("<p>x</p>");
+    for (spine, within) in [(0, 0.0), (1, 0.25), (1, 0.5), (2, 0.9)] {
+        let (s, w) = p.place_at(p.progress(spine, within));
+        assert!(
+            (p.progress(s, w) - p.progress(spine, within)).abs() < 1e-9,
+            "{spine},{within} came back as {s},{w}"
+        );
+    }
+    assert_eq!(p.place_at(0.0).0, 0);
+    assert!((p.progress(p.place_at(1.0).0, p.place_at(1.0).1) - 1.0).abs() < 1e-9);
+    assert_eq!(p.place_at(f64::NAN), (0, 0.0));
+}
+
+/// CR #1626: a place at a section's very end stays in that section, where
+/// `place_at` gives the next one's start.
+#[test]
+fn within_section_keeps_a_section_s_end_in_it() {
+    let p = book3("<p>x</p>");
+    let end_of_1 = p.progress(1, 1.0);
+    assert_ne!(p.place_at(end_of_1).0, 1, "place_at moves on");
+    assert!((p.within_section(1, end_of_1) - 1.0).abs() < 1e-9);
+    for within in [0.0, 0.25, 0.75] {
+        assert!((p.within_section(1, p.progress(1, within)) - within).abs() < 1e-9);
+    }
+    assert_eq!(p.within_section(1, 0.0), 0.0, "before it: its start");
+    assert!(
+        (p.within_section(1, 1.0) - 1.0).abs() < 1e-9,
+        "after it: its end"
+    );
+    assert_eq!(p.within_section(99, 0.5), 0.0);
+    assert_eq!(p.within_section(1, f64::NAN), 0.0);
+}
+
 fn has_unsafe(el: &El) -> bool {
     el.name.eq_ignore_ascii_case("script") || el.attrs.iter().any(|a| {
         a.name.to_ascii_lowercase().starts_with("on")
