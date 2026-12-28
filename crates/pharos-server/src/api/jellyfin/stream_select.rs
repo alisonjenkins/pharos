@@ -274,60 +274,32 @@ fn lang_eq(pref: &str, language: Option<&str>) -> bool {
 
 /// Expand a configured language into the tags a container might carry.
 ///
-/// jellyfin-web posts an ISO 639-2 code (`eng`), but files are tagged with
-/// whatever the muxer felt like — `en`, `eng`, sometimes `en-US`. Upstream
-/// resolves this through its localization tables; the common two- and
-/// three-letter forms are covered here, and anything unrecognised passes
-/// through unchanged so an exact tag match still works.
+/// Clients post an ISO 639-2 code (`eng`), but files are tagged with whatever
+/// the muxer felt like: `en`, `eng`, sometimes `en-US`. The spellings come
+/// from [`pharos_core::language`], the table the language settings are offered
+/// from, so every language a user can pick matches the tracks tagged with it.
+/// Anything the table does not know passes through unchanged so an exact tag
+/// match still works. The order matters: [`stream_score`] ranks a track by the
+/// position of its spelling.
 pub fn normalize_language(pref: &str) -> Vec<String> {
     let p = pref.trim().to_ascii_lowercase();
     if p.is_empty() {
         return Vec::new();
     }
-    // (639-1, 639-2/T, 639-2/B) for the languages a library realistically
-    // carries; the table is a convenience, not an authority — an unlisted code
-    // still matches itself.
-    const TABLE: &[(&str, &str, &str)] = &[
-        ("en", "eng", "eng"),
-        ("ja", "jpn", "jpn"),
-        ("de", "deu", "ger"),
-        ("fr", "fra", "fre"),
-        ("es", "spa", "spa"),
-        ("it", "ita", "ita"),
-        ("pt", "por", "por"),
-        ("ru", "rus", "rus"),
-        ("uk", "ukr", "ukr"),
-        ("pl", "pol", "pol"),
-        ("nl", "nld", "dut"),
-        ("sv", "swe", "swe"),
-        ("da", "dan", "dan"),
-        ("no", "nor", "nor"),
-        ("fi", "fin", "fin"),
-        ("cs", "ces", "cze"),
-        ("hu", "hun", "hun"),
-        ("tr", "tur", "tur"),
-        ("ar", "ara", "ara"),
-        ("he", "heb", "heb"),
-        ("hi", "hin", "hin"),
-        ("ko", "kor", "kor"),
-        ("zh", "zho", "chi"),
-    ];
-    // A region-qualified tag (`en-US`) keeps its base for matching.
-    let base = p.split(['-', '_']).next().unwrap_or(&p).to_string();
-    for (one, two_t, two_b) in TABLE {
-        if base == *one || base == *two_t || base == *two_b {
-            let mut out = vec![(*one).to_string(), (*two_t).to_string()];
-            if two_b != two_t {
-                out.push((*two_b).to_string());
-            }
-            return out;
-        }
+    let base = p.split(['-', '_']).next().unwrap_or(&p);
+    let mut out: Vec<String> = pharos_core::language::ranked_spellings(base)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if out.is_empty() {
+        out.push(base.to_string());
     }
-    if base == p {
-        vec![p]
-    } else {
-        vec![p, base]
+    // A region-qualified tag (`el-GR`) matches a track carrying exactly that
+    // tag first, then its language in any spelling.
+    if base != p {
+        out.insert(0, p);
     }
+    out
 }
 
 #[cfg(test)]
@@ -628,15 +600,65 @@ mod tests {
         );
     }
 
+    /// The spellings rank as they always have (639-1, /T, /B), so a later
+    /// commentary track tagged `dut` does not beat an `nld` main track.
+    #[test]
+    fn a_main_track_beats_a_later_one_in_the_bibliographic_spelling() {
+        let dutch = [audio(1, "nld", false), audio(2, "dut", false)];
+        assert_eq!(
+            default_audio_stream_index(&dutch, &normalize_language("nld"), false),
+            Some(1)
+        );
+    }
+
+    /// A region-qualified preference still finds a track with the same full
+    /// tag, and one tagged with the plain language.
+    #[test]
+    fn a_region_qualified_preference_matches_its_own_tag_and_its_language() {
+        let wanted = normalize_language("el-GR");
+        assert_eq!(wanted, vec!["el-gr", "el", "ell", "gre"]);
+        for tag in ["el-GR", "gre"] {
+            let tracks = [audio(1, "eng", false), audio(2, tag, false)];
+            assert_eq!(
+                default_audio_stream_index(&tracks, &wanted, false),
+                Some(2),
+                "{tag}"
+            );
+        }
+        assert_eq!(normalize_language("qya-XX"), vec!["qya-xx", "qya"]);
+    }
+
+    /// B1572: every language the settings can offer matches a track tagged
+    /// with any spelling of it. Greek (`ell` stored, `gre` tagged) did not.
+    #[test]
+    fn every_offered_language_matches_every_spelling_of_its_tag() {
+        for code in pharos_core::language::known_codes() {
+            let Some(offered) = pharos_core::language::terminology_code(code) else {
+                panic!("{code} has no terminology code");
+            };
+            assert!(
+                normalize_language(offered).iter().any(|l| l == code),
+                "{offered} does not match a track tagged {code}"
+            );
+        }
+        let greek = [audio(1, "eng", true), audio(2, "gre", false)];
+        assert_eq!(
+            default_audio_stream_index(&greek, &normalize_language("ell"), false),
+            Some(2)
+        );
+    }
+
     #[test]
     fn language_normalization_covers_the_tags_files_actually_carry() {
         assert_eq!(normalize_language("eng"), vec!["en", "eng"]);
         assert_eq!(normalize_language("en"), vec!["en", "eng"]);
-        assert_eq!(normalize_language("en-US"), vec!["en", "eng"]);
+        assert_eq!(normalize_language("en-US"), vec!["en-us", "en", "eng"]);
         assert_eq!(normalize_language("ja"), vec!["ja", "jpn"]);
         // 639-2/B and /T differ for these, and files use both.
         assert_eq!(normalize_language("fre"), vec!["fr", "fra", "fre"]);
         assert_eq!(normalize_language("ger"), vec!["de", "deu", "ger"]);
+        assert_eq!(normalize_language("ell"), vec!["el", "ell", "gre"]);
+        assert_eq!(normalize_language("nld"), vec!["nl", "nld", "dut"]);
         // Unknown codes still match themselves rather than vanishing.
         assert_eq!(normalize_language("qya"), vec!["qya"]);
         assert!(normalize_language("  ").is_empty());

@@ -622,6 +622,33 @@ impl PostgresStore {
                 out.subtitle_languages = vals;
             }
         }
+        if req.description_languages {
+            let sql = crate::translations::description_languages_sql(&matched);
+            out.description_languages = run_facet(&self.pool, &sql, user, &built.params).await?;
+        }
+        if req.edition_languages {
+            for kind in [
+                crate::language_index::AUDIO,
+                crate::language_index::SUBTITLE,
+            ] {
+                // Grouped files keep their tracks inside the item's blob, not in
+                // `media_item_languages`; few items have any, so it is read here.
+                let sql = format!(
+                    "SELECT l, l, COUNT(DISTINCT m.id) FROM media_items m \
+                     CROSS JOIN LATERAL json_array_elements(m.alternate_sources_json::json) s \
+                     CROSS JOIN LATERAL media_item_language_tags( \
+                       (s -> 'probe' -> '{kind}_tracks')::text) l \
+                     WHERE m.alternate_sources_json <> '[]' AND m.id IN ({matched}) \
+                     GROUP BY l ORDER BY COUNT(DISTINCT m.id) DESC, l ASC"
+                );
+                let vals = run_facet(&self.pool, &sql, user, &built.params).await?;
+                if kind == crate::language_index::AUDIO {
+                    out.edition_audio_languages = vals;
+                } else {
+                    out.edition_subtitle_languages = vals;
+                }
+            }
+        }
         Ok(out)
     }
 }

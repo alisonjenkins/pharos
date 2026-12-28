@@ -593,6 +593,36 @@ impl SqliteStore {
                 out.subtitle_languages = vals;
             }
         }
+        if req.description_languages {
+            let sql = crate::translations::description_languages_sql(&matched);
+            out.description_languages = run_facet(&self.pool, &sql, user, &built.params).await?;
+        }
+        if req.edition_languages {
+            for kind in [
+                crate::language_index::AUDIO,
+                crate::language_index::SUBTITLE,
+            ] {
+                // Grouped files keep their tracks inside the item's blob, not in
+                // `media_item_languages`; few items have any, so it is read here.
+                let sql = format!(
+                    "SELECT d.lang, d.lang, COUNT(DISTINCT d.id) FROM ( \
+                       SELECT m.id, lower(trim(json_extract(t.value, '$.language'))) AS lang \
+                       FROM media_items m, \
+                         json_each(CASE WHEN json_valid(m.alternate_sources_json) \
+                           THEN m.alternate_sources_json ELSE '[]' END) s, \
+                         json_each(s.value, '$.probe.{kind}_tracks') t \
+                       WHERE m.alternate_sources_json <> '[]' AND m.id IN ({matched})) d \
+                     WHERE d.lang <> '' \
+                     GROUP BY d.lang ORDER BY COUNT(DISTINCT d.id) DESC, d.lang ASC"
+                );
+                let vals = run_facet(&self.pool, &sql, user, &built.params).await?;
+                if kind == crate::language_index::AUDIO {
+                    out.edition_audio_languages = vals;
+                } else {
+                    out.edition_subtitle_languages = vals;
+                }
+            }
+        }
         Ok(out)
     }
 }

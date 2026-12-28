@@ -399,6 +399,8 @@ async fn facets_request_gating() {
         people: false,
         audio_languages: false,
         subtitle_languages: false,
+        description_languages: false,
+        edition_languages: false,
     };
     let f = s.facets(&MediaQuery::default(), &req).await.unwrap();
     assert!(!f.genres.is_empty());

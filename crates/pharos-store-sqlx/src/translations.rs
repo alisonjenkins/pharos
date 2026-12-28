@@ -53,6 +53,28 @@ fn episode_gaps_sql() -> String {
     )
 }
 
+/// The description-language facet over the item ids `matched` selects: each
+/// language an item, or the show an episode belongs to, has text in, with the
+/// items counted once. A recorded miss (no overview) is not a description.
+/// `matched` appears once, so its binds are bound once.
+pub(crate) fn description_languages_sql(matched: &str) -> String {
+    format!(
+        "WITH scoped AS (SELECT id, CAST(id AS TEXT) AS item_key, \
+           CASE WHEN kind = 'episode' \
+             THEN COALESCE(series_key, series_folder, series_name) END AS show_key \
+           FROM media_items WHERE id IN ({matched})) \
+         SELECT d.language, d.language, COUNT(DISTINCT d.id) FROM ( \
+           SELECT t.language, s.id FROM scoped s JOIN metadata_translations t \
+             ON t.owner_kind = 'item' AND t.owner_key = s.item_key \
+             WHERE TRIM(t.overview) <> '' \
+           UNION ALL \
+           SELECT t.language, s.id FROM scoped s JOIN metadata_translations t \
+             ON t.owner_kind = 'series' AND t.owner_key = s.show_key \
+             WHERE TRIM(t.overview) <> '') d \
+         GROUP BY d.language ORDER BY COUNT(DISTINCT d.id) DESC, d.language ASC"
+    )
+}
+
 fn backend(e: sqlx::Error) -> DomainError {
     DomainError::Backend(e.to_string())
 }
