@@ -190,6 +190,55 @@ async fn only_the_owner_on_its_item_changes_an_annotation() {
 /// case), oldest first, with `TotalRecordCount` counting the whole list, so
 /// the Kobo, whose fetches are capped at 4 MiB, never asks for all 2000 at
 /// once. Left out, the whole list comes.
+/// V1589: a note edit that names the annotation's `UpdatedAtMs` is written
+/// only while that is still its time; one made against an older listing is
+/// answered 409 (never 403, the Kobo's signed-out) and changes nothing.
+/// Disarm check: with the store's time check dropped the stale edit lands.
+#[actix_web::test]
+async fn a_stale_note_edit_is_a_conflict_and_changes_nothing() {
+    let fx = crate::common::seed_rich().await;
+    seed(&fx).await;
+    let app = app!(fx);
+    let u = &fx.user_token;
+    let mine = base(fx.user_id, BOOK);
+    let (_, first) = call!(
+        &app,
+        post(
+            &mine,
+            u,
+            &json!({"Kind": "Highlight", "Locator": "kobo:r:3.0", "EndLocator": "kobo:r:3.40",
+                    "Note": "first"}),
+        ),
+    );
+    let at = |v: &Value| v["UpdatedAtMs"].as_i64().unwrap();
+    let path = format!("{mine}/{}", first["Id"].as_u64().unwrap());
+    // Another reader edits it, with no time named.
+    let (status, other) = call!(&app, post(&path, u, &json!({"Note": "other"})));
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert!(at(&other) > at(&first), "the time did not move");
+    let (status, _) = call!(
+        &app,
+        post(
+            &path,
+            u,
+            &json!({"Note": "retry", "IfUpdatedAtMs": at(&first)})
+        ),
+    );
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, listed) = call!(&app, get(&mine, u));
+    assert_eq!(listed["Items"][0]["Note"], "other", "a stale edit landed");
+    let (status, written) = call!(
+        &app,
+        post(
+            &path,
+            u,
+            &json!({"Note": "retry", "IfUpdatedAtMs": at(&other)})
+        ),
+    );
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["Note"], "retry");
+}
+
 #[actix_web::test]
 async fn the_list_reads_a_bounded_page_at_a_time() {
     let fx = crate::common::seed_rich().await;

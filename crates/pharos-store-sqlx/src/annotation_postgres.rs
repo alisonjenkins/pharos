@@ -128,16 +128,19 @@ impl AnnotationStore for PostgresStore {
         id: u64,
         note: Option<String>,
         now_ms: i64,
+        if_updated_at_ms: Option<i64>,
     ) -> DomainResult<Option<Annotation>> {
         let sql = format!(
-            "UPDATE annotations SET note = $1, updated_at = $2
-             WHERE id = $3 AND user_id = $4 RETURNING {COLUMNS}"
+            "UPDATE annotations SET note = $1, updated_at = GREATEST($2, updated_at + 1)
+             WHERE id = $3 AND user_id = $4 AND ($5::BIGINT IS NULL OR updated_at = $5) \
+             RETURNING {COLUMNS}"
         );
         let row: Option<AnnotationRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(note)
             .bind(now_ms)
             .bind(i64_of(id, "annotation id")?)
             .bind(user.0.as_bytes().to_vec())
+            .bind(if_updated_at_ms)
             .fetch_optional(self.pool())
             .await
             .map_err(map_err)?;

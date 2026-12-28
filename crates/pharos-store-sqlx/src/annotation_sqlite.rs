@@ -100,16 +100,20 @@ impl AnnotationStore for SqliteStore {
         id: u64,
         note: Option<String>,
         now_ms: i64,
+        if_updated_at_ms: Option<i64>,
     ) -> DomainResult<Option<Annotation>> {
         let sql = format!(
-            "UPDATE annotations SET note = ?, updated_at = ?
-             WHERE id = ? AND user_id = ? RETURNING {COLUMNS}"
+            "UPDATE annotations SET note = ?, updated_at = MAX(?, updated_at + 1)
+             WHERE id = ? AND user_id = ? AND (? IS NULL OR updated_at = ?) \
+             RETURNING {COLUMNS}"
         );
         let row: Option<AnnotationRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(note)
             .bind(now_ms)
             .bind(i64_of(id, "annotation id")?)
             .bind(user.0.as_bytes().to_vec())
+            .bind(if_updated_at_ms)
+            .bind(if_updated_at_ms)
             .fetch_optional(self.pool())
             .await
             .map_err(map_err)?;

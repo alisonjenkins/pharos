@@ -162,6 +162,13 @@ pub enum AnnotationError {
     Full {
         held: u64,
     },
+    /// The edit named the time the annotation was last changed, and it has
+    /// been changed since (by another reader): nothing is written (V1589).
+    Changed {
+        id: u64,
+        expected_ms: i64,
+        updated_at_ms: i64,
+    },
     Store(DomainError),
 }
 
@@ -174,7 +181,10 @@ impl AnnotationError {
             | Self::Item(DetailError::Store(_))
             | Self::Store(_) => Outcome::Failed,
             Self::Item(_) | Self::NotFound { .. } | Self::NotOnItem { .. } => Outcome::NotFound,
-            Self::Invalid { .. } | Self::TooLarge { .. } | Self::Full { .. } => Outcome::Refused,
+            Self::Invalid { .. }
+            | Self::TooLarge { .. }
+            | Self::Full { .. }
+            | Self::Changed { .. } => Outcome::Refused,
         }
     }
 
@@ -193,6 +203,13 @@ impl AnnotationError {
             Self::Full { held } => {
                 format!("annotations_per_item is {held}, at most {MAX_PER_ITEM}")
             }
+            Self::Changed {
+                id,
+                expected_ms,
+                updated_at_ms,
+            } => format!(
+                "annotation {id} was changed at {updated_at_ms}, not {expected_ms} as the edit expected"
+            ),
         }
     }
 }
@@ -499,6 +516,7 @@ pub async fn edit_note(
     annotation_id: u64,
     on_item: Option<u64>,
     note: &str,
+    if_updated_at_ms: Option<i64>,
 ) -> Result<Annotation, AnnotationError> {
     let mut seen: Option<Annotation> = None;
     let edited = async {
@@ -510,12 +528,35 @@ pub async fn edit_note(
                 reason: format!("annotation {annotation_id} is a note: its text cannot be emptied"),
             });
         }
-        state
+        let written = state
             .stores
-            .edit_annotation_note(user.id, annotation_id, optional(note.to_owned()), now_ms())
+            .edit_annotation_note(
+                user.id,
+                annotation_id,
+                optional(note.to_owned()),
+                now_ms(),
+                if_updated_at_ms,
+            )
             .await
-            .map_err(AnnotationError::Store)?
-            .ok_or(AnnotationError::NotFound { id: annotation_id })
+            .map_err(AnnotationError::Store)?;
+        match (written, if_updated_at_ms) {
+            (Some(a), _) => Ok(a),
+            // Not written: gone, or changed since the time the edit named.
+            (None, Some(expected_ms)) => match state
+                .stores
+                .annotation(user.id, annotation_id)
+                .await
+                .map_err(AnnotationError::Store)?
+            {
+                Some(now) => Err(AnnotationError::Changed {
+                    id: annotation_id,
+                    expected_ms,
+                    updated_at_ms: now.updated_at_ms,
+                }),
+                None => Err(AnnotationError::NotFound { id: annotation_id }),
+            },
+            (None, None) => Err(AnnotationError::NotFound { id: annotation_id }),
+        }
     }
     .await;
     let (item, kind) = seen

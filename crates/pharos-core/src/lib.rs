@@ -5146,13 +5146,19 @@ pub trait AnnotationStore: Send + Sync {
     ) -> impl std::future::Future<Output = DomainResult<AddedAnnotation>> + Send;
 
     /// Replaces the note on `user`'s annotation `id` (`None` clears it) and
-    /// answers it as stored; `None` when `user` holds no annotation `id`.
+    /// answers it as stored; `None` when `user` holds no annotation `id`, or
+    /// when `if_updated_at_ms` is given and the annotation was changed since
+    /// (its updated time is another): the check and the write are one
+    /// statement, so an edit landing in between is never overwritten (V1589).
+    /// The updated time always moves forward, by a millisecond at least,
+    /// so two edits in one millisecond still tell apart.
     fn edit_annotation_note(
         &self,
         user: UserId,
         id: u64,
         note: Option<String>,
         now_ms: i64,
+        if_updated_at_ms: Option<i64>,
     ) -> impl std::future::Future<Output = DomainResult<Option<Annotation>>> + Send;
 
     /// `user`'s annotation `id`, or `None` when they hold none by that id.
