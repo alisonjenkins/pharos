@@ -592,6 +592,8 @@ mod tests {
             removed: vec![],
             skipped: 0,
             walk_errors: 0,
+            sweep_error: None,
+            finish_error: None,
         };
         warm_scanned_subtitles(&state, &outcome).await;
 

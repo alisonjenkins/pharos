@@ -253,6 +253,15 @@ async fn scan(cfg: &Config, force: bool) -> Result<(), AppError> {
                 total_updated += outcome.updated.len();
                 total_removed += outcome.removed.len();
                 total_skipped += outcome.skipped;
+                if let Some(e) = &outcome.sweep_error {
+                    writeln!(
+                        lock,
+                        "  deletion sweep failed, scan again to finish it: {e}"
+                    )?;
+                }
+                if let Some(e) = &outcome.finish_error {
+                    writeln!(lock, "  could not record the scan's end: {e}")?;
+                }
             }
             Err(e) => writeln!(lock, "  scan failed: {e}")?,
         }

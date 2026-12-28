@@ -8086,14 +8086,11 @@ pub(crate) fn spawn_scan_tracked(
                                 removed = outcome.removed.len(),
                                 skipped = outcome.skipped,
                                 walk_errors = outcome.walk_errors,
+                                sweep_error = outcome.sweep_error.as_deref().unwrap_or(""),
+                                finish_error = outcome.finish_error.as_deref().unwrap_or(""),
                                 "scan: root scanned"
                             );
-                            if outcome.walk_errors > 0 {
-                                tally.incomplete_roots += 1;
-                            }
-                            tally.added += outcome.added.len();
-                            tally.changed += outcome.updated.len();
-                            tally.removed += outcome.removed.len();
+                            tally.count_root(&outcome);
                             added.extend(outcome.added.iter().copied());
                             added.extend(outcome.updated.iter().copied());
                             removed.extend(outcome.removed.iter().copied());

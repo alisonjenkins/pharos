@@ -19,6 +19,11 @@ const PRESENT: &str = "(t.title IS NOT NULL OR t.overview IS NOT NULL OR t.fetch
 /// The item id is stable across a move or rescan, so only a swept item
 /// leaves rows behind. Series rows key on `series_metadata.series_key`,
 /// whose rows nothing deletes, so they have no orphans to clear.
+/// One item's rows, by its id: a retired copy's (V1587), found by the
+/// owner index rather than by checking every item's rows.
+pub(crate) const DELETE_ITEM_ROWS: &str =
+    "DELETE FROM metadata_translations WHERE owner_kind = 'item' AND owner_key = $1";
+
 pub(crate) const DELETE_ORPHAN_ITEM_ROWS: &str = "DELETE FROM metadata_translations \
      WHERE owner_kind = 'item' AND NOT EXISTS (SELECT 1 FROM media_items m \
        WHERE m.id = CAST(metadata_translations.owner_key AS BIGINT))";

@@ -503,6 +503,19 @@ pub(crate) const SWEEP_MAX_DELETE_FRACTION: f64 = 0.25;
 /// deleting 8192 of 13972 is not).
 pub(crate) const SWEEP_GUARD_MIN_DELETIONS: u64 = 100;
 
+/// V1587 — a folded copy whose marks do not all fit under the per-item cap
+/// on an item it folds into is kept as its own item, nothing changed.
+pub(crate) fn kept_over_cap(from: i64, into: &[i64], left_out: u64) -> pharos_core::RetiredCopy {
+    tracing::warn!(
+        from,
+        ?into,
+        left_out,
+        cap = pharos_core::ANNOTATIONS_PER_ITEM,
+        "fold: a copy's annotations do not fit on the item it folds into; the copy stays its own item"
+    );
+    pharos_core::RetiredCopy::Kept { left_out }
+}
+
 /// Decide whether a sweep that would delete `unseen` of `total` rows under a
 /// root is safe to apply. `true` = abort (too big; likely a partial listing).
 /// Shared by every store's `sweep_unseen` so sqlite and postgres agree.
