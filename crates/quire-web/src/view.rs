@@ -79,6 +79,8 @@ pub enum Start {
     Offset(u32),
     /// An element id.
     Fragment(String),
+    /// This share of the section's text, in millionths (spec 051 FR-106).
+    Within(u32),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -162,6 +164,10 @@ struct State {
     /// or the exact place they opened. A relayout shows the page holding it
     /// and does not move it, so repeated relayouts cannot drift.
     anchor: usize,
+    /// In a section with no text, where `anchor` names nothing: the
+    /// reader's place as millionths of the way through its pages, which a
+    /// relayout returns to instead.
+    page_share: u64,
     columns: Option<Columns>,
     nodes: Vec<Text>,
     starts: Vec<usize>,
@@ -236,6 +242,12 @@ impl View {
         self.0.teardown();
     }
 
+    /// How many opens have begun: an open that ends with this moved on
+    /// was superseded by a later one (or a page turn across sections).
+    pub fn opens(&self) -> u64 {
+        self.0.generation.get()
+    }
+
     pub fn book(&self) -> &Publication {
         &self.0.book
     }
@@ -266,13 +278,26 @@ impl View {
         }
         self.0.apply_settings();
         self.0.measure();
-        let (page, anchor) = match start {
-            Start::Beginning => (0, Some(0)),
-            Start::End => (self.pages().saturating_sub(1), None),
-            Start::Offset(o) => (self.0.page_of_offset(o as usize), Some(o as usize)),
-            Start::Fragment(id) => (self.0.page_of_fragment(&id), None),
+        let (page, anchor, share) = match start {
+            Start::Beginning => (0, Some(0), None),
+            Start::End => (self.pages().saturating_sub(1), None, None),
+            Start::Offset(o) => (self.0.page_of_offset(o as usize), Some(o as usize), None),
+            Start::Fragment(id) => (self.0.page_of_fragment(&id), None, None),
+            Start::Within(millionths) => {
+                let len = self.0.state.borrow().len as u64;
+                let share = u64::from(millionths.min(1_000_000));
+                if len == 0 {
+                    // No text to measure by (a section of pictures): the
+                    // share of its pages instead.
+                    (layout::within_pages(self.pages(), share), None, Some(share))
+                } else {
+                    let offset =
+                        usize::try_from(len.saturating_mul(share) / 1_000_000).unwrap_or(0);
+                    (self.0.page_of_offset(offset), Some(offset), None)
+                }
+            }
         };
-        self.0.show(page, anchor);
+        self.0.show(page, anchor, share);
         self.0.draw_marks();
         Ok(())
     }
@@ -280,6 +305,26 @@ impl View {
     /// Opens the place a locator names.
     pub async fn go_to(&self, at: Locator) -> Result<(), ViewError> {
         self.open(at.spine as usize, Start::Offset(at.offset)).await
+    }
+
+    /// Opens section `spine` at the place `fraction` of the way through the
+    /// whole book, kept to that section: for this reader's own place in a
+    /// section with no text, whose saved share at the section's last page
+    /// is the section's end, not the next one's start.
+    pub async fn go_to_fraction_in(&self, spine: usize, fraction: f64) -> Result<(), ViewError> {
+        let within = self.0.book.within_section(spine, fraction);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let millionths = (within.clamp(0.0, 1.0) * 1_000_000.0) as u32;
+        self.open(spine, Start::Within(millionths)).await
+    }
+
+    /// Opens the place `fraction` of the way through the whole book, for a
+    /// place saved by a reader whose locators this one cannot read.
+    pub async fn go_to_fraction(&self, fraction: f64) -> Result<(), ViewError> {
+        let (spine, within) = self.0.book.place_at(fraction);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let millionths = (within.clamp(0.0, 1.0) * 1_000_000.0) as u32;
+        self.open(spine, Start::Within(millionths)).await
     }
 
     /// Opens a link or table-of-contents target, and says whether the
@@ -347,7 +392,7 @@ impl View {
         }
         let (page, pages, spine) = self.0.position();
         if page.saturating_add(1) < pages {
-            self.0.show(page.saturating_add(1), None);
+            self.0.show(page.saturating_add(1), None, None);
             return Ok(true);
         }
         let following = self
@@ -373,7 +418,7 @@ impl View {
         }
         let (page, _, spine) = self.0.position();
         if page > 0 {
-            self.0.show(page.saturating_sub(1), None);
+            self.0.show(page.saturating_sub(1), None, None);
             return Ok(true);
         }
         let before = self
@@ -402,7 +447,19 @@ impl View {
         let anchor = self.0.state.borrow().anchor;
         self.0.apply_settings();
         self.0.measure();
-        self.0.show(self.0.page_of_offset(anchor), Some(anchor));
+        let (len, share, pages) = {
+            let s = self.0.state.borrow();
+            (s.len, s.page_share, s.pages)
+        };
+        if len == 0 {
+            // No text to hold the place: the same share of the pages, kept
+            // as it was, so a layout of fewer pages cannot round it away.
+            self.0
+                .show(layout::within_pages(pages, share), None, Some(share));
+        } else {
+            self.0
+                .show(self.0.page_of_offset(anchor), Some(anchor), None);
+        }
     }
 
     /// Changes the reader settings, keeping the reader's place.
@@ -426,12 +483,22 @@ impl View {
         u32::try_from(self.0.first_visible()).unwrap_or(u32::MAX)
     }
 
+    /// Whether the section shown has text: one without (pictures only)
+    /// has no offset to name a place by.
+    pub fn has_text(&self) -> bool {
+        self.0.state.borrow().len > 0
+    }
+
     /// How far through the whole book the page shown starts, from 0 to 1.
     pub fn progress(&self) -> f64 {
         let at = self.locator();
-        let len = self.0.state.borrow().len;
+        let (len, share) = {
+            let s = self.0.state.borrow();
+            (s.len, s.page_share)
+        };
         let within = if len == 0 {
-            0.0
+            // No text to measure by: the share of its pages shown.
+            layout::share_fraction(share)
         } else {
             f64::from(at.offset) / len as f64
         };
@@ -820,13 +887,18 @@ impl Inner {
     }
 
     /// Shows `page` and sets the reader's place to `anchor`, or to the
-    /// page's first character when none is given.
-    fn show(&self, page: u32, anchor: Option<usize>) {
+    /// page's first character when none is given. In a section with no
+    /// text the place is `share` of its pages when given (an open at a
+    /// share, a relayout keeping the place), else the page shown (a move).
+    fn show(&self, page: u32, anchor: Option<usize>, share: Option<u64>) {
         let (page, offset, turned) = {
             let mut s = self.state.borrow_mut();
             let page = page.min(s.pages.saturating_sub(1));
             let turned = page != s.page;
             s.page = page;
+            if s.len == 0 {
+                s.page_share = layout::share_after(page, s.pages, share);
+            }
             (page, s.columns.map_or(0.0, |c| c.offset(page)), turned)
         };
         let _ = self

@@ -334,7 +334,7 @@ test.describe("books kept on the device (spec 036)", () => {
     await page.context().close();
   });
 
-  test("a kept book opens at the place another device read since", async ({ browser }) => {
+  test("a kept book offers the place another device read since, and Go there moves to it", async ({ browser }) => {
     // Device A keeps the book, with whatever place the server holds for it.
     const a = await signedIn(browser);
     await keepFixture(a.page);
@@ -344,12 +344,23 @@ test.describe("books kept on the device (spec 036)", () => {
     // Device B, the same user online, reads on and leaves, which saves the place.
     const { page: bPage, word } = await anotherDeviceReadsOn(browser, id);
 
-    // A opens its kept copy: from the cache, then at B's place.
+    // A opens its kept copy from the cache, at its own place: B's further
+    // one is offered, never moved to unasked (FR-106).
     await a.page.goto(`/ui/read/${id}`);
     await expect(a.page.locator(".pharos-reader")).toBeVisible({ timeout: 20_000 });
-    await expect.poll(() => firstWord(a.page), { timeout: 20_000 }).toBe(word);
+    const offer = a.page.locator(".pharos-reader-offer");
+    await expect(offer).toBeVisible({ timeout: 20_000 });
+    await expect(offer).toContainText("Another device reached");
+    expect(await firstWord(a.page)).not.toBe(word);
     expect(a.logs.some((l) => /^pharos: reader opened item=\d+ format=epub from=cache/.test(l))).toBe(true);
-    expect(a.logs.some((l) => /^pharos: reader moved to the server place item=\d+ /.test(l))).toBe(true);
+    expect(a.logs.some((l) => /^pharos: reader offered the server place item=\d+ /.test(l))).toBe(true);
+    // Go there moves to B's place.
+    await offer.getByRole("button", { name: "Go there" }).click();
+    await expect(offer).toBeHidden();
+    await expect.poll(() => firstWord(a.page), { timeout: 20_000 }).toBe(word);
+    await expect
+      .poll(() => a.logs.some((l) => /^pharos: reader moved to the server place item=\d+ /.test(l)))
+      .toBe(true);
     // The record keeps the place too, for the next open with no server.
     await expect.poll(async () => (await record(a.page)).books[0].locator).not.toBe(placeBefore);
     await a.page.context().close();
