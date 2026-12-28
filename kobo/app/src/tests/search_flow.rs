@@ -133,6 +133,7 @@ fn books_with_one_here() -> AppRunner<Pharos> {
             owner: String::new(),
             aside: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();
