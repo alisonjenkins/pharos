@@ -2161,6 +2161,9 @@ impl<C: GroupClient + Clone + 'static, E: Env + 'static> Session<C, E> {
             };
             inner.state.log.react(&event, now);
         }
+        // The player draws the published view, and the server never sends
+        // the sender its own reaction, so publish the toast now.
+        self.publish();
         let client = self.client.clone();
         self.command(
             format!("react({})", super::together::reaction_label(reaction)),
@@ -5550,6 +5553,15 @@ mod tests {
         assert!(view.log.lines().is_empty(), "{:?}", view.log.lines());
 
         assert!(rig.session.react(Reaction::Clap));
+        let published = rig.env.ui.borrow().iter().rev().find_map(|u| match u {
+            Ui::View(v) => Some(v.log.toast(now).map(str::to_owned)),
+            _ => None,
+        });
+        assert_eq!(
+            published,
+            Some(Some("You \u{1F44F}".to_owned())),
+            "the sender's toast is published, not only kept"
+        );
         rig.env.settle();
         assert_eq!(calls_with(&rig, "react"), ["react(clap)"]);
         assert_eq!(rig.session.view().log.toast(now), Some("You \u{1F44F}"));
