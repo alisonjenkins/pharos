@@ -1532,13 +1532,37 @@ fn a_note_that_missed_a_copy_is_retried_on_that_copy_only_and_then_cleared() {
     assert_eq!(record.as_bytes(), record_with_note("new"));
 }
 
+/// V1589: the retry names the time pharos listed the row at, so another
+/// reader's edit landing after the list is not overwritten: pharos answers
+/// 409, and the row is still owed only while it holds what it held.
+#[test]
+fn a_retried_note_names_the_time_its_row_was_listed_at() {
+    let (mut runner, _, record) = note_missing_one_row(12);
+    let commands = runner.action(ActionId::BACK);
+    let (list, _) = asked(&commands, "/Annotations").expect("the leave sync");
+    let _ = settle(&mut runner, commands, Some(&record));
+    let listed =
+        two_rows("new", "old").replace(r#""Id":12,"#, r#""Id":12,"UpdatedAtMs":1766000000077,"#);
+    let commands = runner.task_outcome(list, ok(&listed));
+    let (copy, body) = posted(&commands, "/Annotations/12").expect("sent again");
+    assert_eq!(body, r#"{"Note":"new","IfUpdatedAtMs":1766000000077}"#);
+    // Another reader edited it after the list: refused, nothing written.
+    let commands = runner.task_outcome(copy, TaskOutcome::Failed(TaskError::NotFound));
+    let all = settle(&mut runner, commands, None);
+    let record = saved_value(&all, "ann-b1").expect("the record");
+    assert!(record.contains("owes/r:1.0-1.5/12 "), "{record}");
+}
+
 /// V1589: a row that missed a note and was then edited on another reader
 /// is not sent the note again: the later edit stands, and nothing is owed.
 #[test]
 fn a_row_edited_elsewhere_after_missing_a_note_is_not_overwritten() {
     let (mut runner, _, record) = note_missing_one_row(12);
     let commands = leave_listing(&mut runner, &record, "new", "edited elsewhere");
-    assert!(posted(&commands, "/Annotations/12").is_none(), "overwritten");
+    assert!(
+        posted(&commands, "/Annotations/12").is_none(),
+        "overwritten"
+    );
     assert!(posted(&commands, "/Annotations/9").is_none(), "9 has it");
     assert!(logged(&commands, "kept_apart=1"));
     let all = settle(&mut runner, commands, None);

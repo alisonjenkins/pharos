@@ -1977,10 +1977,17 @@ impl AnnotationStore for AnyStore {
         id: u64,
         note: Option<String>,
         now_ms: i64,
+        if_updated_at_ms: Option<i64>,
     ) -> DomainResult<Option<pharos_core::Annotation>> {
         match self {
-            AnyStore::Sqlite(s) => s.edit_annotation_note(user, id, note, now_ms).await,
-            AnyStore::Postgres(p) => p.edit_annotation_note(user, id, note, now_ms).await,
+            AnyStore::Sqlite(s) => {
+                s.edit_annotation_note(user, id, note, now_ms, if_updated_at_ms)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                p.edit_annotation_note(user, id, note, now_ms, if_updated_at_ms)
+                    .await
+            }
         }
     }
 

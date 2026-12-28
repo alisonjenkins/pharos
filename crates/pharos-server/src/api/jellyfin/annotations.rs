@@ -13,7 +13,7 @@
 //!   list, so a client under a fetch cap (the Kobo's is 4 MiB) reads it a
 //!   bounded page at a time
 //! - `POST .../Annotations`                  → the stored annotation
-//! - `POST .../Annotations/{annotationId}`   → edits its note (`{"Note":".."}`)
+//! - `POST .../Annotations/{annotationId}`   → edits its note (`{"Note":"..","IfUpdatedAtMs":n}`, 409 when changed since `n`)
 //! - `DELETE .../Annotations/{annotationId}` → 204
 //! - `POST .../Annotations/{annotationId}/Delete` → 204, for a client that
 //!   cannot send DELETE (the Kobo runtime sends GET, POST, PUT and PATCH only)
@@ -188,6 +188,10 @@ struct AddBody {
 struct EditBody {
     #[serde(default)]
     note: String,
+    /// The annotation's `UpdatedAtMs` as the caller last listed it: the
+    /// edit is written only if nothing changed it since (409 otherwise).
+    #[serde(default)]
+    if_updated_at_ms: Option<i64>,
 }
 
 /// The refusal body: what was wrong, by name, with the value sent.
@@ -232,6 +236,9 @@ fn answer_error(e: &AnnotationError) -> HttpResponse {
         AnnotationError::TooLarge { name, value, max } => {
             refusal("limit", None, Some((name, *value, *max)))
         }
+        // Changed since the caller listed it: a conflict, not a refusal of
+        // what was sent, and never 403 (which the Kobo reads as signed out).
+        AnnotationError::Changed { .. } => HttpResponse::Conflict().finish(),
         AnnotationError::Full { held } => refusal(
             "limit",
             None,
@@ -436,6 +443,7 @@ async fn edit(
             annotation,
             Some(item),
             &body.note,
+            body.if_updated_at_ms,
         )
         .await
         {

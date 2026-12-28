@@ -4925,7 +4925,7 @@ where
     );
     assert_eq!(
         store
-            .edit_annotation_note(stranger, highlight.id, Some("taken".into()), 6_000)
+            .edit_annotation_note(stranger, highlight.id, Some("taken".into()), 6_000, None)
             .await
             .unwrap(),
         None
@@ -4942,7 +4942,13 @@ where
         Some(highlight.clone())
     );
     let edited = store
-        .edit_annotation_note(owner, highlight.id, Some("second thought".into()), 7_000)
+        .edit_annotation_note(
+            owner,
+            highlight.id,
+            Some("second thought".into()),
+            7_000,
+            None,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -4955,7 +4961,7 @@ where
         (Some("second thought"), 2_000, 7_000)
     );
     let cleared = store
-        .edit_annotation_note(owner, highlight.id, None, 8_000)
+        .edit_annotation_note(owner, highlight.id, None, 8_000, None)
         .await
         .unwrap()
         .unwrap();
@@ -5046,6 +5052,7 @@ where
             on_book.id,
             Some("edited after the fold".into()),
             9_100,
+            None,
         )
         .await
         .unwrap()
@@ -5060,6 +5067,7 @@ where
             on_sibling.id,
             Some("edited at the source".into()),
             9_300,
+            None,
         )
         .await
         .unwrap()
@@ -5542,7 +5550,7 @@ where
     );
     let on_src = store.annotations(owner, src).await.unwrap();
     store
-        .edit_annotation_note(owner, on_src[0].id, Some("edited".into()), 400)
+        .edit_annotation_note(owner, on_src[0].id, Some("edited".into()), 400, None)
         .await
         .unwrap()
         .unwrap();
@@ -5580,7 +5588,7 @@ where
     );
     let on_src = store.annotations(owner, src).await.unwrap();
     store
-        .edit_annotation_note(owner, on_src[0].id, Some("new".into()), 700)
+        .edit_annotation_note(owner, on_src[0].id, Some("new".into()), 700, None)
         .await
         .unwrap()
         .unwrap();
@@ -5625,7 +5633,7 @@ where
     }
     assert_eq!(store.annotations_left_out(src, &[dest]).await.unwrap(), 0);
     store
-        .edit_annotation_note(owner, twin.id, Some("changed".into()), 950)
+        .edit_annotation_note(owner, twin.id, Some("changed".into()), 950, None)
         .await
         .unwrap()
         .unwrap();
@@ -5649,6 +5657,105 @@ async fn sqlite_retire_state_goes_with_the_marks() {
         .await
         .expect("connect in-memory sqlite");
     run_retire_state_goes_with_the_marks(s).await;
+}
+
+/// V1589: an edit that names the time the annotation was last changed is
+/// written only while that is still its time, and every edit moves the time
+/// forward, so a second edit in the same millisecond still refuses a stale
+/// one.
+async fn run_a_conditional_note_edit_never_overwrites_a_later_one<S>(store: S)
+where
+    S: pharos_core::MediaStore + pharos_core::UserStore + pharos_core::AnnotationStore,
+{
+    use pharos_core::{AddedAnnotation, AnnotationKind, NewAnnotation};
+    let rec = user_record("conditional editor");
+    let owner = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let item: MediaId = 8_801;
+    put_annotation_item(&store, item).await;
+    let first = match store
+        .add_annotation(
+            owner,
+            item,
+            NewAnnotation {
+                kind: AnnotationKind::Highlight,
+                locator: "kobo:r:1.0".into(),
+                end_locator: Some("kobo:r:1.4".into()),
+                position_ms: None,
+                quote: None,
+                note: Some("first".into()),
+            },
+            1_000,
+            2_000,
+        )
+        .await
+        .unwrap()
+    {
+        AddedAnnotation::Added(a) => a,
+        other => panic!("{other:?}"),
+    };
+    // Another reader edits it, in the same millisecond as the add.
+    let other = store
+        .edit_annotation_note(owner, first.id, Some("other".into()), 1_000, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        other.updated_at_ms > first.updated_at_ms,
+        "the time did not move"
+    );
+    // The retry, made against what was listed before, writes nothing.
+    assert_eq!(
+        store
+            .edit_annotation_note(
+                owner,
+                first.id,
+                Some("retry".into()),
+                1_001,
+                Some(first.updated_at_ms)
+            )
+            .await
+            .unwrap(),
+        None,
+        "a stale edit overwrote a later one"
+    );
+    let now = store.annotation(owner, first.id).await.unwrap().unwrap();
+    assert_eq!(now.note.as_deref(), Some("other"));
+    // Against the current time, it is written.
+    let written = store
+        .edit_annotation_note(
+            owner,
+            first.id,
+            Some("retry".into()),
+            1_002,
+            Some(now.updated_at_ms),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(written.note.as_deref(), Some("retry"));
+}
+
+#[tokio::test]
+async fn sqlite_a_conditional_note_edit_never_overwrites_a_later_one() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_a_conditional_note_edit_never_overwrites_a_later_one(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_a_conditional_note_edit_never_overwrites_a_later_one() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_a_conditional_note_edit_never_overwrites_a_later_one: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "conditional_edit").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_a_conditional_note_edit_never_overwrites_a_later_one(p).await;
 }
 
 /// V1587: a retire clears the copy's own translation rows and no other

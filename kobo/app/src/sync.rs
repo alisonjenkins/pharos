@@ -267,6 +267,10 @@ pub struct Page {
     /// differs from the first in it was read from another list. `None`
     /// from a server that sends none.
     pub revision: Option<String>,
+    /// Each annotation's `UpdatedAtMs`, by id, where pharos sent one: a note
+    /// written to it names this time, so it lands only while nothing else
+    /// changed the annotation since this list (V1589).
+    pub stamps: BTreeMap<u64, i64>,
 }
 
 /// Reads one page of pharos's list. `None` when it is not one. A server
@@ -282,6 +286,7 @@ pub fn parse_page(bytes: &[u8]) -> Option<Page> {
             .to_owned()
     };
     let mut entries = Vec::new();
+    let mut stamps = BTreeMap::new();
     for item in items {
         let Some(id) = item
             .get("Id")
@@ -296,6 +301,9 @@ pub fn parse_page(bytes: &[u8]) -> Option<Page> {
             &text(item, "EndLocator"),
             &text(item, "Note"),
         );
+        if let Some(stamp) = item.get("UpdatedAtMs").and_then(Value::as_i64) {
+            stamps.insert(id, stamp);
+        }
         entries.push((id, mark));
     }
     let total = reply
@@ -311,6 +319,7 @@ pub fn parse_page(bytes: &[u8]) -> Option<Page> {
         entries,
         total,
         revision,
+        stamps,
     })
 }
 
@@ -675,7 +684,20 @@ pub fn delete_url(server: &str, user: &str, book: &str, id: u64) -> String {
 /// The body of a note edit.
 #[must_use]
 pub fn note_body(note: &str) -> String {
-    ObjectBuilder::new().set("Note", note).build().to_json()
+    note_body_if(note, None)
+}
+
+/// A note's body that pharos writes only while the annotation's updated
+/// time is still `listed` (409 when another reader changed it since); with
+/// no time listed, unconditional.
+#[must_use]
+pub fn note_body_if(note: &str, listed: Option<i64>) -> String {
+    let body = ObjectBuilder::new().set("Note", note).build().to_json();
+    match (listed, body.strip_suffix('}')) {
+        // Written as the integer it is: a JSON number here is an f64.
+        (Some(at), Some(open)) => format!("{open},\"IfUpdatedAtMs\":{at}}}"),
+        _ => body,
+    }
 }
 
 /// When a sync ran.
@@ -1156,6 +1178,27 @@ mod tests {
             BTreeMap::from([(9, 0xabcd), (12, 1)]),
         );
         assert_eq!(Record::decode(&owing.encode(), "u1"), Some(owing));
+    }
+
+    /// V1589: a note is written naming the time pharos listed the
+    /// annotation at, so it lands only on what was listed.
+    #[test]
+    fn a_note_names_the_time_its_annotation_was_listed_at() {
+        let page = parse_page(
+            br#"{"Items":[{"Id":9,"Kind":"Bookmark","Locator":"kobo:b:5","UpdatedAtMs":1766000000123},
+                {"Id":10,"Kind":"Bookmark","Locator":"kobo:b:6"}],"TotalRecordCount":2}"#,
+        )
+        .unwrap_or_default();
+        assert_eq!(page.stamps, BTreeMap::from([(9, 1_766_000_000_123)]));
+        let body = note_body_if("a \"quoted\" note", page.stamps.get(&9).copied());
+        let parsed = kobo_json::parse(&body).unwrap_or(Value::Null);
+        assert_eq!(
+            parsed.get("Note").and_then(Value::as_str),
+            Some("a \"quoted\" note")
+        );
+        assert!(body.contains("\"IfUpdatedAtMs\":1766000000123"), "{body}");
+        assert_eq!(note_body_if("n", None), note_body("n"));
+        assert!(!note_body("n").contains("IfUpdatedAtMs"));
     }
 
     /// V1589: a record with owed copies still reads as a mark baseline

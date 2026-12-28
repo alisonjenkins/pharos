@@ -338,6 +338,7 @@ impl server::user_data::Handler for UserData {
                 annotation_id,
                 None,
                 note,
+                None,
             )
             .await
             .map_err(|e| annotation_denial(None, &e, "edit_annotation")),
@@ -409,6 +410,8 @@ fn annotation_denial(item: Option<u64>, e: &AnnotationError, call: &'static str)
         AnnotationError::Store(_) => Denial::Unavailable {
             dependency: "media store",
         },
+        // Capnp sends no precondition, so this is never answered there.
+        AnnotationError::Changed { .. } => Denial::Invalid { field: "note" },
     }
 }
 

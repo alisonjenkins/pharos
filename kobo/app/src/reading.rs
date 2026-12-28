@@ -142,6 +142,9 @@ struct SyncRun {
     /// The list's pages read so far, and the count and revision the first
     /// one gave.
     entries: Vec<(u64, Option<Mark>)>,
+    /// Each listed annotation's updated time, sent with a note written to
+    /// it so the write lands only on what was listed.
+    stamps: BTreeMap<u64, i64>,
     expected: Option<usize>,
     revision: Option<String>,
     pages: usize,
@@ -2769,6 +2772,7 @@ impl Reading {
             listed: None,
             list_task: Some(task),
             entries: Vec::new(),
+            stamps: BTreeMap::new(),
             expected: None,
             revision: None,
             pages: 1,
@@ -3121,7 +3125,7 @@ impl Reading {
             ),
             SyncStep::Note(id, mark) => (
                 sync::edit_url(server, &run.user, &run.book, *id),
-                sync::note_body(mark.note()),
+                sync::note_body_if(mark.note(), run.stamps.get(id).copied()),
             ),
             SyncStep::Delete(id, _, _) => (
                 sync::delete_url(server, &run.user, &run.book, *id),
@@ -3199,6 +3203,7 @@ impl Reading {
         }
         let empty = page.entries.is_empty();
         run.entries.extend(page.entries);
+        run.stamps.extend(page.stamps);
         let read = run.entries.len();
         if read >= expected {
             run.listed = Some(Listed::from_entries(&run.entries));
