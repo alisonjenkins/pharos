@@ -175,7 +175,7 @@ pub fn read_time_secs(read_at_ms: i64, now_secs: i64) -> i64 {
     (read_at_ms / 1000).min(now_secs)
 }
 
-fn count_read_position(outcome: &'static str) {
+pub(crate) fn count_read_position(outcome: &'static str) {
     metrics::counter!("pharos_read_position_total", "outcome" => outcome).increment(1);
 }
 
