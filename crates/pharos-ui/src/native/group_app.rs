@@ -52,6 +52,10 @@ impl Env for AppEnv {
     fn warn(&self, message: &str) {
         platform::warn(message);
     }
+
+    fn reactions_shown(&self) -> bool {
+        super::app::reactions_shown()
+    }
 }
 
 /// The page's `<video>` as the group drives it.
