@@ -254,6 +254,10 @@ pub struct Reading {
     /// Where the open book opened: its id and place. Not told until the
     /// reader moves from it.
     opened_place: Option<(String, String)>,
+    /// The reader has been somewhere other than where the open book opened:
+    /// until then a keep there is no reading to send, whatever a flush of
+    /// an older place since made the last send (CR #1626).
+    moved_since_open: bool,
     /// The open book's place when last kept: its id and place. A keep
     /// anywhere else is a move, and only a move is a newer reading.
     /// With when it was reached, which a send of it carries as `ReadAt`
@@ -323,6 +327,7 @@ impl Reading {
             wall: system_millis,
             last_sent: None,
             opened_place: None,
+            moved_since_open: false,
             kept_place: None,
             reports: Vec::new(),
             place_task: None,
@@ -2115,6 +2120,7 @@ impl Reading {
         self.offer = None;
         self.last_sent = None;
         self.opened_place = None;
+        self.moved_since_open = false;
         self.kept_place = None;
         self.view.close(context);
         self.comic.close(context);
@@ -2238,7 +2244,10 @@ impl Reading {
             .opened_place
             .as_ref()
             .is_some_and(|(opened, locator)| opened == id && *locator == place.locator);
-        if last.is_none() && unmoved {
+        if !unmoved {
+            self.moved_since_open = true;
+        }
+        if unmoved && !self.moved_since_open {
             return (moved, None);
         }
         // The place is kept to send either way, so a restart sends the
@@ -2380,6 +2389,7 @@ impl Reading {
             .places
             .note(&user, &id)
             .map_or(0, |note| note.saved_at);
+        self.moved_since_open = false;
         self.kept_place = self
             .opened_place
             .clone()
@@ -4000,6 +4010,28 @@ mod tests {
         let queued: Vec<_> = reading.shelf.places.pending_for("u1").cloned().collect();
         assert_eq!(queued.len(), 1, "A is kept to send");
         assert_eq!(Some(queued[0].place.locator.clone()), locator(&a));
+    }
+
+    /// CR #1626 (5069407611): after a restart the shelf held place A (its
+    /// newer memory was too big to keep) and B waited to send. A flush
+    /// sends B; closing at A with no turn must not send A over it.
+    #[test]
+    fn a_flush_of_an_older_place_keeps_an_unmoved_close_from_sending() {
+        let (mut reading, mut context) = open_book();
+        let b = Place::new("kobo1:200:0".to_owned(), 0.5, 1_000);
+        reading.shelf.places.queue("u1", "b1", b);
+        at(40_000);
+        reading.flush(&mut context);
+        let flushed = posts(&spawned(&mut context));
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].1.contains("kobo1:200:0"));
+        done(&mut reading, &mut context, flushed[0].0, stored());
+        at(90_000);
+        reading.close_book(&mut context);
+        assert!(
+            posts(&spawned(&mut context)).is_empty(),
+            "A, unmoved, is not sent over B"
+        );
     }
 
     #[test]
