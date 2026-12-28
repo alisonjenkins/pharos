@@ -2224,6 +2224,15 @@ impl Reading {
         } else {
             self.kept_place = Some((id.to_owned(), place.locator.clone(), now));
         }
+        // Any place but the opening one counts as a move, before the checks
+        // below return: a move to where a flush sent last is one too.
+        let unmoved = self
+            .opened_place
+            .as_ref()
+            .is_some_and(|(opened, locator)| opened == id && *locator == place.locator);
+        if !unmoved {
+            self.moved_since_open = true;
+        }
         let last = self.last_sent.as_ref().filter(|(sent, ..)| sent == id);
         if last.is_some_and(|(_, _, locator)| *locator == place.locator) {
             // Back where the last send was: a place queued since (too soon
@@ -2239,13 +2248,6 @@ impl Reading {
                 self.shelf.places.queue(&user, id, place);
             }
             return (moved, None);
-        }
-        let unmoved = self
-            .opened_place
-            .as_ref()
-            .is_some_and(|(opened, locator)| opened == id && *locator == place.locator);
-        if !unmoved {
-            self.moved_since_open = true;
         }
         if unmoved && !self.moved_since_open {
             return (moved, None);
@@ -4032,6 +4034,84 @@ mod tests {
             posts(&spawned(&mut context)).is_empty(),
             "A, unmoved, is not sent over B"
         );
+    }
+
+    /// A first reading reached B, whose send failed, and the shelf kept the
+    /// book at A (its memory refused). Returns the app started again with
+    /// the book open at A, B queued, B's locator and the start-up flush's
+    /// send of B.
+    fn restarted_at_a_with_b_queued() -> (Reading, Context, String, TaskId) {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 4);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let sent = posts(&spawned(&mut context));
+        let b = sent[0].1.split('"').nth(3).expect("locator").to_owned();
+        done(
+            &mut reading,
+            &mut context,
+            sent[0].0,
+            TaskOutcome::Failed(TaskError::Offline),
+        );
+        reading.shelf.saved[0].memory = String::new();
+        let (mut fresh, mut context, ask) = restart(&reading);
+        // Pharos's place for the book is not to be had: no offer.
+        done(
+            &mut fresh,
+            &mut context,
+            ask,
+            TaskOutcome::Failed(TaskError::Offline),
+        );
+        // A context of its own: the test runtime frees no task slot, and the
+        // two opens behind the restart hold some.
+        let mut context = Context::default();
+        assert_eq!(fresh.shelf.places.pending_for("u1").count(), 1, "B kept");
+        at(40_000);
+        fresh.flush(&mut context);
+        let flushed = posts(&spawned(&mut context));
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].1.contains(&b), "the start-up flush sends B");
+        (fresh, context, b, flushed[0].0)
+    }
+
+    /// CR #1626 (5069407611): the start-up retry of B fails; closing at A,
+    /// where the book opened, with no turn sends nothing over B.
+    #[test]
+    fn after_a_failed_start_up_retry_an_unmoved_close_sends_nothing() {
+        let (mut reading, mut context, _b, retry) = restarted_at_a_with_b_queued();
+        done(
+            &mut reading,
+            &mut context,
+            retry,
+            TaskOutcome::Failed(TaskError::Offline),
+        );
+        at(90_000);
+        reading.close_book(&mut context);
+        assert!(
+            posts(&spawned(&mut context)).is_empty(),
+            "A, unmoved, is not sent over B"
+        );
+    }
+
+    /// CR #1626 (5069407611): after the start-up flush sends B, the reader
+    /// goes to B and back to A: that return is a move, and A is sent.
+    #[test]
+    fn a_move_to_the_flushed_place_and_back_sends_the_return() {
+        let (mut reading, mut context, b, retry) = restarted_at_a_with_b_queued();
+        done(&mut reading, &mut context, retry, stored());
+        turn(&mut reading, 4);
+        at(50_000);
+        reading.keep_place(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty(), "at B, which went");
+        let reader = reading.view.reader_mut().expect("open");
+        for _ in 0..4 {
+            reader.backward();
+        }
+        at(60_000);
+        reading.close_book(&mut context);
+        let sent = posts(&spawned(&mut context));
+        assert_eq!(sent.len(), 1, "back at A is sent");
+        assert!(!sent[0].1.contains(&b));
     }
 
     #[test]
