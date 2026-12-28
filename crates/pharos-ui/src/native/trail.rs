@@ -120,6 +120,7 @@ mod tests {
                 damage: None,
                 book: None,
                 read_position: None,
+                extras: Vec::new(),
             })
         }
         async fn person(
