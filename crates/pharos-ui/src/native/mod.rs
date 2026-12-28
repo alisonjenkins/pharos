@@ -55,6 +55,7 @@ pub mod letters;
 pub mod link_in;
 pub mod listen;
 pub mod live;
+pub mod load_once;
 pub mod lyrics;
 pub mod machine;
 pub mod manage;

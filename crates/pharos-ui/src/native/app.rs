@@ -4743,6 +4743,7 @@ fn Redirect(to: Route) -> Element {
 #[component]
 fn AccountScreen() -> Element {
     let ctx = use_context::<Ctx>();
+    let held = use_held_languages(ctx);
     let mut account = use_context::<AccountMe>();
     let mut busy = use_signal(|| false);
     let mut outcome = use_signal(|| None::<account_settings::Outcome>);
@@ -4763,29 +4764,29 @@ fn AccountScreen() -> Element {
         }
         platform::warn(&format!("account: {what} failed: {e}"));
     };
-    use_hook(move || {
-        let Some(api) = ctx.api.peek().clone() else {
-            return;
-        };
-        spawn(async move {
-            let key = account_settings::DESCRIPTION_LANGUAGE_PREF;
-            match api
-                .pref(&call("account", "description_language_read"), key)
-                .await
-            {
-                Ok(_) if *description_language_picked.peek() => {}
-                Ok(value) => description_language.set(
-                    value
-                        .map(|v| String::from_utf8_lossy(&v).into_owned())
-                        .unwrap_or_default(),
-                ),
-                Err(e) => report(&e, "read description language"),
+    super::load_once::use_load_once(ctx.api, move |api| async move {
+        let key = account_settings::DESCRIPTION_LANGUAGE_PREF;
+        match api
+            .pref(&call("account", "description_language_read"), key)
+            .await
+        {
+            Ok(_) if *description_language_picked.peek() => {}
+            Ok(value) => description_language.set(
+                value
+                    .map(|v| String::from_utf8_lossy(&v).into_owned())
+                    .unwrap_or_default(),
+            ),
+            Err(e) => {
+                report(&e, "read description language");
+                return false;
             }
-        });
+        }
+        true
     });
     rsx! {
         account_settings::AccountView {
             me,
+            held_languages: account_settings::held_description_languages(&held.read()),
             busy: busy(),
             outcome: outcome(),
             avatar_busy: avatar_busy(),
@@ -5473,32 +5474,29 @@ fn use_account_pref(
         picked: use_signal(|| false),
         saves: use_signal(|| None),
     };
-    use_hook(move || {
-        let Some(api) = ctx.api.peek().clone() else {
-            return;
-        };
-        spawn(async move {
-            match api.pref(&call("playback", what), key).await {
-                Ok(_) if *pref.picked.peek() => {}
-                Ok(value) => pref.value.set(
-                    value
-                        .map(|v| String::from_utf8_lossy(&v).into_owned())
-                        .unwrap_or_default(),
-                ),
-                Err(e) => {
-                    if e.needs_sign_in() {
-                        let mut machine = ctx.machine;
-                        machine.write().apply(Event::NeedsSignIn);
-                    }
-                    platform::warn(&format!("playback: read {what} failed: {e}"));
-                    notify(
-                        notice,
-                        format!("Could not load your {what} setting: {e}"),
-                        true,
-                    );
+    super::load_once::use_load_once(ctx.api, move |api| async move {
+        match api.pref(&call("playback", what), key).await {
+            Ok(_) if *pref.picked.peek() => {}
+            Ok(value) => pref.value.set(
+                value
+                    .map(|v| String::from_utf8_lossy(&v).into_owned())
+                    .unwrap_or_default(),
+            ),
+            Err(e) => {
+                if e.needs_sign_in() {
+                    let mut machine = ctx.machine;
+                    machine.write().apply(Event::NeedsSignIn);
                 }
+                platform::warn(&format!("playback: read {what} failed: {e}"));
+                notify(
+                    notice,
+                    format!("Could not load your {what} setting: {e}"),
+                    true,
+                );
+                return false;
             }
-        });
+        }
+        true
     });
     pref
 }
@@ -5573,11 +5571,44 @@ impl AccountPref {
     }
 }
 
+/// The languages the library holds, for the language selects (051
+/// FR-405): empty until they load. A failure keeps the fixed lists, says so
+/// in the log and is tried again on the next connection, as is a page opened
+/// offline.
+fn use_held_languages(ctx: Ctx) -> Signal<pharos_client::api::LibraryLanguages> {
+    let mut held = use_signal(pharos_client::api::LibraryLanguages::default);
+    super::load_once::use_load_once(ctx.api, move |api| async move {
+        match api
+            .library_languages(&call("settings", "library_languages"))
+            .await
+        {
+            Ok(langs) => {
+                platform::info(&format!(
+                    "pharos: library languages verdict=loaded audio={} subtitle={} description={}",
+                    langs.audio.len(),
+                    langs.subtitle.len(),
+                    langs.description.len()
+                ));
+                held.set(langs);
+                true
+            }
+            Err(e) => {
+                platform::warn(&format!(
+                    "pharos: library languages verdict=failed error={e}; offering the fixed lists"
+                ));
+                false
+            }
+        }
+    });
+    held
+}
+
 /// The Playback page: this device's quality ceiling, subtitle size and
 /// crossfade, each kept in local storage.
 #[component]
 fn PlaybackScreen() -> Element {
     let ctx = use_context::<Ctx>();
+    let held = use_held_languages(ctx);
     let notice = use_signal(|| None::<Notice>);
     let audio_language = use_account_pref(
         ctx,
@@ -5626,6 +5657,7 @@ fn PlaybackScreen() -> Element {
     rsx! {
         playback_settings::PlaybackView {
             notice: notice.read().clone(),
+            held: held.read().clone(),
             audio_language: audio_language.value.read().clone(),
             on_audio_language: move |value: String| {
                 audio_language.pick(ctx, notice, playback_settings::AUDIO_LANGUAGE_PREF, "audio language", value)
