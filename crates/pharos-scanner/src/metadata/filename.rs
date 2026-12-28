@@ -419,6 +419,18 @@ impl MetadataProvider for FilenameProvider {
                 ..MetadataResult::default()
             });
         }
+        // FR-906 (V1607): a film's extra named by its suffix
+        // (`Making of.featurette`) is listed under the name before the
+        // suffix, as the scanner titled it; a release-name parse would put
+        // the suffix word back. A sidecar title still wins over this one.
+        if req.kind == MediaKind::Movie {
+            if let Some(title) = crate::extras::suffix_title(stem) {
+                return Ok(MetadataResult {
+                    title: Some(title),
+                    ..MetadataResult::default()
+                });
+            }
+        }
         let with_year = req.kind == MediaKind::Movie;
         let mut parsed = Self::parse_stem(stem, with_year);
         // An episode's stem leads with the show, so its cleaned stem is the
