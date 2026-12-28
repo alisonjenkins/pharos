@@ -4107,6 +4107,13 @@ pub struct FacetRequest {
     pub audio_languages: bool,
     /// Distinct embedded subtitle-track language codes in scope.
     pub subtitle_languages: bool,
+    /// Distinct languages an item in scope, or its show, has a stored
+    /// description in (`metadata_translations`).
+    pub description_languages: bool,
+    /// Distinct audio and subtitle languages of the other files (editions,
+    /// parts) grouped under items in scope. Apart from the two track
+    /// dimensions above, which count what the item filters match.
+    pub edition_languages: bool,
 }
 
 impl Default for FacetRequest {
@@ -4123,6 +4130,8 @@ impl Default for FacetRequest {
             people: false,
             audio_languages: false,
             subtitle_languages: false,
+            description_languages: false,
+            edition_languages: false,
         }
     }
 }
@@ -4138,6 +4147,8 @@ impl FacetRequest {
             || self.people
             || self.audio_languages
             || self.subtitle_languages
+            || self.description_languages
+            || self.edition_languages
     }
 }
 
@@ -4173,6 +4184,14 @@ pub struct MediaFacets {
     /// lower-cased stored language code.
     pub audio_languages: Vec<FacetValue>,
     pub subtitle_languages: Vec<FacetValue>,
+    /// Stored description languages, most common first; `value == wire_id ==`
+    /// the code the provider's text was stored under. A show's description
+    /// counts each of its episodes in scope.
+    pub description_languages: Vec<FacetValue>,
+    /// Languages of grouped files' tracks, lower-cased; several spellings of
+    /// one language may each have a bucket.
+    pub edition_audio_languages: Vec<FacetValue>,
+    pub edition_subtitle_languages: Vec<FacetValue>,
 }
 
 /// Whether [`MediaStore::merge_user_data`] carries the resume point over.

@@ -1626,6 +1626,8 @@ pub async fn index(
             people: false,
             audio_languages: false,
             subtitle_languages: false,
+            description_languages: false,
+            edition_languages: false,
         };
         let mut genres: Vec<String> = state
             .stores

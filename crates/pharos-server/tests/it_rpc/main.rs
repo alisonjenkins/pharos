@@ -23,6 +23,7 @@ mod detail_subtitle_scripts;
 mod events;
 mod gate;
 mod group;
+mod languages;
 mod library;
 mod limits;
 mod login;

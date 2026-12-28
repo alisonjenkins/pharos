@@ -6463,6 +6463,205 @@ async fn postgres_match_nothing_scope_conformance() {
     run_match_nothing_scope_conformance(p).await;
 }
 
+/// FR-405 / V1585 — the description-language facet counts each item once per
+/// language it, or its show, has text in; a recorded miss and an item out of
+/// scope add nothing.
+async fn run_description_language_facet_conformance<S>(store: S)
+where
+    S: MediaStore + MetadataTranslationStore,
+{
+    let film = media_item(1, "A Film");
+    let mut keyed = media_item(2, "First");
+    let mut legacy = media_item(3, "Second");
+    for (item, folder) in [(&mut keyed, Some("/tv/Show")), (&mut legacy, None)] {
+        item.kind = MediaKind::Episode;
+        item.series = Some(pharos_core::SeriesInfo {
+            series_name: "Show".into(),
+            season_number: Some(1),
+            episode_number: Some(1),
+            series_folder: folder.map(Into::into),
+            ..Default::default()
+        });
+    }
+    for item in [film, keyed, legacy] {
+        MediaStore::put(&store, item).await.unwrap();
+    }
+    let text = |language: &str, overview: Option<&str>| LocalizedText {
+        language: language.into(),
+        title: Some("A title".into()),
+        overview: overview.map(Into::into),
+        is_original: false,
+    };
+    for (owner, texts) in [
+        (
+            TranslationOwner::Item(1),
+            vec![text("ell", Some("Words.")), text("swe", None)],
+        ),
+        (
+            TranslationOwner::Item(2),
+            vec![text("nld", Some("Words.")), text("tur", Some("  "))],
+        ),
+        (
+            TranslationOwner::Series("/tv/Show".into()),
+            vec![text("nld", Some("Words.")), text("ell", Some("Words."))],
+        ),
+        (
+            TranslationOwner::Series("Show".into()),
+            vec![text("kor", Some("Words."))],
+        ),
+        (
+            TranslationOwner::Series("/tv/Gone".into()),
+            vec![text("pol", Some("Words."))],
+        ),
+    ] {
+        MetadataTranslationStore::upsert_translations(&store, &owner, &texts, 1_000)
+            .await
+            .unwrap();
+    }
+    let req = pharos_core::FacetRequest {
+        description_languages: true,
+        ..Default::default()
+    };
+    let mut scoped = MediaQuery::default();
+    scoped.filters.exclude_kinds = vec![MediaKind::Episode];
+    let mut seen = Vec::new();
+    for base in [MediaQuery::default(), scoped] {
+        let facets = MediaStore::facets(&store, &base, &req).await.unwrap();
+        assert!(facets.audio_languages.is_empty() && facets.subtitle_languages.is_empty());
+        seen.push(
+            facets
+                .description_languages
+                .into_iter()
+                .map(|f| (f.value, f.count))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let want = |v: &[(&str, u32)]| -> Vec<(String, u32)> {
+        v.iter().map(|(l, c)| ((*l).to_owned(), *c)).collect()
+    };
+    assert_eq!(seen[0], want(&[("ell", 2), ("kor", 1), ("nld", 1)]));
+    assert_eq!(seen[1], want(&[("ell", 1)]), "only the film is in scope");
+}
+
+/// FR-405 / V1585: the languages of the files grouped under an item are
+/// listed apart from the item's own, within the scope; a grouped file not
+/// probed yet, an untagged track and an item with no group add nothing.
+async fn run_edition_language_facet_conformance<S: MediaStore>(store: S) {
+    let audio = |l: Option<&str>| pharos_core::AudioTrack {
+        language: l.map(Into::into),
+        ..Default::default()
+    };
+    let edition = |id: &str, probe: Option<MediaProbe>| pharos_core::AlternateMediaSource {
+        id: id.into(),
+        path: format!("/m/{id}.mkv").into(),
+        probe: probe.map(Box::new),
+        ..Default::default()
+    };
+    let mut film = media_item(1, "A Film");
+    film.probe.audio_tracks = vec![audio(Some("eng"))];
+    film.probe.alternate_sources = vec![
+        edition(
+            "a",
+            Some(MediaProbe {
+                audio_tracks: vec![audio(Some("ELL")), audio(None), audio(Some(" "))],
+                subtitle_tracks: vec![pharos_core::SubtitleTrack {
+                    language: Some("swe".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        ),
+        edition("b", None),
+    ];
+    let mut other = media_item(2, "Another");
+    other.kind = MediaKind::Episode;
+    other.probe.alternate_sources = vec![edition(
+        "c",
+        Some(MediaProbe {
+            audio_tracks: vec![audio(Some("kor"))],
+            ..Default::default()
+        }),
+    )];
+    for item in [film, other, media_item(3, "Alone")] {
+        MediaStore::put(&store, item).await.unwrap();
+    }
+    let req = pharos_core::FacetRequest {
+        audio_languages: true,
+        edition_languages: true,
+        ..Default::default()
+    };
+    let fold = |v: Vec<pharos_core::FacetValue>| {
+        let mut v: Vec<(String, u32)> = v
+            .into_iter()
+            .map(|f| (pharos_core::language::canonical_language(&f.value), f.count))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut scoped = MediaQuery::default();
+    scoped.filters.exclude_kinds = vec![MediaKind::Episode];
+    let one = |l: &str| (l.to_owned(), 1);
+    for (base, audio) in [
+        (MediaQuery::default(), vec![one("gre"), one("kor")]),
+        (scoped, vec![one("gre")]),
+    ] {
+        let f = MediaStore::facets(&store, &base, &req).await.unwrap();
+        assert_eq!(fold(f.audio_languages), [one("eng")]);
+        assert_eq!(fold(f.edition_audio_languages), audio);
+        assert_eq!(fold(f.edition_subtitle_languages), [one("swe")]);
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_edition_language_facet_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_edition_language_facet_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_edition_language_facet_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_edition_language_facet_conformance: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "edition_language_facet").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_edition_language_facet_conformance(p).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_description_language_facet_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_description_language_facet_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_description_language_facet_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_description_language_facet_conformance: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "description_language_facet").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_description_language_facet_conformance(p).await;
+}
+
 /// V1392 — a course lesson's row, and a course made only of them, are
 /// never asked to match online; a show beside them still is.
 async fn run_course_rows_are_never_asked_to_match<S>(store: S)

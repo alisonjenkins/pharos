@@ -55,18 +55,7 @@ impl DescriptionLanguage {
 /// is not shaped like a language code at all.
 pub fn normalize(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    let mapped = match lower.as_str() {
-        "en" => "eng",
-        "ja" => "jpn",
-        "fr" | "fre" => "fra",
-        "de" | "ger" => "deu",
-        "es" => "spa",
-        "it" => "ita",
-        "pt" => "por",
-        "ko" => "kor",
-        "zh" | "chi" => "zho",
-        other => other,
-    };
+    let mapped = pharos_core::language::terminology_code(&lower).unwrap_or(&lower);
     (mapped.len() == 3 && mapped.bytes().all(|b| b.is_ascii_lowercase()))
         .then(|| mapped.to_string())
 }
@@ -164,6 +153,15 @@ mod tests {
         assert_eq!(
             DescriptionLanguage::parse("ja"),
             DescriptionLanguage::Code("jpn".into())
+        );
+        // Every language the settings offer, not only the fixed nine.
+        assert_eq!(
+            DescriptionLanguage::parse("gre"),
+            DescriptionLanguage::Code("ell".into())
+        );
+        assert_eq!(
+            DescriptionLanguage::parse("nl"),
+            DescriptionLanguage::Code("nld".into())
         );
         assert_eq!(
             DescriptionLanguage::parse("OriginalLanguage"),

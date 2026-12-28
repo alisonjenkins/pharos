@@ -422,6 +422,8 @@ async fn language_facets<S: MediaStore>(
         people: false,
         audio_languages: true,
         subtitle_languages: true,
+        description_languages: false,
+        edition_languages: false,
     };
     let f = s.facets(&base, &req).await.unwrap();
     let pairs = |v: Vec<pharos_core::FacetValue>| {
