@@ -1148,3 +1148,79 @@ async fn a_listing_can_hide_or_keep_only_books_no_client_can_open() {
     assert_eq!(names(&only), ["Locked Book"]);
     assert_eq!(only.total, 1);
 }
+
+/// FR-906: a film's detail carries its extras, trailers first, each a
+/// playable item; the library listing does not.
+#[actix_web::test]
+async fn a_films_detail_lists_its_extras() {
+    use pharos_client::api::ExtraKind;
+    use pharos_core::{ExtraOf, MediaItem, MediaKind, MediaStore as _};
+    let (api, fx, _server) = api().await;
+    let call = CallInfo::default();
+    let extra = |id: u64, path: &str, title: &str, kind| MediaItem {
+        id,
+        path: path.into(),
+        title: title.into(),
+        kind: MediaKind::Movie,
+        extra: Some(ExtraOf {
+            kind,
+            owner_folder: "/libA".into(),
+            owner_stem: Some("native".into()),
+        }),
+        ..Default::default()
+    };
+    fx.state
+        .stores
+        .put(extra(
+            901,
+            "/libA/A look-featurette.mp4",
+            "A look",
+            pharos_core::ExtraKind::Featurette,
+        ))
+        .await
+        .unwrap();
+    fx.state
+        .stores
+        .put(extra(
+            900,
+            "/libA/native-trailer.mp4",
+            "Zed",
+            pharos_core::ExtraKind::Trailer,
+        ))
+        .await
+        .unwrap();
+
+    let detail = api
+        .detail(&call, ItemRef::Real(MOVIE))
+        .await
+        .expect("detail");
+    let got: Vec<_> = detail
+        .extras
+        .iter()
+        .map(|e| (e.item.name.as_str(), e.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Zed", ExtraKind::Trailer),
+            ("A look", ExtraKind::Featurette)
+        ]
+    );
+    let trailer = api
+        .detail(&call, detail.extras[0].item.id)
+        .await
+        .expect("an extra's own detail opens");
+    assert!(trailer.extras.is_empty());
+
+    let home = api.home(&call).await.expect("home");
+    let page = api
+        .browse(&call, home.rails[0].library.id, 0, 200)
+        .await
+        .expect("browse");
+    assert!(
+        page.items
+            .iter()
+            .all(|i| i.name != "Zed" && i.name != "A look"),
+        "a listing showed an extra"
+    );
+}
