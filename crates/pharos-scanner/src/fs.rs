@@ -846,6 +846,9 @@ impl<P: Prober> FsScanner<P> {
         let outcome_label = match (&result, cancelled) {
             (Err(_), _) => "error",
             (Ok(_), true) => "cancelled",
+            // V1587 — a pass whose sweep or end record failed returns its
+            // outcome (the removals stand) but did not finish: an error.
+            (Ok(out), false) if out.sweep_error.is_some() || out.finish_error.is_some() => "error",
             (Ok(_), false) => "ok",
         };
         metrics::histogram!("pharos_scan_duration_seconds", "outcome" => outcome_label)
@@ -1479,14 +1482,36 @@ impl<P: Prober> FsScanner<P> {
         // incomplete walk — sweeping would prune every not-yet-seen file. Skip
         // it; a later full scan reconciles genuine deletions.
         let cancelled = is_cancelled();
+        let mut settled = Settled::default();
+        // B98 / V1587 — the deletion guard weighs every row this pass would
+        // delete, the folded copies included. Retiring them first would
+        // leave the sweep to weigh only the rest, so the guard is asked
+        // here, while the copies are still unseen rows, and a pass it would
+        // stop neither retires them nor sweeps.
+        let guarded = if !cancelled && walk_errors == 0 && !walked_bare && !folded.is_empty() {
+            match store.sweep_would_abort(scan_id, &root_prefix).await {
+                Ok(false) => None,
+                Ok(true) => Some("the deletion guard would stop its sweep".to_owned()),
+                Err(e) => Some(format!("{GUARD_UNCHECKED}: {e}")),
+            }
+        } else {
+            None
+        };
         // A fold is final only on the pass whose sweep removes the copy's row;
         // folding on a pass that keeps the row would repeat the merge next
         // pass and re-mark watched what a viewer since marked unwatched.
-        if !cancelled && walk_errors == 0 && !walked_bare {
+        if let Some(reason) = &guarded {
+            tracing::warn!(
+                scan_id,
+                copies = folded.len(),
+                reason = %reason,
+                "kept copies' rows unfolded: this pass does not sweep",
+            );
+        } else if !cancelled && walk_errors == 0 && !walked_bare {
             self.settle_series_identity(store, series_plan.as_ref(), &root_prefix)
                 .instrument(tracing::info_span!("scan.series_identity"))
                 .await;
-            settle_copies(store, scan_id, &folded).await?;
+            settled = settle_copies(store, scan_id, &folded).await;
         } else if !folded.is_empty() {
             tracing::info!(
                 scan_id,
@@ -1496,8 +1521,33 @@ impl<P: Prober> FsScanner<P> {
                 "kept copies' rows unfolded: this pass does not sweep",
             );
         }
+        let mut sweep_error = None;
         let swept = if cancelled {
             tracing::info!(scan_id, "scan cancelled mid-run; skipping deletion sweep");
+            Vec::new()
+        } else if let Some(reason) = &guarded {
+            // A guard that could not be checked leaves the root unswept for
+            // an unknown reason: another pass is needed, so say so. One
+            // that would stop the sweep is the guard working, as in
+            // `sweep_unseen`'s own abort.
+            if reason.starts_with(GUARD_UNCHECKED) {
+                sweep_error = Some(reason.clone());
+            }
+            Vec::new()
+        } else if settled.unprotected > 0 {
+            // V1587 — a copy whose fold failed and that could not be marked
+            // kept would be swept with its marks.
+            tracing::warn!(
+                scan_id,
+                unprotected = settled.unprotected,
+                "skipping deletion sweep: copies whose fold failed could not be kept",
+            );
+            // The root keeps rows for files gone from disk: another pass is
+            // needed, so the outcome says so.
+            sweep_error = Some(format!(
+                "{} copies whose fold failed could not be kept: the sweep was skipped",
+                settled.unprotected
+            ));
             Vec::new()
         } else if walked_bare {
             // B1538 — no file at all and no `.ignore` folder is an export
@@ -1510,10 +1560,27 @@ impl<P: Prober> FsScanner<P> {
             );
             Vec::new()
         } else if walk_errors == 0 {
-            store
+            match store
                 .sweep_unseen(scan_id, &root_prefix)
                 .instrument(tracing::info_span!("scan.sweep"))
-                .await?
+                .await
+            {
+                Ok(swept) => swept,
+                // V1587 — copies retired above are already gone from the
+                // store, and this outcome is the only place their removal
+                // is published: a later pass cannot find them again. The
+                // sweep's own rows stay unseen and go next pass.
+                Err(e) => {
+                    tracing::error!(
+                        scan_id,
+                        error = %e,
+                        retired = settled.retired.len(),
+                        "deletion sweep failed: its rows go on a later pass; copies retired this pass are still reported removed",
+                    );
+                    sweep_error = Some(e.to_string());
+                    Vec::new()
+                }
+            }
         } else {
             tracing::warn!(
                 scan_id,
@@ -1522,12 +1589,15 @@ impl<P: Prober> FsScanner<P> {
             );
             Vec::new()
         };
+        let mut swept = swept;
+        swept.extend(settled.retired);
         let removed = swept.len();
         if removed > 0 {
             tracing::info!(scan_id, removed, ids = ?swept, "swept rows for files removed from disk");
         }
         outcome.removed = swept;
         outcome.walk_errors = walk_errors;
+        outcome.sweep_error = sweep_error;
         tracing::debug!(
             scan_id,
             added = outcome.added.len(),
@@ -1536,7 +1606,17 @@ impl<P: Prober> FsScanner<P> {
             removed,
             "incremental scan complete"
         );
-        store.finish_scan(scan_id, seen, removed as i64).await?;
+        // V1587 — the outcome carries removals already committed (retired
+        // copies); failing to record the run's end must not lose them.
+        if let Err(e) = store.finish_scan(scan_id, seen, removed as i64).await {
+            tracing::error!(
+                scan_id,
+                error = %e,
+                removed,
+                "could not record the scan's end: its outcome is still returned",
+            );
+            outcome.finish_error = Some(e.to_string());
+        }
         // Terminal 100% — guarantees a final `processed == total` callback even
         // for an empty root (no groups, no probes) so the consumer's task state
         // always lands on complete. Suppressed on cancel: a stopped run did not
@@ -3332,18 +3412,46 @@ fn folded_copies(groups: &[(PathBuf, Vec<(String, PathBuf)>)]) -> Vec<Fold> {
 /// Settle each file now grouped as a version of another before the sweep.
 /// When every item it is now a version of was written this pass, the copy's
 /// old row hands each viewer's played, resume and favourite state to each of
-/// them (idempotent: the store keeps the furthest state) and is then swept.
-/// When one was not (its probe failed, or it is known bad), the copy keeps
-/// its own row, so a playable copy never vanishes behind an unplayable
-/// primary.
-async fn settle_copies<S: MediaStore>(
+/// them (idempotent: the store keeps the furthest state) and is then retired
+/// by the store, its annotations carried in the same step (V1587); the ids
+/// retired are returned, for the scan's removed list. When one was not (its
+/// probe failed, or it is known bad), or its annotations would not fit on an
+/// item it carries its place to, the copy keeps its own row, so a playable
+/// copy never vanishes behind an unplayable primary and no mark is lost.
+async fn settle_copies<S: MediaStore>(store: &S, scan_id: i64, folded: &[Fold]) -> Settled {
+    let mut settled = Settled::default();
+    for fold in folded {
+        match settle_one(store, scan_id, fold).await {
+            Ok(Some(id)) => settled.retired.push(id),
+            Ok(None) => {}
+            Err(e) => {
+                if !keep_after_error(store, scan_id, &fold.copy, &e).await {
+                    settled.unprotected += 1;
+                }
+            }
+        }
+    }
+    settled
+}
+
+/// What [`settle_copies`] did: the copies it retired (committed, so reported
+/// removed whatever comes after), and how many copies a failed fold could not
+/// mark kept, so this pass must not sweep.
+#[derive(Debug, Default)]
+struct Settled {
+    retired: Vec<MediaId>,
+    unprotected: usize,
+}
+
+/// Settles one copy: `Some` its row id when the store retired it.
+async fn settle_one<S: MediaStore>(
     store: &S,
     scan_id: i64,
-    folded: &[Fold],
-) -> DomainResult<()> {
-    for fold in folded {
+    fold: &Fold,
+) -> DomainResult<Option<MediaId>> {
+    {
         let Some(from) = store.id_at_path(&fold.copy).await? else {
-            continue;
+            return Ok(None);
         };
         let mut written = Vec::with_capacity(fold.into.len());
         let mut unwritten = None;
@@ -3362,32 +3470,155 @@ async fn settle_copies<S: MediaStore>(
             }
         }
         if let Some(primary) = unwritten {
-            let Ok(meta) = tokio::fs::metadata(&fold.copy).await else {
-                continue;
-            };
-            store
-                .mark_seen(from, scan_id, mtime_secs(&meta), meta.len())
-                .await?;
-            tracing::warn!(
-                row = %from,
-                version = %fold.copy.display(),
-                primary = %primary.display(),
-                "kept a copy as its own item: the file it groups under was not written this pass",
-            );
-            continue;
+            if keep_copy(store, scan_id, from, &fold.copy).await? {
+                tracing::warn!(
+                    row = %from,
+                    version = %fold.copy.display(),
+                    primary = %primary.display(),
+                    "kept a copy as its own item: the file it groups under was not written this pass",
+                );
+            }
+            return Ok(None);
         }
-        for (into, resume) in written.into_iter().filter(|(into, _)| *into != from) {
-            store.merge_user_data(from, into, resume).await?;
-            tracing::info!(
-                from = %from,
-                into = %into,
-                version = %fold.copy.display(),
-                resume = ?resume,
-                "folded a copy's row into the item it is now a version of",
-            );
+        let written: Vec<_> = written
+            .into_iter()
+            .filter(|(into, _)| *into != from)
+            .collect();
+        if written.is_empty() {
+            return Ok(None);
+        }
+        // V1587 — the copy's marks go with it to every item it carries its
+        // place to. Marks that would not fit there keep the copy as its own
+        // item, decided before any state is merged.
+        let carry: Vec<MediaId> = written
+            .iter()
+            .filter(|(_, r)| *r == pharos_core::FoldResume::Carry)
+            .map(|(into, _)| *into)
+            .collect();
+        let left_out = store.annotations_left_out(from, &carry).await?;
+        if left_out > 0 {
+            if keep_copy(store, scan_id, from, &fold.copy).await? {
+                tracing::warn!(
+                    row = %from,
+                    version = %fold.copy.display(),
+                    left_out,
+                    cap = pharos_core::ANNOTATIONS_PER_ITEM,
+                    "kept a copy as its own item: its annotations do not fit on the item it groups under",
+                );
+            }
+            return Ok(None);
+        }
+        // The store merges the viewing state, carries the marks and deletes
+        // the copy in one step, so a copy it keeps has nothing merged.
+        let retire = store.retire_folded_copy(from, &written).await?;
+        match retire {
+            pharos_core::RetiredCopy::Retired => {
+                tracing::info!(
+                    row = %from,
+                    version = %fold.copy.display(),
+                    into = ?carry,
+                    "retired a folded copy's row, its annotations carried",
+                );
+                return Ok(Some(from));
+            }
+            pharos_core::RetiredCopy::Kept { left_out } => {
+                // Marks added since the check above; nothing was merged.
+                if keep_copy(store, scan_id, from, &fold.copy).await? {
+                    tracing::warn!(
+                        row = %from,
+                        version = %fold.copy.display(),
+                        left_out,
+                        cap = pharos_core::ANNOTATIONS_PER_ITEM,
+                        "kept a copy as its own item: its annotations do not fit on the item it groups under",
+                    );
+                }
+            }
+            pharos_core::RetiredCopy::LeftToSweep => {
+                // A store that keeps no marks: merge here, the sweep removes
+                // the copy.
+                for &(into, resume) in &written {
+                    store.merge_user_data(from, into, resume).await?;
+                    tracing::info!(
+                        from = %from,
+                        into = %into,
+                        version = %fold.copy.display(),
+                        resume = ?resume,
+                        "folded a copy's row into the item it is now a version of",
+                    );
+                }
+            }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Stamps the copy's row seen, so this pass's sweep keeps it as its own item.
+/// The row keeps the signature it was last probed at, so a file changed since
+/// is probed on the next pass rather than passed as fresh. `false` when the
+/// file or the row has gone since, and the sweep takes it after all.
+async fn keep_copy<S: MediaStore>(
+    store: &S,
+    scan_id: i64,
+    from: MediaId,
+    copy: &Path,
+) -> DomainResult<bool> {
+    // Only a copy that is not there is gone. Any other failure to look
+    // (a permission, a share gone away) says nothing about whether it is,
+    // and an error here makes the pass skip its sweep, which would
+    // otherwise take a copy that exists, with its marks.
+    match tokio::fs::metadata(copy).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(DomainError::Backend(format!(
+                "could not tell whether copy {} is still there: {e}",
+                copy.display()
+            )));
+        }
+    }
+    // Seen, nothing more: the copy was not read this pass, so its stored
+    // signature, probe schema version and last-scanned time stay, and it is
+    // re-read when it next needs to be.
+    store.keep_seen(from, scan_id).await
+}
+
+/// The reason a pass gives when it could not ask the deletion guard.
+const GUARD_UNCHECKED: &str = "the deletion guard could not be checked";
+
+/// A fold that failed keeps its copy as its own item for the next pass (its
+/// marks with it), and the pass goes on, so copies retired before it are
+/// still reported removed. `false` when the copy could not be marked kept
+/// (the store failed again): the pass must then not sweep, or the sweep
+/// would take the copy and its marks.
+async fn keep_after_error<S: MediaStore>(
+    store: &S,
+    scan_id: i64,
+    copy: &Path,
+    error: &DomainError,
+) -> bool {
+    let kept = match store.id_at_path(copy).await {
+        Ok(Some(from)) => keep_copy(store, scan_id, from, copy)
+            .await
+            .map(|k| (Some(from), k)),
+        Ok(None) => Ok((None, false)),
+        Err(e) => Err(e),
+    };
+    match &kept {
+        Ok((row, kept)) => tracing::warn!(
+            row = ?row,
+            version = %copy.display(),
+            error = %error,
+            kept,
+            "kept a copy as its own item: folding it failed",
+        ),
+        Err(again) => tracing::error!(
+            version = %copy.display(),
+            error = %error,
+            again = %again,
+            "folding a copy failed and it could not be kept: this pass does not sweep",
+        ),
+    }
+    kept.is_ok()
 }
 
 /// P41 — group walk output into `(primary, Vec<(edition_label, alt_path)>)`
@@ -5759,6 +5990,9 @@ mod tests {
     /// `MemStore` in `pharos-core/src/tests.rs` so the incremental
     /// `scan_into` path (begin_scan / scan_state / mark_seen /
     /// finish_scan) can be exercised without pulling in the sqlx store.
+    /// One `retire_folded_copy(from, into)` call.
+    type RetireCall = (MediaId, Vec<(MediaId, pharos_core::FoldResume)>);
+
     #[derive(Default)]
     struct MemStore {
         inner: Mutex<HashMap<MediaId, MediaItem>>,
@@ -5786,6 +6020,26 @@ mod tests {
         alternate_sources_calls: AtomicUsize,
         // Every `merge_user_data(from, into, resume)` call, in order.
         merged: Mutex<Vec<(MediaId, MediaId, pharos_core::FoldResume)>>,
+        // What `annotations_left_out` answers (V1587).
+        annotations_left_out: Mutex<u64>,
+        // What `retire_folded_copy` answers, and every call to it in order.
+        retire_answer: Mutex<Option<pharos_core::RetiredCopy>>,
+        // Copies whose retire fails, like a store refusing the transaction.
+        retire_fails: Mutex<HashSet<MediaId>>,
+        // Once a copy is retired, `scan_state` fails for rows whose path
+        // holds this text, like a store that goes away mid-settle.
+        scan_state_fails_after_retire: Mutex<Option<String>>,
+        // The deletion sweep fails, like a store gone away after the settle.
+        sweep_fails: Mutex<bool>,
+        // Recording the scan's end fails too.
+        finish_fails: Mutex<bool>,
+        // The deletion guard's answer before folded copies are retired.
+        guard_trips: Mutex<bool>,
+        // Asking the deletion guard fails.
+        guard_fails: Mutex<bool>,
+        // Rows kept as seen only (`keep_seen`), not re-stamped as read.
+        kept_seen: Mutex<Vec<MediaId>>,
+        retired: Mutex<Vec<RetireCall>>,
         // Spec 033 — series_overrides mirror.
         overrides: Mutex<Vec<pharos_core::SeriesOverride>>,
         /// Paths `mark_reconcile_paths` marked, in order.
@@ -5910,6 +6164,27 @@ mod tests {
                 .map(|item| item.id))
         }
         async fn scan_state(&self, id: MediaId) -> DomainResult<Option<ScanState>> {
+            let failing = self
+                .scan_state_fails_after_retire
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .clone();
+            if let Some(text) = failing {
+                let retired_any = !self
+                    .retired
+                    .lock()
+                    .map_err(|e| DomainError::Backend(e.to_string()))?
+                    .is_empty();
+                let matches = self
+                    .inner
+                    .lock()
+                    .map_err(|e| DomainError::Backend(e.to_string()))?
+                    .get(&id)
+                    .is_some_and(|i| i.path.to_string_lossy().contains(&text));
+                if retired_any && matches {
+                    return Err(DomainError::Backend("store went away".into()));
+                }
+            }
             let has_editions = self
                 .inner
                 .lock()
@@ -5998,6 +6273,13 @@ mod tests {
             scan_id: i64,
             root_prefix: &str,
         ) -> DomainResult<Vec<MediaId>> {
+            if *self
+                .sweep_fails
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+            {
+                return Err(DomainError::Backend("sweep failed".into()));
+            }
             let mut inner = self
                 .inner
                 .lock()
@@ -6030,7 +6312,39 @@ mod tests {
             _items_seen: i64,
             _items_swept: i64,
         ) -> DomainResult<()> {
+            if *self
+                .finish_fails
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+            {
+                return Err(DomainError::Backend("finish failed".into()));
+            }
             Ok(())
+        }
+        async fn keep_seen(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
+            self.kept_seen
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .push(id);
+            let Some(stored) = self.scan_state(id).await? else {
+                return Ok(false);
+            };
+            self.mark_seen(id, scan_id, stored.file_mtime, stored.file_size)
+                .await?;
+            Ok(true)
+        }
+        async fn sweep_would_abort(&self, _scan_id: i64, _root: &str) -> DomainResult<bool> {
+            if *self
+                .guard_fails
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+            {
+                return Err(DomainError::Backend("guard failed".into()));
+            }
+            Ok(*self
+                .guard_trips
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?)
         }
         async fn find_by_fp(
             &self,
@@ -6083,6 +6397,49 @@ mod tests {
                 .map_err(|e| DomainError::Backend(e.to_string()))?
                 .push((from, into, resume));
             Ok(())
+        }
+
+        async fn annotations_left_out(
+            &self,
+            _from: MediaId,
+            _into: &[MediaId],
+        ) -> DomainResult<u64> {
+            Ok(*self
+                .annotations_left_out
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?)
+        }
+
+        async fn retire_folded_copy(
+            &self,
+            from: MediaId,
+            into: &[(MediaId, pharos_core::FoldResume)],
+        ) -> DomainResult<pharos_core::RetiredCopy> {
+            let lock = |e: std::sync::PoisonError<_>| DomainError::Backend(format!("{e}"));
+            self.retired
+                .lock()
+                .map_err(lock)?
+                .push((from, into.to_vec()));
+            if self
+                .retire_fails
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .contains(&from)
+            {
+                return Err(DomainError::Backend("retire refused".into()));
+            }
+            let answer = self
+                .retire_answer
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .unwrap_or(pharos_core::RetiredCopy::LeftToSweep);
+            if answer == pharos_core::RetiredCopy::Retired {
+                self.inner
+                    .lock()
+                    .map_err(|e| DomainError::Backend(e.to_string()))?
+                    .remove(&from);
+            }
+            Ok(answer)
         }
 
         async fn rebind_path(&self, id: MediaId, new_path: &Path) -> DomainResult<()> {
@@ -11520,6 +11877,387 @@ mod tests {
             *store.merged.lock().unwrap(),
             vec![(old_id, item.id, pharos_core::FoldResume::Carry)]
         );
+    }
+
+    /// V1587: a copy whose marks do not fit on the item it groups under is
+    /// kept as its own item before anything is merged.
+    #[tokio::test]
+    async fn a_copy_whose_marks_do_not_fit_keeps_its_row() {
+        let td = TempDir::new().unwrap();
+        let older = "Show/Season 1/Show - S01E02 - Pilot.mkv";
+        let newer = "Show/Season 01/Show - S01E02 - Pilot.mkv";
+        write_file(td.path(), older, b"first copy").await;
+        let store = MemStore::default();
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        *store.annotations_left_out.lock().unwrap() = 3;
+        write_file(td.path(), newer, b"second copy").await;
+        scanner.scan_into(td.path(), &store).await.unwrap();
+
+        assert_eq!(store.list().await.unwrap().len(), 2, "the copy is kept");
+        assert!(store.merged.lock().unwrap().is_empty());
+        assert!(store.retired.lock().unwrap().is_empty());
+    }
+
+    /// V1587: a folded copy is retired by the store, its marks carried, in
+    /// one step; the scan reports it removed.
+    #[tokio::test]
+    async fn a_folded_copy_is_retired_with_its_marks() {
+        let td = TempDir::new().unwrap();
+        let older = "Show/Season 1/Show - S01E02 - Pilot.mkv";
+        let newer = "Show/Season 01/Show - S01E02 - Pilot.mkv";
+        write_file(td.path(), older, b"first copy").await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let old_id = store.list().await.unwrap()[0].id;
+        write_file(td.path(), newer, b"second copy").await;
+        let outcome = scanner.scan_into(td.path(), &store).await.unwrap();
+
+        let items = store.list().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            *store.retired.lock().unwrap(),
+            vec![(old_id, vec![(items[0].id, pharos_core::FoldResume::Carry)])]
+        );
+        assert!(
+            store.merged.lock().unwrap().is_empty(),
+            "the store merges in the retire"
+        );
+        assert_eq!(outcome.removed, vec![old_id]);
+    }
+
+    /// V1587: marks added on the copy between the check and the retire keep
+    /// the copy as its own item; its merged state is the furthest of the two.
+    #[tokio::test]
+    async fn a_copy_the_store_keeps_stays_its_own_item() {
+        let td = TempDir::new().unwrap();
+        let older = "Show/Season 1/Show - S01E02 - Pilot.mkv";
+        let newer = "Show/Season 01/Show - S01E02 - Pilot.mkv";
+        write_file(td.path(), older, b"first copy").await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Kept { left_out: 1 });
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        write_file(td.path(), newer, b"second copy").await;
+        scanner.scan_into(td.path(), &store).await.unwrap();
+
+        assert_eq!(store.list().await.unwrap().len(), 2, "the copy is kept");
+        assert!(
+            store.merged.lock().unwrap().is_empty(),
+            "a kept copy's viewing state was merged"
+        );
+    }
+
+    /// V1587: a fold that fails keeps its copy as its own item and the pass
+    /// goes on, so a copy retired before it is still reported removed.
+    /// V1587: a copy retired before a deletion sweep that fails is still
+    /// reported removed: it is gone from the store, and no later pass could
+    /// report it.
+    #[tokio::test]
+    async fn a_failed_sweep_still_reports_retired_copies() {
+        let td = TempDir::new().unwrap();
+        write_file(
+            td.path(),
+            "Show/Season 1/Show - S01E02 - Pilot.mkv",
+            b"first",
+        )
+        .await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let first = store.list().await.unwrap().remove(0).id;
+        write_file(
+            td.path(),
+            "Show/Season 01/Show - S01E02 - Pilot.mkv",
+            b"second",
+        )
+        .await;
+        *store.sweep_fails.lock().unwrap() = true;
+        *store.finish_fails.lock().unwrap() = true;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let outcome = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            scanner
+                .scan_into(td.path(), &store)
+                .await
+                .expect("a failed sweep, or a failed end record, does not lose the pass")
+        };
+        let timed_as: Vec<String> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, _, _, _)| k.key().name() == "pharos_scan_duration_seconds")
+            .flat_map(|(k, _, _, _)| {
+                k.key()
+                    .labels()
+                    .filter(|l| l.key() == "outcome")
+                    .map(|l| l.value().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            timed_as,
+            vec!["error".to_owned()],
+            "the pass was timed as finished"
+        );
+        assert_eq!(outcome.removed, vec![first]);
+        assert_eq!(
+            outcome.sweep_error.as_deref(),
+            Some("backend: sweep failed"),
+            "the failed sweep is not reported"
+        );
+        assert_eq!(
+            outcome.finish_error.as_deref(),
+            Some("backend: finish failed"),
+            "the failed end record is not reported"
+        );
+        assert!(!store.list().await.unwrap().iter().any(|i| i.id == first));
+    }
+
+    /// B98 / V1587: a pass whose deletion guard would stop its sweep, the
+    /// folded copies weighed with the rest, retires no copy and sweeps
+    /// nothing, so the copies keep their rows and marks.
+    #[tokio::test]
+    async fn a_pass_the_deletion_guard_stops_retires_no_copy() {
+        let td = TempDir::new().unwrap();
+        write_file(
+            td.path(),
+            "Show/Season 1/Show - S01E02 - Pilot.mkv",
+            b"first",
+        )
+        .await;
+        write_file(td.path(), "Other/Gone.mkv", b"deleted before the next pass").await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let before: Vec<MediaId> = store.list().await.unwrap().iter().map(|i| i.id).collect();
+        tokio::fs::remove_file(td.path().join("Other/Gone.mkv"))
+            .await
+            .unwrap();
+        write_file(
+            td.path(),
+            "Show/Season 01/Show - S01E02 - Pilot.mkv",
+            b"second",
+        )
+        .await;
+        *store.guard_trips.lock().unwrap() = true;
+        let outcome = scanner.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(outcome.sweep_error, None, "the guard working is no failure");
+
+        // A guard that cannot be asked holds the pass back too, and the
+        // root is reported unswept.
+        *store.guard_trips.lock().unwrap() = false;
+        *store.guard_fails.lock().unwrap() = true;
+        let failing = scanner.scan_into(td.path(), &store).await.unwrap();
+        assert!(
+            failing
+                .sweep_error
+                .as_deref()
+                .is_some_and(|e| e.contains("guard failed")),
+            "an unchecked guard is reported completed: {:?}",
+            failing.sweep_error
+        );
+        assert!(failing.removed.is_empty(), "{:?}", failing.removed);
+
+        assert!(outcome.removed.is_empty(), "{:?}", outcome.removed);
+        assert!(
+            store.retired.lock().unwrap().is_empty(),
+            "a copy was retired"
+        );
+        let after: Vec<MediaId> = store.list().await.unwrap().iter().map(|i| i.id).collect();
+        for id in before {
+            assert!(after.contains(&id), "row {id} went");
+        }
+    }
+
+    /// V1587: a copy is taken as gone only when it is not there. A copy
+    /// that cannot be looked at for another reason is an error, so the pass
+    /// skips its sweep rather than delete a copy that exists, with its marks.
+    #[tokio::test]
+    async fn only_a_missing_copy_is_taken_as_gone() {
+        let td = TempDir::new().unwrap();
+        write_file(td.path(), "Show/Season 1/Show - S01E02 - Pilot.mkv", b"x").await;
+        let store = MemStore::default();
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let item = store.list().await.unwrap().remove(0);
+
+        let missing = td.path().join("Show/Season 1/gone.mkv");
+        assert!(!keep_copy(&store, 7, item.id, &missing).await.unwrap());
+        // A file standing where a directory should be: not NotFound.
+        let unreadable = item.path.join("inside.mkv");
+        let err = keep_copy(&store, 7, item.id, &unreadable)
+            .await
+            .expect_err("a failed look is not a missing copy");
+        assert!(err.to_string().contains("inside.mkv"), "{err}");
+        // Folding it failed and it cannot be looked at: not kept, so the
+        // pass does not sweep.
+        let mut moved = item.clone();
+        moved.path = unreadable.clone();
+        store.put(moved).await.unwrap();
+        assert!(!keep_after_error(&store, 7, &unreadable, &err).await);
+        let mut back = item.clone();
+        back.path = item.path.clone();
+        store.put(back).await.unwrap();
+        assert!(keep_copy(&store, 7, item.id, &item.path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_fold_keeps_its_copy_and_the_pass_goes_on() {
+        let td = TempDir::new().unwrap();
+        for ep in ["E02", "E03"] {
+            write_file(
+                td.path(),
+                &format!("Show/Season 1/Show - S01{ep} - Pilot.mkv"),
+                format!("first {ep}").as_bytes(),
+            )
+            .await;
+        }
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let firsts = store.list().await.unwrap();
+        let failing = firsts
+            .iter()
+            .find(|i| i.path.to_string_lossy().contains("E03"))
+            .unwrap()
+            .id;
+        store.retire_fails.lock().unwrap().insert(failing);
+        for ep in ["E02", "E03"] {
+            write_file(
+                td.path(),
+                &format!("Show/Season 01/Show - S01{ep} - Pilot.mkv"),
+                format!("second {ep}").as_bytes(),
+            )
+            .await;
+        }
+        let outcome = scanner.scan_into(td.path(), &store).await.unwrap();
+
+        let retired = firsts
+            .iter()
+            .map(|i| i.id)
+            .find(|id| *id != failing)
+            .unwrap();
+        assert_eq!(outcome.removed, vec![retired]);
+        let items = store.list().await.unwrap();
+        assert!(
+            items.iter().any(|i| i.id == failing),
+            "the failed copy was swept"
+        );
+        assert!(
+            store.kept_seen.lock().unwrap().contains(&failing),
+            "the kept copy was stamped as read, not only seen"
+        );
+        assert_eq!(items.len(), 3, "{items:?}");
+    }
+
+    /// V1587: a store error while settling one copy after another was
+    /// retired keeps that copy as its own item, the pass goes on, and the
+    /// retired copy is still reported removed.
+    #[tokio::test]
+    async fn a_store_error_after_a_retire_keeps_the_retired_id() {
+        let td = TempDir::new().unwrap();
+        for ep in ["E02", "E03"] {
+            write_file(
+                td.path(),
+                &format!("Show/Season 1/Show - S01{ep} - Pilot.mkv"),
+                format!("first {ep}").as_bytes(),
+            )
+            .await;
+        }
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let firsts: Vec<MediaId> = store.list().await.unwrap().iter().map(|i| i.id).collect();
+        // The new primaries' rows fail once a copy is retired: the second
+        // fold cannot read its target.
+        *store.scan_state_fails_after_retire.lock().unwrap() = Some("Season 01".into());
+        for ep in ["E02", "E03"] {
+            write_file(
+                td.path(),
+                &format!("Show/Season 01/Show - S01{ep} - Pilot.mkv"),
+                format!("second {ep}").as_bytes(),
+            )
+            .await;
+        }
+        let outcome = scanner.scan_into(td.path(), &store).await.unwrap();
+
+        assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
+        let retired = outcome.removed[0];
+        let kept = firsts.iter().copied().find(|id| *id != retired).unwrap();
+        let items = store.list().await.unwrap();
+        assert!(
+            items.iter().any(|i| i.id == kept),
+            "the unsettled copy was swept"
+        );
+        assert!(!items.iter().any(|i| i.id == retired));
+    }
+
+    /// V1587: a copy whose fold failed and that cannot be marked kept stops
+    /// the pass's sweep, which would take it with its marks; copies retired
+    /// before it are still reported removed.
+    #[tokio::test]
+    async fn an_unkeepable_copy_skips_the_sweep() {
+        let td = TempDir::new().unwrap();
+        for ep in ["E02", "E03"] {
+            write_file(
+                td.path(),
+                &format!("Show/Season 1/Show - S01{ep} - Pilot.mkv"),
+                format!("first {ep}").as_bytes(),
+            )
+            .await;
+        }
+        write_file(td.path(), "Other/Gone.mkv", b"deleted before the next pass").await;
+        let store = MemStore::default();
+        *store.retire_answer.lock().unwrap() = Some(pharos_core::RetiredCopy::Retired);
+        let scanner = FsScanner::new(FakeProber::default());
+        scanner.scan_into(td.path(), &store).await.unwrap();
+        let gone = store
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .find(|i| i.path.ends_with("Other/Gone.mkv"))
+            .unwrap()
+            .id;
+        tokio::fs::remove_file(td.path().join("Other/Gone.mkv"))
+            .await
+            .unwrap();
+        // Every show row fails once a copy is retired: the second fold
+        // fails, and so does keeping its copy.
+        *store.scan_state_fails_after_retire.lock().unwrap() = Some("Season ".into());
+        for ep in ["E02", "E03"] {
+            write_file(
+                td.path(),
+                &format!("Show/Season 01/Show - S01{ep} - Pilot.mkv"),
+                format!("second {ep}").as_bytes(),
+            )
+            .await;
+        }
+        let outcome = scanner.scan_into(td.path(), &store).await.unwrap();
+
+        assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
+        assert!(
+            outcome
+                .sweep_error
+                .as_deref()
+                .is_some_and(|e| e.contains("could not be kept")),
+            "a skipped sweep is reported completed: {:?}",
+            outcome.sweep_error
+        );
+        let items = store.list().await.unwrap();
+        assert!(
+            items.iter().any(|i| i.id == gone),
+            "the sweep ran though a copy could not be kept"
+        );
+        assert_eq!(items.len(), 4, "{items:?}");
     }
 
     /// V844: a double that is still the item for E02 keeps its row and is
