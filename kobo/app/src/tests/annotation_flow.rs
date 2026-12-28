@@ -42,6 +42,7 @@ fn open_as(memory: &str, owner: &str) -> (AppRunner<Pharos>, Vec<Command>) {
             owner: owner.to_owned(),
             aside: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();
@@ -548,6 +549,7 @@ fn shelf_of(books: &[(&str, &str, &str)]) -> Vec<u8> {
                 aside: String::new(),
             })
             .collect(),
+        ..books::Shelf::default()
     }
     .encode()
 }
@@ -642,6 +644,7 @@ fn a_failed_open_keeps_the_other_accounts_marks_and_record() {
             owner: "someone-else".to_owned(),
             aside: String::new(),
         }],
+        ..books::Shelf::default()
     }
     .encode();
     let (mut runner, _) = home();

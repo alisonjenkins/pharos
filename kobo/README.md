@@ -56,7 +56,15 @@ PDF opens as quickly as a short one (ADR-0144). Comic books open the same
 way: CBZ, CBT and CB7 download as their pages and read like a PDF. A CBR
 does not open: its detail page says Pharos can't read it and that a CBZ copy
 would, and nothing downloads.
-Reading progress is kept on the reader only; it is not reported to Pharos.
+The reader keeps where you stopped, and tells Pharos: when you turn pages
+(at most once in 30 seconds) and always when you close the book, it sends
+how far through you are, so Continue reading elsewhere and the Read filter
+follow. The last page counts as finished. Without Wi-Fi the newest place of
+each book is kept and sent when Pharos next answers, or when the app starts.
+When you open a book that another device has read further, newer than your
+last page here, a prompt asks "Another device reached 63%. Go there?" with
+**Go** and **Stay**; nothing moves until you choose, and the same reading is
+not offered again. Page books (PDF) are not reported yet.
 Books no client can open, such as a Kindle book locked with DRM, are left
 out of the grid altogether.
 
@@ -81,8 +89,8 @@ Name, Published or Added; Unread, Reading or Read; one subject; and
 **Downloaded only** for the books on this reader. **Show books** lists them
 again; Back leaves the grid as it was. The top bar then says what is
 showing, for example "Unread · History · 12". **A–Z** is offered in name
-order only. Read state is Pharos's, so a book read only on this Kobo still
-counts as unread.
+order only. Read state is Pharos's, and the places this Kobo sends count: a
+book read to its end here counts as Read.
 
 ## Layout
 
