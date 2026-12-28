@@ -49,6 +49,16 @@ impl CourseRoots {
 
     /// The Books root `path` lies under, when the innermost library holding
     /// it is a Books library.
+    /// The innermost library root `path` is under, of any kind: the
+    /// boundary an extras folder must sit below (V1607).
+    pub fn library_of(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .iter()
+            .filter(|(r, _)| path.starts_with(r))
+            .max_by_key(|(r, _)| r.components().count())
+            .map(|(r, _)| r.as_path())
+    }
+
     pub fn root_of(&self, path: &Path) -> Option<&Path> {
         let (root, books) = self
             .roots

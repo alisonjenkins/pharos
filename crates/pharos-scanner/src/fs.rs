@@ -254,7 +254,19 @@ pub struct FsScanner<P: Prober> {
     /// ADR-0126 — the roots of the Books libraries, under which a video is a
     /// course lesson ([`crate::course`]). Empty: no video is a lesson.
     course_roots: crate::course::CourseRoots,
+    /// FR-906 (V1607) — what a path is an extra of: [`crate::extras::classify_extra`],
+    /// swapped in tests for one whose folder listing fails.
+    classify_extra: ExtrasClassifier,
 }
+
+type ExtrasClassifier = Arc<
+    dyn Fn(
+            &Path,
+            Option<&Path>,
+        ) -> Result<Option<pharos_core::ExtraOf>, crate::extras::Unclassified>
+        + Send
+        + Sync,
+>;
 
 /// 004-books (T063) — destination for a book cover's bytes.
 ///
@@ -362,6 +374,7 @@ impl<P: Prober> FsScanner<P> {
             series_identity_repair: crate::series_split::RepairMode::DryRun,
             cover_sink: None,
             course_roots: crate::course::CourseRoots::default(),
+            classify_extra: Arc::new(crate::extras::classify_extra),
         }
     }
 
@@ -382,6 +395,7 @@ impl<P: Prober> FsScanner<P> {
             series_identity_repair: crate::series_split::RepairMode::DryRun,
             cover_sink: None,
             course_roots: crate::course::CourseRoots::default(),
+            classify_extra: Arc::new(crate::extras::classify_extra),
         }
     }
 
@@ -454,6 +468,13 @@ impl<P: Prober> FsScanner<P> {
 
     /// ADR-0126 — the Books library roots, under which a video is read as a
     /// course lesson rather than a film.
+    /// Classify extras with `f` (a test's listing that fails, then works).
+    #[cfg(test)]
+    fn with_extras_classifier(mut self, f: ExtrasClassifier) -> Self {
+        self.classify_extra = f;
+        self
+    }
+
     pub fn with_course_roots(mut self, roots: impl Into<crate::course::CourseRoots>) -> Self {
         self.course_roots = roots.into();
         self
@@ -548,7 +569,7 @@ impl<P: Prober> FsScanner<P> {
             Ok(Ok(got)) => Ok(got),
             Ok(Err(e)) => {
                 tracing::warn!(path = %shown.display(), error = %e, "audiobook: its book folder could not be listed whole; trying again next pass");
-                Err(ProbeMiss::Incomplete)
+                Err(ProbeMiss::Incomplete("book_inventory_incomplete"))
             }
             Err(e) => {
                 tracing::warn!(path = %shown.display(), error = %e, "audiobook: the classify task failed; stored as a song");
@@ -651,6 +672,150 @@ impl<P: Prober> FsScanner<P> {
                 .increment(1);
         }
         moved
+    }
+
+    /// FR-906 (V1607): whether a video moved from `stored.path` to `to` is
+    /// now a different extra, or an extra no more, or newly one, than its
+    /// row (`stored`, as the fingerprint lookup returned it) says: the
+    /// classification reads the path, so the row (kind, series, title,
+    /// owner) is probed again under its kept id. A folder that cannot be
+    /// listed counts as changed; the re-probe then keeps the row marked to
+    /// be read again.
+    async fn moved_extra(&self, stored: &MediaItem, to: &Path) -> bool {
+        if !matches!(stored.kind, MediaKind::Movie | MediaKind::Episode) {
+            return false;
+        }
+        // A lesson is never an extra: an extra moved into a course is one no
+        // more, and its row is worked out again.
+        let now = if self.course_lesson(to).is_some() {
+            Ok(None)
+        } else {
+            self.classify(to).await
+        };
+        let moved = match &now {
+            Ok(now) => *now != stored.extra,
+            Err(_) => true,
+        };
+        if moved {
+            tracing::info!(
+                media.id = %stored.id,
+                from = %stored.path.display(),
+                to = %to.display(),
+                was = stored.extra.as_ref().map_or("none", |x| x.kind.as_str()),
+                now = now.as_ref().map_or("unknown", |n| n.as_ref().map_or("none", |x| x.kind.as_str())),
+                "a moved video's extra classification changed; re-probing it",
+            );
+            metrics::counter!("pharos_scan_reprobe_total", "reason" => ReprobeReason::ExtraMoved.label())
+                .increment(1);
+        }
+        moved
+    }
+
+    /// Rebinds the moved row `stored` (as the fingerprint lookup read it) to
+    /// `to` while its classification is still the one that read saw, and
+    /// says so; `false`, writing nothing, when it changed since (the start-up
+    /// backfill marked it), so the caller rebinds it with the mark to work
+    /// it out again (V1607).
+    async fn rebind_unless_reclassified<S: MediaStore>(
+        &self,
+        store: &S,
+        stored: &MediaItem,
+        to: &Path,
+    ) -> DomainResult<bool> {
+        let rebound = store
+            .rebind_path_if_extra_is(stored.id, to, stored.extra.as_ref())
+            .await?;
+        if !rebound {
+            tracing::info!(
+                media.id = %stored.id,
+                from = %stored.path.display(),
+                to = %to.display(),
+                was = stored.extra.as_ref().map_or("none", |x| x.kind.as_str()),
+                "a moved video was reclassified while it moved; re-probing it",
+            );
+            metrics::counter!("pharos_scan_reprobe_total", "reason" => ReprobeReason::ExtraMoved.label())
+                .increment(1);
+        }
+        Ok(rebound)
+    }
+
+    /// What `path` is an extra of (V1607), bounded by the library holding
+    /// it, and read on the blocking pool when that touches the disk (V5).
+    async fn classify(
+        &self,
+        path: &Path,
+    ) -> Result<Option<pharos_core::ExtraOf>, crate::extras::Unclassified> {
+        let library = self.course_roots.library_of(path).map(Path::to_path_buf);
+        let classify = self.classify_extra.clone();
+        if !crate::extras::reads_disk(path, library.as_deref()) {
+            return classify(path, library.as_deref());
+        }
+        let owned = path.to_path_buf();
+        match tokio::task::spawn_blocking(move || classify(&owned, library.as_deref())).await {
+            Ok(got) => got,
+            Err(e) => Err(crate::extras::Unclassified {
+                folder: path.parent().unwrap_or(path).to_path_buf(),
+                error: std::io::Error::other(e.to_string()),
+            }),
+        }
+    }
+
+    /// V1607 — whether an unchanged file's row no longer holds the
+    /// classification its path gives it now: a film added beside it or
+    /// removed, or a show descriptor that moves its owner. The whole
+    /// classification is compared (kind, owner folder, owner film), so an
+    /// extra whose owner changed is caught too. A drifted row is marked to be
+    /// read again before its re-probe, so a probe that fails keeps the mark
+    /// (and is not skipped by the failure memo) until one lands. A folder
+    /// that cannot be listed now changes nothing.
+    async fn extra_drift<S: MediaStore>(
+        &self,
+        store: &S,
+        row: MediaId,
+        path: &Path,
+        stored_extra: bool,
+        scan_id: i64,
+    ) -> DomainResult<bool> {
+        if !is_film_container(path) || self.course_lesson(path).is_some() {
+            return Ok(false);
+        }
+        let Ok(now) = self.classify(path).await else {
+            return Ok(false);
+        };
+        if now.is_none() && !stored_extra {
+            return Ok(false);
+        }
+        // One side is an extra: read the row for what it holds (rare: only
+        // extras, and videos whose folder now makes them one).
+        let stored = match store.get(row).await {
+            Ok(item) => item,
+            Err(err) => {
+                tracing::warn!(media.id = %row, path = %path.display(), error = %err, "could not read a row to check its extra classification");
+                return Ok(false);
+            }
+        };
+        // Only a video row is an extra (an audio-only file stays what it is).
+        if !matches!(stored.kind, MediaKind::Movie | MediaKind::Episode) || stored.extra == now {
+            return Ok(false);
+        }
+        tracing::info!(
+            media.id = %row,
+            path = %path.display(),
+            was = stored.extra.as_ref().map_or("not_extra", |x| x.kind.as_str()),
+            was_owner = stored.extra.as_ref().map_or("", |x| x.owner_folder.as_str()),
+            now = now.as_ref().map_or("not_extra", |x| x.kind.as_str()),
+            now_owner = now.as_ref().map_or("", |x| x.owner_folder.as_str()),
+            "an unchanged video's extra classification changed with the files beside it; re-probing it",
+        );
+        metrics::counter!("pharos_scan_reprobe_total", "reason" => ReprobeReason::ExtraChanged.label())
+            .increment(1);
+        // A mark that cannot be written fails the pass rather than leaving
+        // the row to a probe that, failing too, would stamp it current (and
+        // the failure memo then skip it) with the owner it had.
+        store.mark_for_reprobe(row, scan_id).await.inspect_err(|err| {
+            tracing::warn!(media.id = %row, error = %err, "could not mark a drifted extra to be read again; failing the pass");
+        })?;
+        Ok(true)
     }
 
     /// The lesson `path` is, under this scanner's Books roots.
@@ -1070,12 +1235,31 @@ impl<P: Prober> FsScanner<P> {
                         None => (id, None),
                     },
                 };
-                if !self.force
+                // A row marked to be read again (a moved extra, V1607) is
+                // read again whatever the memo says: its row may still name
+                // what it was before the move, and the memo would keep it so.
+                let marked = existing_state.is_some_and(|s| s.probe_schema_version == 0);
+                let mut known_bad = !self.force
+                    && !marked
                     && self
                         .probe_memo
                         .as_ref()
-                        .is_some_and(|m| m.is_known_bad(id, sig))
-                {
+                        .is_some_and(|m| m.is_known_bad(id, sig));
+                // An earlier failure says nothing about the files around it:
+                // a row whose classification they now change (a film added
+                // beside it) is marked and read again, not skipped on the
+                // memo with the classification it had.
+                if known_bad {
+                    if let Some(state) = existing_state {
+                        if self
+                            .extra_drift(store, row, &primary, state.is_extra, scan_id)
+                            .await?
+                        {
+                            known_bad = false;
+                        }
+                    }
+                }
+                if known_bad {
                     // A file with no row gets none: inventing one would put an
                     // unplayable item in the library (V6). A row that was
                     // already there keeps its stored signature, or the sweep
@@ -1102,6 +1286,12 @@ impl<P: Prober> FsScanner<P> {
                             // grouped under it live on its row too. A deleted, added
                             // or resized edition must re-put the row, or its
                             // alternate_sources and has_3d go stale.
+                            // Asked first (it marks a drifted row before its
+                            // re-probe, and a mark it cannot write fails the
+                            // pass).
+                            let extra_drifted = self
+                                .extra_drift(store, row, &primary, state.is_extra, scan_id)
+                                .await?;
                             match edition_drift_for(store, row, state.has_editions, &alts).await? {
                                 None if !kind_drift(
                                     store,
@@ -1113,7 +1303,8 @@ impl<P: Prober> FsScanner<P> {
                                     && !nfo_drift(&nfos, row, &primary, state.last_scanned)
                                     && !self
                                         .book_drift(store, row, &primary, &inventories)
-                                        .await =>
+                                        .await
+                                    && !extra_drifted =>
                                 {
                                     seen_batch.push((row, mtime, size));
                                     seen += 1;
@@ -1188,11 +1379,25 @@ impl<P: Prober> FsScanner<P> {
                     // If the old path still exists it is a genuine DUPLICATE and
                     // falls through to a fresh insert under `id`.
                     Some(c) if !tokio::fs::try_exists(&c.path).await.unwrap_or(false) => {
-                        store.rebind_path(c.id, &primary).await?;
+                        // Worked out from the row as found and the new path,
+                        // before anything is written.
+                        let moved_extra = self.moved_extra(&c, &primary).await;
+                        // The new path and the mark to read it again in one
+                        // write (V1607): no reader sees the new path under
+                        // the old owner unmarked, and a probe that fails keeps
+                        // the mark, so the next pass does not skip it with the
+                        // owner it had before the move.
+                        let moved_extra = moved_extra
+                            || !self.rebind_unless_reclassified(store, &c, &primary).await?;
+                        if moved_extra {
+                            store
+                                .rebind_path_for_reprobe(c.id, &primary, scan_id)
+                                .await?;
+                        }
                         if let Some(fp) = fp {
                             store.set_fingerprint(c.id, fp).await?;
                         }
-                        if self.moved_book(c.id, &c.path, &primary) {
+                        if self.moved_book(c.id, &c.path, &primary) || moved_extra {
                             pending.push(Pending {
                                 primary,
                                 alts,
@@ -1368,14 +1573,35 @@ impl<P: Prober> FsScanner<P> {
                     match &item {
                         Ok(_) | Err(ProbeMiss::Excluded) => memo.forget(probed_id),
                         Err(ProbeMiss::Unreadable) => memo.record(probed_id, sig),
-                        Err(ProbeMiss::Incomplete) => {}
+                        Err(ProbeMiss::Incomplete(_)) => memo.forget(probed_id),
                     }
                 }
                 let mut item = match item {
                     Ok(item) => item,
                     Err(ProbeMiss::Unreadable) => {
                         if let Some((path, mtime, size)) = kept {
-                            store.mark_seen(row, scan_id, mtime, size).await?;
+                            // A row marked to be read again (a moved extra,
+                            // V1607) keeps the mark; anything else keeps the
+                            // signature it is seen with.
+                            // A changed file whose classification moved
+                            // with it (an owner's folder renamed in the same
+                            // pass) is marked too: stamping it seen would let
+                            // the signature skip it with the owner it had.
+                            let state = store.scan_state(row).await?;
+                            if state.as_ref().is_some_and(|s| s.probe_schema_version == 0) {
+                                store.mark_for_reprobe(row, scan_id).await?;
+                            } else if !self
+                                .extra_drift(
+                                    store,
+                                    row,
+                                    &path,
+                                    state.as_ref().is_some_and(|s| s.is_extra),
+                                    scan_id,
+                                )
+                                .await?
+                            {
+                                store.mark_seen(row, scan_id, mtime, size).await?;
+                            }
                             seen += 1;
                             keep_unreadable_row(row, &path, "reprobe_failed");
                         }
@@ -1383,11 +1609,14 @@ impl<P: Prober> FsScanner<P> {
                     }
                     // Left unseen, so the sweep takes a row the file had.
                     Err(ProbeMiss::Excluded) => continue,
-                    Err(ProbeMiss::Incomplete) => {
-                        if let Some((path, mtime, size)) = kept {
-                            store.mark_seen(row, scan_id, mtime, size).await?;
+                    // Kept, and read again next pass: what the file is was
+                    // not worked out, and its signature (unchanged by a move)
+                    // would otherwise skip it from now on.
+                    Err(ProbeMiss::Incomplete(reason)) => {
+                        if let Some((path, _, _)) = kept {
+                            store.mark_for_reprobe(row, scan_id).await?;
                             seen += 1;
-                            keep_unreadable_row(row, &path, "book_inventory_incomplete");
+                            keep_unreadable_row(row, &path, reason);
                         }
                         continue;
                     }
@@ -1760,7 +1989,17 @@ impl<P: Prober> FsScanner<P> {
         };
         if let Some(state) = existing_state {
             if let Some((mtime, size)) = sig {
-                if !self.force && state.file_mtime == mtime && state.file_size == size {
+                // As the full scan: an older probe schema version (0 is the
+                // retry mark of a file whose classification did not finish,
+                // V1607) is read again, never stamped current unread.
+                if !self.force
+                    && state.file_mtime == mtime
+                    && state.file_size == size
+                    && state.probe_schema_version == expected_schema_version(path)
+                    && !self
+                        .extra_drift(store, row, path, state.is_extra, scan_id)
+                        .await?
+                {
                     store.mark_seen(row, scan_id, mtime, size).await?;
                     return Ok(PathUpdate::Skipped);
                 }
@@ -1802,16 +2041,27 @@ impl<P: Prober> FsScanner<P> {
             }
             // Move: same bytes, old path gone → rebind id (preserve user_data).
             Some(c) if !tokio::fs::try_exists(&c.path).await.unwrap_or(false) => {
-                store.rebind_path(c.id, path).await?;
-                if let Some((mtime, size)) = sig {
-                    store.mark_seen(c.id, scan_id, mtime, size).await?;
+                let mut reprobe =
+                    self.moved_book(c.id, &c.path, path) || self.moved_extra(&c, path).await;
+                if !reprobe {
+                    reprobe = !self.rebind_unless_reclassified(store, &c, path).await?;
+                }
+                // Marked to be read again until the re-probe lands, in the
+                // same write as the new path (V1607): a re-probe that fails
+                // (an extras folder not listed) writes nothing, and the moved
+                // file's unchanged signature would skip it on every later
+                // pass. A probe that lands stamps the new signature itself.
+                if reprobe {
+                    store.rebind_path_for_reprobe(c.id, path, scan_id).await?;
                 }
                 if let Some(fp) = fp {
                     store.set_fingerprint(c.id, fp).await?;
                 }
-                if self.moved_book(c.id, &c.path, path) {
+                if reprobe {
                     self.probe_put_one(path, store, scan_id, sig, fp, Some(c.id))
                         .await?;
+                } else if let Some((mtime, size)) = sig {
+                    store.mark_seen(c.id, scan_id, mtime, size).await?;
                 }
                 Ok(PathUpdate::Updated(c.id))
             }
@@ -1862,9 +2112,21 @@ impl<P: Prober> FsScanner<P> {
                         path = %written.item_path.display(),
                         "file changed while its probe was buffered; not writing the stale probe"
                     );
-                    store
-                        .mark_seen(written.item_id, scan_id, mtime, size)
-                        .await?;
+                    // A row marked to be read again (a moved video whose
+                    // classification is pending, V1607) keeps the mark: a
+                    // stamp would make it current, and a restricted viewer
+                    // would be served it on the policy it had before.
+                    let marked = store
+                        .scan_state(written.item_id)
+                        .await?
+                        .is_some_and(|s| s.probe_schema_version == 0);
+                    if marked {
+                        store.mark_for_reprobe(written.item_id, scan_id).await?;
+                    } else {
+                        store
+                            .mark_seen(written.item_id, scan_id, mtime, size)
+                            .await?;
+                    }
                     outcome.skipped += 1;
                     continue;
                 }
@@ -2047,9 +2309,24 @@ impl<P: Prober> FsScanner<P> {
             Some(fp) => Some(fp),
             None => crate::fingerprint::fingerprint_async(path, None).await.ok(),
         };
-        let Ok(mut item) = self.probe_one(path.to_path_buf()).await else {
+        let mut item = match self.probe_one(path.to_path_buf()).await {
+            Ok(item) => item,
+            // What the file is was not worked out (an extras folder that
+            // could not be listed): an existing row is marked to be read
+            // again, as the full scan marks it, so a restricted viewer is
+            // not served it on what it was (V1607). No other write.
+            Err(ProbeMiss::Incomplete(_)) => {
+                let row = match existing {
+                    Some(row) => Some(row),
+                    None => store.id_at_path(path).await?,
+                };
+                if let Some(row) = row {
+                    store.mark_for_reprobe(row, scan_id).await?;
+                }
+                return Ok(PathUpdate::Skipped);
+            }
             // V6 — probe failed, already logged in `probe_one`. No write.
-            return Ok(PathUpdate::Skipped);
+            Err(_) => return Ok(PathUpdate::Skipped),
         };
         if let Some(row) = existing {
             item.id = row;
@@ -2255,6 +2532,7 @@ impl<P: Prober> FsScanner<P> {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
     }
 
@@ -2357,10 +2635,51 @@ impl<P: Prober> FsScanner<P> {
                 } else {
                     info.kind
                 };
+                // FR-906 (V1607): an extra of a film or show is a video of
+                // its own, listed only on its owner's page, never an episode
+                // (a show's extras were season-0 specials before, B1591).
+                let extra = if lesson.is_none()
+                    && matches!(kind, MediaKind::Movie | MediaKind::Episode)
+                {
+                    match self.classify(&path).await {
+                        Ok(extra) => extra,
+                        Err(e) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                folder = %e.folder.display(),
+                                error = %e.error,
+                                "scanner: whether the video is an extra is not known; trying again next pass"
+                            );
+                            return Err(ProbeMiss::Incomplete("extras_folder_unlisted"));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (kind, title) = match &extra {
+                    Some(of) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            extra = of.kind.as_str(),
+                            owner = %of.owner_folder,
+                            "scanner: video is an extra"
+                        );
+                        metrics::counter!(
+                            "pharos_scan_extra_total",
+                            "kind" => of.kind.as_str()
+                        )
+                        .increment(1);
+                        let title = crate::extras::extra_title(&path, of).unwrap_or(title);
+                        (MediaKind::Movie, title)
+                    }
+                    None => (kind, title),
+                };
                 // Every probe path (full scan, edition grouping, watcher)
                 // goes through here, so 3D resolution happens once.
                 resolve_item_3d_format(&path, kind, &mut probe);
-                let series = if let Some(lesson) = lesson {
+                let series = if extra.is_some() {
+                    None
+                } else if let Some(lesson) = lesson {
                     Some(lesson.series)
                 } else if matches!(kind, MediaKind::Episode) {
                     episode_series_info(&path)
@@ -2398,6 +2717,7 @@ impl<P: Prober> FsScanner<P> {
                     match_confidence: None,
                     metadata_refreshed_at: None,
                     edition: None,
+                    extra,
                 })
             }
             Err(err) => {
@@ -2418,10 +2738,12 @@ enum ProbeMiss {
     /// without chapters in a Books root, ADR-0132): a row already there is
     /// swept, and the memo forgets the file.
     Excluded,
-    /// What the file is could not be told this pass (its book folder could
-    /// not be listed whole): a row already there is kept as it was, and the
-    /// memo does not hold it, so the next pass tries again.
-    Incomplete,
+    /// What the file is could not be told this pass (its book folder, or the
+    /// folder deciding whether it is an extra, could not be listed whole): a
+    /// row already there is kept as it was, and the memo does not hold it,
+    /// so the next pass tries again. Carries the `reason` label of
+    /// `pharos_scan_kept_unreadable_total`.
+    Incomplete(&'static str),
 }
 
 /// What became of a video read as a course lesson: the
@@ -3043,16 +3365,24 @@ pub(crate) enum ReprobeReason {
     /// An audiobook file's stored album or track number is not what its
     /// folder now gives it (ADR-0132).
     BookChanged,
+    /// A moved video's stored extra (or not-an-extra) is not what its new
+    /// path makes it (FR-906, V1607).
+    ExtraMoved,
+    /// An unchanged video's stored extra (or not-an-extra) is not what the
+    /// files beside it make it now (FR-906, V1607).
+    ExtraChanged,
 }
 
 impl ReprobeReason {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Removed,
         Self::Added,
         Self::Changed,
         Self::CourseLesson,
         Self::BookChanged,
+        Self::ExtraMoved,
+        Self::ExtraChanged,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -3062,6 +3392,8 @@ impl ReprobeReason {
             Self::Changed => "edition_changed",
             Self::CourseLesson => "course_lesson",
             Self::BookChanged => "audiobook_changed",
+            Self::ExtraMoved => "extra_moved",
+            Self::ExtraChanged => "extra_changed",
         }
     }
 }
@@ -3156,13 +3488,21 @@ async fn kind_drift<S: MediaStore>(store: &S, row: MediaId, primary: &Path, cour
     if is_episode_path(primary) || !is_show_folder_video(primary) {
         return false;
     }
-    let stored = match store.get(row).await {
-        Ok(item) => item.kind,
+    let item = match store.get(row).await {
+        Ok(item) => item,
         Err(err) => {
             tracing::warn!(media.id = %row, path = %primary.display(), error = %err, "could not read a row to check its kind");
             return false;
         }
     };
+    let stored = item.kind;
+    // FR-906 (V1607): a show's extra is stored as a film on purpose; while
+    // its path still makes it one, it is not a film waiting to become an
+    // episode, and re-probing it every pass would only store it again.
+    // Whether it still is one is `extra_drift`'s to say.
+    if item.extra.is_some() {
+        return false;
+    }
     let drifted = stored != MediaKind::Episode;
     if drifted {
         tracing::info!(
@@ -5632,6 +5972,11 @@ fn parse_season_dir(name: &str) -> Option<u32> {
     None
 }
 
+/// [`looks_like_season_dir`] for the extras rules (ADR-0170).
+pub(crate) fn looks_like_season_name(name: &str) -> bool {
+    looks_like_season_dir(name)
+}
+
 fn looks_like_season_dir(name: &str) -> bool {
     let n = name.trim();
     if n.eq_ignore_ascii_case("specials") {
@@ -6039,6 +6384,14 @@ mod tests {
         guard_fails: Mutex<bool>,
         // Rows kept as seen only (`keep_seen`), not re-stamped as read.
         kept_seen: Mutex<Vec<MediaId>>,
+        // Rows given a new path by `rebind_path` alone (not in the same
+        // write as the mark to read them again).
+        rebound_unmarked: Mutex<Vec<MediaId>>,
+        // Stored on the row just before a guarded rebind reads it, as the
+        // start-up backfill marking it in that window would.
+        reclassify_before_rebind: Mutex<Option<pharos_core::ExtraOf>>,
+        // `mark_for_reprobe` fails.
+        mark_fails: Mutex<bool>,
         retired: Mutex<Vec<RetireCall>>,
         // Spec 033 — series_overrides mirror.
         overrides: Mutex<Vec<pharos_core::SeriesOverride>>,
@@ -6330,6 +6683,13 @@ mod tests {
             Ok(())
         }
         async fn mark_for_reprobe(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
+            if *self
+                .mark_fails
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+            {
+                return Err(DomainError::Backend("injected mark failure".into()));
+            }
             let mut states = self
                 .states
                 .lock()
@@ -6494,7 +6854,60 @@ mod tests {
             Ok(true)
         }
 
+        async fn rebind_path_if_extra_is(
+            &self,
+            id: MediaId,
+            new_path: &Path,
+            was: Option<&pharos_core::ExtraOf>,
+        ) -> DomainResult<bool> {
+            let racing = self
+                .reclassify_before_rebind
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .take();
+            let now = {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .map_err(|e| DomainError::Backend(e.to_string()))?;
+                let Some(item) = inner.get_mut(&id) else {
+                    return Ok(true);
+                };
+                if let Some(extra) = racing {
+                    item.extra = Some(extra);
+                }
+                item.extra.clone()
+            };
+            if now.as_ref() != was {
+                return Ok(false);
+            }
+            self.rebind_path(id, new_path).await?;
+            Ok(true)
+        }
+
+        async fn rebind_path_for_reprobe(
+            &self,
+            id: MediaId,
+            new_path: &Path,
+            scan_id: i64,
+        ) -> DomainResult<()> {
+            if let Some(item) = self
+                .inner
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .get_mut(&id)
+            {
+                item.path = new_path.to_path_buf();
+            }
+            self.mark_for_reprobe(id, scan_id).await?;
+            Ok(())
+        }
+
         async fn rebind_path(&self, id: MediaId, new_path: &Path) -> DomainResult<()> {
+            self.rebound_unmarked
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .push(id);
             // Mirror the store: UPDATE-only, no-op when the row is absent.
             // Keeps the id (and any associated user_data) intact.
             if let Some(item) = self
@@ -9006,6 +9419,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.updated, vec![id]);
+    }
+
+    /// A row marked to be read again (a moved video whose classification is
+    /// pending) whose buffered probe is dropped because the file changed
+    /// keeps the mark, so it stays withheld and is read again next pass.
+    #[tokio::test]
+    async fn a_dropped_stale_probe_keeps_a_rows_mark() {
+        let td = many_files(6).await;
+        let store = MemStore::default();
+        FsScanner::new(FakeProber::default())
+            .scan_into(td.path(), &store)
+            .await
+            .unwrap();
+        let id = stable_id(&td.path().join("m002.mkv"));
+        store.mark_for_reprobe(id, 1).await.unwrap();
+        write_file(td.path(), "m002.mkv", b"a different size").await;
+
+        let out = FsScanner::new(rewriting("m002"))
+            .scan_into(td.path(), &store)
+            .await
+            .unwrap();
+        assert!(out.removed.is_empty(), "kept: {out:?}");
+        assert_eq!(
+            store
+                .scan_state(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "still marked to be read again"
+        );
+        let next = FsScanner::new(FakeProber::default())
+            .scan_into(td.path(), &store)
+            .await
+            .unwrap();
+        assert_eq!(next.updated, vec![id]);
+        assert_ne!(
+            store
+                .scan_state(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "read again"
+        );
     }
 
     #[tokio::test]
@@ -13331,7 +13791,15 @@ mod tests {
             episode("Show BG II [Season 2] [480p]", None, None),
             "a half-numbered recap is not episode 14"
         );
-        assert_eq!(shape("Bloopers"), episode("Show AZ", Some(0), None));
+        // B1591 / V1607: an extras folder's video is now the show's extra,
+        // not a season-0 special.
+        assert_eq!(shape("Bloopers"), (MediaKind::Movie, None, None, None));
+        let extra = find("Bloopers").extra.clone().unwrap();
+        assert_eq!(extra.kind, pharos_core::ExtraKind::Other);
+        assert_eq!(
+            extra.owner_folder,
+            root.join("TV/Show AZ").to_string_lossy().into_owned()
+        );
         assert_eq!(
             find("loose - 07").kind,
             MediaKind::Movie,
@@ -14024,6 +14492,817 @@ mod tests {
             "watched move"
         );
         assert_eq!(row.probe.track_number, Some(2), "watched move");
+    }
+
+    /// FR-906 (V1607): a moved video is classified again under its kept
+    /// id: from one film's extras to another's, out of an extras folder (an
+    /// ordinary film again) and, watched, back into one.
+    #[tokio::test]
+    async fn a_moved_extra_follows_its_new_folder() {
+        let td = TempDir::new().unwrap();
+        let s = FsScanner::new(FakeProber::default());
+        let store = MemStore::default();
+        for (f, bytes) in [
+            ("Film AB/Film AB.mkv", b"film ab".as_slice()),
+            ("Film CD/Film CD.mkv", b"film cd"),
+            ("Film AB/Trailers/Zed.mkv", b"zed bytes"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        s.scan_into(td.path(), &store).await.unwrap();
+        let zed = stable_id(&td.path().join("Film AB/Trailers/Zed.mkv"));
+        let owner = |row: &MediaItem| row.extra.as_ref().map(|x| x.owner_folder.clone());
+        let folder = |p: &str| Some(td.path().join(p).to_string_lossy().into_owned());
+        assert_eq!(owner(&store.get(zed).await.unwrap()), folder("Film AB"));
+
+        let to = td.path().join("Film CD/Trailers/Zed.mkv");
+        tokio::fs::create_dir_all(to.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::rename(td.path().join("Film AB/Trailers/Zed.mkv"), &to)
+            .await
+            .unwrap();
+        s.scan_into(td.path(), &store).await.unwrap();
+        let row = store.get(zed).await.unwrap();
+        assert_eq!(row.path, to, "the move keeps the row");
+        assert_eq!(owner(&row), folder("Film CD"), "another film's extra now");
+
+        let loose = td.path().join("Loose/Zed.mkv");
+        tokio::fs::create_dir_all(loose.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::rename(&to, &loose).await.unwrap();
+        s.scan_into(td.path(), &store).await.unwrap();
+        let row = store.get(zed).await.unwrap();
+        assert_eq!(row.path, loose);
+        assert_eq!(row.extra, None, "out of the extras folder: a film again");
+
+        let back = td.path().join("Film AB/Extras/Zed.mkv");
+        tokio::fs::create_dir_all(back.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::rename(&loose, &back).await.unwrap();
+        let scan_id = store.begin_scan(td.path()).await.unwrap();
+        s.update_path(&back, &store, scan_id).await.unwrap();
+        let row = store.get(zed).await.unwrap();
+        assert_eq!(row.path, back);
+        assert_eq!(owner(&row), folder("Film AB"), "watched move into Extras/");
+    }
+
+    /// A classifier whose listing fails for paths under `Film CD` while
+    /// `broken` is set, and is the real one otherwise.
+    fn flaky_classifier(broken: Arc<std::sync::atomic::AtomicBool>) -> ExtrasClassifier {
+        Arc::new(move |p: &Path, library: Option<&Path>| {
+            if broken.load(Ordering::SeqCst) && p.to_string_lossy().contains("Film CD") {
+                return Err(crate::extras::Unclassified {
+                    folder: p.parent().unwrap_or(p).to_path_buf(),
+                    error: std::io::Error::other("listing failed"),
+                });
+            }
+            crate::extras::classify_extra(p, library)
+        })
+    }
+
+    /// A new file whose classification is incomplete on a forced pass (its
+    /// extras folder unlisted) is forgotten by the probe-failure memo, so
+    /// the next ordinary pass reads it once the folder lists, though an
+    /// earlier failure left it known bad.
+    #[tokio::test]
+    async fn an_incomplete_probe_forgets_the_memo_entry() {
+        let td = TempDir::new().unwrap();
+        let memo_dir = TempDir::new().unwrap();
+        let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+            memo_dir.path().join("probe_failures.json"),
+            7,
+        ));
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for (f, bytes) in [
+            ("Film CD/Film CD.mkv", b"film cd".as_slice()),
+            ("Film CD/Trailers/Zed.mkv", b"zed bytes"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        let store = MemStore::default();
+        let zed = stable_id(&td.path().join("Film CD/Trailers/Zed.mkv"));
+        // Unreadable once: remembered as known bad.
+        FsScanner::new(FakeProber {
+            force_fail_for: Some("Zed".into()),
+            ..FakeProber::default()
+        })
+        .with_probe_memo(memo.clone())
+        .scan_into(td.path(), &store)
+        .await
+        .unwrap();
+        assert!(
+            store.get(zed).await.is_err(),
+            "no row for an unreadable file"
+        );
+        // A forced pass reads it, but its folder cannot be listed.
+        broken.store(true, Ordering::SeqCst);
+        FsScanner::new(FakeProber::default())
+            .with_probe_memo(memo.clone())
+            .with_extras_classifier(flaky_classifier(broken.clone()))
+            .with_force(true)
+            .scan_into(td.path(), &store)
+            .await
+            .unwrap();
+        assert!(store.get(zed).await.is_err(), "not worked out yet");
+        // The folder lists again: an ordinary pass reads it.
+        broken.store(false, Ordering::SeqCst);
+        FsScanner::new(FakeProber::default())
+            .with_probe_memo(memo.clone())
+            .scan_into(td.path(), &store)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(zed).await.unwrap().extra.map(|x| x.owner_folder),
+            Some(td.path().join("Film CD").to_string_lossy().into_owned()),
+            "read once its folder lists"
+        );
+    }
+
+    /// An existing video the probe-failure memo holds as known bad is still
+    /// checked for a classification the files around it now change (a film
+    /// added beside it after the failure was remembered): it is marked and
+    /// read again, not skipped as it was.
+    #[tokio::test]
+    async fn a_memoized_failure_does_not_hide_a_changed_classification() {
+        let td = TempDir::new().unwrap();
+        let memo_dir = TempDir::new().unwrap();
+        let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+            memo_dir.path().join("probe_failures.json"),
+            7,
+        ));
+        let good = FsScanner::new(FakeProber::default()).with_probe_memo(memo.clone());
+        let failing = FsScanner::new(FakeProber {
+            force_fail_for: Some("Zed".into()),
+            ..FakeProber::default()
+        })
+        .with_probe_memo(memo.clone());
+        let store = MemStore::default();
+        write_file(td.path(), "Film AB/Trailers/Zed.mkv", b"zed bytes").await;
+        good.scan_into(td.path(), &store).await.unwrap();
+        let zed = stable_id(&td.path().join("Film AB/Trailers/Zed.mkv"));
+        assert_eq!(
+            store.get(zed).await.unwrap().extra,
+            None,
+            "no film: not one"
+        );
+
+        // Changed and unreadable: kept, stamped, remembered as known bad.
+        write_file(td.path(), "Film AB/Trailers/Zed.mkv", b"zed, cut again").await;
+        failing.scan_into(td.path(), &store).await.unwrap();
+        assert_ne!(
+            store
+                .scan_state(zed)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "classification unchanged: stamped"
+        );
+
+        // A film beside it, the file itself unchanged since the failure.
+        write_file(td.path(), "Film AB/Film AB.mkv", b"film ab").await;
+        good.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(
+            store.get(zed).await.unwrap().extra.map(|x| x.owner_folder),
+            Some(td.path().join("Film AB").to_string_lossy().into_owned()),
+            "the film's trailer now"
+        );
+    }
+
+    /// A watcher event whose classification is incomplete (the extras
+    /// folder cannot be listed) marks the existing row to be read again, as
+    /// a full pass does, so it is withheld until worked out (V1607).
+    #[tokio::test]
+    async fn a_watched_incomplete_classification_marks_the_row() {
+        let td = TempDir::new().unwrap();
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = FsScanner::new(FakeProber::default())
+            .with_extras_classifier(flaky_classifier(broken.clone()));
+        let store = MemStore::default();
+        for (f, bytes) in [
+            ("Film CD/Film CD.mkv", b"film cd".as_slice()),
+            ("Film CD/Trailers/Zed.mkv", b"zed bytes"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        s.scan_into(td.path(), &store).await.unwrap();
+        let path = td.path().join("Film CD/Trailers/Zed.mkv");
+        let zed = stable_id(&path);
+        assert!(store.get(zed).await.unwrap().extra.is_some());
+
+        write_file(td.path(), "Film CD/Trailers/Zed.mkv", b"zed, cut again").await;
+        broken.store(true, Ordering::SeqCst);
+        let scan_id = store.begin_scan(td.path()).await.unwrap();
+        s.update_path(&path, &store, scan_id).await.unwrap();
+        assert_eq!(
+            store
+                .scan_state(zed)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "marked to be read again"
+        );
+
+        broken.store(false, Ordering::SeqCst);
+        s.scan_into(td.path(), &store).await.unwrap();
+        assert_ne!(
+            store
+                .scan_state(zed)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "worked out once the folder lists"
+        );
+    }
+
+    /// V1607 — a move whose classification fails keeps the row as it was and
+    /// is read again next pass (its signature is unchanged by the move), on
+    /// the full scan's move path and on the watcher's.
+    #[tokio::test]
+    async fn a_moved_extra_whose_folder_fails_to_list_is_classified_on_a_later_pass() {
+        for watched in [false, true] {
+            let td = TempDir::new().unwrap();
+            let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let s = FsScanner::new(FakeProber::default())
+                .with_extras_classifier(flaky_classifier(broken.clone()));
+            let store = MemStore::default();
+            for (f, bytes) in [
+                ("Film AB/Film AB.mkv", b"film ab".as_slice()),
+                ("Film CD/Film CD.mkv", b"film cd"),
+                ("Film AB/Trailers/Zed.mkv", b"zed bytes"),
+            ] {
+                write_file(td.path(), f, bytes).await;
+            }
+            s.scan_into(td.path(), &store).await.unwrap();
+            let zed = stable_id(&td.path().join("Film AB/Trailers/Zed.mkv"));
+            let owner = |row: &MediaItem| row.extra.as_ref().map(|x| x.owner_folder.clone());
+            let folder = |p: &str| Some(td.path().join(p).to_string_lossy().into_owned());
+
+            broken.store(true, Ordering::SeqCst);
+            let to = td.path().join("Film CD/Trailers/Zed.mkv");
+            tokio::fs::create_dir_all(to.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::rename(td.path().join("Film AB/Trailers/Zed.mkv"), &to)
+                .await
+                .unwrap();
+            if watched {
+                let scan_id = store.begin_scan(td.path()).await.unwrap();
+                s.update_path(&to, &store, scan_id).await.unwrap();
+            } else {
+                s.scan_into(td.path(), &store).await.unwrap();
+            }
+            let row = store.get(zed).await.unwrap();
+            assert_eq!(row.path, to, "watched={watched}: the move keeps the row");
+            assert_eq!(
+                owner(&row),
+                folder("Film AB"),
+                "watched={watched}: not classified, kept as it was"
+            );
+
+            // An unchanged watcher event while the folder still fails to
+            // list neither classifies it nor wipes the mark.
+            let scan_id = store.begin_scan(td.path()).await.unwrap();
+            s.update_path(&to, &store, scan_id).await.unwrap();
+            let state = store.scan_state(zed).await.unwrap().unwrap();
+            assert_eq!(
+                state.probe_schema_version, 0,
+                "watched={watched}: still marked to be read again"
+            );
+            assert_eq!(owner(&store.get(zed).await.unwrap()), folder("Film AB"));
+
+            broken.store(false, Ordering::SeqCst);
+            s.scan_into(td.path(), &store).await.unwrap();
+            let row = store.get(zed).await.unwrap();
+            assert_eq!(
+                owner(&row),
+                folder("Film CD"),
+                "watched={watched}: the next pass classifies it"
+            );
+            // ...and the pass after that skips it again.
+            let before = store.scan_state(zed).await.unwrap().unwrap();
+            assert_ne!(before.probe_schema_version, 0, "watched={watched}");
+        }
+    }
+
+    /// A moved extra whose re-probe cannot read the file once keeps its mark
+    /// to be read again, so the pass after that (file readable) works out
+    /// its new owner instead of skipping it as unchanged.
+    #[tokio::test]
+    async fn a_moved_extra_unreadable_once_is_classified_when_it_reads() {
+        for watched in [false, true] {
+            let td = TempDir::new().unwrap();
+            // With the probe memo on, as deployed: the failed probe is
+            // remembered, and the marked row must still be read again.
+            let memo_dir = TempDir::new().unwrap();
+            let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+                memo_dir.path().join("probe_failures.json"),
+                7,
+            ));
+            let good = FsScanner::new(FakeProber::default()).with_probe_memo(memo.clone());
+            let failing = FsScanner::new(FakeProber {
+                force_fail_for: Some("Zed".into()),
+                ..FakeProber::default()
+            })
+            .with_probe_memo(memo.clone());
+            let store = MemStore::default();
+            for (f, bytes) in [
+                ("Film AB/Film AB.mkv", b"film ab".as_slice()),
+                ("Film CD/Film CD.mkv", b"film cd"),
+                ("Film AB/Trailers/Zed.mkv", b"zed bytes"),
+            ] {
+                write_file(td.path(), f, bytes).await;
+            }
+            good.scan_into(td.path(), &store).await.unwrap();
+            let zed = stable_id(&td.path().join("Film AB/Trailers/Zed.mkv"));
+            let owner = |row: &MediaItem| row.extra.as_ref().map(|x| x.owner_folder.clone());
+            let folder = |p: &str| Some(td.path().join(p).to_string_lossy().into_owned());
+
+            let to = td.path().join("Film CD/Trailers/Zed.mkv");
+            tokio::fs::create_dir_all(to.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::rename(td.path().join("Film AB/Trailers/Zed.mkv"), &to)
+                .await
+                .unwrap();
+            if watched {
+                let scan_id = store.begin_scan(td.path()).await.unwrap();
+                let _ = failing.update_path(&to, &store, scan_id).await;
+            } else {
+                failing.scan_into(td.path(), &store).await.unwrap();
+            }
+            let row = store.get(zed).await.unwrap();
+            assert_eq!(row.path, to, "watched={watched}: the move keeps the row");
+            assert!(
+                !store.rebound_unmarked.lock().unwrap().contains(&zed),
+                "watched={watched}: the new path and the mark land in one write"
+            );
+            let state = store.scan_state(zed).await.unwrap().unwrap();
+            assert_eq!(
+                state.probe_schema_version, 0,
+                "watched={watched}: still marked to be read again"
+            );
+
+            good.scan_into(td.path(), &store).await.unwrap();
+            assert_eq!(
+                owner(&store.get(zed).await.unwrap()),
+                folder("Film CD"),
+                "watched={watched}: classified once it reads"
+            );
+        }
+    }
+
+    /// An unchanged video whose folder makes it an extra only once a film is
+    /// put beside it (or no more once the film goes) is probed again, by a
+    /// full pass and by a watcher event, so its row follows.
+    #[tokio::test]
+    async fn an_unchanged_video_follows_a_film_added_or_removed_beside_it() {
+        for watched in [false, true] {
+            let td = TempDir::new().unwrap();
+            let s = FsScanner::new(FakeProber::default());
+            let store = MemStore::default();
+            write_file(td.path(), "Film AB/Trailers/Zed.mkv", b"zed bytes").await;
+            s.scan_into(td.path(), &store).await.unwrap();
+            let zed_path = td.path().join("Film AB/Trailers/Zed.mkv");
+            let zed = stable_id(&zed_path);
+            assert_eq!(
+                store.get(zed).await.unwrap().extra,
+                None,
+                "no film beside it: not an extra"
+            );
+            async fn pass(
+                s: &FsScanner<FakeProber>,
+                store: &MemStore,
+                root: &Path,
+                path: &Path,
+                watched: bool,
+            ) {
+                if watched {
+                    let scan_id = store.begin_scan(root).await.unwrap();
+                    s.update_path(path, store, scan_id).await.unwrap();
+                } else {
+                    s.scan_into(root, store).await.unwrap();
+                }
+            }
+            write_file(td.path(), "Film AB/Film AB.mkv", b"film ab").await;
+            pass(&s, &store, td.path(), &zed_path, watched).await;
+            assert!(
+                store.get(zed).await.unwrap().extra.is_some(),
+                "watched={watched}: a film beside it makes it one"
+            );
+            tokio::fs::remove_file(td.path().join("Film AB/Film AB.mkv"))
+                .await
+                .unwrap();
+            pass(&s, &store, td.path(), &zed_path, watched).await;
+            assert_eq!(
+                store.get(zed).await.unwrap().extra,
+                None,
+                "watched={watched}: an extra no more"
+            );
+        }
+    }
+
+    /// A video the start-up backfill marks as an extra between the move's
+    /// lookup and its rebind is not rebound under that unchecked owner: the
+    /// guarded rebind sees the change, and the row is moved with the mark
+    /// and worked out again from its new path.
+    #[tokio::test]
+    async fn a_video_reclassified_while_it_moves_is_worked_out_again() {
+        for watched in [false, true] {
+            let td = TempDir::new().unwrap();
+            let s = FsScanner::new(FakeProber::default());
+            let store = MemStore::default();
+            write_file(td.path(), "Film AB/Zed.mkv", b"zed bytes").await;
+            s.scan_into(td.path(), &store).await.unwrap();
+            let zed = stable_id(&td.path().join("Film AB/Zed.mkv"));
+            assert_eq!(store.get(zed).await.unwrap().extra, None);
+
+            let to = td.path().join("Film CD/Zed.mkv");
+            tokio::fs::create_dir_all(to.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::rename(td.path().join("Film AB/Zed.mkv"), &to)
+                .await
+                .unwrap();
+            *store.reclassify_before_rebind.lock().unwrap() = Some(pharos_core::ExtraOf {
+                kind: pharos_core::ExtraKind::Trailer,
+                owner_folder: td.path().join("Film AB").to_string_lossy().into_owned(),
+                owner_stem: None,
+            });
+            if watched {
+                let scan_id = store.begin_scan(td.path()).await.unwrap();
+                s.update_path(&to, &store, scan_id).await.unwrap();
+            } else {
+                s.scan_into(td.path(), &store).await.unwrap();
+            }
+            let row = store.get(zed).await.unwrap();
+            assert_eq!(row.path, to, "watched={watched}: the move keeps the row");
+            assert_eq!(
+                row.extra, None,
+                "watched={watched}: worked out again from its new path"
+            );
+            assert!(
+                !store.rebound_unmarked.lock().unwrap().contains(&zed),
+                "watched={watched}: never at its new path under the unchecked owner"
+            );
+        }
+    }
+
+    /// An extra moved into a course is a lesson, an extra no more: the move
+    /// re-probes it rather than keeping the old owner.
+    #[tokio::test]
+    async fn an_extra_moved_into_a_course_is_one_no_more() {
+        for watched in [false, true] {
+            let td = TempDir::new().unwrap();
+            let books = td.path().join("Books");
+            let s = FsScanner::new(FakeProber::default()).with_course_roots([books.clone()]);
+            let store = MemStore::default();
+            for (f, bytes) in [
+                ("Films/Film AB/Film AB.mkv", b"film ab".as_slice()),
+                ("Films/Film AB/Trailers/Zed.mkv", b"zed bytes"),
+                (
+                    "Books/Widget Basics/01 - Getting Started.mp4",
+                    b"lesson one",
+                ),
+            ] {
+                write_file(td.path(), f, bytes).await;
+            }
+            s.scan_into(td.path(), &store).await.unwrap();
+            let zed = stable_id(&td.path().join("Films/Film AB/Trailers/Zed.mkv"));
+            assert!(store.get(zed).await.unwrap().extra.is_some());
+
+            let to = books.join("Widget Basics/02 - Zed.mkv");
+            tokio::fs::rename(td.path().join("Films/Film AB/Trailers/Zed.mkv"), &to)
+                .await
+                .unwrap();
+            if watched {
+                let scan_id = store.begin_scan(td.path()).await.unwrap();
+                s.update_path(&to, &store, scan_id).await.unwrap();
+            } else {
+                s.scan_into(td.path(), &store).await.unwrap();
+            }
+            let row = store.get(zed).await.unwrap();
+            assert_eq!(row.path, to, "watched={watched}: the move keeps the row");
+            assert_eq!(row.extra, None, "watched={watched}: a lesson, not an extra");
+        }
+    }
+
+    /// An unchanged extra whose owner changes with the files around it (a
+    /// `tvshow.nfo` added above its folder) gets the new owner on the next
+    /// pass; a re-probe that cannot read it once keeps the mark to read it
+    /// again, past the failure memo, until one lands.
+    #[tokio::test]
+    async fn an_unchanged_extra_follows_its_owner_through_a_failed_probe() {
+        let td = TempDir::new().unwrap();
+        let memo_dir = TempDir::new().unwrap();
+        let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+            memo_dir.path().join("probe_failures.json"),
+            7,
+        ));
+        let good = FsScanner::new(FakeProber::default()).with_probe_memo(memo.clone());
+        let failing = FsScanner::new(FakeProber {
+            force_fail_for: Some("Bloopers".into()),
+            ..FakeProber::default()
+        })
+        .with_probe_memo(memo.clone());
+        let store = MemStore::default();
+        for (f, bytes) in [
+            ("Show AZ/Disc 1/Feature.mkv", b"feature".as_slice()),
+            ("Show AZ/Disc 1/Extras/Bloopers.mkv", b"bloopers"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        good.scan_into(td.path(), &store).await.unwrap();
+        let bloopers = stable_id(&td.path().join("Show AZ/Disc 1/Extras/Bloopers.mkv"));
+        let owner = || async {
+            store
+                .get(bloopers)
+                .await
+                .unwrap()
+                .extra
+                .map(|x| x.owner_folder)
+        };
+        let folder = |p: &str| Some(td.path().join(p).to_string_lossy().into_owned());
+        assert_eq!(owner().await, folder("Show AZ/Disc 1"));
+
+        write_file(
+            td.path(),
+            "Show AZ/tvshow.nfo",
+            b"<tvshow><title>Show AZ</title></tvshow>",
+        )
+        .await;
+        failing.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(owner().await, folder("Show AZ/Disc 1"), "not read yet");
+        assert_eq!(
+            store
+                .scan_state(bloopers)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "marked to be read again"
+        );
+
+        good.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(owner().await, folder("Show AZ"), "the show owns it now");
+    }
+
+    /// A changed extra whose owner changed in the same pass (a `tvshow.nfo`
+    /// added above it, and its bytes replaced) and whose re-probe fails is
+    /// marked to be read again, not stamped seen with the owner it had: the
+    /// mark withholds it from a restricted viewer until a probe lands.
+    #[tokio::test]
+    async fn a_changed_extra_whose_owner_changed_and_probe_failed_is_marked() {
+        let td = TempDir::new().unwrap();
+        let memo_dir = TempDir::new().unwrap();
+        let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+            memo_dir.path().join("probe_failures.json"),
+            7,
+        ));
+        let good = FsScanner::new(FakeProber::default()).with_probe_memo(memo.clone());
+        let failing = FsScanner::new(FakeProber {
+            force_fail_for: Some("Bloopers".into()),
+            ..FakeProber::default()
+        })
+        .with_probe_memo(memo.clone());
+        let store = MemStore::default();
+        for (f, bytes) in [
+            ("Show AZ/Disc 1/Feature.mkv", b"feature".as_slice()),
+            ("Show AZ/Disc 1/Extras/Bloopers.mkv", b"bloopers"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        good.scan_into(td.path(), &store).await.unwrap();
+        let path = td.path().join("Show AZ/Disc 1/Extras/Bloopers.mkv");
+        let bloopers = stable_id(&path);
+        let owner = || async {
+            store
+                .get(bloopers)
+                .await
+                .unwrap()
+                .extra
+                .map(|x| x.owner_folder)
+        };
+        let folder = |p: &str| Some(td.path().join(p).to_string_lossy().into_owned());
+        assert_eq!(owner().await, folder("Show AZ/Disc 1"));
+
+        write_file(
+            td.path(),
+            "Show AZ/tvshow.nfo",
+            b"<tvshow><title>Show AZ</title></tvshow>",
+        )
+        .await;
+        write_file(
+            td.path(),
+            "Show AZ/Disc 1/Extras/Bloopers.mkv",
+            b"bloopers, cut again",
+        )
+        .await;
+        failing.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(owner().await, folder("Show AZ/Disc 1"), "not read yet");
+        assert_eq!(
+            store
+                .scan_state(bloopers)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_schema_version,
+            0,
+            "marked to be read again, not stamped seen"
+        );
+
+        good.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(owner().await, folder("Show AZ"), "the show owns it now");
+    }
+
+    /// An ordinary film moved into another film's extras folder, by a full
+    /// pass and by a watcher event, whose re-probe fails: the row keeps its
+    /// mark to be read again (so a restricted viewer is not served it as an
+    /// ordinary film), and the pass that reads it makes it the new film's.
+    #[tokio::test]
+    async fn a_film_moved_into_an_extras_folder_stays_marked_through_a_failed_probe() {
+        for watched in [false, true] {
+            let td = TempDir::new().unwrap();
+            let memo_dir = TempDir::new().unwrap();
+            let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+                memo_dir.path().join("probe_failures.json"),
+                7,
+            ));
+            let good = FsScanner::new(FakeProber::default()).with_probe_memo(memo.clone());
+            let failing = FsScanner::new(FakeProber {
+                force_fail_for: Some("Zed".into()),
+                ..FakeProber::default()
+            })
+            .with_probe_memo(memo.clone());
+            let store = MemStore::default();
+            for (f, bytes) in [
+                ("Film CD/Film CD.mkv", b"film cd".as_slice()),
+                ("Zed/Zed.mkv", b"zed bytes"),
+            ] {
+                write_file(td.path(), f, bytes).await;
+            }
+            good.scan_into(td.path(), &store).await.unwrap();
+            let zed = stable_id(&td.path().join("Zed/Zed.mkv"));
+            assert_eq!(store.get(zed).await.unwrap().extra, None, "a film");
+
+            let to = td.path().join("Film CD/Trailers/Zed.mkv");
+            tokio::fs::create_dir_all(to.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::rename(td.path().join("Zed/Zed.mkv"), &to)
+                .await
+                .unwrap();
+            if watched {
+                let scan_id = store.begin_scan(td.path()).await.unwrap();
+                let _ = failing.update_path(&to, &store, scan_id).await;
+            } else {
+                failing.scan_into(td.path(), &store).await.unwrap();
+            }
+            let row = store.get(zed).await.unwrap();
+            assert_eq!(row.path, to, "watched={watched}: the move keeps the row");
+            assert_eq!(row.extra, None, "watched={watched}: not read yet");
+            assert_eq!(
+                store
+                    .scan_state(zed)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .probe_schema_version,
+                0,
+                "watched={watched}: marked to be read again"
+            );
+
+            good.scan_into(td.path(), &store).await.unwrap();
+            assert_eq!(
+                store.get(zed).await.unwrap().extra.map(|x| x.owner_folder),
+                Some(td.path().join("Film CD").to_string_lossy().into_owned()),
+                "watched={watched}: the new film's once it reads"
+            );
+        }
+    }
+
+    /// A drifted extra whose retry mark cannot be written is not left to a
+    /// probe that, failing too, would stamp it current with the old owner
+    /// (and the failure memo then skip it): the pass fails, nothing is
+    /// stamped, and the next pass that can write the mark works it out.
+    #[tokio::test]
+    async fn a_drifted_extra_whose_mark_cannot_be_written_is_not_stamped() {
+        let td = TempDir::new().unwrap();
+        let memo_dir = TempDir::new().unwrap();
+        let memo = Arc::new(crate::probe_memo::ProbeMemo::load(
+            memo_dir.path().join("probe_failures.json"),
+            7,
+        ));
+        let good = FsScanner::new(FakeProber::default()).with_probe_memo(memo.clone());
+        let failing = FsScanner::new(FakeProber {
+            force_fail_for: Some("Bloopers".into()),
+            ..FakeProber::default()
+        })
+        .with_probe_memo(memo.clone());
+        let store = MemStore::default();
+        for (f, bytes) in [
+            ("Show AZ/Disc 1/Feature.mkv", b"feature".as_slice()),
+            ("Show AZ/Disc 1/Extras/Bloopers.mkv", b"bloopers"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        good.scan_into(td.path(), &store).await.unwrap();
+        let bloopers = stable_id(&td.path().join("Show AZ/Disc 1/Extras/Bloopers.mkv"));
+        let owner = || async {
+            store
+                .get(bloopers)
+                .await
+                .unwrap()
+                .extra
+                .map(|x| x.owner_folder)
+        };
+        let folder = |p: &str| Some(td.path().join(p).to_string_lossy().into_owned());
+        write_file(
+            td.path(),
+            "Show AZ/tvshow.nfo",
+            b"<tvshow><title>Show AZ</title></tvshow>",
+        )
+        .await;
+
+        *store.mark_fails.lock().unwrap() = true;
+        assert!(
+            failing.scan_into(td.path(), &store).await.is_err(),
+            "a mark that cannot be written fails the pass"
+        );
+        *store.mark_fails.lock().unwrap() = false;
+        assert_eq!(owner().await, folder("Show AZ/Disc 1"), "not read yet");
+
+        good.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(owner().await, folder("Show AZ"), "the show owns it now");
+    }
+
+    /// A show's extra is stored as a film on purpose, so the episode repair
+    /// leaves it be: the next pass skips it as unchanged.
+    #[tokio::test]
+    async fn a_shows_unchanged_extra_is_not_probed_again() {
+        let td = TempDir::new().unwrap();
+        let prober = FakeProber::default();
+        let s = FsScanner::new(prober.clone());
+        let store = MemStore::default();
+        for (f, bytes) in [
+            (
+                "Show AZ/tvshow.nfo",
+                b"<tvshow><title>Show AZ</title></tvshow>".as_slice(),
+            ),
+            ("Show AZ/Season 1/Show AZ S01E01.mkv", b"episode"),
+            ("Show AZ/Extras/Bloopers.mp4", b"bloopers"),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        s.scan_into(td.path(), &store).await.unwrap();
+        let bloopers = store
+            .get(stable_id(&td.path().join("Show AZ/Extras/Bloopers.mp4")))
+            .await
+            .unwrap();
+        assert_eq!(bloopers.kind, MediaKind::Movie);
+        assert!(bloopers.extra.is_some());
+        let probes = prober.calls.load(Ordering::SeqCst);
+        s.scan_into(td.path(), &store).await.unwrap();
+        assert_eq!(
+            prober.calls.load(Ordering::SeqCst),
+            probes,
+            "nothing re-probed"
+        );
+    }
+
+    /// The title the scanner gives a suffix extra survives the metadata
+    /// merge of a real scan; a sidecar's title still wins.
+    #[tokio::test]
+    async fn an_extras_title_survives_the_metadata_merge() {
+        let td = TempDir::new().unwrap();
+        let s = FsScanner::new(FakeProber::default());
+        let store = MemStore::default();
+        for (f, bytes) in [
+            ("Film AB/Film AB.mkv", b"film".as_slice()),
+            ("Film AB/Making of.featurette.mkv", b"making"),
+            ("Film AB/trailer.mkv", b"trailer"),
+            ("Film AB/Chat_interview.mkv", b"chat"),
+            (
+                "Film AB/Chat_interview.nfo",
+                b"<movie><title>A long chat</title></movie>",
+            ),
+        ] {
+            write_file(td.path(), f, bytes).await;
+        }
+        s.scan_into(td.path(), &store).await.unwrap();
+        let title = |f: &str| item_by_path(&store, &td.path().join(f)).title;
+        assert_eq!(title("Film AB/Making of.featurette.mkv"), "Making of");
+        assert_eq!(title("Film AB/trailer.mkv"), "Trailer");
+        assert_eq!(title("Film AB/Chat_interview.mkv"), "A long chat");
     }
 
     #[test]
