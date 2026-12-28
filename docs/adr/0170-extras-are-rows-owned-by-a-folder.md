@@ -22,7 +22,7 @@ sites, most of them predicates the compiler cannot point at).
 ## Decision
 
 We will store an extra as an ordinary video row (kind `Movie`, no series) with
-three nullable columns (migration 0087): `extra_type` (the `ExtraKind` token),
+three nullable columns (migration 0088): `extra_type` (the `ExtraKind` token),
 `extra_owner` (the owner's folder) and `extra_owner_stem` (the film's file stem
 when the extra's name says which film).
 
