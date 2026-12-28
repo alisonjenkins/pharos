@@ -673,6 +673,11 @@ impl Core {
                 pdf.go_to(pdf_saved_index(&place.locator, usize::MAX))?;
             }
         }
+        // The reader closed while the move waited: nothing of it is kept,
+        // or a later time would pass the stale place off as newer (CR #1626).
+        if !self.alive.get() {
+            return Ok(false);
+        }
         // Only the reader's own Go there moves here (FR-106), so the move
         // stands even after a page turn, and is kept as newer than it.
         let read_at = go_read_at(place.read_at_ms, self.turned.get(), read_now());
@@ -2235,8 +2240,10 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                         // A later open (Contents) took over:
                                         // the reader chose elsewhere, so the
                                         // offer is neither kept nor answered.
+                                        // So too when the reader closed.
                                         Ok(false) => platform::info(&format!(
-                                            "pharos: reader move to the server place superseded item={id}"
+                                            "pharos: reader move to the server place superseded item={id} closed={}",
+                                            !c.alive.get()
                                         )),
                                         Ok(true) => {
                                             answer_offer(&offer_user(), id, &place, true);
@@ -2249,8 +2256,11 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                                             platform::warn(&format!(
                                                 "pharos: reader could not move to the server place item={id} error={e}"
                                             ));
-                                            offer.set(Some(place));
-                                            offer_failed.set(true);
+                                            // Not onto a reader that closed.
+                                            if c.alive.get() {
+                                                offer.set(Some(place));
+                                                offer_failed.set(true);
+                                            }
                                         }
                                     }
                                 });
