@@ -199,6 +199,7 @@ async fn seed_with_token(fixture: &Path) -> (web::Data<AppState>, String) {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

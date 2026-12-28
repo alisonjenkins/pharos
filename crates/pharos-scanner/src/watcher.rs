@@ -518,13 +518,20 @@ mod tests {
                 .map(|item| item.id))
         }
         async fn scan_state(&self, id: MediaId) -> DomainResult<Option<ScanState>> {
+            let is_extra = self
+                .0
+                .items
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .get(&id)
+                .is_some_and(|item| item.extra.is_some());
             Ok(self
                 .0
                 .states
                 .lock()
                 .map_err(|e| DomainError::Backend(e.to_string()))?
                 .get(&id)
-                .copied())
+                .map(|state| ScanState { is_extra, ..*state }))
         }
         async fn begin_scan(&self, _root: &Path) -> DomainResult<i64> {
             Ok(self.0.next_scan_id.fetch_add(1, Ordering::SeqCst) + 1)
@@ -630,6 +637,39 @@ mod tests {
                 .insert(id, fp);
             Ok(())
         }
+        async fn mark_extra(
+            &self,
+            id: MediaId,
+            was: &pharos_core::ListedRow,
+            title: &str,
+            extra: &pharos_core::ExtraOf,
+        ) -> DomainResult<bool> {
+            let mut items = self
+                .0
+                .items
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?;
+            let Some(item) = items.get_mut(&id) else {
+                return Ok(false);
+            };
+            if item.path != was.path
+                || item.kind != was.kind
+                || item.extra != was.extra
+                || item.title != was.title
+                || !matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
+                || item.extra.as_ref() == Some(extra)
+            {
+                return Ok(false);
+            }
+            item.kind = MediaKind::Movie;
+            item.series = None;
+            if !item.locked.contains(pharos_core::EditableField::Title) {
+                item.title = title.to_string();
+            }
+            item.extra = Some(extra.clone());
+            Ok(true)
+        }
+
         async fn rebind_path(&self, id: MediaId, new_path: &Path) -> DomainResult<()> {
             if let Some(item) = self
                 .0

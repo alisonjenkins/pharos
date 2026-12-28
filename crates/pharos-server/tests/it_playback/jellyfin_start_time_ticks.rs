@@ -83,6 +83,7 @@ async fn seed(
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

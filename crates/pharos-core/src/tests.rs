@@ -231,6 +231,7 @@ impl MediaStore for MemStore {
                     last_seen_scan_id: scan_id,
                     probe_schema_version: crate::PROBE_SCHEMA_VERSION,
                     has_editions: false,
+                    is_extra: false,
                 },
             );
         Ok(())
@@ -301,6 +302,38 @@ impl MediaStore for MemStore {
                 .insert(id, fp);
         }
         Ok(())
+    }
+
+    async fn mark_extra(
+        &self,
+        id: MediaId,
+        was: &crate::ListedRow,
+        title: &str,
+        extra: &crate::ExtraOf,
+    ) -> DomainResult<bool> {
+        let mut items = self
+            .inner
+            .lock()
+            .map_err(|e| DomainError::Backend(e.to_string()))?;
+        let Some(item) = items.get_mut(&id) else {
+            return Ok(false);
+        };
+        if item.path != was.path
+            || item.kind != was.kind
+            || item.extra != was.extra
+            || item.title != was.title
+            || !matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
+            || item.extra.as_ref() == Some(extra)
+        {
+            return Ok(false);
+        }
+        item.kind = MediaKind::Movie;
+        item.series = None;
+        if !item.locked.contains(crate::EditableField::Title) {
+            item.title = title.to_string();
+        }
+        item.extra = Some(extra.clone());
+        Ok(true)
     }
 
     async fn rebind_path(&self, id: MediaId, new_path: &Path) -> DomainResult<()> {

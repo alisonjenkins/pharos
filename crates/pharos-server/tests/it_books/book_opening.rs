@@ -103,6 +103,7 @@ async fn seed(file: &std::path::Path, format: BookFormat) -> (web::Data<AppState
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();
