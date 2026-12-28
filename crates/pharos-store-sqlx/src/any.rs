@@ -317,6 +317,13 @@ impl MediaStore for AnyStore {
         .await
     }
 
+    async fn mark_for_reprobe(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.mark_for_reprobe(id, scan_id).await,
+            AnyStore::Postgres(p) => p.mark_for_reprobe(id, scan_id).await,
+        }
+    }
+
     async fn keep_seen(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
         match self {
             AnyStore::Sqlite(s) => s.keep_seen(id, scan_id).await,
@@ -361,6 +368,43 @@ impl MediaStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => s.set_fingerprint(id, fp).await,
             AnyStore::Postgres(p) => p.set_fingerprint(id, fp).await,
+        }
+    }
+
+    async fn mark_extra(
+        &self,
+        id: MediaId,
+        was: &pharos_core::ListedRow,
+        title: &str,
+        extra: &pharos_core::ExtraOf,
+    ) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.mark_extra(id, was, title, extra).await,
+            AnyStore::Postgres(p) => p.mark_extra(id, was, title, extra).await,
+        }
+    }
+
+    async fn rebind_path_if_extra_is(
+        &self,
+        id: MediaId,
+        new_path: &std::path::Path,
+        was: Option<&pharos_core::ExtraOf>,
+    ) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.rebind_path_if_extra_is(id, new_path, was).await,
+            AnyStore::Postgres(p) => p.rebind_path_if_extra_is(id, new_path, was).await,
+        }
+    }
+
+    async fn rebind_path_for_reprobe(
+        &self,
+        id: MediaId,
+        new_path: &std::path::Path,
+        scan_id: i64,
+    ) -> DomainResult<()> {
+        match self {
+            AnyStore::Sqlite(s) => s.rebind_path_for_reprobe(id, new_path, scan_id).await,
+            AnyStore::Postgres(p) => p.rebind_path_for_reprobe(id, new_path, scan_id).await,
         }
     }
 

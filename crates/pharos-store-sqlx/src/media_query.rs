@@ -111,6 +111,17 @@ fn sort_key_nullable(key: SortKey) -> bool {
 /// sqlite, `ALL` for postgres). When the user-data filter is active the
 /// WHERE references `ud.*`, so the backend prepends `LEFT JOIN user_data
 /// ud …` to the FROM clause (see [`needs_user_data_join`]).
+/// A parental or tag clause, which an extra the server judged by its owner
+/// passes (V1608): the extra has no rating or tags of its own to test. Only
+/// a vetted extra reaches it (the extras clause leaves every other one out).
+fn owner_judged(q: &MediaQuery, clause: String) -> String {
+    if q.filters.extras_vetted.is_empty() {
+        clause
+    } else {
+        format!("(media_items.extra_type IS NOT NULL OR {clause})")
+    }
+}
+
 pub(crate) fn build(
     q: &MediaQuery,
     mut ph: impl FnMut(usize) -> String,
@@ -295,7 +306,7 @@ pub(crate) fn build(
         } else {
             "(media_items.official_rating IS NULL OR media_items.official_rating = '')"
         };
-        clauses.push(format!("({rating_ok} OR {unrated_ok})"));
+        clauses.push(owner_judged(q, format!("({rating_ok} OR {unrated_ok})")));
     }
 
     // Policy tag restriction (B266): hide an item carrying a blocked tag;
@@ -312,10 +323,78 @@ pub(crate) fn build(
                     ph(params.len())
                 })
                 .collect();
+            clauses.push(owner_judged(
+                q,
+                format!(
+                    "{negate}EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id \
+                     WHERE it.item_id = media_items.id AND LOWER(t.name) IN ({}))",
+                    placeholders.join(", ")
+                ),
+            ));
+        }
+    }
+
+    // --- extras (FR-906 / V1606, V1608) ---
+    // An extra has no rating or tags of its own: under a parental or tag
+    // scope it is left out unless the server judged it by its owner first
+    // (`extras_vetted`, see `owner_judged`), so a named extra whose owner is
+    // hidden cannot pass on its own empty rating. A vetted extra passes only
+    // while its row holds the owner it was judged by, and is not marked to be
+    // read again (a move whose classification failed leaves the old owner
+    // on the row until the re-probe lands, V1607).
+    if q.parental.is_some() || q.tag_scope.is_some() {
+        // One row-value match against a VALUES list, not an OR arm per
+        // extra: SQLite caps an expression's depth at 1000, which about
+        // a thousand named extras would pass.
+        let mut vetted = Vec::with_capacity(q.filters.extras_vetted.len());
+        for v in &q.filters.extras_vetted {
+            params.push(Param::Int(i64::try_from(v.id).unwrap_or(i64::MAX)));
+            let id = ph(params.len());
+            params.push(Param::Text(v.owner_folder.clone()));
+            let folder = ph(params.len());
+            params.push(Param::Text(v.owner_stem.clone().unwrap_or_default()));
+            let stem = ph(params.len());
+            vetted.push(format!("({id}, {folder}, {stem})"));
+        }
+        if vetted.is_empty() {
+            clauses.push("media_items.extra_type IS NULL".to_string());
+        } else {
             clauses.push(format!(
-                "{negate}EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id \
-                 WHERE it.item_id = media_items.id AND LOWER(t.name) IN ({}))",
-                placeholders.join(", ")
+                "(media_items.extra_type IS NULL OR \
+                 (media_items.probe_schema_version <> 0 AND \
+                 (media_items.id, media_items.extra_owner, \
+                 COALESCE(media_items.extra_owner_stem, '')) IN (VALUES {})))",
+                vetted.join(", ")
+            ));
+        }
+    }
+    if q.filters.extras_only {
+        clauses.push("media_items.extra_type IS NOT NULL".to_string());
+    }
+    if q.filters.extras_settled {
+        // Any video, not only a stored extra: an ordinary film moved into an
+        // extras folder reads as a film until its re-probe lands. A mark is
+        // version 0 on a row a scan has seen; a row only `put` (never seen,
+        // as a test fixture or a non-scanner writer leaves it) is not one.
+        clauses.push(
+            "(media_items.kind NOT IN ('movie', 'episode') \
+             OR media_items.probe_schema_version <> 0 \
+             OR media_items.last_seen_scan_id IS NULL)"
+                .to_string(),
+        );
+    }
+    // Applied unconditionally, not behind `is_active()`: the default is "leave
+    // every extra out", so a query that sets no filter must still exclude them.
+    // A query naming its items by `Ids=` is no listing: it gets the extras it
+    // names, so an extra's own page and the policy check on it can read it.
+    match &q.filters.extras_of {
+        None if q.filters.ids_present => {}
+        None => clauses.push("media_items.extra_type IS NULL".to_string()),
+        Some(folder) => {
+            params.push(Param::Text(folder.clone()));
+            clauses.push(format!(
+                "(media_items.extra_type IS NOT NULL AND media_items.extra_owner = {})",
+                ph(params.len())
             ));
         }
     }

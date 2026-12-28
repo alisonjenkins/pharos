@@ -26,12 +26,12 @@ pub(crate) const PUT_COLUMNS: &str = "id, path, title, kind, \
     original_language, \
     book_format, book_page_count, book_author, book_publisher, \
     book_series, book_series_index, book_isbn, sort_name, alternate_sources_json, video_3d_format, has_3d, \
-    book_author_fold";
+    book_author_fold, extra_type, extra_owner, extra_owner_stem";
 
-pub(crate) const PUT_COLUMN_COUNT: usize = 67;
+pub(crate) const PUT_COLUMN_COUNT: usize = 70;
 
 /// Rows per `INSERT`. SQLite caps bound variables at 32766 per statement.
-pub(crate) const MAX_ROWS_PER_STATEMENT: usize = 489;
+pub(crate) const MAX_ROWS_PER_STATEMENT: usize = 468;
 const _: () = assert!(MAX_ROWS_PER_STATEMENT * PUT_COLUMN_COUNT <= 32_766);
 
 /// `created_at` keeps the value already stored (rows that predate migration
@@ -90,6 +90,9 @@ pub(crate) const PUT_CONFLICT_UPDATE: &str = "path = excluded.path,
     alternate_sources_json = excluded.alternate_sources_json,
     video_3d_format = excluded.video_3d_format,
     has_3d = excluded.has_3d,
+    extra_type = excluded.extra_type,
+    extra_owner = excluded.extra_owner,
+    extra_owner_stem = excluded.extra_owner_stem,
     trailers_json = excluded.trailers_json,
     series_folder = excluded.series_folder,
     series_year = CASE WHEN excluded.series_key IS NULL
@@ -247,7 +250,10 @@ pub(crate) fn bind_item<'q>(q: Q<'q>, item: &'q MediaItem) -> DomainResult<Q<'q>
                 .as_ref()
                 .and_then(|b| b.author.as_deref())
                 .map(str::to_lowercase),
-        ))
+        )
+        .bind(item.extra.as_ref().map(|e| e.kind.as_str()))
+        .bind(item.extra.as_ref().map(|e| e.owner_folder.clone()))
+        .bind(item.extra.as_ref().and_then(|e| e.owner_stem.clone())))
 }
 
 #[cfg(test)]

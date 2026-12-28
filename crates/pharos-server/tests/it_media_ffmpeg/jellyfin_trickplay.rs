@@ -100,6 +100,7 @@ async fn seed(cache_dir: &std::path::Path) -> (web::Data<AppState>, String) {
             match_confidence: None,
             metadata_refreshed_at: None,
             edition: None,
+            extra: None,
         })
         .await
         .unwrap();

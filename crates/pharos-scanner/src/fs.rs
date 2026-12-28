@@ -6191,6 +6191,12 @@ mod tests {
                 .map_err(|e| DomainError::Backend(e.to_string()))?
                 .get(&id)
                 .is_some_and(|item| !item.probe.alternate_sources.is_empty());
+            let is_extra = self
+                .inner
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?
+                .get(&id)
+                .is_some_and(|item| item.extra.is_some());
             Ok(self
                 .states
                 .lock()
@@ -6198,6 +6204,7 @@ mod tests {
                 .get(&id)
                 .map(|state| ScanState {
                     has_editions,
+                    is_extra,
                     ..*state
                 }))
         }
@@ -6256,6 +6263,7 @@ mod tests {
                         last_seen_scan_id: scan_id,
                         // Derived from the row at read time in `scan_state`.
                         has_editions: false,
+                        is_extra: false,
                         // Mirror the store: mark_seen stamps the version of
                         // the pipeline that produced the row, which for a book
                         // is the book parser (005-kindle-conversion).
@@ -6320,6 +6328,18 @@ mod tests {
                 return Err(DomainError::Backend("finish failed".into()));
             }
             Ok(())
+        }
+        async fn mark_for_reprobe(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
+            let mut states = self
+                .states
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?;
+            let Some(state) = states.get_mut(&id) else {
+                return Ok(false);
+            };
+            state.last_seen_scan_id = scan_id;
+            state.probe_schema_version = 0;
+            Ok(true)
         }
         async fn keep_seen(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
             self.kept_seen
@@ -6440,6 +6460,38 @@ mod tests {
                     .remove(&from);
             }
             Ok(answer)
+        }
+
+        async fn mark_extra(
+            &self,
+            id: MediaId,
+            was: &pharos_core::ListedRow,
+            title: &str,
+            extra: &pharos_core::ExtraOf,
+        ) -> DomainResult<bool> {
+            let mut items = self
+                .inner
+                .lock()
+                .map_err(|e| DomainError::Backend(e.to_string()))?;
+            let Some(item) = items.get_mut(&id) else {
+                return Ok(false);
+            };
+            if item.path != was.path
+                || item.kind != was.kind
+                || item.extra != was.extra
+                || item.title != was.title
+                || !matches!(item.kind, MediaKind::Movie | MediaKind::Episode)
+                || item.extra.as_ref() == Some(extra)
+            {
+                return Ok(false);
+            }
+            item.kind = MediaKind::Movie;
+            item.series = None;
+            if !item.locked.contains(pharos_core::EditableField::Title) {
+                item.title = title.to_string();
+            }
+            item.extra = Some(extra.clone());
+            Ok(true)
         }
 
         async fn rebind_path(&self, id: MediaId, new_path: &Path) -> DomainResult<()> {

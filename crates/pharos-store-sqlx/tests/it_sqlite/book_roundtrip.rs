@@ -41,6 +41,7 @@ fn book(id: MediaId, title: &str, book: Option<BookMeta>) -> MediaItem {
         match_confidence: None,
         metadata_refreshed_at: None,
         edition: None,
+        extra: None,
     }
 }
 

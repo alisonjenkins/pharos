@@ -45,6 +45,7 @@ const MEDIA_COLUMNS: &str = "id, path, title, kind, size_bytes, duration_ms, con
     original_language, art_version, \
     book_format, book_page_count, book_author, book_publisher, book_series, \
     book_series_index, book_isbn, alternate_sources_json, video_3d_format, \
+    extra_type, extra_owner, extra_owner_stem, \
     imdb_rating, rt_tomatometer, \
     bpm_mille, tempo_source, energy_mille, audio_analysis_version, \
     audio_analysis_mtime, audio_analysis_size, file_mtime, file_size_seen, \
@@ -410,7 +411,7 @@ impl PostgresStore {
         let sql = format!(
             "SELECT {cols} FROM ({hit}) hit \
              JOIN media_items m ON m.id = hit.rid \
-             WHERE TRUE {kind_clause} \
+             WHERE m.extra_type IS NULL {kind_clause} \
              ORDER BY hit.score DESC, m.id ASC LIMIT {limit_ph} OFFSET {offset_ph}",
             cols = media_columns_prefixed_pg("m"),
             hit = Self::search_hit_subquery_pg(),
@@ -452,7 +453,7 @@ impl PostgresStore {
         };
         let sql = format!(
             "SELECT COUNT(*) FROM ({hit}) hit \
-             JOIN media_items m ON m.id = hit.rid WHERE TRUE {kind_clause}",
+             JOIN media_items m ON m.id = hit.rid WHERE m.extra_type IS NULL {kind_clause}",
             hit = Self::search_hit_subquery_pg(),
         );
         let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql))
@@ -1213,9 +1214,10 @@ impl MediaStore for PostgresStore {
     #[tracing::instrument(skip(self), fields(media.id = %id))]
     async fn scan_state(&self, id: MediaId) -> DomainResult<Option<ScanState>> {
         let id_i64 = media_id_i64(id)?;
-        let row = sqlx::query_as::<_, (Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, bool)>(
+        let row = sqlx::query_as::<_, (Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, bool, bool)>(
             "SELECT last_scanned, file_mtime, file_size_seen, last_seen_scan_id, probe_schema_version, \
-             COALESCE(alternate_sources_json IS NOT NULL AND alternate_sources_json <> '[]', FALSE) \
+             COALESCE(alternate_sources_json IS NOT NULL AND alternate_sources_json <> '[]', FALSE), \
+             (extra_type IS NOT NULL) \
              FROM media_items WHERE id = $1",
         )
         .bind(id_i64)
@@ -1223,7 +1225,15 @@ impl MediaStore for PostgresStore {
         .await
         .map_err(|e| DomainError::Backend(e.to_string()))?;
         Ok(row.map(
-            |(last_scanned, file_mtime, file_size, last_seen, schema_version, has_editions)| {
+            |(
+                last_scanned,
+                file_mtime,
+                file_size,
+                last_seen,
+                schema_version,
+                has_editions,
+                is_extra,
+            )| {
                 ScanState {
                     last_scanned: last_scanned.unwrap_or(0),
                     file_mtime: file_mtime.unwrap_or(0),
@@ -1231,6 +1241,7 @@ impl MediaStore for PostgresStore {
                     last_seen_scan_id: last_seen.unwrap_or(0),
                     probe_schema_version: schema_version.unwrap_or(0),
                     has_editions,
+                    is_extra,
                 }
             },
         ))
@@ -1385,6 +1396,22 @@ impl MediaStore for PostgresStore {
     /// batch before then; a crash mid-scan skips the sweep entirely rather than
     /// sweeping against a partial set. The batch size therefore bounds only how
     /// much work a crash discards, never how much it can wrongly delete.
+    async fn mark_for_reprobe(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
+        let id =
+            i64::try_from(id).map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
+        // Version 0 is older than any pipeline's, so the next pass reads the
+        // file again even with its signature unchanged (V1607).
+        let done = sqlx::query(
+            "UPDATE media_items SET last_seen_scan_id = $1, probe_schema_version = 0 WHERE id = $2",
+        )
+        .bind(scan_id)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(done.rows_affected() > 0)
+    }
+
     async fn keep_seen(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
         let id =
             i64::try_from(id).map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
@@ -1546,6 +1573,121 @@ impl MediaStore for PostgresStore {
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn mark_extra(
+        &self,
+        id: MediaId,
+        was: &pharos_core::ListedRow,
+        title: &str,
+        extra: &pharos_core::ExtraOf,
+    ) -> DomainResult<bool> {
+        let (path, was_kind, was_extra) = (&was.path, was.kind, was.extra.as_ref());
+        if was_extra == Some(extra)
+            || !matches!(
+                was_kind,
+                pharos_core::MediaKind::Movie | pharos_core::MediaKind::Episode
+            )
+        {
+            return Ok(false);
+        }
+        let id_i64 = media_id_i64(id)?;
+        // Only the columns that make the row an extra; a locked title stays.
+        // The guard is the row as the caller read it (path, kind,
+        // classification, title and, when read, its scan stamp), so any
+        // newer write wins, a scan that confirmed the row since included, and
+        // a repeat is a no-op (V1607).
+        let done = sqlx::query(
+            "UPDATE media_items SET kind = $1, \
+             series_name = NULL, season_number = NULL, episode_number = NULL, \
+             series_folder = NULL, series_year = NULL, series_key = NULL, \
+             title = CASE WHEN (locked_fields & 1) <> 0 THEN title ELSE $2 END, \
+             title_fold = CASE WHEN (locked_fields & 1) <> 0 THEN title_fold ELSE $3 END, \
+             sort_name = CASE WHEN (locked_fields & 3) <> 0 THEN sort_name ELSE $4 END, \
+             extra_type = $5, extra_owner = $6, extra_owner_stem = $7 \
+             WHERE id = $8 AND path = $9 AND kind = $10 \
+             AND extra_type IS NOT DISTINCT FROM $11 AND extra_owner IS NOT DISTINCT FROM $12 \
+             AND extra_owner_stem IS NOT DISTINCT FROM $13 AND title = $14 \
+             AND ($15 = FALSE OR (COALESCE(last_seen_scan_id, 0) = $16 \
+             AND COALESCE(last_scanned, 0) = $17 AND probe_schema_version = $18))",
+        )
+        .bind(pharos_core::MediaKind::Movie.as_str())
+        .bind(title)
+        .bind(title.to_lowercase())
+        .bind(pharos_core::sort_name(title))
+        .bind(extra.kind.as_str())
+        .bind(&extra.owner_folder)
+        .bind(extra.owner_stem.as_deref())
+        .bind(id_i64)
+        .bind(path.to_string_lossy().as_ref())
+        .bind(was_kind.as_str())
+        .bind(was_extra.map(|x| x.kind.as_str()))
+        .bind(was_extra.map(|x| x.owner_folder.as_str()))
+        .bind(was_extra.and_then(|x| x.owner_stem.as_deref()))
+        .bind(&was.title)
+        .bind(was.seen.is_some())
+        .bind(was.seen.map_or(0, |s| s.last_seen_scan_id))
+        .bind(was.seen.map_or(0, |s| s.last_scanned))
+        .bind(was.seen.map_or(0, |s| s.probe_schema_version))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn rebind_path_if_extra_is(
+        &self,
+        id: MediaId,
+        new_path: &std::path::Path,
+        was: Option<&pharos_core::ExtraOf>,
+    ) -> DomainResult<bool> {
+        let id =
+            i64::try_from(id).map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
+        let done = sqlx::query(
+            "UPDATE media_items SET path = $1 WHERE id = $2 \
+             AND extra_type IS NOT DISTINCT FROM $3 AND extra_owner IS NOT DISTINCT FROM $4 \
+             AND extra_owner_stem IS NOT DISTINCT FROM $5",
+        )
+        .bind(new_path.to_string_lossy().as_ref())
+        .bind(id)
+        .bind(was.map(|x| x.kind.as_str()))
+        .bind(was.map(|x| x.owner_folder.as_str()))
+        .bind(was.and_then(|x| x.owner_stem.as_deref()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        if done.rows_affected() > 0 {
+            return Ok(true);
+        }
+        // No row at all is no conflict (the rebind is a no-op then too).
+        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM media_items WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(exists.is_none())
+    }
+
+    #[tracing::instrument(skip(self), fields(media.id = %id, media.path = %new_path.display()))]
+    async fn rebind_path_for_reprobe(
+        &self,
+        id: MediaId,
+        new_path: &std::path::Path,
+        scan_id: i64,
+    ) -> DomainResult<()> {
+        let id =
+            i64::try_from(id).map_err(|e| DomainError::Backend(format!("id overflow: {e}")))?;
+        sqlx::query(
+            "UPDATE media_items SET path = $1, last_seen_scan_id = $2, probe_schema_version = 0 \
+             WHERE id = $3",
+        )
+        .bind(new_path.to_string_lossy().as_ref())
+        .bind(scan_id)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -1790,7 +1932,8 @@ impl MediaStore for PostgresStore {
     ) -> DomainResult<Vec<MediaItem>> {
         let sql = format!(
             "SELECT {MEDIA_COLUMNS} FROM media_items \
-             WHERE (match_source IS NULL OR match_source IN ('search','none','nfo_id')) \
+             WHERE extra_type IS NULL \
+               AND (match_source IS NULL OR match_source IN ('search','none','nfo_id')) \
                AND (metadata_refreshed_at IS NULL OR metadata_refreshed_at < $1) \
                AND (kind = 'movie' \
                     OR (kind = 'episode' AND EXISTS (SELECT 1 FROM series_metadata sm \
@@ -2186,7 +2329,7 @@ impl GenreStore for PostgresStore {
     async fn genres_with_counts(&self) -> DomainResult<Vec<GenreCount>> {
         let rows = sqlx::query_as::<_, (i32, String, String, i64)>(
             "SELECT g.id, g.name, g.wire_id, COUNT(ig.item_id) \
-             FROM genres g LEFT JOIN item_genres ig ON ig.genre_id = g.id \
+             FROM genres g LEFT JOIN item_genres ig ON ig.genre_id = g.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ig.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY g.id, g.name, g.wire_id ORDER BY g.name",
         )
         .fetch_all(&self.pool)
@@ -2210,7 +2353,7 @@ impl GenreStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT ig.item_id FROM item_genres ig \
              JOIN genres g ON g.id = ig.genre_id \
-             WHERE g.wire_id = $1 ORDER BY ig.item_id",
+             WHERE g.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ig.item_id AND x.extra_type IS NOT NULL) ORDER BY ig.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -2382,7 +2525,7 @@ impl PersonStore for PostgresStore {
         >(
             "SELECT p.id, p.name, p.sort_name, p.wire_id, p.provider_ids, p.thumb_url, \
                     COUNT(ip.item_id) \
-             FROM people p LEFT JOIN item_people ip ON ip.person_id = p.id \
+             FROM people p LEFT JOIN item_people ip ON ip.person_id = p.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY p.id, p.name, p.sort_name, p.wire_id, p.provider_ids, p.thumb_url \
              ORDER BY COALESCE(p.sort_name, p.name)",
         )
@@ -2482,7 +2625,7 @@ impl PersonStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT DISTINCT ip.item_id FROM item_people ip \
              JOIN people p ON p.id = ip.person_id \
-             WHERE p.wire_id = $1 ORDER BY ip.item_id",
+             WHERE p.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL) ORDER BY ip.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -2604,7 +2747,7 @@ impl PersonStore for PostgresStore {
             "SELECT ip.item_id, p.name, p.wire_id, ip.role, ip.character, ip.person_kind, \
                  ip.sort_order, p.thumb_url \
              FROM item_people ip JOIN people p ON p.id = ip.person_id \
-             WHERE p.wire_id = $1 \
+             WHERE p.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL) \
              ORDER BY ip.item_id, ip.role",
         )
         .bind(wire_id)
@@ -2645,7 +2788,7 @@ impl PersonStore for PostgresStore {
             "SELECT p.id, p.name, p.sort_name, p.wire_id, p.provider_ids, p.thumb_url \
              FROM people p \
              WHERE {} AND EXISTS (SELECT 1 FROM item_people ip \
-                 WHERE ip.person_id = p.id AND ip.person_kind IN ('Actor', 'GuestStar')) \
+                 WHERE ip.person_id = p.id AND ip.person_kind IN ('Actor', 'GuestStar') AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = ip.item_id AND x.extra_type IS NOT NULL)) \
              ORDER BY LENGTH(p.name), p.name LIMIT ${}",
             clauses.join(" AND "),
             words.len() + 1,
@@ -2829,7 +2972,7 @@ impl StudioStore for PostgresStore {
     async fn studios_with_counts(&self) -> DomainResult<Vec<StudioCount>> {
         let rows = sqlx::query_as::<_, (i32, String, String, i64)>(
             "SELECT s.id, s.name, s.wire_id, COUNT(is_.item_id) \
-             FROM studios s LEFT JOIN item_studios is_ ON is_.studio_id = s.id \
+             FROM studios s LEFT JOIN item_studios is_ ON is_.studio_id = s.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = is_.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY s.id, s.name, s.wire_id ORDER BY s.name",
         )
         .fetch_all(&self.pool)
@@ -2853,7 +2996,7 @@ impl StudioStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT is_.item_id FROM item_studios is_ \
              JOIN studios s ON s.id = is_.studio_id \
-             WHERE s.wire_id = $1 ORDER BY is_.item_id",
+             WHERE s.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = is_.item_id AND x.extra_type IS NOT NULL) ORDER BY is_.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -3041,7 +3184,7 @@ impl TagStore for PostgresStore {
     async fn tags_with_counts(&self) -> DomainResult<Vec<TagCount>> {
         let rows = sqlx::query_as::<_, (i32, String, String, i64)>(
             "SELECT t.id, t.name, t.wire_id, COUNT(it.item_id) \
-             FROM tags t LEFT JOIN item_tags it ON it.tag_id = t.id \
+             FROM tags t LEFT JOIN item_tags it ON it.tag_id = t.id AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = it.item_id AND x.extra_type IS NOT NULL) \
              GROUP BY t.id, t.name, t.wire_id ORDER BY t.name",
         )
         .fetch_all(&self.pool)
@@ -3065,7 +3208,7 @@ impl TagStore for PostgresStore {
         let rows = sqlx::query_as::<_, (i64,)>(
             "SELECT it.item_id FROM item_tags it \
              JOIN tags t ON t.id = it.tag_id \
-             WHERE t.wire_id = $1 ORDER BY it.item_id",
+             WHERE t.wire_id = $1 AND NOT EXISTS (SELECT 1 FROM media_items x WHERE x.id = it.item_id AND x.extra_type IS NOT NULL) ORDER BY it.item_id",
         )
         .bind(wire_id)
         .fetch_all(&self.pool)
@@ -4898,7 +5041,7 @@ impl UserDataStore for PostgresStore {
             "SELECT u.item_id, u.played, u.play_count, u.last_played_position_ticks,
                     u.is_favorite, u.last_played_at, u.audio_stream_index, u.subtitle_stream_index
              FROM user_data u JOIN media_items m ON m.id = u.item_id
-             WHERE u.user_id = $1 AND m.kind = $2
+             WHERE u.user_id = $1 AND m.kind = $2 AND m.extra_type IS NULL
                AND (u.played <> 0 OR u.last_played_position_ticks > 0)
              ORDER BY u.last_played_at DESC, u.item_id DESC",
         )
@@ -5101,6 +5244,9 @@ struct MediaRow {
     book_series: Option<String>,
     book_series_index: Option<i64>,
     book_isbn: Option<String>,
+    extra_type: Option<String>,
+    extra_owner: Option<String>,
+    extra_owner_stem: Option<String>,
     alternate_sources_json: Option<String>,
     video_3d_format: Option<String>,
     imdb_rating: Option<f32>,
@@ -5153,7 +5299,7 @@ impl SeriesMetadataStore for PostgresStore {
                SELECT COALESCE(series_key, series_folder, series_name) AS series_key, \
                       MIN(series_name) AS series_name, MAX(series_year)::bigint AS series_year \
                FROM media_items \
-               WHERE kind = 'episode' AND series_name IS NOT NULL AND series_name <> '' \
+               WHERE extra_type IS NULL AND kind = 'episode' AND series_name IS NOT NULL AND series_name <> '' \
                  AND (match_source IS NULL OR match_source <> 'course') \
                GROUP BY COALESCE(series_key, series_folder, series_name) \
              ) s \
@@ -5917,6 +6063,21 @@ impl MediaRow {
                     series_index: self.book_series_index.map(|v| v as u32),
                     isbn: self.book_isbn,
                 }),
+            // FR-906 — an unknown `extra_type` token reads as "not an extra"
+            // rather than guessing a kind (a newer writer's row).
+            extra: match (
+                self.extra_type
+                    .as_deref()
+                    .and_then(pharos_core::ExtraKind::parse),
+                self.extra_owner,
+            ) {
+                (Some(kind), Some(owner_folder)) => Some(pharos_core::ExtraOf {
+                    kind,
+                    owner_folder,
+                    owner_stem: self.extra_owner_stem,
+                }),
+                _ => None,
+            },
             probe,
             series,
             created_at: self.created_at,

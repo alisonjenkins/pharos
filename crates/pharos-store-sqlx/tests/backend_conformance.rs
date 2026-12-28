@@ -46,6 +46,7 @@ fn media_item(id: MediaId, title: &str) -> MediaItem {
         metadata_refreshed_at: None,
         edition: None,
         locked: LockedFields::NONE,
+        extra: None,
     }
 }
 
@@ -7410,6 +7411,571 @@ where
         .map(|i| i.id)
         .collect();
     assert_eq!(items, [2], "a lesson is never matched");
+}
+
+/// FR-906 / V1606 (ADR-0170) — an extra is stored like any item but left out
+/// of every listing, search and online match unless its owner's page asks
+/// for it; a rescan can set AND clear the mark; `list()` still sees it.
+async fn run_extras_conformance<S: MediaStore>(store: S) {
+    let extra = |id: u64, title: &str, owner: &str, stem: Option<&str>| {
+        let mut it = media_item(id, title);
+        it.path = format!("{owner}/{title}-trailer.mkv").into();
+        it.extra = Some(pharos_core::ExtraOf {
+            kind: pharos_core::ExtraKind::Trailer,
+            owner_folder: owner.into(),
+            owner_stem: stem.map(str::to_owned),
+        });
+        it
+    };
+    let mut film = media_item(1, "Film AB (1999)");
+    film.path = "/media/Film AB (1999)/Film AB (1999).mkv".into();
+    let mut ep = media_item(2, "Show CD S01E01");
+    ep.kind = MediaKind::Episode;
+    ep.path = "/media/Show CD/Season 1/e01.mkv".into();
+    ep.series = Some(SeriesInfo {
+        series_name: "Show CD".into(),
+        season_number: Some(1),
+        episode_number: Some(1),
+        series_folder: Some("/media/Show CD".into()),
+        series_year: None,
+        series_key: None,
+    });
+    let own = extra(
+        3,
+        "Zephyrquux Teaser",
+        "/media/Film AB (1999)",
+        Some("film ab (1999)"),
+    );
+    let other = extra(4, "Zephyrquux Other", "/media/Elsewhere", None);
+    for it in [&film, &ep, &own, &other] {
+        MediaStore::put(&store, it.clone()).await.unwrap();
+    }
+    let ids = |items: Vec<MediaItem>| {
+        let mut v: Vec<MediaId> = items.into_iter().map(|i| i.id).collect();
+        v.sort_unstable();
+        v
+    };
+
+    // (a) a default query leaves every extra out.
+    let (items, total) = MediaStore::query(&store, &MediaQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(items), [1, 2], "a default query returns no extras");
+    assert_eq!(total, 2);
+
+    // (b) search leaves them out, on both the FTS and the substring arm.
+    for term in ["Zephyrquux", "quux"] {
+        let q = pharos_core::SearchQuery {
+            term: term.into(),
+            kinds: Vec::new(),
+            limit: 10,
+            offset: 0,
+        };
+        let (hits, total) = MediaStore::search(&store, &q).await.unwrap();
+        assert!(hits.is_empty(), "search {term:?} returned an extra");
+        assert_eq!(total, 0, "search total {term:?} counts an extra");
+    }
+
+    // (c) the owner's page asks for exactly its own extras, round-tripped.
+    let mut q = MediaQuery::default();
+    q.filters.extras_of = Some("/media/Film AB (1999)".into());
+    let (items, total) = MediaStore::query(&store, &q).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, 3);
+    assert_eq!(items[0].extra, own.extra, "ExtraOf round-trips");
+    let (items, _) = MediaStore::query(&store, &{
+        let mut q = MediaQuery::default();
+        q.filters.extras_of = Some("/media/Elsewhere".into());
+        q
+    })
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].extra.as_ref().unwrap().owner_stem, None);
+
+    // An extra is never asked to match online.
+    // A query that names its items by id gets the extras it names.
+    let (items, _) = MediaStore::query(&store, &{
+        let mut q = MediaQuery::default();
+        q.filters.ids = vec![1, 3];
+        q.filters.ids_present = true;
+        q
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(items), [1, 3], "Ids= reaches an extra");
+
+    let to_match = MediaStore::items_needing_match(&store, 10, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(ids(to_match), [1], "an extra is never matched");
+
+    // (e) list() is for maintenance and still returns the extras.
+    let all = MediaStore::list(&store).await.unwrap();
+    assert_eq!(ids(all), [1, 2, 3, 4]);
+
+    // (d) a rescan that no longer classifies the file clears the mark.
+    let mut cleared = own.clone();
+    cleared.extra = None;
+    MediaStore::put(&store, cleared).await.unwrap();
+    let (items, _) = MediaStore::query(&store, &MediaQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ids(items), [1, 2, 3], "a cleared extra lists again");
+    let got = MediaStore::get(&store, 3).await.unwrap();
+    assert_eq!(got.extra, None);
+    // ...and a rescan can set it again.
+    MediaStore::put(&store, own.clone()).await.unwrap();
+    let got = MediaStore::get(&store, 3).await.unwrap();
+    assert_eq!(got.extra, own.extra);
+
+    // (f) V1608: under a parental or tag scope a named extra (which has no
+    // rating or tags of its own) is left out, unless the server judged it
+    // by its owner first; then the scope's tests pass it.
+    // A row a scan has stamped (not one marked to be read again).
+    MediaStore::mark_seen(&store, 3, 1, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+    let vetted_own = pharos_core::VettedExtra {
+        id: 3,
+        owner_folder: "/media/Film AB (1999)".into(),
+        owner_stem: Some("film ab (1999)".into()),
+    };
+    let scoped = |checked: bool,
+                  parental: Option<pharos_core::ParentalScope>,
+                  tags: Option<pharos_core::TagScope>| {
+        let mut q = MediaQuery::default();
+        q.filters.ids = vec![1, 3];
+        q.filters.ids_present = true;
+        if checked {
+            q.filters.extras_vetted = vec![vetted_own.clone()];
+        }
+        q.parental = parental;
+        q.tag_scope = tags;
+        q
+    };
+    let unrated_ok = pharos_core::ParentalScope {
+        allowed_ratings_lc: Vec::new(),
+        block_unrated: false,
+    };
+    let unrated_blocked = pharos_core::ParentalScope {
+        allowed_ratings_lc: Vec::new(),
+        block_unrated: true,
+    };
+    let only_x = pharos_core::TagScope {
+        blocked_lc: Vec::new(),
+        allowed_lc: vec!["x".into()],
+    };
+    for (q, want, why) in [
+        (
+            scoped(false, Some(unrated_ok.clone()), None),
+            vec![1],
+            "unjudged extra left out",
+        ),
+        (
+            scoped(true, Some(unrated_ok), None),
+            vec![1, 3],
+            "judged extra kept",
+        ),
+        (
+            scoped(true, Some(unrated_blocked.clone()), None),
+            vec![3],
+            "judged extra passes the cap",
+        ),
+        (
+            scoped(false, Some(unrated_blocked), None),
+            vec![],
+            "nothing passes",
+        ),
+        (
+            scoped(true, None, Some(only_x.clone())),
+            vec![3],
+            "judged extra passes the allow-list",
+        ),
+        (
+            scoped(false, None, Some(only_x)),
+            vec![],
+            "unjudged extra fails closed",
+        ),
+    ] {
+        let (items, total) = MediaStore::query(&store, &q).await.unwrap();
+        assert_eq!(ids(items), want, "{why}");
+        assert_eq!(total as usize, want.len(), "{why}: total");
+    }
+    // A vetted extra passes only while its row holds the owner it was judged
+    // by: one given another owner, made no extra, or marked to be read again
+    // between the check and the query is not let through on the old verdict.
+    let judged = || {
+        let mut q = MediaQuery::default();
+        q.filters.ids = vec![3];
+        q.filters.ids_present = true;
+        q.filters.extras_vetted = vec![vetted_own.clone()];
+        q.parental = Some(pharos_core::ParentalScope {
+            allowed_ratings_lc: Vec::new(),
+            block_unrated: true,
+        });
+        q
+    };
+    let (items, _) = MediaStore::query(&store, &judged()).await.unwrap();
+    assert_eq!(ids(items), [3], "as judged");
+    // Past SQLite's expression depth (1000): a long vetted list is one
+    // set match, not an OR arm per extra.
+    let mut long = judged();
+    long.filters.extras_vetted = (0..1500)
+        .map(|i| pharos_core::VettedExtra {
+            id: 100_000 + i,
+            owner_folder: format!("/media/Other {i}"),
+            owner_stem: None,
+        })
+        .chain(std::iter::once(vetted_own.clone()))
+        .collect();
+    let (items, _) = MediaStore::query(&store, &long).await.unwrap();
+    assert_eq!(ids(items), [3], "a long vetted list");
+    let mut moved = own.clone();
+    moved.extra = Some(pharos_core::ExtraOf {
+        owner_folder: "/media/Elsewhere".into(),
+        ..own.extra.clone().unwrap()
+    });
+    MediaStore::put(&store, moved).await.unwrap();
+    let (items, _) = MediaStore::query(&store, &judged()).await.unwrap();
+    assert_eq!(
+        ids(items),
+        Vec::<MediaId>::new(),
+        "owner changed after the check"
+    );
+    let mut restemmed = own.clone();
+    restemmed.extra = Some(pharos_core::ExtraOf {
+        owner_stem: None,
+        ..own.extra.clone().unwrap()
+    });
+    MediaStore::put(&store, restemmed).await.unwrap();
+    let (items, _) = MediaStore::query(&store, &judged()).await.unwrap();
+    assert_eq!(
+        ids(items),
+        Vec::<MediaId>::new(),
+        "owner film changed after the check"
+    );
+    MediaStore::put(&store, own.clone()).await.unwrap();
+    MediaStore::mark_for_reprobe(&store, 3, 1).await.unwrap();
+    let (items, _) = MediaStore::query(&store, &judged()).await.unwrap();
+    assert_eq!(ids(items), Vec::<MediaId>::new(), "marked to be read again");
+    MediaStore::put(&store, own.clone()).await.unwrap();
+    MediaStore::mark_seen(&store, 3, 2, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+    let (items, _) = MediaStore::query(&store, &judged()).await.unwrap();
+    assert_eq!(ids(items), [3], "probed again");
+    // A move that changes what it is an extra of writes the new path and the
+    // mark in one statement: read at once, the row is never at its new path
+    // unmarked, so a vetted query no longer lets it through.
+    MediaStore::rebind_path_for_reprobe(
+        &store,
+        3,
+        std::path::Path::new("/media/Elsewhere/Trailers/Zephyrquux Teaser.mkv"),
+        3,
+    )
+    .await
+    .unwrap();
+    let got = MediaStore::get(&store, 3).await.unwrap();
+    assert_eq!(
+        got.path,
+        std::path::Path::new("/media/Elsewhere/Trailers/Zephyrquux Teaser.mkv")
+    );
+    let state = MediaStore::scan_state(&store, 3).await.unwrap().unwrap();
+    assert_eq!(state.probe_schema_version, 0, "moved and marked together");
+    assert_eq!(state.last_seen_scan_id, 3);
+    let (items, _) = MediaStore::query(&store, &judged()).await.unwrap();
+    assert_eq!(ids(items), Vec::<MediaId>::new(), "not served while marked");
+    MediaStore::put(&store, own.clone()).await.unwrap();
+    MediaStore::mark_seen(&store, 3, 4, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+
+    // The guarded rebind moves the row only while it is the extra the
+    // caller read; once reclassified it writes nothing and says so.
+    let elsewhere = std::path::Path::new("/media/Elsewhere/Zephyrquux Teaser.mkv");
+    let other_owner = pharos_core::ExtraOf {
+        owner_folder: "/media/Elsewhere".into(),
+        ..own.extra.clone().unwrap()
+    };
+    assert!(
+        !MediaStore::rebind_path_if_extra_is(&store, 3, elsewhere, Some(&other_owner))
+            .await
+            .unwrap(),
+        "reclassified since the read"
+    );
+    assert!(
+        !MediaStore::rebind_path_if_extra_is(&store, 3, elsewhere, None)
+            .await
+            .unwrap(),
+        "an extra now, not when read"
+    );
+    assert_eq!(MediaStore::get(&store, 3).await.unwrap().path, own.path);
+    assert!(
+        MediaStore::rebind_path_if_extra_is(&store, 3, elsewhere, own.extra.as_ref())
+            .await
+            .unwrap(),
+        "as read"
+    );
+    assert_eq!(MediaStore::get(&store, 3).await.unwrap().path, elsewhere);
+    assert!(
+        MediaStore::rebind_path_if_extra_is(&store, 999_999, elsewhere, None)
+            .await
+            .unwrap(),
+        "no row is no conflict"
+    );
+    MediaStore::put(&store, own.clone()).await.unwrap();
+    MediaStore::mark_seen(&store, 3, 5, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+
+    // extras_settled leaves out an owner's extra marked to be read again.
+    let settled = |on: bool| {
+        let mut q = MediaQuery::default();
+        q.filters.extras_of = Some("/media/Film AB (1999)".into());
+        q.filters.extras_settled = on;
+        q
+    };
+    let (items, _) = MediaStore::query(&store, &settled(true)).await.unwrap();
+    assert_eq!(ids(items), [3], "settled");
+    MediaStore::mark_for_reprobe(&store, 3, 6).await.unwrap();
+    let (items, _) = MediaStore::query(&store, &settled(true)).await.unwrap();
+    assert_eq!(ids(items), Vec::<MediaId>::new(), "marked: left out");
+    let (items, _) = MediaStore::query(&store, &settled(false)).await.unwrap();
+    assert_eq!(ids(items), [3], "unrestricted listing keeps it");
+    MediaStore::mark_seen(&store, 3, 7, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+
+    // extras_only keeps only the extras it is given.
+    let mut q = MediaQuery::default();
+    q.filters.ids = vec![1, 2, 3, 4];
+    q.filters.ids_present = true;
+    q.filters.extras_only = true;
+    let (items, _) = MediaStore::query(&store, &q).await.unwrap();
+    assert_eq!(ids(items), [3, 4], "extras_only");
+
+    // extras_settled leaves out any video marked to be read again (an
+    // ordinary film moved into an extras folder reads as a film until its
+    // re-probe), and keeps a row no scan has seen and a marked non-video.
+    let mut marked_film = media_item(20, "Marked film");
+    marked_film.kind = MediaKind::Movie;
+    marked_film.path = "/media/Settled/Marked.mkv".into();
+    let mut unseen_film = media_item(21, "Unseen film");
+    unseen_film.kind = MediaKind::Movie;
+    unseen_film.path = "/media/Settled/Unseen.mkv".into();
+    let mut marked_song = media_item(22, "Marked song");
+    marked_song.kind = MediaKind::Audio;
+    marked_song.path = "/media/Settled/Marked.flac".into();
+    for row in [marked_film, unseen_film, marked_song] {
+        MediaStore::put(&store, row).await.unwrap();
+    }
+    for id in [20, 22] {
+        MediaStore::mark_seen(&store, id, 8, 1_700_000_000, 1024)
+            .await
+            .unwrap();
+        MediaStore::mark_for_reprobe(&store, id, 9).await.unwrap();
+    }
+    let mut q = MediaQuery::default();
+    q.filters.ids = vec![20, 21, 22];
+    q.filters.ids_present = true;
+    q.filters.extras_settled = true;
+    let (items, _) = MediaStore::query(&store, &q).await.unwrap();
+    assert_eq!(ids(items), [21, 22], "a marked video is left out");
+    MediaStore::mark_seen(&store, 20, 10, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+    let (items, _) = MediaStore::query(&store, &q).await.unwrap();
+    assert_eq!(ids(items), [20, 21, 22], "read again: back");
+
+    // V1607: a mark guarded on the scan stamp it read loses to a scan that
+    // saw the row since, though that scan changed none of the listed
+    // columns; with the stamp unchanged it lands.
+    let mut stamped = media_item(30, "Stamped");
+    stamped.kind = MediaKind::Movie;
+    stamped.path = "/media/Film EF/Trailers/Stamped.mkv".into();
+    MediaStore::put(&store, stamped.clone()).await.unwrap();
+    MediaStore::mark_seen(&store, 30, 11, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+    let to_extra = pharos_core::ExtraOf {
+        kind: pharos_core::ExtraKind::Trailer,
+        owner_folder: "/media/Film EF".into(),
+        owner_stem: None,
+    };
+    let read =
+        |state: pharos_core::ScanState| pharos_core::ListedRow::of(&stamped).with_seen(&state);
+    let before = MediaStore::scan_state(&store, 30).await.unwrap().unwrap();
+    MediaStore::mark_seen(&store, 30, 12, 1_700_000_000, 1024)
+        .await
+        .unwrap();
+    assert!(
+        !MediaStore::mark_extra(&store, 30, &read(before), "Stamped", &to_extra)
+            .await
+            .unwrap(),
+        "a scan saw the row after the stamp was read"
+    );
+    assert_eq!(MediaStore::get(&store, 30).await.unwrap().extra, None);
+    let now = MediaStore::scan_state(&store, 30).await.unwrap().unwrap();
+    assert!(
+        MediaStore::mark_extra(&store, 30, &read(now), "Stamped", &to_extra)
+            .await
+            .unwrap(),
+        "the stamp as read"
+    );
+    assert_eq!(
+        MediaStore::get(&store, 30).await.unwrap().extra,
+        Some(to_extra)
+    );
+
+    // (g) V1607: the start-up backfill's guarded mark writes only what makes
+    // a row an extra, keeps a scan's newer write, and lands only on the row
+    // it read.
+    let mut special = media_item(5, "Raw bloopers name");
+    special.kind = MediaKind::Episode;
+    special.path = "/media/Show CD/Extras/Bloopers.mkv".into();
+    special.series = Some(SeriesInfo {
+        series_name: "Show CD".into(),
+        season_number: Some(0),
+        episode_number: None,
+        series_folder: Some("/media/Show CD".into()),
+        series_year: None,
+        series_key: None,
+    });
+    MediaStore::put(&store, special.clone()).await.unwrap();
+    // A scan rewrote the row after the backfill listed it.
+    let mut newer = special.clone();
+    newer.probe.duration_ms = Some(2_000);
+    MediaStore::put(&store, newer).await.unwrap();
+    let mark = pharos_core::ExtraOf {
+        kind: pharos_core::ExtraKind::Other,
+        owner_folder: "/media/Show CD".into(),
+        owner_stem: None,
+    };
+    let listed = pharos_core::ListedRow::of(&MediaStore::get(&store, 5).await.unwrap());
+    assert!(
+        MediaStore::mark_extra(&store, 5, &listed, "Bloopers", &mark)
+            .await
+            .unwrap()
+    );
+    let got = MediaStore::get(&store, 5).await.unwrap();
+    assert_eq!(got.kind, MediaKind::Movie);
+    assert_eq!(got.series, None);
+    assert_eq!(got.title, "Bloopers");
+    assert_eq!(got.extra.as_ref(), Some(&mark));
+    assert_eq!(
+        got.probe.duration_ms,
+        Some(2_000),
+        "the scan's write stands"
+    );
+    assert!(
+        !MediaStore::mark_extra(&store, 5, &listed, "Bloopers", &mark)
+            .await
+            .unwrap(),
+        "a repeat is a no-op: the row is no longer what was read"
+    );
+    // A scan wrote another classification after the listing: the listing's
+    // (stale) one does not overwrite it.
+    let trailer = pharos_core::ExtraOf {
+        kind: pharos_core::ExtraKind::Trailer,
+        ..mark.clone()
+    };
+    let as_marked = pharos_core::ListedRow::of(&got);
+    let mut rescanned = got.clone();
+    rescanned.extra = Some(trailer.clone());
+    MediaStore::put(&store, rescanned).await.unwrap();
+    let featurette = pharos_core::ExtraOf {
+        kind: pharos_core::ExtraKind::Featurette,
+        ..mark.clone()
+    };
+    assert!(
+        !MediaStore::mark_extra(&store, 5, &as_marked, "Bloopers", &featurette)
+            .await
+            .unwrap(),
+        "a newer classification stands"
+    );
+    assert_eq!(
+        MediaStore::get(&store, 5).await.unwrap().extra,
+        Some(trailer.clone())
+    );
+    // A metadata refresh retitled the row after the listing: its title
+    // stands.
+    let as_rescanned = pharos_core::ListedRow::of(&MediaStore::get(&store, 5).await.unwrap());
+    let mut retitled = MediaStore::get(&store, 5).await.unwrap();
+    retitled.title = "Bloopers reel".into();
+    MediaStore::put(&store, retitled).await.unwrap();
+    assert!(
+        !MediaStore::mark_extra(&store, 5, &as_rescanned, "Bloopers", &featurette)
+            .await
+            .unwrap(),
+        "a newer title stands"
+    );
+    let got = MediaStore::get(&store, 5).await.unwrap();
+    assert_eq!(got.title, "Bloopers reel");
+    assert_eq!(got.extra, Some(trailer.clone()));
+    let moved = pharos_core::ListedRow {
+        path: "/media/Show CD/Extras/Old name.mkv".into(),
+        ..pharos_core::ListedRow::of(&got)
+    };
+    assert!(
+        !MediaStore::mark_extra(&store, 5, &moved, "Old name", &mark)
+            .await
+            .unwrap(),
+        "a row moved since is left alone"
+    );
+    assert_eq!(
+        MediaStore::get(&store, 5).await.unwrap().extra,
+        Some(trailer.clone())
+    );
+    assert!(
+        !MediaStore::mark_extra(&store, 77, &listed, "Bloopers", &mark)
+            .await
+            .unwrap(),
+        "a row deleted since is not brought back"
+    );
+    assert!(MediaStore::get(&store, 77).await.is_err());
+
+    // (h) V1607: a row whose classification could not be finished is kept
+    // seen and read again next pass, though its signature is unchanged.
+    MediaStore::mark_seen(&store, 5, 41, 1_000, 10)
+        .await
+        .unwrap();
+    let before = MediaStore::scan_state(&store, 5).await.unwrap().unwrap();
+    assert_ne!(before.probe_schema_version, 0);
+    assert!(MediaStore::mark_for_reprobe(&store, 5, 42).await.unwrap());
+    let after = MediaStore::scan_state(&store, 5).await.unwrap().unwrap();
+    assert_eq!(after.last_seen_scan_id, 42, "seen, so the sweep keeps it");
+    assert_eq!(
+        (after.file_mtime, after.file_size),
+        (1_000, 10),
+        "signature kept"
+    );
+    assert_eq!(after.probe_schema_version, 0, "read again next pass");
+    assert!(!MediaStore::mark_for_reprobe(&store, 77, 42).await.unwrap());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_extras_conformance() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_extras_conformance(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_extras_conformance() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_extras_conformance: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "extras").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_extras_conformance(p).await;
 }
 
 /// 045 (ADR-0128): reader passwords round-trip, list only their owner's live

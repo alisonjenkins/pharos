@@ -131,6 +131,88 @@ pub struct MediaItem {
     /// The fields an admin edited, which no scan or refresh overwrites
     /// (ADR-0097). Written only by [`MetadataEditStore::edit_metadata`].
     pub locked: LockedFields,
+    /// FR-906 (ADR-0170) — set when this video is an extra of a film or a
+    /// show (a trailer, a featurette, a deleted scene), `None` for anything
+    /// else. An extra is listed only on its owner's page: every listing,
+    /// search, rail and Next Up leaves it out (V1606).
+    pub extra: Option<ExtraOf>,
+}
+
+/// FR-906 (ADR-0170) — the kind of extra a video is, from its folder or the
+/// suffix of its name (V1607). The `as_str` tokens are stored and are a wire
+/// contract; never rename one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExtraKind {
+    Trailer,
+    Featurette,
+    BehindTheScenes,
+    DeletedScene,
+    Interview,
+    Scene,
+    Short,
+    Other,
+}
+
+impl ExtraKind {
+    pub const ALL: [ExtraKind; 8] = [
+        ExtraKind::Trailer,
+        ExtraKind::Featurette,
+        ExtraKind::BehindTheScenes,
+        ExtraKind::DeletedScene,
+        ExtraKind::Interview,
+        ExtraKind::Scene,
+        ExtraKind::Short,
+        ExtraKind::Other,
+    ];
+
+    /// The stored token, also the metric label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExtraKind::Trailer => "trailer",
+            ExtraKind::Featurette => "featurette",
+            ExtraKind::BehindTheScenes => "behind_the_scenes",
+            ExtraKind::DeletedScene => "deleted_scene",
+            ExtraKind::Interview => "interview",
+            ExtraKind::Scene => "scene",
+            ExtraKind::Short => "short",
+            ExtraKind::Other => "other",
+        }
+    }
+
+    /// `None` for a token a newer version wrote.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// Jellyfin's `ExtraType` spelling.
+    pub const fn jellyfin_extra_type(self) -> &'static str {
+        match self {
+            ExtraKind::Trailer => "Trailer",
+            ExtraKind::Featurette => "Featurette",
+            ExtraKind::BehindTheScenes => "BehindTheScenes",
+            ExtraKind::DeletedScene => "DeletedScene",
+            ExtraKind::Interview => "Interview",
+            ExtraKind::Scene => "Scene",
+            ExtraKind::Short => "Short",
+            ExtraKind::Other => "Clip",
+        }
+    }
+}
+
+/// FR-906 (ADR-0170) — what an extra belongs to. The owner is named by
+/// folder, not by id, so a scan can classify a file before its film or show
+/// has a row, and a rescan that re-ids the film keeps its extras.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraOf {
+    pub kind: ExtraKind,
+    /// The folder of the film or show the extra belongs to: a show's folder
+    /// (the one holding its season folders), or the folder a film's file
+    /// sits in.
+    pub owner_folder: String,
+    /// For an extra named after its film (`Film (1999)-trailer.mkv`), the
+    /// film's file name less its extension, case-folded, so two films in one
+    /// folder each keep their own. `None` when the name does not say.
+    pub owner_stem: Option<String>,
 }
 
 impl MediaItem {
@@ -3413,6 +3495,11 @@ pub struct ScanState {
     /// file has editions on disk, so an unchanged file with none on either
     /// side costs no extra store read (B289).
     pub has_editions: bool,
+    /// FR-906 (V1607) — whether the row is stored as an extra. What a video
+    /// is an extra of depends on the files beside it (a film added or
+    /// removed), so the incremental scan compares this with what the path
+    /// classifies as now before it skips an unchanged file.
+    pub is_extra: bool,
 }
 
 /// Bump this whenever [`MediaProbe`]'s extracted content changes (a new stream
@@ -3934,6 +4021,63 @@ pub struct MediaQuery {
     pub filters: MediaFilters,
 }
 
+/// FR-906 (V1607) — the columns of a row as a reader listed them, which a
+/// write guarded on them ([`MediaStore::mark_extra`]) requires to be
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRow {
+    pub path: std::path::PathBuf,
+    pub kind: MediaKind,
+    pub extra: Option<ExtraOf>,
+    pub title: String,
+    /// The row's scan stamp as read, when the reader read one: the write
+    /// then also requires no scan to have stamped the row since. A scan that
+    /// confirms what the row already says changes none of the columns above,
+    /// only this.
+    pub seen: Option<SeenStamp>,
+}
+
+/// The scan-state columns a scan writes each time it sees a row
+/// ([`MediaStore::mark_seen`], [`MediaStore::mark_for_reprobe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenStamp {
+    pub last_scanned: i64,
+    pub last_seen_scan_id: i64,
+    pub probe_schema_version: i64,
+}
+
+impl SeenStamp {
+    pub fn of(state: &ScanState) -> Self {
+        Self {
+            last_scanned: state.last_scanned,
+            last_seen_scan_id: state.last_seen_scan_id,
+            probe_schema_version: state.probe_schema_version,
+        }
+    }
+}
+
+impl ListedRow {
+    /// `item` as listed, with no scan stamp read.
+    pub fn of(item: &MediaItem) -> Self {
+        Self {
+            path: item.path.clone(),
+            kind: item.kind,
+            extra: item.extra.clone(),
+            title: item.title.clone(),
+            seen: None,
+        }
+    }
+
+    /// This row, also guarded on the scan stamp `state` read.
+    #[must_use]
+    pub fn with_seen(self, state: &ScanState) -> Self {
+        Self {
+            seen: Some(SeenStamp::of(state)),
+            ..self
+        }
+    }
+}
+
 /// T68 — a user's resolved parental-control scope, applied as a query filter
 /// so page totals and offsets stay honest (vs post-filtering a page). Built
 /// from `UserPolicy.max_parental_rating` + the config rating table.
@@ -4040,6 +4184,39 @@ pub struct MediaFilters {
     /// `SubtitleLanguages` — as [`MediaFilters::audio_languages`], over the
     /// embedded subtitle tracks.
     pub subtitle_languages: Vec<String>,
+    /// FR-906 (V1606) — `None` (the default) leaves every extra out, so no
+    /// listing, search, facet or rail can show one by accident, except from a
+    /// query that names its items ([`MediaFilters::ids_present`]); `Some(folder)`
+    /// keeps ONLY the extras whose owner folder is `folder`. Applied always,
+    /// not only when [`MediaFilters::is_active`].
+    pub extras_of: Option<String>,
+    /// FR-906 (V1608) — an extra carries no rating or tags of its own, so a
+    /// query under a parental or tag scope leaves every extra out (fails
+    /// closed) but the ones listed here. The server lists them only on a
+    /// query naming its items ([`MediaFilters::ids_present`]), after judging
+    /// each named extra by its owner: an extra passes the scope's rating and
+    /// tag tests only while its row still holds the owner it was judged by,
+    /// so one reclassified or moved to another owner between the check and
+    /// the query is left out.
+    pub extras_vetted: Vec<VettedExtra>,
+    /// FR-906 — keeps only the extras (`extra_type IS NOT NULL`), on a query
+    /// naming its items: the cheap way to find which named items are extras.
+    pub extras_only: bool,
+    /// FR-906 (V1607, V1608) — leaves out every video marked to be read
+    /// again (`probe_schema_version = 0`), whose extra classification is
+    /// pending: an extra's row may still name the owner it had before a
+    /// move, and an ordinary film moved into an extras folder still reads
+    /// as a film. Set on every query for a restricted viewer.
+    pub extras_settled: bool,
+}
+
+/// FR-906 (V1608) — an extra the server judged by its owner: its id and the
+/// owner the row held when it was judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VettedExtra {
+    pub id: MediaId,
+    pub owner_folder: String,
+    pub owner_stem: Option<String>,
 }
 
 impl MediaFilters {
@@ -4470,6 +4647,21 @@ pub trait MediaStore: Send + Sync {
         }
     }
 
+    /// V1607 — stamp `id` as seen by scan run `scan_id`, so the sweep keeps
+    /// it, and have the next pass read it again whatever its signature says
+    /// (its probe schema version is cleared). For a file whose
+    /// classification could not be finished this pass: a moved file keeps
+    /// its mtime and size, so its signature alone would skip it for good.
+    /// `false` when there is no such row. The default only keeps it seen;
+    /// stores with a probe schema override it.
+    fn mark_for_reprobe(
+        &self,
+        id: MediaId,
+        scan_id: i64,
+    ) -> impl std::future::Future<Output = DomainResult<bool>> + Send {
+        self.keep_seen(id, scan_id)
+    }
+
     /// Stamp many rows' scan signatures in ONE transaction. During a scan the
     /// bulk of writes are `mark_seen`s for unchanged files; committing each
     /// autonomously fsyncs the WAL per row and pressures checkpointing, which
@@ -4557,6 +4749,68 @@ pub trait MediaStore: Send + Sync {
         id: MediaId,
         new_path: &std::path::Path,
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
+
+    /// FR-906 (V1607) — [`rebind_path`](Self::rebind_path), but only while
+    /// the row is still the extra (or not-an-extra) `was` says, as the
+    /// caller read it; `false`, writing nothing, when it is not (the start-up
+    /// backfill marked it after the read). The caller then rebinds with the
+    /// mark to read it again, so a moved row never keeps a classification
+    /// nobody checked against its new path. The default reads then writes;
+    /// the SQL stores guard the one `UPDATE`.
+    fn rebind_path_if_extra_is(
+        &self,
+        id: MediaId,
+        new_path: &std::path::Path,
+        was: Option<&ExtraOf>,
+    ) -> impl std::future::Future<Output = DomainResult<bool>> + Send {
+        async move {
+            let now = match self.get(id).await {
+                Ok(item) => item.extra,
+                Err(DomainError::NotFound(_)) => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            if now.as_ref() != was {
+                return Ok(false);
+            }
+            self.rebind_path(id, new_path).await?;
+            Ok(true)
+        }
+    }
+
+    /// FR-906 (V1607) — [`rebind_path`](Self::rebind_path) and
+    /// [`mark_for_reprobe`](Self::mark_for_reprobe) in one write: a moved
+    /// extra's row never holds its new path without the mark, so no reader
+    /// sees the new path with the classification (owner) of the old one
+    /// unmarked. The default does the two in turn; the SQL stores override
+    /// it with one `UPDATE`.
+    fn rebind_path_for_reprobe(
+        &self,
+        id: MediaId,
+        new_path: &std::path::Path,
+        scan_id: i64,
+    ) -> impl std::future::Future<Output = DomainResult<()>> + Send {
+        async move {
+            self.rebind_path(id, new_path).await?;
+            self.mark_for_reprobe(id, scan_id).await?;
+            Ok(())
+        }
+    }
+
+    /// FR-906 (V1607) — store row `id` as the extra `extra` titled `title`
+    /// (a locked title stays): a film, with no series. Only the columns that
+    /// say so are written, and only while the row is still what the caller
+    /// read (`was`: its path, kind, classification and title). So any newer
+    /// write to those stands (a scan's other classification, a metadata
+    /// refresh's title), a row moved or deleted since is left alone (and
+    /// not brought back), and a repeat is a no-op. Returns whether a row
+    /// changed.
+    fn mark_extra(
+        &self,
+        id: MediaId,
+        was: &ListedRow,
+        title: &str,
+        extra: &ExtraOf,
+    ) -> impl std::future::Future<Output = DomainResult<bool>> + Send;
 
     /// Copy each user's played, play count, favourite and resume state for
     /// `from` onto `into`, keeping the furthest of the two: played or
