@@ -90,6 +90,23 @@ const DRAW_QUEUE_TIMEOUT: Duration = Duration::from_secs(120);
 
 static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(DRAW_SLOTS)));
 
+/// Comics are repacked in a slot of their own, so a long comic never keeps a
+/// PDF reader waiting past [`DRAW_QUEUE_TIMEOUT`] (and the other way round).
+/// A comic is decoded a page at a time, each page under
+/// [`MAX_DECODE_BYTES`], so at most one PDF and one comic page are in memory
+/// at once.
+static COMIC_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(DRAW_SLOTS)));
+
+/// The slot a book at `src` is drawn in: comics have their own.
+fn slots_for(src: &Path) -> &'static Arc<Semaphore> {
+    if is_comic(src) {
+        &COMIC_SLOTS
+    } else {
+        &SLOTS
+    }
+}
+
 /// What a request asks for: pictures of the pages, how big, and in colour or
 /// not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,7 +751,7 @@ async fn find_or_draw(
         return Ok(hit(d, m));
     }
 
-    let permit = tokio::time::timeout(DRAW_QUEUE_TIMEOUT, SLOTS.clone().acquire_owned())
+    let permit = tokio::time::timeout(DRAW_QUEUE_TIMEOUT, slots_for(src).clone().acquire_owned())
         .await
         .map_err(|_| PagesError::Busy)?
         .map_err(|_| PagesError::Busy)?;
