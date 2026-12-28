@@ -301,11 +301,21 @@ pub fn server_place_to_offer<'a>(
     turned: bool,
     answered_at_ms: Option<i64>,
 ) -> Option<&'a ReadPosition> {
-    let place = server_place_to_adopt(book, queued, server, turned)?;
-    let own = local_place(book, queued).map_or(0.0, |(_, fraction, _)| fraction);
+    let place = server?;
+    if turned || place.locator.is_empty() || place.read_at_ms <= 0 {
+        return None;
+    }
+    // Further and newer, by fraction rather than locator: a section of
+    // pictures names every page by one locator, so the same locator can be
+    // another device's further page (CR #1626).
+    let local = local_place(book, queued);
+    let own = local.as_ref().map_or(0.0, |(_, fraction, _)| *fraction);
+    let newer = local
+        .as_ref()
+        .is_none_or(|(_, _, at)| place.read_at_ms.div_euclid(1000) > at.div_euclid(1000));
     let further = place.fraction > own + OFFER_AHEAD;
     let unanswered = answered_at_ms.is_none_or(|at| place.read_at_ms > at);
-    (further && unanswered).then_some(place)
+    (newer && further && unanswered).then_some(place)
 }
 
 /// The line shown when a book is over the cap, or `None` when it may be
@@ -742,6 +752,31 @@ mod tests {
             server_place_to_offer(&kept, None, Some(&theirs), true, None),
             None,
             "the reader turned a page"
+        );
+    }
+
+    /// CR #1626 (5069712059): a section of pictures names every page by
+    /// one locator, so another device's further page there is offered by
+    /// its fraction.
+    #[test]
+    fn a_further_page_at_the_same_locator_is_offered() {
+        let kept = KeptBook {
+            fraction: 0.25,
+            ..noted("epub1:0:0", 100_000)
+        };
+        let theirs = ReadPosition {
+            fraction: 0.75,
+            ..server("epub1:0:0", 160_000)
+        };
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&theirs), false, None),
+            Some(&theirs)
+        );
+        let older = server("epub1:0:0", 100_400);
+        assert_eq!(
+            server_place_to_offer(&kept, None, Some(&older), false, None),
+            None,
+            "not newer to the second"
         );
     }
 
