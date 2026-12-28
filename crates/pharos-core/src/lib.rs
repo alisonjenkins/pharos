@@ -3675,6 +3675,11 @@ pub trait MediaSegmentStore: Send + Sync {
 /// - `skipped` — unchanged files (`mark_seen` only, probe skipped).
 /// - `walk_errors` — entries the walk could not read; above 0 the root was
 ///   only partly scanned and its deletion sweep was skipped.
+/// - `sweep_error` — the deletion sweep failed (V1587): `removed` still
+///   holds the copies retired before it, and the rows it would have
+///   deleted wait for a later pass, so the root needs another scan.
+/// - `finish_error` — the run's end could not be recorded (the scan record
+///   still reads as running); everything else in the outcome stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanOutcome {
     pub added: Vec<MediaId>,
@@ -3682,6 +3687,8 @@ pub struct ScanOutcome {
     pub removed: Vec<MediaId>,
     pub skipped: usize,
     pub walk_errors: usize,
+    pub sweep_error: Option<String>,
+    pub finish_error: Option<String>,
 }
 
 impl ScanOutcome {
@@ -4202,6 +4209,19 @@ pub enum FoldResume {
     Drop,
 }
 
+/// What [`MediaStore::retire_folded_copy`] did with a folded copy's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredCopy {
+    /// Its marks were carried and its row deleted, in one step.
+    Retired,
+    /// Nothing changed: `left_out` of its marks would not fit under
+    /// [`ANNOTATIONS_PER_ITEM`] on an item it folds into, so the copy stays
+    /// its own item with its marks.
+    Kept { left_out: u64 },
+    /// The store keeps no marks and left the row for the sweep.
+    LeftToSweep,
+}
+
 pub trait MediaStore: Send + Sync {
     fn get(&self, id: MediaId)
         -> impl std::future::Future<Output = DomainResult<MediaItem>> + Send;
@@ -4428,6 +4448,28 @@ pub trait MediaStore: Send + Sync {
         size: u64,
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
 
+    /// V1587 — stamp `id` as seen by scan run `scan_id` and nothing else, so
+    /// the sweep keeps it: its stored signature, probe schema version and
+    /// last-scanned time stay as they were, and a copy kept as its own item
+    /// without being read this pass is still re-read when it next needs to
+    /// be. `false` when there is no such row. The default re-stamps the
+    /// stored signature through [`MediaStore::mark_seen`], which also
+    /// advances the rest; stores with a probe schema override it.
+    fn keep_seen(
+        &self,
+        id: MediaId,
+        scan_id: i64,
+    ) -> impl std::future::Future<Output = DomainResult<bool>> + Send {
+        async move {
+            let Some(stored) = self.scan_state(id).await? else {
+                return Ok(false);
+            };
+            self.mark_seen(id, scan_id, stored.file_mtime, stored.file_size)
+                .await?;
+            Ok(true)
+        }
+    }
+
     /// Stamp many rows' scan signatures in ONE transaction. During a scan the
     /// bulk of writes are `mark_seen`s for unchanged files; committing each
     /// autonomously fsyncs the WAL per row and pressures checkpointing, which
@@ -4458,6 +4500,20 @@ pub trait MediaStore: Send + Sync {
         scan_id: i64,
         root_prefix: &str,
     ) -> impl std::future::Future<Output = DomainResult<Vec<MediaId>>> + Send;
+
+    /// B98 / V1587 — whether a sweep of `root_prefix` taken now would trip
+    /// the blast-radius guard. Asked before a pass retires its folded
+    /// copies, while they are still unseen rows, so the guard weighs them
+    /// with every other row the pass would delete, as when the sweep
+    /// deleted them. Stores without the guard answer `false`.
+    fn sweep_would_abort(
+        &self,
+        scan_id: i64,
+        root_prefix: &str,
+    ) -> impl std::future::Future<Output = DomainResult<bool>> + Send {
+        let _ = (scan_id, root_prefix);
+        async { Ok(false) }
+    }
 
     /// LIB-A1 — close the scan run, recording the finish time and the
     /// seen/swept counts for observability.
@@ -4510,9 +4566,13 @@ pub trait MediaStore: Send + Sync {
     /// episode folded into one of its episodes). Stored audio and subtitle
     /// choices are not copied: their stream indexes name the other file's
     /// streams. A book's reading place follows its resume point: with
-    /// [`FoldResume::Carry`] the newer save of the two is kept (V1391), and
-    /// the user's annotations are copied over, once (V1587). Used
+    /// [`FoldResume::Carry`] the newer save of the two is kept (V1391).
+    /// Annotations are not copied here, and a store that keeps them merges
+    /// in [`retire_folded_copy`] instead, in the step that deletes the copy
+    /// (V1587). Used
     /// when a file's row is folded into another item as one of its versions.
+    ///
+    /// [`retire_folded_copy`]: Self::retire_folded_copy
     /// Idempotent; a no-op when `into` has no row. Stores
     /// without user data keep the default.
     fn merge_user_data(
@@ -4523,6 +4583,45 @@ pub trait MediaStore: Send + Sync {
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send {
         let _ = (from, into, resume);
         async { Ok(()) }
+    }
+
+    /// How many of the folded copy `from`'s annotations would not fit under
+    /// [`ANNOTATIONS_PER_ITEM`] on the items in `into` (those it folds into
+    /// with [`FoldResume::Carry`]), counting each user apart. Read before a
+    /// fold, so a copy whose marks do not fit is kept as its own item before
+    /// any state is merged (V1587). Stores without annotations answer 0.
+    fn annotations_left_out(
+        &self,
+        from: MediaId,
+        into: &[MediaId],
+    ) -> impl std::future::Future<Output = DomainResult<u64>> + Send {
+        let _ = (from, into);
+        async { Ok(0) }
+    }
+
+    /// Retires the folded copy `from` into the items it is now a version of:
+    /// in one transaction, with the copy's row and its annotations locked
+    /// against adds, edits and deletes, each viewer's state is merged onto
+    /// every item in `into` as [`merge_user_data`] does, each user's
+    /// annotations are copied onto every item it carries its place to
+    /// ([`FoldResume::Carry`]; once: by origin, and a note edited since an
+    /// earlier copy carried), and the copy's row is deleted. So a mark added,
+    /// edited or deleted on the copy is either in the copy or refused as on a
+    /// missing item, and a pass that stops never leaves a copy to be made
+    /// again. When the marks would not all fit, counted on exactly the rows
+    /// that would be inserted, it changes nothing (no state merged either)
+    /// and answers [`RetiredCopy::Kept`] (V1587). Stores without annotations
+    /// answer [`RetiredCopy::LeftToSweep`] and the caller merges with
+    /// [`merge_user_data`].
+    ///
+    /// [`merge_user_data`]: Self::merge_user_data
+    fn retire_folded_copy(
+        &self,
+        from: MediaId,
+        into: &[(MediaId, FoldResume)],
+    ) -> impl std::future::Future<Output = DomainResult<RetiredCopy>> + Send {
+        let _ = (from, into);
+        async { Ok(RetiredCopy::LeftToSweep) }
     }
 
     /// LIB-D4 — upsert one artwork row for `(item_id, role)`. `role` is an

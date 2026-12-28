@@ -4757,6 +4757,19 @@ where
     );
 }
 
+/// A media item of its own for one annotation scenario.
+async fn put_annotation_item<S: pharos_core::MediaStore>(store: &S, id: MediaId) {
+    MediaStore::put(
+        store,
+        MediaItem {
+            path: format!("/media/annotations/{id}.bin").into(),
+            ..media_item(id, "Synthetic Book copy")
+        },
+    )
+    .await
+    .unwrap();
+}
+
 /// `AnnotationStore` (spec 051, V1587): one user's bookmarks, highlights and
 /// notes, scoped by owner, capped per item, and gone with their user or item.
 async fn run_annotation_conformance<S>(store: S)
@@ -4767,7 +4780,7 @@ where
         + Send
         + Sync,
 {
-    use pharos_core::{AddedAnnotation, AnnotationKind, NewAnnotation};
+    use pharos_core::{AddedAnnotation, AnnotationKind, NewAnnotation, RetiredCopy};
     let mut ids = Vec::new();
     for name in ["annotator", "stranger"] {
         let rec = user_record(name);
@@ -4958,8 +4971,8 @@ where
     assert_eq!(store.remove_annotation(owner, mark.id).await.unwrap(), None);
     assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
 
-    // A fold that carries the resume point copies the annotations once, and
-    // two that differ only in their note (same kind, place and time) both.
+    // Merging user data copies no annotations, with or without the resume
+    // point: retiring the copy does.
     added(
         store
             .add_annotation(owner, folded, new(AnnotationKind::Note, "pdf1:4"), 9_000, 3)
@@ -4981,15 +4994,24 @@ where
             .await
             .unwrap(),
     );
-    MediaStore::merge_user_data(&store, folded, book, FoldResume::Drop)
-        .await
-        .unwrap();
-    assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
-    for _ in 0..2 {
-        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+    for resume in [FoldResume::Drop, FoldResume::Carry] {
+        MediaStore::merge_user_data(&store, folded, book, resume)
             .await
             .unwrap();
+        assert_eq!(store.annotations(owner, book).await.unwrap().len(), 2);
     }
+
+    // The copy folds into two items: each gets both notes, which differ only
+    // in their note (same kind, place and time).
+    let sibling: MediaId = 8_204;
+    put_annotation_item(&store, sibling).await;
+    assert_eq!(
+        store
+            .retire_folded_copy(folded, &carry(&[book, sibling]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
     let kinds: Vec<_> = store
         .annotations(owner, book)
         .await
@@ -5007,26 +5029,49 @@ where
         ]
     );
 
-    // A copy keeps its identity: once its note is edited, folding again
-    // copies its source a second time no more than it did before the edit.
-    let copy = store
-        .annotations(owner, book)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|a| a.kind == AnnotationKind::Note)
-        .unwrap();
+    // A copy keeps its identity (its origin). Edit the first note's copy on
+    // the book, and later the second note's copy on the sibling; folding the
+    // sibling into the book then copies neither again, carries the later edit
+    // onto the book's copy, and leaves the copy edited on the book as it is.
+    let note_copy = |marks: Vec<pharos_core::Annotation>, text: Option<&str>| {
+        marks
+            .into_iter()
+            .find(|a| a.kind == AnnotationKind::Note && a.note.as_deref() == text)
+            .unwrap()
+    };
+    let on_book = note_copy(store.annotations(owner, book).await.unwrap(), None);
     store
-        .edit_annotation_note(owner, copy.id, Some("edited after the fold".into()), 9_100)
+        .edit_annotation_note(
+            owner,
+            on_book.id,
+            Some("edited after the fold".into()),
+            9_100,
+        )
         .await
         .unwrap()
         .unwrap();
-    for _ in 0..2 {
-        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+    let on_sibling = note_copy(
+        store.annotations(owner, sibling).await.unwrap(),
+        Some("a second note at the same place"),
+    );
+    store
+        .edit_annotation_note(
+            owner,
+            on_sibling.id,
+            Some("edited at the source".into()),
+            9_300,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .retire_folded_copy(sibling, &carry(&[book]))
             .await
-            .unwrap();
-    }
-    let notes: Vec<_> = store
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    let mut notes: Vec<_> = store
         .annotations(owner, book)
         .await
         .unwrap()
@@ -5034,20 +5079,20 @@ where
         .filter(|a| a.kind == AnnotationKind::Note)
         .map(|a| a.note)
         .collect();
+    notes.sort();
     assert_eq!(
-        notes.len(),
-        2,
-        "a repeat fold copied an edited note again: {notes:?}"
-    );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_deref() == Some("edited after the fold")),
-        "{notes:?}"
+        notes,
+        vec![
+            Some("edited after the fold".to_owned()),
+            Some("edited at the source".to_owned()),
+        ],
+        "a fold of a copy of a copy adds nothing and carries the newer edit"
     );
 
     // One already on the item in every field but its id is not copied.
-    for item in [folded, book] {
+    let same: MediaId = 8_205;
+    put_annotation_item(&store, same).await;
+    for item in [same, book] {
         added(
             store
                 .add_annotation(
@@ -5061,9 +5106,13 @@ where
                 .unwrap(),
         );
     }
-    MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
-        .await
-        .unwrap();
+    assert_eq!(
+        store
+            .retire_folded_copy(same, &carry(&[book]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
     let marks = store.annotations(owner, book).await.unwrap();
     assert_eq!(
         marks.iter().filter(|a| a.locator == "epub1:9:0").count(),
@@ -5076,50 +5125,13 @@ where
         store.remove_annotation(owner, a.id).await.unwrap();
     }
 
-    // A note edited on the source after an earlier fold reaches its copy on
-    // the next one; a copy edited since stays as it is.
-    let source = store
-        .annotations(owner, folded)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|a| a.note.as_deref() == Some("a second note at the same place"))
-        .unwrap();
-    store
-        .edit_annotation_note(owner, source.id, Some("edited at the source".into()), 9_300)
-        .await
-        .unwrap()
-        .unwrap();
-    MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
-        .await
-        .unwrap();
-    let notes: Vec<_> = store
-        .annotations(owner, book)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|a| a.kind == AnnotationKind::Note)
-        .map(|a| a.note)
-        .collect();
-    assert_eq!(notes.len(), 2, "{notes:?}");
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_deref() == Some("edited at the source")),
-        "the source's edit did not reach its copy: {notes:?}"
-    );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_deref() == Some("edited after the fold")),
-        "{notes:?}"
-    );
-
     // Two different notes at one place and one creation time, one on the
-    // source and one on the destination, are two notes: both stay after two
-    // folds, and the source's is carried once.
+    // source and one on the destination, are two notes: both are there after
+    // the fold.
+    let shared_place: MediaId = 8_206;
+    put_annotation_item(&store, shared_place).await;
     for (item, text) in [
-        (folded, "a source note at a shared place"),
+        (shared_place, "a source note at a shared place"),
         (book, "a destination note at a shared place"),
     ] {
         added(
@@ -5138,11 +5150,13 @@ where
                 .unwrap(),
         );
     }
-    for _ in 0..2 {
-        MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
+    assert_eq!(
+        store
+            .retire_folded_copy(shared_place, &carry(&[book]))
             .await
-            .unwrap();
-    }
+            .unwrap(),
+        RetiredCopy::Retired
+    );
     let mut shared: Vec<_> = store
         .annotations(owner, book)
         .await
@@ -5163,16 +5177,21 @@ where
         ]
     );
 
-    // A fold carries no more than the room the item has left under the
-    // per-item cap.
-    let held = store.annotations(owner, book).await.unwrap().len();
+    // A copy whose marks do not all fit under the per-item cap on one of the
+    // items it folds into is kept, and nothing changes: not even on an item
+    // with room for all of them.
+    let (big, roomy): (MediaId, MediaId) = (8_207, 8_208);
+    put_annotation_item(&store, big).await;
+    put_annotation_item(&store, roomy).await;
+    let before = store.annotations(owner, book).await.unwrap();
+    let held = before.len();
     let cap = pharos_core::ANNOTATIONS_PER_ITEM as usize;
     for i in 0..cap {
         added(
             store
                 .add_annotation(
                     owner,
-                    folded,
+                    big,
                     new(AnnotationKind::Bookmark, &format!("epub1:50:{i}")),
                     9_400 + i as i64,
                     10_000,
@@ -5181,14 +5200,40 @@ where
                 .unwrap(),
         );
     }
-    MediaStore::merge_user_data(&store, folded, book, FoldResume::Carry)
-        .await
-        .unwrap();
+    let on_big = store.annotations(owner, big).await.unwrap();
+    assert_eq!(store.annotations_left_out(big, &[roomy]).await.unwrap(), 0);
     assert_eq!(
-        store.annotations(owner, book).await.unwrap().len(),
-        cap,
-        "a fold onto {held} marks went past the cap"
+        store
+            .annotations_left_out(big, &[roomy, book])
+            .await
+            .unwrap(),
+        held as u64
     );
+    assert_eq!(
+        store
+            .retire_folded_copy(big, &carry(&[roomy, book]))
+            .await
+            .unwrap(),
+        RetiredCopy::Kept {
+            left_out: held as u64
+        }
+    );
+    assert_eq!(store.annotations(owner, book).await.unwrap(), before);
+    assert!(store.annotations(owner, roomy).await.unwrap().is_empty());
+    MediaStore::get(&store, big).await.unwrap();
+    assert_eq!(store.annotations(owner, big).await.unwrap(), on_big);
+    // With exactly the room left, it folds, up to the cap.
+    for a in &on_big[..held] {
+        store.remove_annotation(owner, a.id).await.unwrap();
+    }
+    assert_eq!(
+        store
+            .retire_folded_copy(big, &carry(&[book]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    assert_eq!(store.annotations(owner, book).await.unwrap().len(), cap);
 
     // The cap holds when adds race on several connections: of eight adds at
     // one under the cap, one lands.
@@ -5226,10 +5271,626 @@ where
     assert_eq!(store.annotation(owner, at_time.id).await.unwrap(), None);
 }
 
+/// V1587 — retiring a folded copy carries its marks to the item it folded
+/// into and deletes the copy with its own marks, in one call.
+async fn run_retire_carries_and_deletes<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::AnnotationStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{AnnotationKind, DomainError, NewAnnotation, RetiredCopy};
+    let (one, two) = (user_record("first reader"), user_record("second reader"));
+    let users = [one.id, two.id];
+    UserStore::create(&store, one).await.unwrap();
+    UserStore::create(&store, two).await.unwrap();
+    let (into, from): (MediaId, MediaId) = (8_501, 8_502);
+    put_annotation_item(&store, into).await;
+    put_annotation_item(&store, from).await;
+    let mut source_ids = Vec::new();
+    for (n, user) in users.into_iter().enumerate() {
+        let added = store
+            .add_annotation(
+                user,
+                from,
+                NewAnnotation {
+                    kind: AnnotationKind::Note,
+                    locator: "pdf1:3".into(),
+                    position_ms: None,
+                    end_locator: None,
+                    quote: None,
+                    note: Some(format!("note {n}")),
+                },
+                100,
+                2000,
+            )
+            .await
+            .unwrap();
+        let pharos_core::AddedAnnotation::Added(a) = added else {
+            panic!("not added: {added:?}");
+        };
+        source_ids.push(a.id);
+    }
+
+    assert_eq!(
+        store
+            .retire_folded_copy(from, &carry(&[into]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    for (n, user) in users.into_iter().enumerate() {
+        let notes: Vec<_> = store
+            .annotations(user, into)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.note)
+            .collect();
+        assert_eq!(notes, vec![Some(format!("note {n}"))]);
+        assert!(store.annotations(user, from).await.unwrap().is_empty());
+        assert_eq!(store.annotation(user, source_ids[n]).await.unwrap(), None);
+    }
+    let gone = MediaStore::get(&store, from).await;
+    assert!(matches!(gone, Err(DomainError::NotFound(_))), "{gone:?}");
+    // A copy already gone is retired: nothing to carry, nothing added.
+    assert_eq!(
+        store
+            .retire_folded_copy(from, &carry(&[into]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    assert_eq!(store.annotations(users[0], into).await.unwrap().len(), 1);
+}
+
+/// V1587 — a copy that folds into two items hands each its marks, once.
+async fn run_retire_into_two_items<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::AnnotationStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{AnnotationKind, DomainError, NewAnnotation, RetiredCopy};
+    let rec = user_record("double reader");
+    let owner = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let (first, second, from): (MediaId, MediaId, MediaId) = (8_511, 8_512, 8_513);
+    for id in [first, second, from] {
+        put_annotation_item(&store, id).await;
+    }
+    for locator in ["epub1:1:0", "epub1:2:0"] {
+        store
+            .add_annotation(
+                owner,
+                from,
+                NewAnnotation {
+                    kind: AnnotationKind::Bookmark,
+                    locator: locator.into(),
+                    position_ms: None,
+                    end_locator: None,
+                    quote: None,
+                    note: None,
+                },
+                100,
+                2000,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .retire_folded_copy(from, &carry(&[first, second]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    for into in [first, second] {
+        let locators: Vec<_> = store
+            .annotations(owner, into)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.locator)
+            .collect();
+        assert_eq!(locators, ["epub1:1:0", "epub1:2:0"], "item {into}");
+    }
+    let gone = MediaStore::get(&store, from).await;
+    assert!(matches!(gone, Err(DomainError::NotFound(_))), "{gone:?}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_retire_carries_marks_and_deletes_the_copy() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_retire_carries_and_deletes(s).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_retire_into_two_items_carries_marks_once_to_each() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_retire_into_two_items(s).await;
+}
+
+/// V1587 — a retire merges the copy's viewing state in the same step as its
+/// marks: a copy kept for want of room changes nothing, viewing state
+/// included; the room is counted on what the insert takes after a note
+/// refresh; and an add on a retired copy is answered as on a missing item.
+async fn run_retire_state_goes_with_the_marks<S>(store: S)
+where
+    S: pharos_core::MediaStore
+        + pharos_core::UserStore
+        + pharos_core::UserDataStore
+        + pharos_core::AnnotationStore
+        + Send
+        + Sync,
+{
+    use pharos_core::{AddedAnnotation, AnnotationKind, DomainError, NewAnnotation, RetiredCopy};
+    let rec = user_record("state reader");
+    let owner = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let mark = |locator: &str, note: Option<&str>| NewAnnotation {
+        kind: AnnotationKind::Note,
+        locator: locator.into(),
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: note.map(str::to_owned),
+    };
+    let add = |item: MediaId, m: NewAnnotation, at: i64| {
+        let store = &store;
+        async move {
+            match store
+                .add_annotation(owner, item, m, at, 10_000)
+                .await
+                .unwrap()
+            {
+                AddedAnnotation::Added(a) => a,
+                other => panic!("not added: {other:?}"),
+            }
+        }
+    };
+    let favourite = UserItemData {
+        is_favorite: true,
+        ..Default::default()
+    };
+    let cap = pharos_core::ANNOTATIONS_PER_ITEM as usize;
+
+    // Kept for want of room: the destination's viewing state is untouched.
+    let (full, copy): (MediaId, MediaId) = (8_601, 8_602);
+    put_annotation_item(&store, full).await;
+    put_annotation_item(&store, copy).await;
+    for i in 0..cap {
+        add(full, mark(&format!("epub1:60:{i}"), None), 100).await;
+    }
+    add(copy, mark("epub1:61:0", Some("one more")), 100).await;
+    UserDataStore::set_user_data(&store, owner, copy, favourite)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .retire_folded_copy(copy, &carry(&[full]))
+            .await
+            .unwrap(),
+        RetiredCopy::Kept { left_out: 1 }
+    );
+    assert!(
+        !UserDataStore::get_user_data(&store, owner, full)
+            .await
+            .unwrap()
+            .is_favorite,
+        "a kept copy's viewing state was merged"
+    );
+    MediaStore::get(&store, copy).await.unwrap();
+
+    // Retired: the viewing state goes with the marks, and an add on the copy
+    // afterwards is answered as on a missing item.
+    let (roomy, gone): (MediaId, MediaId) = (8_603, 8_604);
+    put_annotation_item(&store, roomy).await;
+    put_annotation_item(&store, gone).await;
+    add(gone, mark("epub1:62:0", None), 100).await;
+    UserDataStore::set_user_data(&store, owner, gone, favourite)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .retire_folded_copy(gone, &carry(&[roomy]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    assert!(
+        UserDataStore::get_user_data(&store, owner, roomy)
+            .await
+            .unwrap()
+            .is_favorite
+    );
+    let late = store
+        .add_annotation(owner, gone, mark("epub1:62:1", None), 200, 10_000)
+        .await;
+    assert!(
+        matches!(late, Err(DomainError::NotFound(id)) if id == gone),
+        "an add on a retired copy: {late:?}"
+    );
+
+    // The room is counted after the note refresh. `earlier` folds into both
+    // `dest` and `src`, so each holds a copy of its mark (one origin). The
+    // copy on `src` is then edited, and `src` gains a mark identical to the
+    // destination's copy as it stands. Before the refresh that mark matches
+    // the destination's copy and needs no room; the refresh gives the copy
+    // the edited note, and the mark then needs a place a full item lacks.
+    let (earlier, dest, src): (MediaId, MediaId, MediaId) = (8_605, 8_606, 8_607);
+    for id in [earlier, dest, src] {
+        put_annotation_item(&store, id).await;
+    }
+    add(earlier, mark("epub1:63:0", Some("first")), 300).await;
+    assert_eq!(
+        store
+            .retire_folded_copy(earlier, &carry(&[dest, src]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    let on_src = store.annotations(owner, src).await.unwrap();
+    store
+        .edit_annotation_note(owner, on_src[0].id, Some("edited".into()), 400)
+        .await
+        .unwrap()
+        .unwrap();
+    add(src, mark("epub1:63:0", Some("first")), 300).await;
+    for i in 1..cap {
+        add(dest, mark(&format!("epub1:64:{i}"), None), 500).await;
+    }
+    assert_eq!(store.annotations(owner, dest).await.unwrap().len(), cap);
+    assert_eq!(
+        store
+            .retire_folded_copy(src, &carry(&[dest]))
+            .await
+            .unwrap(),
+        RetiredCopy::Kept { left_out: 1 },
+        "a mark made distinct by the note refresh went past the cap"
+    );
+    assert_eq!(store.annotations(owner, dest).await.unwrap().len(), cap);
+
+    // The other way round: a full destination's copy of a mark holds an old
+    // note; the copy on the source was edited, and the source also holds a
+    // mark identical to it. The refresh gives the destination's copy the new
+    // note, the second mark then matches it, and the fold fits: counted
+    // before the refresh it would need a place and be refused.
+    let (earlier, dest, src): (MediaId, MediaId, MediaId) = (8_608, 8_609, 8_610);
+    for id in [earlier, dest, src] {
+        put_annotation_item(&store, id).await;
+    }
+    add(earlier, mark("epub1:65:0", Some("old")), 600).await;
+    assert_eq!(
+        store
+            .retire_folded_copy(earlier, &carry(&[dest, src]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired
+    );
+    let on_src = store.annotations(owner, src).await.unwrap();
+    store
+        .edit_annotation_note(owner, on_src[0].id, Some("new".into()), 700)
+        .await
+        .unwrap()
+        .unwrap();
+    add(src, mark("epub1:65:0", Some("new")), 600).await;
+    for i in 1..cap {
+        add(dest, mark(&format!("epub1:66:{i}"), None), 800).await;
+    }
+    assert_eq!(
+        store.annotations_left_out(src, &[dest]).await.unwrap(),
+        0,
+        "the scanner's check counted before the note refresh"
+    );
+    assert_eq!(
+        store
+            .retire_folded_copy(src, &carry(&[dest]))
+            .await
+            .unwrap(),
+        RetiredCopy::Retired,
+        "a fold that fits after the note refresh was refused"
+    );
+    let notes: Vec<_> = store
+        .annotations(owner, dest)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.locator == "epub1:65:0")
+        .map(|a| a.note)
+        .collect();
+    assert_eq!(notes, vec![Some("new".to_owned())]);
+    assert_eq!(store.annotations(owner, dest).await.unwrap().len(), cap);
+
+    // A destination note edited between the scanner's check and the retire:
+    // the check saw a match, the edit ends it, and the retire, counting on
+    // what it inserts, keeps the copy with nothing changed.
+    let (dest, src): (MediaId, MediaId) = (8_611, 8_612);
+    put_annotation_item(&store, dest).await;
+    put_annotation_item(&store, src).await;
+    add(src, mark("epub1:67:0", Some("same")), 900).await;
+    let twin = add(dest, mark("epub1:67:0", Some("same")), 900).await;
+    for i in 1..cap {
+        add(dest, mark(&format!("epub1:68:{i}"), None), 900).await;
+    }
+    assert_eq!(store.annotations_left_out(src, &[dest]).await.unwrap(), 0);
+    store
+        .edit_annotation_note(owner, twin.id, Some("changed".into()), 950)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = store.annotations(owner, dest).await.unwrap();
+    assert_eq!(
+        store
+            .retire_folded_copy(src, &carry(&[dest]))
+            .await
+            .unwrap(),
+        RetiredCopy::Kept { left_out: 1 },
+        "an edit after the check let the retire pass the cap"
+    );
+    assert_eq!(store.annotations(owner, dest).await.unwrap(), before);
+    MediaStore::get(&store, src).await.unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_retire_state_goes_with_the_marks() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_retire_state_goes_with_the_marks(s).await;
+}
+
+/// V1587: a retire clears the copy's own translation rows and no other
+/// item's, an orphan the sweep would clear included.
+async fn run_retire_clears_only_its_translations<S>(store: S)
+where
+    S: pharos_core::MediaStore + MetadataTranslationStore,
+{
+    let (dest, copy, gone): (MediaId, MediaId, MediaId) = (8_701, 8_702, 8_799);
+    put_annotation_item(&store, dest).await;
+    put_annotation_item(&store, copy).await;
+    let row = LocalizedText {
+        language: "eng".into(),
+        title: Some("t".into()),
+        ..Default::default()
+    };
+    for id in [dest, copy, gone] {
+        MetadataTranslationStore::upsert_translations(
+            &store,
+            &TranslationOwner::Item(id),
+            std::slice::from_ref(&row),
+            1,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        store
+            .retire_folded_copy(copy, &carry(&[dest]))
+            .await
+            .unwrap(),
+        pharos_core::RetiredCopy::Retired
+    );
+    let owners = [
+        TranslationOwner::Item(dest),
+        TranslationOwner::Item(copy),
+        TranslationOwner::Item(gone),
+    ];
+    let left: Vec<_> =
+        MetadataTranslationStore::translations_for(&store, &owners, &["eng".to_owned()], false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(owner, _)| owner)
+            .collect();
+    assert!(
+        !left.contains(&TranslationOwner::Item(copy)),
+        "the copy's rows stayed"
+    );
+    assert!(left.contains(&TranslationOwner::Item(dest)));
+    assert!(
+        left.contains(&TranslationOwner::Item(gone)),
+        "a retire ran the table-wide orphan cleanup"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_retire_clears_only_its_translations() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_retire_clears_only_its_translations(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_retire_clears_only_its_translations() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_retire_clears_only_its_translations: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "retire_translations").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_retire_clears_only_its_translations(p).await;
+}
+
+/// B98 / V1587: `sweep_would_abort` weighs exactly what the sweep would:
+/// asked before a pass retires its folded copies, the guard counts them with
+/// the other unseen rows.
+async fn run_sweep_would_abort_weighs_as_the_sweep<S: pharos_core::MediaStore>(store: S) {
+    for id in 1..=400u64 {
+        let mut item = media_item(id, "T");
+        item.path = format!("/guard/f{id}.mkv").into();
+        MediaStore::put(&store, item).await.unwrap();
+    }
+    let scan = store
+        .begin_scan(std::path::Path::new("/guard"))
+        .await
+        .unwrap();
+    // 115 unseen of 400: over the floor and the fraction, as 25 copies
+    // plus 90 other rows would be.
+    for id in 116..=400u64 {
+        store.mark_seen(id, scan, 1, 1).await.unwrap();
+    }
+    assert!(store.sweep_would_abort(scan, "/guard").await.unwrap());
+    // With 25 rows out of the count (as copies retired first would be),
+    // the sweep alone sees 90 and would go.
+    for id in 1..=25u64 {
+        store.mark_seen(id, scan, 1, 1).await.unwrap();
+    }
+    assert!(!store.sweep_would_abort(scan, "/guard").await.unwrap());
+    let swept = store.sweep_unseen(scan, "/guard").await.unwrap();
+    assert_eq!(swept.len(), 90, "the check and the sweep disagree");
+}
+
+#[tokio::test]
+async fn sqlite_sweep_would_abort_weighs_as_the_sweep() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_sweep_would_abort_weighs_as_the_sweep(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_sweep_would_abort_weighs_as_the_sweep() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_sweep_would_abort_weighs_as_the_sweep: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "sweep_guard").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_sweep_would_abort_weighs_as_the_sweep(p).await;
+}
+
+/// V1587: `keep_seen` stamps a row as seen by the scan and nothing else,
+/// so a copy kept without being read keeps its schema version and
+/// last-scanned time (and is re-read when it needs to be) and its signature,
+/// and the sweep leaves it.
+async fn run_keep_seen_marks_only_seen<S: pharos_core::MediaStore>(store: S) {
+    let mut item = media_item(8_901, "kept");
+    item.path = "/kept/copy.mkv".into();
+    MediaStore::put(&store, item).await.unwrap();
+    // Never read by a scan: no schema version, never scanned.
+    let before = store.scan_state(8_901).await.unwrap().unwrap();
+    let scan = store
+        .begin_scan(std::path::Path::new("/kept"))
+        .await
+        .unwrap();
+    assert!(store.keep_seen(8_901, scan).await.unwrap());
+    assert!(!store.keep_seen(8_999, scan).await.unwrap(), "no such row");
+    let after = store.scan_state(8_901).await.unwrap().unwrap();
+    assert_eq!(after.last_seen_scan_id, scan);
+    assert_eq!(
+        (
+            after.file_mtime,
+            after.file_size,
+            after.last_scanned,
+            after.probe_schema_version
+        ),
+        (
+            before.file_mtime,
+            before.file_size,
+            before.last_scanned,
+            before.probe_schema_version
+        ),
+        "keeping a copy advanced what says when it was read"
+    );
+    assert!(store.sweep_unseen(scan, "/kept").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_keep_seen_marks_only_seen() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_keep_seen_marks_only_seen(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_keep_seen_marks_only_seen() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_keep_seen_marks_only_seen: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "keep_seen").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_keep_seen_marks_only_seen(p).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_retire_state_goes_with_the_marks() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_retire_state_goes_with_the_marks: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "retire_state").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_retire_state_goes_with_the_marks(p).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_retire_carries_marks_and_deletes_the_copy() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_retire_carries_marks_and_deletes_the_copy: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "retire_carries").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_retire_carries_and_deletes(p).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_retire_into_two_items_carries_marks_once_to_each() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_retire_into_two_items_carries_marks_once_to_each: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let url = fresh_postgres_url(&url, "retire_two_items").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_retire_into_two_items(p).await;
+}
+
 /// V1587 — a fold and adds racing for the last room on an item never take
-/// more than the per-item cap between them: the fold counts and inserts
-/// under the same per-(user, item) lock as an add (postgres; SQLite has one
-/// writer at a time).
+/// more than the per-item cap between them: retiring the copy counts and
+/// inserts under the same per-(user, item) lock as an add (postgres; SQLite
+/// has one writer at a time). The copy is either retired (it went first) or
+/// kept whole (an add took some of its room first).
 async fn run_annotation_fold_race_conformance<S>(store: S)
 where
     S: pharos_core::MediaStore
@@ -5238,7 +5899,7 @@ where
         + Send
         + Sync,
 {
-    use pharos_core::{AnnotationKind, NewAnnotation};
+    use pharos_core::{AnnotationKind, NewAnnotation, RetiredCopy};
     let rec = user_record("racer");
     let owner = rec.id;
     UserStore::create(&store, rec).await.unwrap();
@@ -5270,7 +5931,7 @@ where
                 .await
                 .unwrap();
         }
-        for i in 0..4 {
+        for i in 0..2 {
             store
                 .add_annotation(owner, from, bookmark(format!("epub1:9:{i}")), 1, cap)
                 .await
@@ -5280,17 +5941,30 @@ where
             futures_util::future::join_all((0..6).map(|i| {
                 store.add_annotation(owner, into, bookmark(format!("epub1:5:{i}")), 2, cap)
             }));
-        let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
+        let into_ids = [into];
+        let carried = carry(&into_ids);
+        let fold = store.retire_folded_copy(from, &carried);
         let (adds, fold) = futures_util::join!(adds, fold);
-        fold.unwrap();
+        let fold = fold.unwrap();
         for a in adds {
             a.unwrap();
         }
-        let held = store.annotations(owner, into).await.unwrap().len();
+        let marks = store.annotations(owner, into).await.unwrap();
+        let held = marks.len();
         assert_eq!(
             held, cap as usize,
             "round {round}: a fold and adds took {held}"
         );
+        let carried = marks
+            .iter()
+            .filter(|a| a.locator.starts_with("epub1:9:"))
+            .count();
+        let left = store.annotations(owner, from).await.unwrap().len();
+        match fold {
+            RetiredCopy::Retired => assert_eq!((carried, left), (2, 0), "round {round}"),
+            RetiredCopy::Kept { .. } => assert_eq!((carried, left), (0, 2), "round {round}"),
+            other => panic!("round {round}: {other:?}"),
+        }
     }
 }
 
@@ -5328,258 +6002,168 @@ fn add_lock_objid(user: UserId, item: MediaId) -> i32 {
     objid as i32
 }
 
-// V1587: a user whose first mark on the source lands after the fold last
-// read the users (here while its note update waits on a row lock) is seen by
-// the copy itself, which then copies nothing and starts over with them locked,
-// so they are carried rather than left on a source the sweep removes.
+/// A store on a database of its own with two users, a copy to retire holding
+/// one mark of the first, and the item it folds into, with the first user's
+/// add lock on that item held by another transaction: a retire started now
+/// stops after it has locked the copy's row and marks.
 #[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_fold_carries_a_user_who_arrives_during_the_copy() {
-    use pharos_core::{AddedAnnotation, AnnotationKind, AnnotationStore as _, NewAnnotation};
-    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
-        eprintln!(
-            "SKIP postgres_fold_carries_a_user_who_arrives_during_the_copy: PHAROS_TEST_POSTGRES_URL unset"
-        );
-        return;
-    };
-    let url = fresh_postgres_url(&url, "fold_copy_newcomer").await;
-    let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
-        .await
-        .expect("connect postgres");
-    let (first, late) = (user_record("first"), user_record("late"));
-    let (first, late) = (first.id, {
-        let id = late.id;
-        UserStore::create(&store, first).await.unwrap();
-        UserStore::create(&store, late).await.unwrap();
-        id
-    });
-    let (into, from): (MediaId, MediaId) = (8_421, 8_422);
-    for (id, title) in [
-        (into, "Synthetic Arrival Book"),
-        (from, "Synthetic Arrival Copy"),
-    ] {
-        MediaStore::put(
-            &store,
-            MediaItem {
-                path: format!("/media/annotation-arrival/{id}.bin").into(),
-                ..media_item(id, title)
-            },
-        )
-        .await
-        .unwrap();
-    }
-    let mark = |note: Option<&str>| NewAnnotation {
-        kind: AnnotationKind::Highlight,
-        locator: "epub1:1:0".into(),
-        position_ms: None,
-        end_locator: Some("epub1:1:9".into()),
-        quote: None,
-        note: note.map(str::to_owned),
-    };
-    let AddedAnnotation::Added(source) = store
-        .add_annotation(first, from, mark(Some("one")), 1, 2000)
-        .await
-        .unwrap()
-    else {
-        panic!("not added");
-    };
-    // A first fold copies it; a later note edit on the source gives the next
-    // fold a copy to update.
-    MediaStore::merge_user_data(&store, from, into, FoldResume::Carry)
-        .await
-        .unwrap();
-    store
-        .edit_annotation_note(first, source.id, Some("two".into()), 5)
-        .await
-        .unwrap();
-    let mut rows = store.pool().begin().await.unwrap();
-    sqlx::query("SELECT id FROM annotations WHERE item_id = $1 FOR UPDATE")
-        .bind(i64::try_from(into).unwrap())
-        .execute(&mut *rows)
-        .await
-        .unwrap();
-    let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
-    tokio::pin!(fold);
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut fold).await;
-    assert!(
-        waited.is_err(),
-        "the fold did not wait on the copy's row lock"
-    );
-    store
-        .add_annotation(late, from, mark(None), 6, 2000)
-        .await
-        .unwrap();
-    rows.commit().await.unwrap();
-    fold.await.unwrap();
-    let carried = store.annotations(late, into).await.unwrap();
-    assert_eq!(
-        carried.len(),
-        1,
-        "the late user's mark was left on the source"
-    );
-    let first_marks = store.annotations(first, into).await.unwrap();
-    assert_eq!(first_marks.len(), 1);
-    assert_eq!(first_marks[0].note.as_deref(), Some("two"));
+struct BlockedRetire {
+    store: pharos_store_sqlx::postgres::PostgresStore,
+    owner: UserId,
+    other: UserId,
+    into: MediaId,
+    from: MediaId,
+    source: pharos_core::Annotation,
+    holder: sqlx::Transaction<'static, sqlx::Postgres>,
 }
 
-// V1587: a user who gains a mark on the source while the fold is taking its
-// locks is locked too before anything of theirs is carried.
 #[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_fold_locks_a_user_who_arrives_while_it_waits() {
-    use pharos_core::{AnnotationKind, AnnotationStore as _, NewAnnotation};
-    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
-        eprintln!(
-            "SKIP postgres_fold_locks_a_user_who_arrives_while_it_waits: PHAROS_TEST_POSTGRES_URL unset"
-        );
-        return;
-    };
-    let url = fresh_postgres_url(&url, "fold_newcomer_lock").await;
+async fn blocked_retire(url: &str, arm: &str, into: MediaId, from: MediaId) -> BlockedRetire {
+    use pharos_core::{AddedAnnotation, AnnotationStore as _};
+    let url = fresh_postgres_url(url, arm).await;
     let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
         .await
         .expect("connect postgres");
-    let (first, late) = (user_record("first"), user_record("late"));
-    let (first, late) = (
-        {
-            let id = first.id;
-            UserStore::create(&store, first).await.unwrap();
-            id
-        },
-        {
-            let id = late.id;
-            UserStore::create(&store, late).await.unwrap();
-            id
-        },
-    );
-    let (into, from): (MediaId, MediaId) = (8_411, 8_412);
-    for (id, title) in [
-        (into, "Synthetic Newcomer Book"),
-        (from, "Synthetic Newcomer Copy"),
-    ] {
-        MediaStore::put(
-            &store,
-            MediaItem {
-                path: format!("/media/annotation-newcomer/{id}.bin").into(),
-                ..media_item(id, title)
-            },
-        )
+    let (owner, other) = (user_record("locker"), user_record("latecomer"));
+    let ids = (owner.id, other.id);
+    UserStore::create(&store, owner).await.unwrap();
+    UserStore::create(&store, other).await.unwrap();
+    put_annotation_item(&store, into).await;
+    put_annotation_item(&store, from).await;
+    let added = store
+        .add_annotation(ids.0, from, bare_bookmark("epub1:1:0"), 1, 2000)
         .await
         .unwrap();
-    }
-    let mark = || NewAnnotation {
-        kind: AnnotationKind::Bookmark,
-        locator: "epub1:1:0".into(),
-        position_ms: None,
-        end_locator: None,
-        quote: None,
-        note: None,
+    let AddedAnnotation::Added(source) = added else {
+        panic!("not added: {added:?}");
     };
-    store
-        .add_annotation(first, from, mark(), 1, 2000)
-        .await
-        .unwrap();
-    let lock = |user: UserId| {
-        let pool = store.pool().clone();
-        async move {
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-                .bind(0x414E_4E4F_i32)
-                .bind(add_lock_objid(user, into))
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            tx
-        }
-    };
-    let first_lock = lock(first).await;
-    let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
-    tokio::pin!(fold);
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut fold).await;
-    assert!(
-        waited.is_err(),
-        "the fold did not wait for the first user's lock"
-    );
-    // The fold has read the users and waits; a second user arrives.
-    store
-        .add_annotation(late, from, mark(), 2, 2000)
-        .await
-        .unwrap();
-    let late_lock = lock(late).await;
-    first_lock.commit().await.unwrap();
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut fold).await;
-    assert!(
-        waited.is_err(),
-        "the fold carried a user who arrived while it waited without their lock"
-    );
-    late_lock.commit().await.unwrap();
-    fold.await.unwrap();
-    assert_eq!(store.annotations(first, into).await.unwrap().len(), 1);
-    assert_eq!(store.annotations(late, into).await.unwrap().len(), 1);
-}
-
-/// V1587 — on postgres the fold waits for the add lock of each user it
-/// carries marks for on the destination, so a fold cannot count and insert
-/// between an add's count and insert. A session holding that lock (as an add
-/// does) keeps the fold waiting until it lets go.
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn postgres_fold_waits_for_the_add_lock() {
-    use pharos_core::{AnnotationKind, AnnotationStore as _, NewAnnotation};
-    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
-        eprintln!("SKIP postgres_fold_waits_for_the_add_lock: PHAROS_TEST_POSTGRES_URL unset");
-        return;
-    };
-    let url = fresh_postgres_url(&url, "fold_add_lock").await;
-    let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
-        .await
-        .expect("connect postgres");
-    let rec = user_record("locker");
-    let owner = rec.id;
-    UserStore::create(&store, rec).await.unwrap();
-    let (into, from): (MediaId, MediaId) = (8_401, 8_402);
-    for (id, title) in [(into, "Synthetic Lock Book"), (from, "Synthetic Lock Copy")] {
-        MediaStore::put(
-            &store,
-            MediaItem {
-                path: format!("/media/annotation-lock/{id}.bin").into(),
-                ..media_item(id, title)
-            },
-        )
-        .await
-        .unwrap();
-    }
-    let mark = NewAnnotation {
-        kind: AnnotationKind::Bookmark,
-        locator: "epub1:1:0".into(),
-        position_ms: None,
-        end_locator: None,
-        quote: None,
-        note: None,
-    };
-    store
-        .add_annotation(owner, from, mark, 1, 2000)
-        .await
-        .unwrap();
-    // The add lock's key, as `annotation_postgres` makes it.
-    let mut objid: u32 = 0x811c_9dc5;
-    for b in owner.0.as_bytes().iter().chain(into.to_le_bytes().iter()) {
-        objid ^= u32::from(*b);
-        objid = objid.wrapping_mul(0x0100_0193);
-    }
     let mut holder = store.pool().begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
         .bind(0x414E_4E4F_i32)
-        .bind(objid as i32)
+        .bind(add_lock_objid(ids.0, into))
         .execute(&mut *holder)
         .await
         .unwrap();
-    let fold = MediaStore::merge_user_data(&store, from, into, FoldResume::Carry);
-    tokio::pin!(fold);
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut fold).await;
-    assert!(waited.is_err(), "the fold did not wait for the add lock");
-    holder.commit().await.unwrap();
-    fold.await.unwrap();
-    assert_eq!(store.annotations(owner, into).await.unwrap().len(), 1);
+    BlockedRetire {
+        store,
+        owner: ids.0,
+        other: ids.1,
+        into,
+        from,
+        source,
+        holder,
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn bare_bookmark(locator: &str) -> pharos_core::NewAnnotation {
+    pharos_core::NewAnnotation {
+        kind: pharos_core::AnnotationKind::Bookmark,
+        locator: locator.into(),
+        position_ms: None,
+        end_locator: None,
+        quote: None,
+        note: None,
+    }
+}
+
+/// V1587 — on postgres retiring a copy waits for the add lock of each user it
+/// carries marks for on the destination, so it cannot count and insert
+/// between an add's count and insert. A session holding that lock (as an add
+/// does) keeps it waiting until it lets go.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_retire_waits_for_the_add_lock() {
+    use pharos_core::{AnnotationStore as _, RetiredCopy};
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_retire_waits_for_the_add_lock: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let t = blocked_retire(&url, "retire_add_lock", 8_401, 8_402).await;
+    let into = [t.into];
+    let carried = carry(&into);
+    let retire = t.store.retire_folded_copy(t.from, &carried);
+    tokio::pin!(retire);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut retire).await;
+    assert!(waited.is_err(), "the retire did not wait for the add lock");
+    t.holder.commit().await.unwrap();
+    assert_eq!(retire.await.unwrap(), RetiredCopy::Retired);
+    assert_eq!(t.store.annotations(t.owner, t.into).await.unwrap().len(), 1);
+}
+
+/// V1587 — an add on a copy being retired waits for it and is then refused:
+/// it never reports a mark saved that goes with the copy.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_an_add_on_a_retiring_copy_waits_and_is_refused() {
+    use pharos_core::{AnnotationStore as _, RetiredCopy};
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_an_add_on_a_retiring_copy_waits_and_is_refused: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let t = blocked_retire(&url, "retire_vs_add", 8_411, 8_412).await;
+    let into = [t.into];
+    let carried = carry(&into);
+    let retire = t.store.retire_folded_copy(t.from, &carried);
+    tokio::pin!(retire);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut retire).await;
+    assert!(waited.is_err(), "the retire was not blocked");
+    let add = t
+        .store
+        .add_annotation(t.other, t.from, bare_bookmark("epub1:2:0"), 2, 2000);
+    tokio::pin!(add);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut add).await;
+    assert!(
+        waited.is_err(),
+        "an add on the retiring copy did not wait: {waited:?}"
+    );
+    t.holder.commit().await.unwrap();
+    let (retired, added) = futures_util::join!(retire, add);
+    assert_eq!(retired.unwrap(), RetiredCopy::Retired);
+    assert!(
+        matches!(&added, Err(pharos_core::DomainError::NotFound(id)) if *id == t.from),
+        "{added:?}"
+    );
+    for item in [t.into, t.from] {
+        assert!(t.store.annotations(t.other, item).await.unwrap().is_empty());
+    }
+    assert_eq!(t.store.annotations(t.owner, t.into).await.unwrap().len(), 1);
+}
+
+/// V1587 — a delete of a mark on a copy being retired waits for it and then
+/// finds nothing: it is refused, not reported done and then undone by the
+/// carried copy.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_delete_on_a_retiring_copy_waits_and_finds_nothing() {
+    use pharos_core::{AnnotationStore as _, RetiredCopy};
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "SKIP postgres_a_delete_on_a_retiring_copy_waits_and_finds_nothing: PHAROS_TEST_POSTGRES_URL unset"
+        );
+        return;
+    };
+    let t = blocked_retire(&url, "retire_vs_delete", 8_421, 8_422).await;
+    let into = [t.into];
+    let carried = carry(&into);
+    let retire = t.store.retire_folded_copy(t.from, &carried);
+    tokio::pin!(retire);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut retire).await;
+    assert!(waited.is_err(), "the retire was not blocked");
+    let remove = t.store.remove_annotation(t.owner, t.source.id);
+    tokio::pin!(remove);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut remove).await;
+    assert!(
+        waited.is_err(),
+        "a delete on the retiring copy did not wait: {waited:?}"
+    );
+    t.holder.commit().await.unwrap();
+    let (retired, removed) = futures_util::join!(retire, remove);
+    assert_eq!(retired.unwrap(), RetiredCopy::Retired);
+    assert_eq!(removed.unwrap(), None);
+    assert_eq!(t.store.annotations(t.owner, t.into).await.unwrap().len(), 1);
 }
 
 #[cfg(feature = "sqlite")]
@@ -7428,4 +8012,9 @@ async fn postgres_author_fold_conformance() {
         },
     )
     .await;
+}
+
+/// Items a copy folds into carrying its place, as the scanner passes them.
+fn carry(into: &[MediaId]) -> Vec<(MediaId, FoldResume)> {
+    into.iter().map(|&i| (i, FoldResume::Carry)).collect()
 }

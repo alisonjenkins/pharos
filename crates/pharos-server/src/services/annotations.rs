@@ -465,8 +465,11 @@ pub async fn add(
             .stores
             .add_annotation(user.id, id, new, now_ms(), MAX_PER_ITEM)
             .await
-            .map_err(AnnotationError::Store)?
-        {
+            .map_err(|e| match e {
+                // Gone while the add waited (a scan retiring a copy, V1587).
+                DomainError::NotFound(_) => AnnotationError::Item(DetailError::NotFound),
+                other => AnnotationError::Store(other),
+            })? {
             AddedAnnotation::Added(a) => Ok(a),
             AddedAnnotation::Full { held } => Err(AnnotationError::Full { held }),
         }

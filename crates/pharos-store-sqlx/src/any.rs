@@ -317,6 +317,20 @@ impl MediaStore for AnyStore {
         .await
     }
 
+    async fn keep_seen(&self, id: MediaId, scan_id: i64) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.keep_seen(id, scan_id).await,
+            AnyStore::Postgres(p) => p.keep_seen(id, scan_id).await,
+        }
+    }
+
+    async fn sweep_would_abort(&self, scan_id: i64, root_prefix: &str) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.sweep_would_abort(scan_id, root_prefix).await,
+            AnyStore::Postgres(p) => p.sweep_would_abort(scan_id, root_prefix).await,
+        }
+    }
+
     async fn sweep_unseen(&self, scan_id: i64, root_prefix: &str) -> DomainResult<Vec<MediaId>> {
         match self {
             AnyStore::Sqlite(s) => s.sweep_unseen(scan_id, root_prefix).await,
@@ -354,6 +368,24 @@ impl MediaStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => s.rebind_path(id, new_path).await,
             AnyStore::Postgres(p) => p.rebind_path(id, new_path).await,
+        }
+    }
+
+    async fn annotations_left_out(&self, from: MediaId, into: &[MediaId]) -> DomainResult<u64> {
+        match self {
+            AnyStore::Sqlite(s) => s.annotations_left_out(from, into).await,
+            AnyStore::Postgres(p) => p.annotations_left_out(from, into).await,
+        }
+    }
+
+    async fn retire_folded_copy(
+        &self,
+        from: MediaId,
+        into: &[(MediaId, pharos_core::FoldResume)],
+    ) -> DomainResult<pharos_core::RetiredCopy> {
+        match self {
+            AnyStore::Sqlite(s) => s.retire_folded_copy(from, into).await,
+            AnyStore::Postgres(p) => p.retire_folded_copy(from, into).await,
         }
     }
 

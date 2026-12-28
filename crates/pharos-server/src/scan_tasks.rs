@@ -194,6 +194,21 @@ impl ScanTally {
         }
     }
 
+    /// Counts one root's scan, once: a root whose run could not be recorded
+    /// as ended is failed (its removals still stand); one read in part, or
+    /// whose deletion sweep did not run, is incomplete. A root with both is
+    /// one failed root, never two (V1587).
+    pub fn count_root(&mut self, outcome: &pharos_core::ScanOutcome) {
+        if outcome.finish_error.is_some() {
+            self.failed_roots += 1;
+        } else if outcome.walk_errors > 0 || outcome.sweep_error.is_some() {
+            self.incomplete_roots += 1;
+        }
+        self.added += outcome.added.len();
+        self.changed += outcome.updated.len();
+        self.removed += outcome.removed.len();
+    }
+
     /// Roots with anything left unread, failed or in part: the
     /// `TaskProgress.failedRoots` count.
     #[must_use]
@@ -528,6 +543,31 @@ mod tests {
             ..ScanTally::default()
         };
         assert_eq!(both.outcome(false), ScanOutcome::Failed);
+    }
+
+    /// V1587: a root whose sweep failed and whose end could not be recorded
+    /// is one root that could not be read in full, counted failed, not two
+    /// folders. Disarm check: counting each error apart goes red.
+    #[test]
+    fn a_root_with_a_failed_sweep_and_end_record_counts_once() {
+        let mut tally = ScanTally {
+            roots: 2,
+            ..ScanTally::default()
+        };
+        tally.count_root(&pharos_core::ScanOutcome {
+            removed: vec![7],
+            sweep_error: Some("sweep failed".into()),
+            finish_error: Some("finish failed".into()),
+            ..Default::default()
+        });
+        tally.count_root(&pharos_core::ScanOutcome {
+            sweep_error: Some("sweep failed".into()),
+            ..Default::default()
+        });
+        assert_eq!((tally.failed_roots, tally.incomplete_roots), (1, 1));
+        assert_eq!(tally.unread_roots(), 2, "a root counted twice");
+        assert_eq!(tally.removed, 1, "the removals stand");
+        assert_eq!(tally.outcome(false), ScanOutcome::Partial);
     }
 
     #[test]

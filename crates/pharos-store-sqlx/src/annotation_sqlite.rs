@@ -67,7 +67,17 @@ impl AnnotationStore for SqliteStore {
             .bind(i64::from(max_per_item))
             .fetch_optional(self.pool())
             .await
-            .map_err(map_err)?;
+            .map_err(|e| {
+                // The item is gone (a scan retired the copy it was, V1587):
+                // answered as a missing item, as on postgres.
+                if e.as_database_error()
+                    .is_some_and(|d| d.is_foreign_key_violation())
+                {
+                    DomainError::NotFound(item)
+                } else {
+                    map_err(e)
+                }
+            })?;
         if let Some(row) = row {
             return Ok(AddedAnnotation::Added(row.into_annotation()?));
         }

@@ -93,7 +93,17 @@ impl AnnotationStore for PostgresStore {
             .bind(i64::from(max_per_item))
             .fetch_optional(&mut *tx)
             .await
-            .map_err(map_err)?;
+            .map_err(|e| {
+                // The item went while this add waited on it: a fold retiring
+                // a copy holds the copy's row until it is deleted (V1587).
+                if e.as_database_error()
+                    .is_some_and(|d| d.is_foreign_key_violation())
+                {
+                    DomainError::NotFound(item)
+                } else {
+                    map_err(e)
+                }
+            })?;
         if let Some(row) = row {
             tx.commit().await.map_err(map_err)?;
             return Ok(AddedAnnotation::Added(row.into_annotation()?));
