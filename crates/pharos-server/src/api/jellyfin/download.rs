@@ -151,6 +151,11 @@ async fn download(
     // it names an edition on the video routes; the item's own file otherwise.
     let requested = media_source::requested_id(req.query_string());
     let item = media_source::select(media_source::Route::Download, item, requested.as_deref());
+    // V1608 — judged again on the row loaded: a move committed after the
+    // check above is refused, not served whole on the earlier verdict.
+    crate::services::access::check_loaded(&state, &user.0, &item, "download")
+        .await
+        .map_err(crate::api::jellyfin::access_error)?;
     serve_item_file(&state, &req, &item).await
 }
 

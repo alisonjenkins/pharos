@@ -1156,7 +1156,7 @@ pub async fn query(
     parent_id: Option<&str>,
     q: &ItemQuery,
 ) -> Result<QueryPage, DomainError> {
-    let mut page = query_unlocalized(state, user, parent_id, q).await?;
+    let mut page = query_unlocalized(state, user, parent_id, q, None).await?;
     crate::services::metadata_text::localize_items(state, user.id, page.items.iter_mut()).await;
     Ok(page)
 }
@@ -1189,7 +1189,7 @@ async fn fold_page(
         limit: None,
         ..q.clone()
     };
-    let listed = query_unlocalized(state, user, parent_id, &unpaged).await?;
+    let listed = query_unlocalized(state, user, parent_id, &unpaged, None).await?;
     let folded = fold_into_collections(state, listed.items).await?;
     let total = u32::try_from(folded.len()).unwrap_or(u32::MAX);
     let take = q.limit.map_or(usize::MAX, |l| l as usize);
@@ -1312,6 +1312,26 @@ pub struct FoldedPage {
     pub start: u32,
 }
 
+/// A step a test runs inside a listing after its ids are vetted: in a
+/// random-sorted one, after the ids are picked and before their rows are
+/// read; in any other, before the query.
+type BetweenPickAndRead<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+/// [`query`] (with the stored descriptions) that awaits `between` after the
+/// named extras are vetted: in a random-sorted listing, after the ids are
+/// picked and before their rows are read; in any other, before the query. A
+/// test's way to change a row in that window. Not for production callers.
+#[doc(hidden)]
+pub async fn query_pausing_random_page<'a>(
+    state: &AppState,
+    user: &User,
+    parent_id: Option<&str>,
+    q: &ItemQuery,
+    between: BetweenPickAndRead<'a>,
+) -> Result<QueryPage, DomainError> {
+    query_unlocalized(state, user, parent_id, q, Some(between)).await
+}
+
 /// [`query`] with the stored descriptions, for a caller that reads no
 /// overview: it skips the configuration read and translation lookup.
 async fn query_unlocalized(
@@ -1319,6 +1339,7 @@ async fn query_unlocalized(
     user: &User,
     parent_id: Option<&str>,
     q: &ItemQuery,
+    between: Option<BetweenPickAndRead<'_>>,
 ) -> Result<QueryPage, DomainError> {
     use crate::api::jellyfin::items::{
         apply_policy_scope, apply_tags_filter, apply_userdata_filter, build_media_query,
@@ -1344,7 +1365,14 @@ async fn query_unlocalized(
     };
     let mut mq = build_media_query(user.id, q, &parent, is_random);
     apply_policy_scope(&mut mq, &user.policy, &state.parental_ratings);
+    // V1608: an `Ids=` naming an extra is judged by the extra's owner.
+    crate::services::access::vet_named_extras(state, user, &mut mq)
+        .await
+        .map_err(|hidden| DomainError::Backend(hidden.to_string()))?;
     if !is_random {
+        if let Some(between) = between {
+            between.await;
+        }
         let (items, total) = state.stores.query(&mq).await?;
         return Ok(QueryPage {
             items,
@@ -1363,12 +1391,69 @@ async fn query_unlocalized(
     let start = q.start_index as usize;
     let take = q.limit.map_or(usize::MAX, |l| l as usize);
     let page: Vec<pharos_core::MediaId> = filtered.into_iter().skip(start).take(take).collect();
-    let items = state.stores.get_many(&page).await?;
+    if let Some(between) = between {
+        between.await;
+    }
+    let items = rows_in_scope(state, &mq, &page).await?;
+    // A row left out on the read is not counted either.
+    let dropped = u32::try_from(page.len() - items.len()).unwrap_or(u32::MAX);
     Ok(QueryPage {
         items,
-        total,
+        total: total.saturating_sub(dropped),
         start: q.start_index,
     })
+}
+
+/// The rows of `page` (ids a scoped query picked earlier), read again under
+/// the same scope as `mq`, in `page`'s order. Reading them by id alone would
+/// serve a row whose policy verdict changed after it was picked (an extra
+/// reclassified or moved to another owner, V1608); reading them through the
+/// scope binds the verdict to the row served. A row that no longer passes is
+/// left out of the page.
+pub async fn rows_in_scope(
+    state: &AppState,
+    mq: &pharos_core::MediaQuery,
+    page: &[pharos_core::MediaId],
+) -> Result<Vec<MediaItem>, DomainError> {
+    if page.is_empty() {
+        return Ok(Vec::new());
+    }
+    // In chunks, as `get_many` reads, so one statement never binds more
+    // than a chunk's ids (and that chunk's vetted extras, three binds each)
+    // beside the scope's own: an unlimited random listing of a large
+    // library stays well inside SQLite's bind limit.
+    let leaves_extras_out = !mq.filters.ids_present && mq.filters.extras_of.is_none();
+    let mut by_id: std::collections::HashMap<pharos_core::MediaId, MediaItem> =
+        std::collections::HashMap::with_capacity(page.len());
+    for chunk in page.chunks(crate::services::access::IDS_PER_QUERY) {
+        let mut scoped = mq.clone();
+        scoped.filters.ids = chunk.to_vec();
+        scoped.filters.ids_present = true;
+        scoped
+            .filters
+            .extras_vetted
+            .retain(|v| chunk.contains(&v.id));
+        scoped.start_index = 0;
+        scoped.limit = None;
+        let (rows, _) = state.stores.query(&scoped).await?;
+        // The ids fetch the page; they must not change what it may hold. A
+        // listing that named no ids left every extra out (V1606), so a row
+        // made an extra after the pick stays out.
+        by_id.extend(
+            rows.into_iter()
+                .filter(|r| !leaves_extras_out || r.extra.is_none())
+                .map(|r| (r.id, r)),
+        );
+    }
+    let items: Vec<MediaItem> = page.iter().filter_map(|id| by_id.remove(id)).collect();
+    if items.len() < page.len() {
+        tracing::debug!(
+            picked = page.len(),
+            served = items.len(),
+            "random page: rows whose policy verdict changed after they were picked left out"
+        );
+    }
+    Ok(items)
 }
 
 /// What a listing folds the stored rows under its parent into when it asks
@@ -1600,7 +1685,7 @@ pub async fn index(
     }
     let store = |e: DomainError| GroupError::Store(e.to_string());
     // Titles and dates only: no description to localize.
-    let listed = query_unlocalized(state, user, parent_id, &unpaged)
+    let listed = query_unlocalized(state, user, parent_id, &unpaged, None)
         .await
         .map_err(store)?;
     let parent = resolve_parent_filter(state, parent_id)
@@ -1617,6 +1702,9 @@ pub async fn index(
         };
         let mut base = build_media_query(user.id, &unfiltered, &parent, false);
         apply_policy_scope(&mut base, &user.policy, &state.parental_ratings);
+        crate::services::access::vet_named_extras(state, user, &mut base)
+            .await
+            .map_err(|hidden| GroupError::Store(hidden.to_string()))?;
         let only_genres = pharos_core::FacetRequest {
             genres: true,
             studios: false,
