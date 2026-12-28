@@ -531,7 +531,7 @@ fn write_update(mut out: group_update::Builder<'_>, update: &Update) {
 const NEXT_HELD_SCHEMA_VERSION: u32 = 33;
 
 /// The first schemaVersion whose clients read a `reacted` update (FR-907).
-const REACTED_SCHEMA_VERSION: u32 = 58;
+const REACTED_SCHEMA_VERSION: u32 = 59;
 
 fn wire_reaction(reaction: Reaction) -> WireReaction {
     match reaction {
