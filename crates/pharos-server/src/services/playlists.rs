@@ -132,7 +132,14 @@ async fn visible_entries(
     }
     retain_visible(state, user, &mut resolved, |r| r.1.id, "playlist")
         .await
-        .map_err(|_| PlaylistError::NotFound("playlist"))?;
+        .map_err(|hidden| match hidden {
+            // The playlist is there; a check on what it holds could not
+            // finish. Unavailable, not missing.
+            crate::services::access::ItemHidden::Unavailable(detail) => {
+                PlaylistError::Store(pharos_core::DomainError::Backend(detail))
+            }
+            _ => PlaylistError::NotFound("playlist"),
+        })?;
     Ok(resolved)
 }
 

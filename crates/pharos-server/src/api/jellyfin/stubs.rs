@@ -35,8 +35,7 @@ pub fn register(cfg: &mut web::ServiceConfig) {
         // queries before playback. None of these have a Phase 1 source
         // of data; the empty shape stops the client from cascading 404s.
         .route("/items/{id}/intros", web::get().to(empty_items_result))
-        .route("/items/{id}/localtrailers", web::get().to(empty_array))
-        .route("/items/{id}/specialfeatures", web::get().to(empty_array))
+        // localtrailers + specialfeatures are real since FR-906 (items.rs).
         .route("/items/{id}/thememedia", web::get().to(theme_media))
         .route("/items/{id}/themesongs", web::get().to(empty_array))
         .route("/items/{id}/themevideos", web::get().to(empty_array))

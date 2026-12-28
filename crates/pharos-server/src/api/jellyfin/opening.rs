@@ -112,6 +112,9 @@ async fn opening(
     })?;
     let requested = media_source::requested_id(req.query_string());
     let item = media_source::select(media_source::Route::Download, item, requested.as_deref());
+    crate::services::access::check_loaded(&state, &user.0, &item, "opening")
+        .await
+        .map_err(super::access_error)?;
 
     let source = served_path(&state, &item).await;
     let Some(kind) = kind_of(&source) else {

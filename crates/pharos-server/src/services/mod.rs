@@ -7,6 +7,7 @@ pub mod annotations;
 pub mod auth;
 pub mod devices;
 pub mod events;
+pub mod extras;
 pub mod font_subset;
 pub mod group_seen;
 pub mod languages;

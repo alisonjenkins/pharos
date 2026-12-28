@@ -5,14 +5,16 @@
 
 use std::sync::Arc;
 
-use pharos_core::{LibraryStore, MediaFilters, MediaId, MediaItem, MediaQuery, MediaStore, User};
+use pharos_core::{
+    DomainError, LibraryStore, MediaFilters, MediaId, MediaItem, MediaQuery, MediaStore, User,
+};
 
 use crate::services::library::hides_nothing;
 use crate::state::AppState;
 
 /// Ids per policy query: well under SQLite's bound-parameter limit once the
 /// policy's own parameters are added.
-const IDS_PER_QUERY: usize = 500;
+pub(crate) const IDS_PER_QUERY: usize = 500;
 
 /// Why an item was withheld. A wire layer answers `NotAllowed` as "not
 /// found", so a hidden item is indistinguishable from a missing one.
@@ -28,6 +30,9 @@ pub enum ItemHidden {
     /// The item carries one of the user's `BlockedTags`, or none of their
     /// `AllowedTags`.
     Tag,
+    /// The item is an extra and nothing in its owner's folder is visible to
+    /// the user (V1608).
+    OwnerHidden,
     /// No stored item has the id, so the policy could not be checked.
     NotFound,
     /// The store could not say; the item is withheld rather than served.
@@ -48,6 +53,7 @@ impl ItemHidden {
             ItemHidden::NoLibrary => "no_library",
             ItemHidden::ParentalRating => "parental_rating",
             ItemHidden::Tag => "tag",
+            ItemHidden::OwnerHidden => "owner_hidden",
             ItemHidden::NotFound => "not_found",
             ItemHidden::Unavailable(_) => "store_unavailable",
             ItemHidden::Unauthenticated => "unauthenticated",
@@ -108,6 +114,50 @@ pub async fn check_item(
             }
         }
     };
+    // V1608: an extra has no rating or tags of its own, so the cap and the
+    // tag lists judge it by its owner: shown exactly when something in its
+    // owner's folder is. One more read, only for a restricted viewer.
+    // Only a missing row falls through (to `NotFound`); any other store
+    // error withholds the item, since the rating check alone would judge an
+    // extra by its own empty rating.
+    match state.stores.get(id).await {
+        Ok(item) => {
+            // V1607: a video whose extra classification is pending (marked
+            // to be read again) is withheld whatever its row says now: an
+            // ordinary film moved into an extras folder still reads as a
+            // film until its re-probe lands.
+            if is_video(&item) {
+                match pending(state, id).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let verdict = ItemHidden::Unavailable(format!(
+                            "item {id} is waiting to be classified again"
+                        ));
+                        return Err(refused(user, id, route, verdict, library.as_deref()));
+                    }
+                    Err(e) => return Err(refused(user, id, route, e, library.as_deref())),
+                }
+            }
+            if let Some(extra) = &item.extra {
+                let verdict = match judge_extra(state, user, id, extra).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => ItemHidden::OwnerHidden,
+                    Err(e) => e,
+                };
+                return Err(refused(user, id, route, verdict, library.as_deref()));
+            }
+        }
+        Err(DomainError::NotFound(_)) => {}
+        Err(e) => {
+            return Err(refused(
+                user,
+                id,
+                route,
+                ItemHidden::Unavailable(e.to_string()),
+                library.as_deref(),
+            ))
+        }
+    }
     match rating_or_tag(state, user, id).await {
         None => Ok(()),
         Some(verdict) => Err(refused(user, id, route, verdict, library.as_deref())),
@@ -199,8 +249,208 @@ async fn policy_visible_ids(
             .await
             .map_err(|e| ItemHidden::Unavailable(e.to_string()))?;
         shown.extend(visible);
+        // V1608: the scope above leaves every extra out (it has no rating or
+        // tags to test); the named ones are judged by their owner instead.
+        if mq.parental.is_some() || mq.tag_scope.is_some() {
+            let judged = named_extras(state, user, chunk).await?;
+            shown.extend(judged.into_iter().filter(|(_, v)| *v).map(|(v, _)| v.id));
+        }
     }
     Ok(shown)
+}
+
+fn is_video(item: &MediaItem) -> bool {
+    matches!(
+        item.kind,
+        pharos_core::MediaKind::Movie | pharos_core::MediaKind::Episode
+    )
+}
+
+/// Whether row `id` is marked to be read again (V1607): its extra
+/// classification is pending.
+async fn pending(state: &AppState, id: MediaId) -> Result<bool, ItemHidden> {
+    state
+        .stores
+        .scan_state(id)
+        .await
+        .map(|s| s.is_some_and(|s| s.probe_schema_version == 0 && s.last_seen_scan_id != 0))
+        .map_err(|e| ItemHidden::Unavailable(e.to_string()))
+}
+
+/// V1608 — the access check repeated on the row a delivery route loaded, so
+/// the bytes served are judged by the row they come from: a move committed
+/// between [`check_item`] and the load (to another owner, or one now
+/// pending) is refused rather than served on the earlier verdict.
+pub async fn check_loaded(
+    state: &AppState,
+    user: &User,
+    item: &MediaItem,
+    route: &'static str,
+) -> Result<(), ItemHidden> {
+    if crate::services::library::hides_nothing(&user.policy) || !is_video(item) {
+        return Ok(());
+    }
+    let verdict = if pending(state, item.id).await? {
+        ItemHidden::Unavailable(format!(
+            "item {} is waiting to be classified again",
+            item.id
+        ))
+    } else if let Some(extra) = &item.extra {
+        match crate::services::extras::owner_visible(state, user, extra).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => ItemHidden::OwnerHidden,
+            Err(e) => ItemHidden::Unavailable(e.to_string()),
+        }
+    } else {
+        return Ok(());
+    };
+    Err(refused(user, item.id, route, verdict, None))
+}
+
+/// Whether a restricted `user` may see extra `id` (V1608): by its owner,
+/// and never while its row is marked to be read again (V1607), since a
+/// moved extra whose new folder could not be classified still names the
+/// owner it had before the move.
+async fn judge_extra(
+    state: &AppState,
+    user: &User,
+    id: MediaId,
+    extra: &pharos_core::ExtraOf,
+) -> Result<bool, ItemHidden> {
+    match state.stores.scan_state(id).await {
+        Ok(Some(s)) if s.probe_schema_version == 0 => {
+            tracing::debug!(
+                item_id = id,
+                owner = %extra.owner_folder,
+                "extra withheld from a restricted viewer until its re-probe lands"
+            );
+            return Err(ItemHidden::Unavailable(format!(
+                "extra {id} is waiting to be classified again"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(ItemHidden::Unavailable(e.to_string())),
+    }
+    crate::services::extras::owner_visible(state, user, extra)
+        .await
+        .map_err(|e| ItemHidden::Unavailable(e.to_string()))
+}
+
+/// The extras among `ids` (at most [`IDS_PER_QUERY`]) in a library `user`
+/// may reach, each as judged (its id and the owner its row held) with
+/// whether its owner is visible to them (V1608). Owners shared by several
+/// extras are asked about once. A row marked to be read again is not
+/// visible.
+async fn named_extras(
+    state: &AppState,
+    user: &User,
+    ids: &[MediaId],
+) -> Result<Vec<(pharos_core::VettedExtra, bool)>, ItemHidden> {
+    let mut mq = MediaQuery {
+        filters: MediaFilters {
+            ids: ids.to_vec(),
+            ids_present: true,
+            extras_only: true,
+            ..MediaFilters::default()
+        },
+        ..MediaQuery::default()
+    };
+    crate::api::jellyfin::items::apply_policy_scope(&mut mq, &user.policy, &state.parental_ratings);
+    // Library scope only: the extra's own (empty) rating and tags say nothing.
+    mq.parental = None;
+    mq.tag_scope = None;
+    let (items, _) = state
+        .stores
+        .query(&mq)
+        .await
+        .map_err(|e| ItemHidden::Unavailable(e.to_string()))?;
+    let mut owners: std::collections::HashMap<(String, Option<String>), bool> =
+        std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for item in &items {
+        let Some(extra) = &item.extra else {
+            continue;
+        };
+        let vetted = pharos_core::VettedExtra {
+            id: item.id,
+            owner_folder: extra.owner_folder.clone(),
+            owner_stem: extra.owner_stem.clone(),
+        };
+        let marked = state
+            .stores
+            .scan_state(item.id)
+            .await
+            .map_err(|e| ItemHidden::Unavailable(e.to_string()))?
+            .is_some_and(|s| s.probe_schema_version == 0);
+        if marked {
+            out.push((vetted, false));
+            continue;
+        }
+        let key = (extra.owner_folder.clone(), extra.owner_stem.clone());
+        let visible = match owners.get(&key) {
+            Some(v) => *v,
+            None => {
+                let v = crate::services::extras::owner_visible(state, user, extra)
+                    .await
+                    .map_err(|e| ItemHidden::Unavailable(e.to_string()))?;
+                owners.insert(key, v);
+                v
+            }
+        };
+        out.push((vetted, visible));
+    }
+    Ok(out)
+}
+
+/// V1608 — readies a query that names its items (`Ids=`) under a parental
+/// or tag scope: each named extra is judged by its owner, the hidden ones
+/// are dropped from the ids and the rest are let past the scope's rating
+/// and tag tests (which an extra, having neither, would otherwise fail or
+/// pass on its own empty row). Done on the ids before the query so paging
+/// and `TotalRecordCount` count only what is served. A no-op for any other
+/// query; the store leaves extras out of those under a scope.
+pub async fn vet_named_extras(
+    state: &AppState,
+    user: &User,
+    mq: &mut MediaQuery,
+) -> Result<(), ItemHidden> {
+    if !mq.filters.ids_present || mq.filters.ids.is_empty() {
+        return Ok(());
+    }
+    // V1607: a named extra marked to be read again is withheld from any
+    // restricted viewer, a library-only one included, as a read of it by id
+    // is: its row may still name the owner it had before a move.
+    if !crate::services::library::hides_nothing(&user.policy) {
+        mq.filters.extras_settled = true;
+    }
+    if mq.parental.is_none() && mq.tag_scope.is_none() {
+        return Ok(());
+    }
+    let mut hidden = std::collections::HashSet::new();
+    let mut vetted = Vec::new();
+    let ids = mq.filters.ids.clone();
+    for chunk in ids.chunks(IDS_PER_QUERY) {
+        for (extra, visible) in named_extras(state, user, chunk).await? {
+            if visible {
+                vetted.push(extra);
+            } else {
+                hidden.insert(extra.id);
+            }
+        }
+    }
+    if !hidden.is_empty() {
+        metrics::counter!("pharos_item_access_denied_total", "reason" => ItemHidden::OwnerHidden.label())
+            .increment(hidden.len() as u64);
+        tracing::debug!(
+            user = %user.name,
+            dropped = hidden.len(),
+            reason = ItemHidden::OwnerHidden.label(),
+            "named extras whose owner the user's policy hides left out"
+        );
+        mq.filters.ids.retain(|id| !hidden.contains(id));
+    }
+    mq.filters.extras_vetted = vetted;
+    Ok(())
 }
 
 /// The user behind `token` on a route that serves an item's files to
@@ -327,6 +577,27 @@ async fn allowed_ids(
                 .map_err(|e| ItemHidden::Unavailable(e.to_string()))?;
             allowed.extend(library_ids);
         }
+        // V1607: a listed video whose classification is pending is
+        // withheld, as a read of it by id is.
+        let mut settled = std::collections::HashSet::new();
+        for chunk in ids.chunks(IDS_PER_QUERY) {
+            let mq = MediaQuery {
+                filters: MediaFilters {
+                    ids: chunk.to_vec(),
+                    ids_present: true,
+                    extras_settled: true,
+                    ..MediaFilters::default()
+                },
+                ..MediaQuery::default()
+            };
+            let ids = state
+                .stores
+                .query_ids(&mq)
+                .await
+                .map_err(|e| ItemHidden::Unavailable(e.to_string()))?;
+            settled.extend(ids);
+        }
+        allowed.retain(|id| settled.contains(id));
         return Ok(allowed);
     }
     if ids.len() <= IDS_PER_QUERY {
@@ -339,7 +610,14 @@ async fn allowed_ids(
         .query_ids(&mq)
         .await
         .map_err(|e| ItemHidden::Unavailable(e.to_string()))?;
-    Ok(visible.into_iter().collect())
+    let mut allowed: std::collections::HashSet<MediaId> = visible.into_iter().collect();
+    // V1608: the scoped query leaves every extra out; the listed ones are
+    // judged by their owner, as on the short path.
+    for chunk in ids.chunks(IDS_PER_QUERY) {
+        let judged = named_extras(state, user, chunk).await?;
+        allowed.extend(judged.into_iter().filter(|(_, v)| *v).map(|(v, _)| v.id));
+    }
+    Ok(allowed)
 }
 
 /// Count and log a list the store could not scope, and pass `hidden` on.
@@ -457,6 +735,7 @@ mod tests {
             ItemHidden::NoLibrary.label(),
             ItemHidden::ParentalRating.label(),
             ItemHidden::Tag.label(),
+            ItemHidden::OwnerHidden.label(),
             ItemHidden::NotFound.label(),
             ItemHidden::Unavailable(String::new()).label(),
             ItemHidden::Unauthenticated.label(),

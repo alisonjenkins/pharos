@@ -272,8 +272,8 @@ async fn head_video(
 ) -> Result<HttpResponse, actix_web::Error> {
     let media_id = pharos_jellyfin_api::dto::parse_item_id(path.id_str())
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
-    authorize_media(&state, &req, media_id).await?;
-    head_response(&state, &req, path.id_str()).await
+    let user = authorize_media(&state, &req, media_id).await?;
+    head_response(&state, &req, &user, path.id_str()).await
 }
 
 async fn head_audio(
@@ -288,8 +288,8 @@ async fn head_audio(
     // played.
     let media_id = pharos_jellyfin_api::dto::parse_item_id(path.id_str())
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
-    authorize_media(&state, &req, media_id).await?;
-    head_response(&state, &req, path.id_str()).await
+    let user = authorize_media(&state, &req, media_id).await?;
+    head_response(&state, &req, &user, path.id_str()).await
 }
 
 /// P11 — HEAD short-circuit. Returns Content-Length + Content-Type + range
@@ -314,9 +314,10 @@ async fn head_audio(
 async fn head_response(
     state: &AppState,
     req: &HttpRequest,
+    user: &pharos_core::User,
     id_str: &str,
 ) -> Result<HttpResponse, actix_web::Error> {
-    let item = load_item(state, req, id_str).await?;
+    let item = load_authorized(state, req, user, id_str).await?;
     let file = open_named_file(&item.path)
         .await
         .map_err(|e| source_unreadable(&item, &e))?
@@ -435,7 +436,7 @@ async fn audio_universal(
     let id = pharos_jellyfin_api::dto::parse_item_id(path.id_str())
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
     crate::api::jellyfin::require_item_access(&state, &user.0, id, "stream").await?;
-    let item = load_item(&state, &req, path.id_str()).await?;
+    let item = load_authorized(&state, &req, &user.0, path.id_str()).await?;
     let qs = req.query_string();
     let acceptable = parse_audio_codec_list(qs);
     let bitrate = parse_max_streaming_bitrate(qs);
@@ -459,7 +460,7 @@ async fn audio_universal(
         // Direct path — defer to the existing delivery (StartTimeTicks
         // + Range honoured by `deliver_stream`).
         record_audio_universal(id, None, "source_accepted", source_codec, &acceptable);
-        return deliver_stream(&state, &req, path.id_str()).await;
+        return deliver_stream(&state, &req, &user.0, path.id_str()).await;
     }
 
     // Remux. AAC is the lowest-common-denominator and always present
@@ -652,7 +653,7 @@ async fn authorize_media(
     state: &AppState,
     req: &HttpRequest,
     media_id: pharos_core::MediaId,
-) -> Result<(), actix_web::Error> {
+) -> Result<pharos_core::User, actix_web::Error> {
     // 1. Normal credential: its user's library policy applies (V187), and a
     //    scoped token (a cast TV's) reaches only the routes its scope allows.
     if let Some(token) = crate::api::jellyfin::auth_extractor::media_token(Some(state), req).await {
@@ -665,8 +666,8 @@ async fn authorize_media(
         )
         .await?
         {
-            return crate::api::jellyfin::require_item_access(state, &user, media_id, "stream")
-                .await;
+            crate::api::jellyfin::require_item_access(state, &user, media_id, "stream").await?;
+            return Ok(user);
         }
     }
     // 2. Capability token forwarded by a native app (tag == our ETag): a
@@ -674,7 +675,8 @@ async fn authorize_media(
     //    still see it (B256). A capability outlives neither.
     match super::play_capability::capability_user(state, req, media_id).await? {
         Some(user) => {
-            crate::api::jellyfin::require_item_access(state, &user, media_id, "stream").await
+            crate::api::jellyfin::require_item_access(state, &user, media_id, "stream").await?;
+            Ok(user)
         }
         None => Err(error::ErrorUnauthorized("missing token")),
     }
@@ -718,16 +720,16 @@ async fn stream_video(
 ) -> Result<HttpResponse, actix_web::Error> {
     let media_id = pharos_jellyfin_api::dto::parse_item_id(path.id_str())
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
-    authorize_media(&state, &req, media_id).await?;
+    let user = authorize_media(&state, &req, media_id).await?;
     // A `.webm` extension WITHOUT `Static=true` is a progressive transcode
     // request. jellyfin-web routes browsers whose MSE can't decode H.264
     // (e.g. some Firefox/Zen builds) here, since pharos's HLS surface only
     // emits H.264/mpegts. `Static=true` is direct-play → serve the file as-is.
     let ext = path.ext.as_deref().unwrap_or("");
     if ext.eq_ignore_ascii_case("webm") && !qs_flag(req.query_string(), "Static") {
-        return stream_transcoded_webm(&state, &req, path.id_str()).await;
+        return stream_transcoded_webm(&state, &req, &user, path.id_str()).await;
     }
-    deliver_stream(&state, &req, path.id_str()).await
+    deliver_stream(&state, &req, &user, path.id_str()).await
 }
 
 /// The 3D output of a progressive WebM stream: 2D only when the client asked
@@ -752,12 +754,13 @@ fn progressive_stereo_output(qs: &str) -> pharos_transcode::StereoOutput {
 async fn stream_transcoded_webm(
     state: &AppState,
     req: &HttpRequest,
+    user: &pharos_core::User,
     id_str: &str,
 ) -> Result<HttpResponse, actix_web::Error> {
     // Progressive playback is live too — keep the background backfill parked
     // (the segment handlers do this; this path was missing it).
     state.note_playback_activity();
-    let item = load_item(state, req, id_str).await?;
+    let item = load_authorized(state, req, user, id_str).await?;
     let qs = req.query_string();
     let start_ticks = parse_start_time_ticks(qs);
     // Cap the encode bitrate: VP9 realtime software encoding is CPU-heavy, so
@@ -909,8 +912,8 @@ async fn stream_audio(
     // stream_video/B75). Without this every music track 401'd and would not play.
     let media_id = pharos_jellyfin_api::dto::parse_item_id(path.id_str())
         .ok_or_else(|| error::ErrorBadRequest("invalid id"))?;
-    authorize_media(&state, &req, media_id).await?;
-    deliver_stream(&state, &req, path.id_str()).await
+    let user = authorize_media(&state, &req, media_id).await?;
+    deliver_stream(&state, &req, &user, path.id_str()).await
 }
 
 /// Cap for a single DirectPlay range response body.
@@ -1064,6 +1067,7 @@ fn capped_window(range_header: &str, total: u64, cap: u64) -> Option<super::seek
 async fn deliver_stream(
     state: &AppState,
     req: &HttpRequest,
+    user: &pharos_core::User,
     id_str: &str,
 ) -> Result<HttpResponse, actix_web::Error> {
     // Direct-play is live playback too. Stamp on entry so the bg_io regulator
@@ -1071,7 +1075,7 @@ async fn deliver_stream(
     // parked for the whole stream (V35) — B72's regulator-blind root.
     state.note_playback_activity();
     let clock = state.playback_activity.clone();
-    let item = load_item(state, req, id_str).await?;
+    let item = load_authorized(state, req, user, id_str).await?;
     let has_range = req.headers().contains_key(header::RANGE);
     let start_ticks = parse_start_time_ticks(req.query_string());
     let client = DirectPlayClient::of(req);
@@ -1426,6 +1430,22 @@ fn refuse_remote(item: &MediaItem) -> Option<actix_web::Error> {
     );
     metrics::counter!("pharos_source_unreadable_total", "reason" => "remote_source").increment(1);
     Some(error::ErrorNotFound("media source is not a local file"))
+}
+
+/// [`load_item`], judged again on the row it loaded (V1608): the bytes
+/// served are those of the row the viewer may see now, not the one the
+/// earlier [`authorize_media`] check read.
+async fn load_authorized(
+    state: &AppState,
+    req: &HttpRequest,
+    user: &pharos_core::User,
+    id_str: &str,
+) -> Result<MediaItem, actix_web::Error> {
+    let item = load_item(state, req, id_str).await?;
+    crate::services::access::check_loaded(state, user, &item, "stream")
+        .await
+        .map_err(crate::api::jellyfin::access_error)?;
+    Ok(item)
 }
 
 async fn load_item(
