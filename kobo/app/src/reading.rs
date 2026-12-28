@@ -2259,22 +2259,22 @@ impl Reading {
             self.moved_since_open = true;
         }
         let last = self.last_sent.as_ref().filter(|(sent, ..)| sent == id);
-        // Where the last send was, with no move since: nothing new. A move
-        // back there is a new reading, sent as any other (CR #1626).
-        if !moved && last.is_some_and(|(_, _, locator)| *locator == place.locator) {
-            // Back where the last send was: a place queued since (too soon
-            // to send) is no longer where the reader is, so this one
-            // replaces it rather than a flush sending that one later.
-            let user = self.user().to_owned();
-            let stale = self
-                .shelf
-                .places
-                .pending_for(&user)
-                .any(|pending| pending.id == id && pending.place.locator != place.locator);
-            if stale {
-                self.shelf.places.queue(&user, id, place);
+        // Where the last send was, with no move since and nothing of this
+        // book waiting to send: nothing new. A move back there is a new
+        // reading, and so is one kept since that last send and still
+        // waiting (too soon, or a close after it): both are sent as any
+        // other, at the time they were reached (CR #1626).
+        let user = self.user().to_owned();
+        if let Some((_, sent_at, locator)) = last {
+            // Waiting: kept here since that send, not the send itself
+            // still in flight (that one was reached by the time it went).
+            let waiting = self.shelf.places.pending_for(&user).any(|pending| {
+                pending.id == id
+                    && (pending.place.locator != *locator || pending.place.read_at > *sent_at)
+            });
+            if !moved && !waiting && *locator == place.locator {
+                return (moved, None);
             }
-            return (moved, None);
         }
         if unmoved && !self.moved_since_open {
             return (moved, None);
@@ -4164,6 +4164,32 @@ mod tests {
         let back = posts(&spawned(&mut context));
         assert_eq!(back.len(), 1, "the move back is sent");
         assert!(back[0].1.ends_with("\"ReadAt\":40000}"), "{}", back[0].1);
+    }
+
+    /// CR #1626 (5069792157): after a flush sent B, a move to B too soon
+    /// to send is kept, and the close with no move after it sends that
+    /// reading, at the time B was reached.
+    #[test]
+    fn a_move_to_the_place_a_flush_sent_is_sent_at_close() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        let b = here(&reading).0;
+        assert!(reading.view.reader_mut().expect("open").backward());
+        // As if a flush at 40 s sent B, read on another visit.
+        reading.last_sent = Some(("b1".to_owned(), 40_000, b.clone()));
+        turn(&mut reading, 1);
+        at(50_000);
+        reading.keep_place(&mut context);
+        assert!(
+            posts(&spawned(&mut context)).is_empty(),
+            "too soon after the flush"
+        );
+        at(90_000);
+        reading.close_book(&mut context);
+        let sent = posts(&spawned(&mut context));
+        assert_eq!(sent.len(), 1, "the close sends the move to B");
+        assert!(sent[0].1.contains(&b), "{}", sent[0].1);
+        assert!(sent[0].1.ends_with("\"ReadAt\":50000}"), "{}", sent[0].1);
     }
 
     /// CR #1626 (architecture): places to send never keep the books'
