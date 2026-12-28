@@ -1066,6 +1066,19 @@ impl SocketGoneCause {
 /// Returns the outage duration so a long one can also trigger a forced reseek
 /// (see [`FORCE_RESEEK_AFTER_OUTAGE_MS`]) — `None` when the member's socket
 /// was never marked gone (an ordinary re-add, not a reconnect).
+/// Whether a group message changes the persisted snapshot, so the actor
+/// writes it after handling. Liveness, clock and reactions never do: a burst
+/// of reactions (most of them throttled) must not queue snapshot upserts.
+fn persists(msg: &GroupMsg) -> bool {
+    !matches!(
+        msg,
+        GroupMsg::Snapshot { .. }
+            | GroupMsg::ObserveClock { .. }
+            | GroupMsg::MemberPing { .. }
+            | GroupMsg::React { .. }
+    )
+}
+
 fn record_socket_return(rec: &mut MemberRec) -> Option<f64> {
     let (since, cause) = rec.socket_gone_since.take()?;
     let outage_secs = since.elapsed().as_secs_f64();
@@ -3386,13 +3399,11 @@ impl GroupHandle {
                 tokio::select! {
                     maybe = rx.recv() => {
                         let Some(msg) = maybe else { break };
-                        // Snapshot/ObserveClock/MemberPing don't change persisted
-                        // state; skip a write for them (ObserveClock and the
-                        // KeepAlive-driven MemberPing are high-frequency).
-                        let mutates = !matches!(msg,
-                            GroupMsg::Snapshot { .. }
-                            | GroupMsg::ObserveClock { .. }
-                            | GroupMsg::MemberPing { .. });
+                        // Snapshot/ObserveClock/MemberPing/React don't change
+                        // persisted state; skip a write for them (ObserveClock
+                        // and the KeepAlive-driven MemberPing are high-frequency,
+                        // and a burst of reactions must not queue snapshots).
+                        let mutates = persists(&msg);
                         handle(&mut state, msg).await;
                         relist = mutates;
                         if mutates {
@@ -7031,6 +7042,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(next_held(&mut rx1).await, None);
+    }
+
+    #[test]
+    fn a_reaction_does_not_rewrite_the_persisted_snapshot() {
+        let react = GroupMsg::React {
+            sender: crate::messages::MemberId(uuid::Uuid::nil()),
+            reaction: crate::messages::Reaction::Laugh,
+        };
+        assert!(!persists(&react), "a reaction is not persisted state");
     }
 
     #[test]
