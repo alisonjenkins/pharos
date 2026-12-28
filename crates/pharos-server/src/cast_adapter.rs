@@ -183,6 +183,7 @@ pub fn intent_for(msg: &ServerMsg, clock: ClockPair) -> Option<GroupIntent> {
         | ServerMsg::Tracks { .. }
         | ServerMsg::MemberTracks { .. }
         | ServerMsg::NextHeld { .. }
+        | ServerMsg::Reacted { .. }
         | ServerMsg::StateUpdate { .. }
         | ServerMsg::Error { .. }
         | ServerMsg::NotInGroup
