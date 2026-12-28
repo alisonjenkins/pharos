@@ -152,6 +152,9 @@ struct SyncRun {
     /// Keys a delete of failed for: kept in the record, so the copies still
     /// on pharos are deleted next time and never pulled back.
     held_back: BTreeSet<String>,
+    /// The notes that did not land, by annotation id, mark key and note
+    /// fingerprint: owed by that copy if another took the note.
+    missed: Vec<(u64, String, u32)>,
     /// The shelf write that holds the marks this sync took here, when it
     /// took any: the record waits for it to land.
     awaits: Option<u64>,
@@ -2697,6 +2700,7 @@ impl Reading {
             in_flight: None,
             after: Record::new(&account.user_id),
             held_back: BTreeSet::new(),
+            missed: Vec::new(),
             awaits: None,
             tally: Tally::default(),
             trouble: None,
@@ -2929,6 +2933,7 @@ impl Reading {
             return;
         };
         run.awaits = write;
+        run.after.pending.clone_from(&plan.owed);
         let was = |key: &str| record.as_ref().and_then(|r| r.keys.get(key)).copied();
         for mark in &plan.agreed {
             run.after
@@ -2978,6 +2983,7 @@ impl Reading {
         run.tally.foreign = listed.foreign();
         run.tally.refused += plan.refused;
         run.tally.conflicts = plan.conflicts;
+        run.tally.kept_apart = plan.kept_apart;
         if plan.refused > 0 {
             run.trouble = Some(format!(
                 "{} marks over pharos's {} per book",
@@ -3008,8 +3014,10 @@ impl Reading {
             }
         }
         for (id, mark) in &plan.push_notes {
+            // Unless the first copy holds the note already, the record
+            // keeps what it had until some copy takes it.
             if let Some(print) = was(&mark.key()) {
-                run.after.keys.insert(mark.key(), print);
+                run.after.keys.entry(mark.key()).or_insert(print);
             }
             run.steps.push_back(SyncStep::Note(*id, mark.clone()));
         }
@@ -3066,13 +3074,21 @@ impl Reading {
     }
 
     /// A step that did not land: a delete's key stays in the record, so
-    /// the copy still on pharos is deleted next time, never pulled back.
+    /// the copy still on pharos is deleted next time, never pulled back; a
+    /// note is noted as missed by its copy.
     fn hold_back(run: &mut SyncRun, step: &SyncStep) {
-        if let SyncStep::Delete(_, key, print) = step {
-            run.held_back.insert(key.clone());
-            if let Some(print) = print {
-                run.after.keys.insert(key.clone(), *print);
+        match step {
+            SyncStep::Delete(_, key, print) => {
+                run.held_back.insert(key.clone());
+                if let Some(print) = print {
+                    run.after.keys.insert(key.clone(), *print);
+                }
             }
+            SyncStep::Note(id, mark) => {
+                run.missed
+                    .push((*id, mark.key(), sync::fingerprint(mark.note())));
+            }
+            SyncStep::Add(_) => {}
         }
     }
 
@@ -3177,6 +3193,14 @@ impl Reading {
                 run.after
                     .keys
                     .insert(mark.key(), sync::fingerprint(mark.note()));
+                if let SyncStep::Note(id, _) = &step {
+                    if let Some(owed) = run.after.pending.get_mut(&mark.key()) {
+                        owed.remove(id);
+                        if owed.is_empty() {
+                            run.after.pending.remove(&mark.key());
+                        }
+                    }
+                }
                 run.tally.pushed += 1;
             }
             (SyncStep::Delete(_, key, _), TaskOutcome::Completed(_)) => {
@@ -3210,6 +3234,7 @@ impl Reading {
                 SyncStep::Add(mark) | SyncStep::Note(_, mark),
                 TaskOutcome::Failed(TaskError::NotFound),
             ) => {
+                Self::hold_back(run, &step);
                 run.tally.refused += 1;
                 run.trouble = Some(format!("pharos refused mark {}", mark.key()));
             }
@@ -3239,9 +3264,26 @@ impl Reading {
     /// once the marks it took here are on the shelf, logs the line, and starts the
     /// one asked for meanwhile.
     fn sync_end(&mut self, context: &mut Context, outcome: sync::Outcome, reason: &str) {
-        let Some(run) = self.sync.take() else {
+        let Some(mut run) = self.sync.take() else {
             return;
         };
+        // A note some copy took is owed by the ones that missed it. One no
+        // copy took leaves the record's fingerprint behind, so it is still
+        // an edit made here.
+        // It is owed with the note it held when it missed: a later edit
+        // there ends the debt rather than being overwritten (V1589).
+        for (id, key, print) in std::mem::take(&mut run.missed) {
+            let held_then = run
+                .listed
+                .as_ref()
+                .and_then(|listed| listed.held.iter().find_map(|held| held.prints.get(&id)))
+                .copied();
+            if let (true, Some(held_then)) =
+                (run.after.keys.get(&key) == Some(&print), held_then)
+            {
+                run.after.pending.entry(key).or_default().insert(id, held_then);
+            }
+        }
         let listed = run.listed.is_some() && run.record_in;
         // A skipped sync compared nothing, so it has no record to give: the
         // one kept before, or waiting to be, stays. An empty one in its
