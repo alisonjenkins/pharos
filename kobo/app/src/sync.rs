@@ -180,10 +180,15 @@ pub struct Held {
     /// with it, and edited with it.
     pub copies: Vec<u64>,
     /// The copies whose note is not the first's (one edited elsewhere, or an
-    /// edit that reached only some): set to this reader's note when the
-    /// first agrees with it, so the copies never drift apart and none holds
-    /// an old note to come first once another is deleted.
+    /// edit that reached only some). The owner may have written that note on
+    /// purpose, so it is rewritten only by a note changed on this reader
+    /// since the last sync, or when it still owes one
+    /// ([`Record::pending`]).
     pub stale: Vec<u64>,
+    /// The fingerprint of the note each id holds, first copy included, so
+    /// a retry can tell whether a copy still holds what it held when it
+    /// missed a note.
+    pub prints: BTreeMap<u64, u32>,
 }
 
 impl Held {
@@ -229,6 +234,7 @@ impl Listed {
             match held.iter_mut().find(|h| h.mark.key() == mark.key()) {
                 Some(first) => {
                     first.copies.push(*id);
+                    first.prints.insert(*id, fingerprint(mark.note()));
                     if first.mark.note() != mark.note() {
                         first.stale.push(*id);
                     }
@@ -238,6 +244,7 @@ impl Listed {
                     mark: mark.clone(),
                     copies: Vec::new(),
                     stale: Vec::new(),
+                    prints: BTreeMap::from([(*id, fingerprint(mark.note()))]),
                 }),
             }
         }
@@ -324,11 +331,18 @@ pub fn fingerprint(note: &str) -> u32 {
 }
 
 /// What was on both sides after the last sync of one book, for one account:
-/// each mark's key and its note's fingerprint.
+/// each mark's key and its note's fingerprint, and the copies a note sent
+/// from here has not reached.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Record {
     pub user: String,
     pub keys: BTreeMap<String, u32>,
+    /// By mark key, the pharos ids that still owe the mark's note (another
+    /// copy took it and they did not), each with the fingerprint of the
+    /// note it held then. Each is sent this reader's note until it takes
+    /// it, pharos no longer lists it, or it holds another note than that
+    /// one: an edit made there since, which a retry must not overwrite.
+    pub pending: BTreeMap<String, BTreeMap<u64, u32>>,
 }
 
 impl Record {
@@ -337,14 +351,25 @@ impl Record {
         Self {
             user: user.to_owned(),
             keys: BTreeMap::new(),
+            pending: BTreeMap::new(),
         }
     }
 
+    /// `v1 <user>`, a line `<key> <fingerprint>` per mark, then a line
+    /// `owes/<key>/<id> <fingerprint>` per copy still owing a note, with the
+    /// note it held then. An owed line has the shape of a mark's line, under
+    /// a key no mark has, so an older app (rolled back to) still reads the
+    /// record, keeps its baseline, and passes the line by.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut text = format!("v1 {}\n", self.user);
         for (key, print) in &self.keys {
             text.push_str(&format!("{key} {print:08x}\n"));
+        }
+        for (key, ids) in &self.pending {
+            for (id, print) in ids {
+                text.push_str(&format!("{OWES}{key}/{id} {print:08x}\n"));
+            }
         }
         text.into_bytes()
     }
@@ -359,8 +384,17 @@ impl Record {
             return None;
         }
         let mut record = Self::new(user);
-        for line in lines.take(MAX_MARKS) {
+        for line in lines.take(MAX_MARKS + SERVER_CAP) {
             let (key, print) = line.split_once(' ')?;
+            if let Some(owes) = key.strip_prefix(OWES) {
+                let (key, id) = owes.rsplit_once('/')?;
+                record
+                    .pending
+                    .entry(key.to_owned())
+                    .or_default()
+                    .insert(id.parse().ok()?, u32::from_str_radix(print, 16).ok()?);
+                continue;
+            }
             record
                 .keys
                 .insert(key.to_owned(), u32::from_str_radix(print, 16).ok()?);
@@ -368,6 +402,10 @@ impl Record {
         Some(record)
     }
 }
+
+/// The prefix of a record line naming a copy that owes a note. No mark's
+/// key starts with it.
+const OWES: &str = "owes/";
 
 /// The store key of `book`'s record, when its id makes one.
 #[must_use]
@@ -397,6 +435,12 @@ pub struct Plan {
     pub agreed: Vec<Mark>,
     /// Notes changed on both sides: this reader's note wins.
     pub conflicts: usize,
+    /// Copies with a note other than the first's that this sync leaves as
+    /// they are, since no edit made here says to rewrite them.
+    pub kept_apart: usize,
+    /// The record's pending copies that pharos still lists without this
+    /// reader's note: still owed until a send of it lands.
+    pub owed: BTreeMap<String, BTreeMap<u64, u32>>,
 }
 
 /// Compares `device` and `listed` against `record` (`None` when this book was
@@ -411,19 +455,66 @@ pub fn plan(device: &[Mark], listed: &Listed, record: Option<&Record>) -> Plan {
         match (there.get(key), was(key)) {
             (Some(held), last) => {
                 let (mine, theirs) = (mark.note(), held.mark.note());
+                // Whether the record shows the note was changed here: only
+                // then may a copy with its own note be rewritten.
+                let edited = last.is_some_and(|last| last != fingerprint(mine));
+                // Owed while listed with the note it held when it missed
+                // ours: one holding another has been edited there since,
+                // and is no longer owed (V1589).
+                let mut owed: BTreeMap<u64, u32> = record
+                    .and_then(|record| record.pending.get(key))
+                    .map(|ids| {
+                        ids.iter()
+                            .filter(|(id, print)| held.prints.get(id) == Some(print))
+                            .map(|(id, print)| (*id, *print))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let send = |id: u64| (id, (*mark).clone());
                 if mine == theirs {
                     plan.agreed.push((*mark).clone());
-                    plan.push_notes
-                        .extend(held.stale.iter().map(|id| (*id, (*mark).clone())));
+                    // A copy that agrees with the first has the note.
+                    owed.retain(|id, _| held.stale.contains(id));
+                    // Edited here, and the first copy has it already, or
+                    // owed: an edit that has not yet reached the others.
+                    for id in &held.stale {
+                        if edited || owed.contains_key(id) {
+                            plan.push_notes.push(send(*id));
+                        } else {
+                            plan.kept_apart += 1;
+                        }
+                    }
+                } else if !edited && owed.contains_key(&held.id) {
+                    // The first copy never took the note sent: what it
+                    // holds is the old one, not a change to pull.
+                    plan.push_notes.extend(owed.keys().copied().map(send));
+                    // A copy with its own note that owes nothing is left
+                    // as it is, and counted so.
+                    plan.kept_apart += held
+                        .stale
+                        .iter()
+                        .filter(|id| !owed.contains_key(id))
+                        .count();
                 } else if last == Some(fingerprint(mine)) {
                     plan.pull_notes.push(held.mark.clone());
+                    plan.kept_apart += held
+                        .stale
+                        .iter()
+                        .filter(|id| !owed.contains_key(id))
+                        .count();
                 } else {
                     if last != Some(fingerprint(theirs)) {
                         plan.conflicts += 1;
                     }
-                    // Every copy, so none keeps the old note.
+                    // Every copy, so none keeps the old note; with no record
+                    // to show an edit, not the ones with their own.
+                    let apart = |id: &u64| !edited && held.stale.contains(id);
+                    plan.kept_apart += held.ids().filter(apart).count();
                     plan.push_notes
-                        .extend(held.ids().map(|id| (id, (*mark).clone())));
+                        .extend(held.ids().filter(|id| !apart(id)).map(send));
+                }
+                if !owed.is_empty() {
+                    plan.owed.insert(key.clone(), owed);
                 }
             }
             (None, Some(_)) => plan.remove_here.push((*mark).clone()),
@@ -657,6 +748,8 @@ pub struct Tally {
     pub failed: usize,
     pub foreign: usize,
     pub conflicts: usize,
+    /// Copies on pharos left with a note of their own.
+    pub kept_apart: usize,
 }
 
 /// The log line of one sync: the book, when it ran, the counts, the outcome
@@ -672,7 +765,7 @@ pub fn log_line(
     format!(
         "pharos: annotation sync book={book} trigger={} outcome={} pushed={} pulled={} \
          removed={} removed_here={} removed_there={} refused={} failed={} foreign={} \
-         conflicts={} reason={reason}",
+         conflicts={} kept_apart={} reason={reason}",
         trigger.label(),
         outcome.label(),
         tally.pushed,
@@ -684,6 +777,7 @@ pub fn log_line(
         tally.failed,
         tally.foreign,
         tally.conflicts,
+        tally.kept_apart,
     )
 }
 
@@ -700,11 +794,13 @@ mod tests {
     }
 
     fn held(id: u64, mark: Mark) -> Held {
+        let print = fingerprint(mark.note());
         Held {
             id,
             mark,
             copies: Vec::new(),
             stale: Vec::new(),
+            prints: BTreeMap::from([(id, print)]),
         }
     }
 
@@ -769,6 +865,7 @@ mod tests {
         let got = parse_list(list).unwrap_or_default();
         let mut first = held(1, Mark::Bookmark(5));
         first.copies.push(3);
+        first.prints.insert(3, fingerprint(""));
         assert_eq!(got.held, vec![first, held(4, range((1, 0), (1, 4), "n"))]);
         assert_eq!(
             (got.total, got.foreign()),
@@ -895,25 +992,51 @@ mod tests {
     }
 
     /// A note changed here goes to every copy pharos holds of the mark, and
-    /// a copy left with another note is set to this reader's, so a stale
-    /// copy never comes first, once another is deleted, to be pulled over
-    /// the newer note.
+    /// still does when the first copy took it and another has not yet.
     #[test]
-    fn a_note_goes_to_every_copy_and_a_stale_copy_is_set_straight() {
+    fn a_note_edited_here_goes_to_every_copy() {
         let before = range((1, 0), (1, 5), "old");
         let mine = range((1, 0), (1, 5), "mine");
         let listed = Listed::from_entries(&[(9, Some(before.clone())), (12, Some(before.clone()))]);
         let p = plan(&[mine.clone()], &listed, Some(&record(&[&before])));
         assert_eq!(p.push_notes, vec![(9, mine.clone()), (12, mine.clone())]);
 
-        // Copy 12 kept the old note when 9 took this reader's.
+        // Copy 12 kept the old note when 9 took this reader's, and the
+        // record still holds the old one.
         let listed = Listed::from_entries(&[(9, Some(mine.clone())), (12, Some(before.clone()))]);
         assert_eq!(listed.held[0].stale, vec![12]);
-        let p = plan(&[mine.clone()], &listed, Some(&record(&[&mine])));
+        let p = plan(&[mine.clone()], &listed, Some(&record(&[&before])));
         assert_eq!(
-            (p.agreed, p.push_notes),
-            (vec![mine.clone()], vec![(12, mine)])
+            (p.agreed, p.push_notes, p.kept_apart),
+            (vec![mine.clone()], vec![(12, mine)], 0)
         );
+    }
+
+    /// V1589: another row with the same range and its own note is the
+    /// owner's to keep: with no edit here nothing rewrites it.
+    #[test]
+    fn a_copy_with_its_own_note_is_left_alone_without_an_edit_here() {
+        let mine = range((1, 0), (1, 5), "mine");
+        let other = range((1, 0), (1, 5), "written elsewhere");
+        let listed = Listed::from_entries(&[(9, Some(mine.clone())), (12, Some(other.clone()))]);
+        for last in [Some(record(&[&mine])), None] {
+            let p = plan(&[mine.clone()], &listed, last.as_ref());
+            assert_eq!((p.push_notes, p.kept_apart), (vec![], 1), "{last:?}");
+        }
+        // The first row changed elsewhere: it is pulled, the other kept.
+        let p = plan(
+            &[other.clone()],
+            &Listed::from_entries(&[(9, Some(mine.clone())), (12, Some(other.clone()))]),
+            Some(&record(&[&other])),
+        );
+        assert_eq!(
+            (p.pull_notes, p.push_notes, p.kept_apart),
+            (vec![mine.clone()], vec![], 1)
+        );
+        // Never synced: this reader's note wins the first row only.
+        let new = range((1, 0), (1, 5), "never synced");
+        let p = plan(&[new.clone()], &listed, None);
+        assert_eq!((p.push_notes, p.kept_apart), (vec![(9, new)], 1));
     }
 
     #[test]
@@ -1019,6 +1142,126 @@ mod tests {
     }
 
     #[test]
+    fn a_record_written_without_pending_copies_still_loads() {
+        let old = b"v1 u1\nb:4 811c9dc5\nr:1.0-1.2 0000abcd\n";
+        let loaded = Record::decode(old, "u1").expect("the old format");
+        assert_eq!(loaded.keys.get("r:1.0-1.2"), Some(&0xabcd));
+        assert_eq!(loaded.keys.len(), 2);
+        assert!(loaded.pending.is_empty());
+        assert_eq!(loaded.encode(), old);
+
+        let mut owing = loaded;
+        owing.pending.insert(
+            "r:1.0-1.2".to_owned(),
+            BTreeMap::from([(9, 0xabcd), (12, 1)]),
+        );
+        assert_eq!(Record::decode(&owing.encode(), "u1"), Some(owing));
+    }
+
+    /// V1589: a record with owed copies still reads as a mark baseline
+    /// under the rules of an app from before owed copies (each line after
+    /// the account a key and an eight-digit fingerprint), so a rollback
+    /// keeps the baseline and no deleted mark comes back.
+    #[test]
+    fn a_record_with_owed_copies_reads_in_an_older_app() {
+        fn older_decode(bytes: &[u8], user: &str) -> Option<BTreeMap<String, u32>> {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let mut lines = text.lines();
+            if lines.next()? != format!("v1 {user}") {
+                return None;
+            }
+            let mut keys = BTreeMap::new();
+            for line in lines {
+                let (key, print) = line.split_once(' ')?;
+                keys.insert(key.to_owned(), u32::from_str_radix(print, 16).ok()?);
+            }
+            Some(keys)
+        }
+        let mine = range((1, 0), (1, 5), "mine");
+        let mut last = record(&[&mine, &Mark::Bookmark(4)]);
+        last.pending
+            .insert(mine.key(), BTreeMap::from([(12, fingerprint("old"))]));
+        let older = older_decode(&last.encode(), "u1").expect("an older app reads it");
+        for (key, print) in &last.keys {
+            assert_eq!(older.get(key), Some(print));
+        }
+        // The owed line is a key no mark has: an older plan passes it by.
+        let owed_keys: Vec<_> = older
+            .keys()
+            .filter(|k| !last.keys.contains_key(*k))
+            .collect();
+        assert_eq!(owed_keys.len(), 1);
+        assert!(owed_keys[0].starts_with(OWES), "{owed_keys:?}");
+        assert_eq!(Record::decode(&last.encode(), "u1"), Some(last));
+    }
+
+    /// V1589: a copy that owes a note but was edited there since (by
+    /// another reader on the account) holds a note it did not hold when it
+    /// missed ours: it is not owed, and its note is not overwritten.
+    #[test]
+    fn an_owed_copy_edited_there_since_is_left_alone() {
+        let mine = range((1, 0), (1, 5), "mine");
+        let mut last = record(&[&mine]);
+        last.pending
+            .insert(mine.key(), BTreeMap::from([(12, fingerprint("old"))]));
+        let listed = Listed::from_entries(&[
+            (9, Some(mine.clone())),
+            (12, Some(range((1, 0), (1, 5), "edited there"))),
+        ]);
+        let p = plan(&[mine.clone()], &listed, Some(&last));
+        assert!(p.push_notes.is_empty(), "{:?}", p.push_notes);
+        assert!(p.owed.is_empty());
+        assert_eq!(p.kept_apart, 1);
+
+        // The first copy still owes ours and another was edited there: the
+        // first is sent it again, the other left alone and counted.
+        let mut first_owes = record(&[&mine]);
+        first_owes
+            .pending
+            .insert(mine.key(), BTreeMap::from([(9, fingerprint("old"))]));
+        let listed_first = Listed::from_entries(&[
+            (9, Some(range((1, 0), (1, 5), "old"))),
+            (12, Some(range((1, 0), (1, 5), "edited elsewhere"))),
+        ]);
+        let p = plan(&[mine.clone()], &listed_first, Some(&first_owes));
+        assert_eq!(p.push_notes, vec![(9, mine.clone())]);
+        assert_eq!(p.kept_apart, 1, "the copy left alone is not counted");
+
+        // Still holding the note it held then, it is sent ours again.
+        let listed = Listed::from_entries(&[
+            (9, Some(mine.clone())),
+            (12, Some(range((1, 0), (1, 5), "old"))),
+        ]);
+        let p = plan(&[mine.clone()], &listed, Some(&last));
+        assert_eq!(p.push_notes, vec![(12, mine)]);
+    }
+
+    /// V1589: a copy is owed only while pharos lists it without the note.
+    #[test]
+    fn a_pending_copy_is_dropped_once_gone_or_holding_the_note() {
+        let mine = range((1, 0), (1, 5), "mine");
+        let other = range((1, 0), (1, 5), "written elsewhere");
+        let mut last = record(&[&mine]);
+        last.pending.insert(
+            mine.key(),
+            BTreeMap::from([12, 15, 99].map(|id| (id, fingerprint(other.note())))),
+        );
+        // 12 holds the note, 15 does not, 99 is gone; 20 was never owed.
+        let listed = Listed::from_entries(&[
+            (9, Some(mine.clone())),
+            (12, Some(mine.clone())),
+            (15, Some(other.clone())),
+            (20, Some(other)),
+        ]);
+        let p = plan(&[mine.clone()], &listed, Some(&last));
+        assert_eq!(
+            p.owed.get(&mine.key()),
+            Some(&BTreeMap::from([(15, fingerprint("written elsewhere"))]))
+        );
+        assert_eq!((p.push_notes, p.kept_apart), (vec![(15, mine)], 1));
+    }
+
+    #[test]
     fn the_log_line_counts_and_never_quotes() {
         let tally = Tally {
             pushed: 2,
@@ -1029,6 +1272,7 @@ mod tests {
             failed: 0,
             foreign: 5,
             conflicts: 0,
+            kept_apart: 2,
         };
         assert_eq!(
             log_line(
@@ -1040,7 +1284,7 @@ mod tests {
             ),
             "pharos: annotation sync book=b1 trigger=leave outcome=partial pushed=2 pulled=1 \
              removed=4 removed_here=1 removed_there=3 refused=1 failed=0 foreign=5 \
-             conflicts=0 reason=refused=1 by pharos"
+             conflicts=0 kept_apart=2 reason=refused=1 by pharos"
         );
         let labels: Vec<_> = Outcome::ALL.iter().map(|o| o.label()).collect();
         assert_eq!(
