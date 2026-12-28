@@ -256,7 +256,9 @@ pub struct Reading {
     opened_place: Option<(String, String)>,
     /// The open book's place when last kept: its id and place. A keep
     /// anywhere else is a move, and only a move is a newer reading.
-    kept_place: Option<(String, String)>,
+    /// With when it was reached, which a send of it carries as `ReadAt`
+    /// however much later it goes (CR #1626).
+    kept_place: Option<(String, String, u64)>,
     /// Places on their way to Pharos, with the book each is for.
     reports: Vec<(TaskId, String, Place)>,
     /// The ask for the open book's place on Pharos.
@@ -2201,13 +2203,20 @@ impl Reading {
             reader.can_go_forward(),
             false,
         );
-        let place = Place::new(place_sync::locator(reader.memory()), fraction, now);
-        let moved = self
+        let mut place = Place::new(place_sync::locator(reader.memory()), fraction, now);
+        let kept = self
             .kept_place
             .as_ref()
-            .is_none_or(|(kept, locator)| kept != id || *locator != place.locator);
-        if moved {
-            self.kept_place = Some((id.to_owned(), place.locator.clone()));
+            .filter(|(kept, locator, _)| kept == id && *locator == place.locator);
+        let moved = kept.is_none();
+        if let Some(&(_, _, reached)) = kept {
+            // Still where it was reached: a reading of then, not of now,
+            // so a later send cannot pass an older place off as newer.
+            if reached > 0 {
+                place.read_at = reached;
+            }
+        } else {
+            self.kept_place = Some((id.to_owned(), place.locator.clone(), now));
         }
         let last = self.last_sent.as_ref().filter(|(sent, ..)| sent == id);
         if last.is_some_and(|(_, _, locator)| *locator == place.locator) {
@@ -2296,11 +2305,18 @@ impl Reading {
             .filter(|pending| !self.throttled(&pending.id, now))
             .cloned()
             .collect();
+        let open = self.current.as_ref().map(|book| book.id.clone());
         for pending in waiting {
+            let locator = pending.place.locator.clone();
             if self.reports.len() >= MAX_SENDING
                 || !self.post_place(context, &pending.id, pending.place)
             {
                 break;
+            }
+            // The open book's place went: the throttle and the turn-back
+            // check count from this send (CR #1626).
+            if open.as_deref() == Some(pending.id.as_str()) {
+                self.last_sent = Some((pending.id, now, locator));
             }
         }
     }
@@ -2358,7 +2374,16 @@ impl Reading {
             .view
             .reader()
             .map(|reader| (id.clone(), place_sync::locator(reader.memory())));
-        self.kept_place.clone_from(&self.opened_place);
+        let user = self.user().to_owned();
+        let reached = self
+            .shelf
+            .places
+            .note(&user, &id)
+            .map_or(0, |note| note.saved_at);
+        self.kept_place = self
+            .opened_place
+            .clone()
+            .map(|(book, locator)| (book, locator, reached));
         if self.account.is_none() {
             return;
         }
@@ -3632,7 +3657,8 @@ mod tests {
         assert!(last[0]
             .1
             .contains(&format!("\"Fraction\":{}", four_places(number, count))));
-        assert!(last[0].1.ends_with("\"ReadAt\":21000}"));
+        // As read when that page was reached (20 s), not at the close.
+        assert!(last[0].1.ends_with("\"ReadAt\":20000}"), "{}", last[0].1);
         // A later turn after thirty seconds is sent without closing.
         let (mut reading, mut context) = open_book();
         turn(&mut reading, 1);
@@ -3907,6 +3933,73 @@ mod tests {
         let sent = posts(&spawned(&mut context));
         assert_eq!(sent.len(), 1);
         assert_eq!(locator(&sent[0].1), locator(&a));
+    }
+
+    /// CR #1626 (5069124679): a place queued too soon to send and sent at
+    /// a close with no turn since carries when it was reached, not the
+    /// close.
+    #[test]
+    fn a_close_without_a_turn_sends_the_place_as_read_when_reached() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let first = posts(&spawned(&mut context));
+        done(&mut reading, &mut context, first[0].0, stored());
+        turn(&mut reading, 3);
+        at(12_000);
+        reading.keep_place(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty(), "B too soon");
+        at(25_000);
+        reading.close_book(&mut context);
+        let sent = posts(&spawned(&mut context));
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.ends_with("\"ReadAt\":12000}"), "{}", sent[0].1);
+    }
+
+    /// CR #1626 (5069124683): a flush that sends the open book's place
+    /// counts as its last send, so a move after it is neither throttled
+    /// by an older send nor taken for a turn back to it.
+    #[test]
+    fn a_flush_of_the_open_book_counts_as_its_last_send() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let first = posts(&spawned(&mut context));
+        let a = first[0].1.clone();
+        done(
+            &mut reading,
+            &mut context,
+            first[0].0,
+            TaskOutcome::Failed(TaskError::Offline),
+        );
+        turn(&mut reading, 3);
+        at(12_000);
+        reading.keep_place(&mut context);
+        let _ = spawned(&mut context);
+        at(40_000);
+        reading.flush(&mut context);
+        let flushed = posts(&spawned(&mut context));
+        assert_eq!(flushed.len(), 1);
+        done(&mut reading, &mut context, flushed[0].0, stored());
+        assert!(reading.shelf.places.pending_for("u1").next().is_none());
+        // Back to A: not where the last send (B, by flush) was, so it is
+        // a move to send, not a turn back to the place sent.
+        let reader = reading.view.reader_mut().expect("open");
+        for _ in 0..3 {
+            reader.backward();
+        }
+        at(45_000);
+        reading.keep_place(&mut context);
+        assert!(
+            posts(&spawned(&mut context)).is_empty(),
+            "within 30 s of the flush"
+        );
+        let locator = |body: &str| body.split('"').nth(3).map(str::to_owned);
+        let queued: Vec<_> = reading.shelf.places.pending_for("u1").cloned().collect();
+        assert_eq!(queued.len(), 1, "A is kept to send");
+        assert_eq!(Some(queued[0].place.locator.clone()), locator(&a));
     }
 
     #[test]
