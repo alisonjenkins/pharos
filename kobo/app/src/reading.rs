@@ -2211,6 +2211,18 @@ impl Reading {
         }
         let last = self.last_sent.as_ref().filter(|(sent, ..)| sent == id);
         if last.is_some_and(|(_, _, locator)| *locator == place.locator) {
+            // Back where the last send was: a place queued since (too soon
+            // to send) is no longer where the reader is, so this one
+            // replaces it rather than a flush sending that one later.
+            let user = self.user().to_owned();
+            let stale = self
+                .shelf
+                .places
+                .pending_for(&user)
+                .any(|pending| pending.id == id && pending.place.locator != place.locator);
+            if stale {
+                self.shelf.places.queue(&user, id, place);
+            }
             return (moved, None);
         }
         let unmoved = self
@@ -3278,10 +3290,12 @@ impl Reading {
                 .as_ref()
                 .and_then(|listed| listed.held.iter().find_map(|held| held.prints.get(&id)))
                 .copied();
-            if let (true, Some(held_then)) =
-                (run.after.keys.get(&key) == Some(&print), held_then)
-            {
-                run.after.pending.entry(key).or_default().insert(id, held_then);
+            if let (true, Some(held_then)) = (run.after.keys.get(&key) == Some(&print), held_then) {
+                run.after
+                    .pending
+                    .entry(key)
+                    .or_default()
+                    .insert(id, held_then);
             }
         }
         let listed = run.listed.is_some() && run.record_in;
@@ -3856,6 +3870,43 @@ mod tests {
         let sent = posts(&spawned(&mut context));
         assert_eq!(sent.len(), 1);
         assert!(sent[0].1.ends_with("\"ReadAt\":12000}"), "{}", sent[0].1);
+    }
+
+    /// CR #1626 (5068866717): A sent, B too soon to send and queued, then
+    /// back to A: the queue holds A again, so no flush sends stale B.
+    #[test]
+    fn a_turn_back_to_the_place_sent_replaces_the_one_queued() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let first = posts(&spawned(&mut context));
+        let a = first[0].1.clone();
+        done(&mut reading, &mut context, first[0].0, stored());
+        turn(&mut reading, 3);
+        at(12_000);
+        reading.keep_place(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty(), "B too soon");
+        assert_eq!(reading.shelf.places.pending_for("u1").count(), 1);
+        let reader = reading.view.reader_mut().expect("open");
+        for _ in 0..3 {
+            reader.backward();
+        }
+        at(20_000);
+        reading.keep_place(&mut context);
+        let queued: Vec<_> = reading.shelf.places.pending_for("u1").cloned().collect();
+        assert_eq!(queued.len(), 1);
+        let locator = |body: &str| body.split('"').nth(3).map(str::to_owned);
+        assert_eq!(
+            Some(queued[0].place.locator.clone()),
+            locator(&a),
+            "A, not B"
+        );
+        at(40_000);
+        reading.flush(&mut context);
+        let sent = posts(&spawned(&mut context));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(locator(&sent[0].1), locator(&a));
     }
 
     #[test]
