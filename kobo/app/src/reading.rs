@@ -1113,8 +1113,33 @@ impl Reading {
     /// Writes the book list record. The number of the write that will hold
     /// the shelf as it is now; `None` when it is not written.
     fn save(&mut self, context: &mut Context) -> Option<u64> {
-        if self.load != Load::Ready || !self.shelf.fits() {
+        if self.load != Load::Ready {
             return None;
+        }
+        if !self.shelf.fits() {
+            // The places to send share the record with the shelf: they go
+            // first, oldest first, so they never keep the books' memories
+            // from being written (CR #1626).
+            let mut dropped = 0usize;
+            while !self.shelf.fits() && self.shelf.places.drop_oldest() {
+                dropped += 1;
+            }
+            let fits = self.shelf.fits();
+            context.log(
+                LogLevel::Warn,
+                format!(
+                    "pharos: book list record over its limit dropped={dropped} \
+                     outcome={} reason=places to send and notes go before the books",
+                    if fits { "written" } else { "not_written" }
+                ),
+            );
+            if !fits {
+                self.say(
+                    BannerLevel::Error,
+                    "Your place in your books was not saved. Free some space on the reader.",
+                );
+                return None;
+            }
         }
         if self.write.is_some() {
             self.dirty = true;
@@ -2234,7 +2259,9 @@ impl Reading {
             self.moved_since_open = true;
         }
         let last = self.last_sent.as_ref().filter(|(sent, ..)| sent == id);
-        if last.is_some_and(|(_, _, locator)| *locator == place.locator) {
+        // Where the last send was, with no move since: nothing new. A move
+        // back there is a new reading, sent as any other (CR #1626).
+        if !moved && last.is_some_and(|(_, _, locator)| *locator == place.locator) {
             // Back where the last send was: a place queued since (too soon
             // to send) is no longer where the reader is, so this one
             // replaces it rather than a flush sending that one later.
@@ -4112,6 +4139,71 @@ mod tests {
         let sent = posts(&spawned(&mut context));
         assert_eq!(sent.len(), 1, "back at A is sent");
         assert!(!sent[0].1.contains(&b));
+    }
+
+    /// CR #1626 (5069712063): a real move back to where the last send was
+    /// is a new reading: it is kept and sent, not dropped as unchanged.
+    #[test]
+    fn a_move_back_to_the_place_last_sent_is_sent_again() {
+        let (mut reading, mut context) = open_book();
+        turn(&mut reading, 1);
+        at(2_000);
+        reading.keep_place(&mut context);
+        let first = posts(&spawned(&mut context));
+        assert_eq!(first.len(), 1);
+        done(&mut reading, &mut context, first[0].0, stored());
+        // On, too soon to send: kept to send later.
+        turn(&mut reading, 1);
+        at(10_000);
+        reading.keep_place(&mut context);
+        assert!(posts(&spawned(&mut context)).is_empty());
+        // Back where the first send was, after the wait: a new reading.
+        assert!(reading.view.reader_mut().expect("open").backward());
+        at(40_000);
+        reading.keep_place(&mut context);
+        let back = posts(&spawned(&mut context));
+        assert_eq!(back.len(), 1, "the move back is sent");
+        assert!(back[0].1.ends_with("\"ReadAt\":40000}"), "{}", back[0].1);
+    }
+
+    /// CR #1626 (architecture): places to send never keep the books'
+    /// memories from being written; they go first, and the drop is logged.
+    #[test]
+    fn places_to_send_give_way_to_the_books_in_a_full_record() {
+        let (mut reading, mut context) = open_book();
+        for n in 0..11 {
+            assert!(reading.shelf.insert(Saved {
+                id: format!("x{n}"),
+                file: format!("book-x{n}.txt"),
+                size: 1,
+                memory: "m".repeat(16_000),
+                owner: "u1".to_owned(),
+                aside: String::new(),
+            }));
+        }
+        for n in 0..64 {
+            let place = Place::new(format!("kobo1:{n}:{}", "9".repeat(240)), 0.5, n);
+            reading.shelf.places.queue("u1", &format!("y{n}"), place);
+        }
+        assert!(!reading.shelf.fits(), "the places push it over");
+        let writes = reading.writes;
+        let _ = context.take_commands();
+        assert!(reading.save(&mut context).is_some(), "the shelf is written");
+        assert_eq!(reading.writes, writes + 1);
+        assert!(reading.shelf.fits());
+        assert!(
+            reading.shelf.places.pending.len() < 64,
+            "the oldest places went"
+        );
+        assert!(
+            reading.shelf.get("x10").is_some(),
+            "every book's memory stays"
+        );
+        let logged = context.take_commands().into_iter().any(|c| {
+            matches!(c, Command::Log { message, .. }
+                if message.starts_with("pharos: book list record over its limit dropped="))
+        });
+        assert!(logged);
     }
 
     #[test]

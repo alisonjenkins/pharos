@@ -207,7 +207,24 @@ impl Ledger {
 
     /// `user`'s places waiting to be sent, oldest first.
     pub fn pending_for<'a>(&'a self, user: &'a str) -> impl Iterator<Item = &'a Pending> {
-        self.pending.iter().filter(move |pending| pending.user == user)
+        self.pending
+            .iter()
+            .filter(move |pending| pending.user == user)
+    }
+
+    /// Forgets the oldest note, else the oldest place to send: what goes
+    /// first when the record they share with the shelf is over its limit.
+    /// `false` when there was nothing to forget.
+    pub fn drop_oldest(&mut self) -> bool {
+        if !self.notes.is_empty() {
+            self.notes.remove(0);
+            return true;
+        }
+        if !self.pending.is_empty() {
+            self.pending.remove(0);
+            return true;
+        }
+        false
     }
 
     #[must_use]
@@ -431,7 +448,8 @@ mod tests {
         let back = Ledger::from_value(&ledger.to_value());
         assert_eq!(back, ledger);
         assert_eq!(
-            back.note("u", "b69").map(|note| (note.saved_at, note.answered)),
+            back.note("u", "b69")
+                .map(|note| (note.saved_at, note.answered)),
             Some((9, 4))
         );
         assert!(back
