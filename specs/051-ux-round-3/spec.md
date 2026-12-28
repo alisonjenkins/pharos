@@ -319,7 +319,9 @@ Signal: `pharos_guest_pass_total{outcome}` and an audit line per pass
 minted, used, refused and expired; for FR-903 the existing
 `pharos_item_access_denied_total{reason="parental_rating"}` (a refused
 read by id; listings are narrowed in the query) and
-`pharos_live_tv_access_denied_total{reason="unrated_blocked"}`;
+`pharos_live_tv_access_denied_total{reason="unrated_blocked"}`; for FR-906
+`pharos_scan_extra_total{kind}`, `pharos_extras_backfill_total{verdict}`,
+`pharos_extras_listed_total{outcome}` and the access reason `owner_hidden`;
 `ui_action` for the rest.
 
 Still open: **[ALISON]** FR-403, a touch gesture for the tile menu.
