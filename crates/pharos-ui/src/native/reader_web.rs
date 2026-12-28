@@ -660,7 +660,12 @@ impl Core {
                 }
                 // Another reader's kind of place (a Kobo's): its share of the book.
                 Some(Place::Fraction(f)) => {
-                    view.go_to_fraction(f).await.map_err(|e| e.to_string())?
+                    let mine = view.opens().wrapping_add(1);
+                    view.go_to_fraction(f).await.map_err(|e| e.to_string())?;
+                    // A later open took over: as `go_to_saved`.
+                    if view.opens() != mine {
+                        return Ok(false);
+                    }
                 }
                 None => return Err(format!("{} is not an EPUB place", place.locator)),
             },
