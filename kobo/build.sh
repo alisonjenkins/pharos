@@ -16,8 +16,10 @@
 # With zig and neither variable set, the script writes the same wrappers
 # default.nix uses. glibc's armhf gcc does not link bundled SQLite.
 # PHAROS_KOBO_SERVER sets the server the app talks to when nothing else was
-# chosen on the reader. Set it empty to build a Kobo that asks for the address
-# (no server is compiled in); unset keeps the owner's default.
+# chosen on the reader. No address lives in the repo: unset, the first line of
+# ${XDG_CONFIG_HOME:-~/.config}/pharos/server is used when that file exists,
+# else no server is compiled in and the Kobo asks for the address. Empty means
+# none.
 set -euo pipefail
 
 setup=false
@@ -48,7 +50,11 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="${KOBO_COBALT_DIR:-$here/.cobalt}"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
-export PHAROS_KOBO_SERVER="${PHAROS_KOBO_SERVER-https://prototype.aliflix.alison-jenkins.com}"
+server_file=${XDG_CONFIG_HOME:-$HOME/.config}/pharos/server
+if [ -z "${PHAROS_KOBO_SERVER+set}" ] && [ -f "$server_file" ]; then
+  PHAROS_KOBO_SERVER=$(head -n 1 "$server_file" | tr -d '[:space:]')
+fi
+export PHAROS_KOBO_SERVER="${PHAROS_KOBO_SERVER-}"
 
 if [ ! -d "$work/.git" ]; then
   git init --quiet "$work"
@@ -95,7 +101,7 @@ cargo build --locked -p kobo-cli
 # cargo honours a CARGO_TARGET_DIR set by the caller; look for the CLI there.
 kobo_bin="${CARGO_TARGET_DIR:-$work/target}/debug/kobo"
 "$kobo_bin" package --out "$work/KoboRoot.tgz"
-echo "built $work/KoboRoot.tgz for $PHAROS_KOBO_SERVER"
+echo "built $work/KoboRoot.tgz for ${PHAROS_KOBO_SERVER:-no server (the Kobo asks for one)}"
 
 if [ "$setup" = true ]; then
   # --source installs the tree just built, never an official release, and
