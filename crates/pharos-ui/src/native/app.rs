@@ -3286,6 +3286,8 @@ fn NativeApp(route: Route) -> Element {
         };
     }
     let phase = machine.read().phase().clone();
+    // Only the phone and TV apps choose their server (FR-901).
+    let chooses_server = platform::current_server().is_some();
     match phase {
         Phase::Connecting | Phase::Ready => {
             let m = machine.read();
@@ -3297,6 +3299,7 @@ fn NativeApp(route: Route) -> Element {
                         title: "Waiting for the server…",
                         detail: format!("{why} Trying again in {} s.", m.delay_ms().div_ceil(1000)),
                         action: None,
+                        after: chooses_server.then(|| rsx! { ServerChangeOffer {} }),
                     }
                 },
                 None => rsx! {
@@ -3321,6 +3324,7 @@ fn NativeApp(route: Route) -> Element {
                 title: "Cannot connect",
                 detail,
                 action: Some(("Try again".to_string(), EventHandler::new(move |_| machine.write().apply(Event::Retry)))),
+                after: chooses_server.then(|| rsx! { ServerChangeOffer {} }),
             }
         },
         Phase::ServerAddress { error } => rsx! {
@@ -3358,12 +3362,17 @@ fn NativeApp(route: Route) -> Element {
                         machine.write().apply(Event::SignInAnswered(reply));
                     });
                 },
-                after: platform::offers_quick_connect().then(|| rsx! {
-                    QuickConnectSignIn {
-                        on_signed_in: move |reply: SignInReply| {
-                            note_sign_in_made_here(&reply);
-                            machine.write().apply(Event::SignInAnswered(reply));
-                        },
+                after: (platform::offers_quick_connect() || chooses_server).then(|| rsx! {
+                    if platform::offers_quick_connect() {
+                        QuickConnectSignIn {
+                            on_signed_in: move |reply: SignInReply| {
+                                note_sign_in_made_here(&reply);
+                                machine.write().apply(Event::SignInAnswered(reply));
+                            },
+                        }
+                    }
+                    if chooses_server {
+                        ServerChangeOffer {}
                     }
                 }),
             }
@@ -4887,6 +4896,69 @@ fn ServerSettings() -> Element {
                 p { class: "pharos-error", role: "alert", "{e}" }
             }
         }
+    }
+}
+
+/// FR-901 — Change server before any session: on the waiting, cannot-connect
+/// and sign-in screens, so a mistyped address (one that answers, or one that
+/// never does) is put right without clearing the app's data (CodeRabbit
+/// 5080808551). After asking, as in Settings: this device's sign-in and
+/// downloads go, and the app closes to open on the address screen.
+#[component]
+fn ServerChangeOffer() -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut asking = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    let server = platform::current_server().unwrap_or_default();
+    let change = move |_| {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        let mut machine = ctx.machine;
+        spawn(async move {
+            // Returns only when the change could not be made.
+            let failed = change_server_before_session().await;
+            platform::warn(&format!(
+                "pharos: server change verdict=stopped where=before_session reason={failed}"
+            ));
+            busy.set(false);
+            asking.set(false);
+            machine.write().server_change_failed(failed);
+        });
+    };
+    rsx! {
+        section { class: "pharos-server-change", aria_label: "Server",
+            if asking() {
+                p { role: "alert",
+                    "Changing server removes this device's sign-in and everything downloaded from {server}. Pharos then closes; open it again to enter the new address."
+                }
+                div { class: "pharos-actions",
+                    button { class: "pharos-button pharos-button-danger", disabled: busy(), onclick: change, "Change server" }
+                    button { class: "pharos-button pharos-button-quiet", onclick: move |_| asking.set(false), "Keep this server" }
+                }
+            } else {
+                button { class: "pharos-button pharos-button-quiet", onclick: move |_| asking.set(true), "Change server…" }
+            }
+        }
+    }
+}
+
+/// The server change with no session to sign out of: the device token goes
+/// first (it must not reach the next server), then the downloads, then the
+/// change is marked and the app closes. Returns why, when it could not.
+async fn change_server_before_session() -> String {
+    let reply = platform::sign_out().await;
+    if !server_change_may_go(&reply) {
+        return "this device still holds the sign-in".into();
+    }
+    report::forget();
+    forget_kept_books("server-change").await;
+    offline_video::forget_user();
+    super::offline_device::forget_catalogue();
+    match platform::change_server() {
+        Ok(()) => "the app did not close".into(),
+        Err(e) => e,
     }
 }
 
@@ -13573,10 +13645,13 @@ mod tests {
     }
 
     /// The Android apps' page has no origin of its own, so their invite
-    /// points at the server: a link someone else can open (B1579).
+    /// points at the server: a link someone else can open (B1579). The
+    /// server is the stored one (V1609): a build may name none.
     #[test]
     fn an_invite_from_the_android_apps_is_a_whole_address() {
-        let url = invite_url(&crate::native::tv_page::server_base(None), "g1");
+        let base = crate::native::tv_page::server_base(Some("https://pharos.example"));
+        assert_eq!(base.as_deref(), Some("https://pharos.example"));
+        let url = invite_url(base.as_deref().unwrap_or_default(), "g1");
         assert!(url.starts_with("https://"), "{url}");
         assert!(url.ends_with("/ui/together/g1"), "{url}");
     }
