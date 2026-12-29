@@ -24,6 +24,14 @@ pub struct AppEnv {
     ui: Coroutine<Ui>,
 }
 
+impl AppEnv {
+    /// An env whose screen updates go to `ui`: the guest page's own, apart
+    /// from the app's (FR-902).
+    pub fn new(ui: Coroutine<Ui>) -> Self {
+        Self { ui }
+    }
+}
+
 impl Env for AppEnv {
     fn now_ms(&self) -> i64 {
         platform::unix_ms()
