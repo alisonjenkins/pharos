@@ -739,3 +739,77 @@ async fn seed_raw(store: &SqliteStore) {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
+
+/// 5079662440: `guest_passes` is not copied, so neither are the guest
+/// token families (a pass's root and the guest's child). Carried alone, a
+/// child would count as one of its minter's sessions on the new backend
+/// with no pass row for the sweeper to end it by. The count check reads
+/// through the same filter, so the migration still succeeds.
+#[tokio::test]
+async fn guest_token_families_stay_behind_with_their_passes() {
+    use pharos_core::{GuestPassId, TokenScope};
+    let Ok(pg_url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP guest_token_families_stay_behind_with_their_passes: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let sqlite = SqliteStore::connect("sqlite::memory:").await.unwrap();
+    let minter = user_record("minter", false);
+    let uid = minter.id;
+    UserStore::create(&sqlite, minter).await.unwrap();
+    let login = TokenStore::issue(&sqlite, uid, "phone").await.unwrap();
+    let scope = TokenScope::Guest {
+        pass: GuestPassId::new(),
+    };
+    let root = sqlite
+        .issue_with_ttl(uid, "guest-root", 3600, scope)
+        .await
+        .unwrap();
+    sqlite
+        .issue_child_with_ttl(uid, "guest-device", 3600, scope, &root.id)
+        .await
+        .unwrap();
+
+    let target = fresh_target_db_named(&pg_url, "pharos_migrate_guest_tokens").await;
+    let postgres = PostgresStore::connect(&target).await.unwrap();
+    let report = pharos_store_sqlx::migrate::migrate_sqlite_to_postgres(&sqlite, &postgres)
+        .await
+        .unwrap();
+    let copied = report
+        .tables
+        .iter()
+        .find(|(t, _)| t == "auth_tokens")
+        .map(|(_, n)| *n);
+    assert_eq!(copied, Some(1), "only the login token is copied");
+    let left: Vec<(Option<String>,)> = sqlx::query_as("SELECT scope FROM auth_tokens")
+        .fetch_all(postgres.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, vec![(None,)]);
+    assert!(TokenStore::resolve(&postgres, login.0.expose())
+        .await
+        .is_ok());
+    assert_eq!(
+        TokenStore::count_sessions_excluding_device(&postgres, uid, "laptop")
+            .await
+            .unwrap(),
+        1,
+        "the guest child no longer counts against the minter"
+    );
+}
+
+async fn fresh_target_db_named(pg_url: &str, db: &str) -> String {
+    use sqlx::Connection;
+    let (base, _shared_db) = pg_url.rsplit_once('/').expect("postgres url has a db path");
+    let mut admin = sqlx::postgres::PgConnection::connect(&format!("{base}/postgres"))
+        .await
+        .expect("connect postgres maintenance db");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {db}")))
+        .execute(&mut admin)
+        .await
+        .expect("drop stale target db");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))
+        .execute(&mut admin)
+        .await
+        .expect("create target db");
+    format!("{base}/{db}")
+}
