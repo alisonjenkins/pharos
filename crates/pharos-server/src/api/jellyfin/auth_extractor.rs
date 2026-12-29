@@ -57,6 +57,8 @@ pub(crate) fn note_header_credential(req: &HttpRequest) {
 struct RouteKey {
     method: String,
     pattern: Option<String>,
+    /// The route's `{id}`, which a guest token's item check reads.
+    item: Option<String>,
 }
 
 impl RouteKey {
@@ -64,6 +66,7 @@ impl RouteKey {
         Self {
             method: req.method().as_str().to_string(),
             pattern: req.match_pattern(),
+            item: req.match_info().get("id").map(str::to_owned),
         }
     }
 }
@@ -174,6 +177,39 @@ pub const MEDIA_ALLOWLIST: &[AllowedRoute] = &[
     },
 ];
 
+/// The routes a guest token may call (ADR-0173 T4): negotiating playback
+/// of, streaming, and loading the art of an item, and the public server
+/// info. Every route here but the last names an item `{id}`, and a guest
+/// request is refused unless that item is in its group's queue at that
+/// moment ([`admit_scope`]). Deny by default: no browsing, search, item
+/// metadata, user data, downloads, SyncPlay over the Jellyfin API, sessions
+/// or admin. The group itself is reached over the native API (its join,
+/// state and leave). Playback reporting (`/sessions/playing*`) is left out
+/// on purpose: it writes the token's user's progress, which for a guest is
+/// the minter's.
+pub const GUEST_ALLOWLIST: &[AllowedRoute] = &[
+    AllowedRoute {
+        methods: &["GET", "POST"],
+        pattern: PatternMatch::Exact("/items/{id}/playbackinfo"),
+    },
+    AllowedRoute {
+        methods: GET,
+        pattern: PatternMatch::Prefix("/videos/{id}/"),
+    },
+    AllowedRoute {
+        methods: GET,
+        pattern: PatternMatch::Prefix("/audio/{id}/"),
+    },
+    AllowedRoute {
+        methods: GET,
+        pattern: PatternMatch::Prefix("/items/{id}/images/"),
+    },
+    AllowedRoute {
+        methods: GET,
+        pattern: PatternMatch::Exact("/system/info/public"),
+    },
+];
+
 /// Whether a token of `scope` may call `method` on the route `pattern`
 /// matched. An unmatched route (`None`) is never permitted to a restricted
 /// scope.
@@ -182,6 +218,7 @@ pub fn scope_permits(scope: TokenScope, method: &str, pattern: Option<&str>) -> 
         TokenScope::Full => return true,
         TokenScope::Playback => PLAYBACK_ALLOWLIST,
         TokenScope::Media => MEDIA_ALLOWLIST,
+        TokenScope::Guest { .. } => GUEST_ALLOWLIST,
     };
     pattern.is_some_and(|pattern| {
         allowlist.iter().any(|r| {
@@ -223,6 +260,102 @@ pub(crate) fn scope_refusal(
     )))
 }
 
+/// Why [`admit_scope`] turned a live token away.
+#[derive(Debug)]
+pub(crate) enum ScopeDenied {
+    /// The scope does not reach the route, or (a guest) the item: a 403,
+    /// already counted under `pharos_token_scope_refused_total{scope}`.
+    Forbidden(actix_web::Error),
+    /// A guest token whose pass no longer checks out, or a store that could
+    /// not say: answered as the token refusal it is.
+    Token(TokenRefusal),
+}
+
+impl ScopeDenied {
+    pub(crate) fn into_error(self) -> actix_web::Error {
+        match self {
+            ScopeDenied::Forbidden(e) => e,
+            ScopeDenied::Token(refusal) => auth_failure(refusal),
+        }
+    }
+}
+
+/// Counts and logs a guest request refused for its item, and answers it 403.
+fn guest_item_refusal(
+    guest: &crate::services::guest_pass::GuestCaller,
+    method: &str,
+    pattern: &str,
+    item: Option<&str>,
+    reason: &'static str,
+) -> ScopeDenied {
+    let scope = TokenScope::Guest { pass: guest.pass };
+    metrics::counter!("pharos_token_scope_refused_total", "scope" => scope.label()).increment(1);
+    tracing::warn!(
+        scope = scope.label(),
+        method,
+        route = pattern,
+        item_id = item.unwrap_or("<none>"),
+        pass_id = %guest.pass,
+        group_id = %guest.group_id,
+        reason,
+        "guest token may not have this item; answering 403"
+    );
+    ScopeDenied::Forbidden(ErrorForbidden(format!(
+        "guest token may not call {method} {pattern} for this item"
+    )))
+}
+
+/// The scope check every credential check that honours a token makes, after
+/// the token resolved: [`scope_refusal`] on the route, then for a guest token
+/// (ADR-0173) its pass, and the route's item `{id}` in the guest's group's
+/// queue at this moment (T4, T5). Answers the user the request acts as: the
+/// token's user, or for a guest the minter labelled "<name> (guest)", so the
+/// route's own item check is the minter's (T6).
+pub(crate) async fn admit_scope(
+    state: &AppState,
+    user: User,
+    scope: TokenScope,
+    method: &str,
+    pattern: Option<&str>,
+    item: Option<&str>,
+) -> Result<User, ScopeDenied> {
+    if let Some(refused) = scope_refusal(scope, user.id, method, pattern) {
+        return Err(ScopeDenied::Forbidden(refused));
+    }
+    let Some(pass) = scope.guest_pass() else {
+        return Ok(user);
+    };
+    let guest = crate::services::guest_pass::guest_caller(state, user, pass)
+        .await
+        .map_err(ScopeDenied::Token)?;
+    let pattern = pattern.unwrap_or("<unmatched>");
+    if pattern.contains("{id}") {
+        let Some(item) = item else {
+            return Err(guest_item_refusal(&guest, method, pattern, None, "no item"));
+        };
+        use crate::services::guest_pass::ItemRefusal;
+        match crate::services::guest_pass::check_queued_item(state, &guest, item).await {
+            Ok(()) => {}
+            Err(ItemRefusal::NotQueued) => {
+                return Err(guest_item_refusal(
+                    &guest,
+                    method,
+                    pattern,
+                    Some(item),
+                    "not in the group's queue",
+                ))
+            }
+            Err(ItemRefusal::GroupGone) => {
+                return Err(ScopeDenied::Token(TokenRefusal::InvalidToken))
+            }
+            Err(ItemRefusal::Unavailable(detail)) => {
+                return Err(ScopeDenied::Token(TokenRefusal::Unavailable(detail)))
+            }
+        }
+    }
+    Ok(guest.user)
+}
+
 /// Token to [`User`]: the one place a request is accepted or turned away, so
 /// every rejection is counted with its reason. A missing token costs no
 /// database call; a token the store does not know costs exactly one.
@@ -239,10 +372,16 @@ async fn authenticate(
     let (user, scope) = crate::services::auth::scoped_user_for_token(&state.stores, &token)
         .await
         .map_err(auth_failure)?;
-    if let Some(refused) = scope_refusal(scope, user.id, &route.method, route.pattern.as_deref()) {
-        return Err(refused);
-    }
-    Ok(user)
+    admit_scope(
+        &state,
+        user,
+        scope,
+        &route.method,
+        route.pattern.as_deref(),
+        route.item.as_deref(),
+    )
+    .await
+    .map_err(ScopeDenied::into_error)
 }
 
 fn count_rejection(reason: &'static str) {
