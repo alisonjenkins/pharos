@@ -28,7 +28,7 @@ pub use auth::{
     AccessSchedule, AdminCensus, AuthBackend, AuthError, AuthResult, AuthToken, FailedLogins,
     IssuedToken, Keep, ResolvedToken, Revoked, SessionRecord, TokenId, TokenRecord, TokenScope,
     TokenSelector, TokenStore, User, UserId, UserPolicy, UserRecord, UserStore,
-    API_KEY_DEVICE_PREFIX,
+    API_KEY_DEVICE_PREFIX, GUEST_SCOPE_PREFIX,
 };
 pub use client_ids::{ClientDeviceId, PlaySessionId};
 pub use ensemble::ensemble_cast;

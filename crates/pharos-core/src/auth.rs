@@ -416,7 +416,7 @@ pub enum TokenScope {
 
 /// The `scope` column's prefix for a [`TokenScope::Guest`] token; the pass
 /// id follows it.
-const GUEST_SCOPE_PREFIX: &str = "guest:";
+pub const GUEST_SCOPE_PREFIX: &str = "guest:";
 
 impl TokenScope {
     /// Stable string for logs and metrics labels.
@@ -594,6 +594,14 @@ pub trait TokenStore: Send + Sync {
         &self,
         id: &str,
     ) -> impl std::future::Future<Output = AuthResult<UserId>> + Send;
+
+    /// [`resolve_token_id`](Self::resolve_token_id), with the scope the
+    /// token was issued with: what a record holding only the id (a play
+    /// session's holder) needs to apply that scope's limits.
+    fn resolve_scoped_token_id(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = AuthResult<ResolvedToken>> + Send;
 
     /// The `device_id` a live token was issued to, or `None` for an unknown or
     /// expired token. Lets a request that cannot carry a device id itself (a

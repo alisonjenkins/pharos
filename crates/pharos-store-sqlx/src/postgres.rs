@@ -4523,6 +4523,26 @@ impl TokenStore for PostgresStore {
         self.user_for_token_hash(id).await
     }
 
+    #[tracing::instrument(skip(self, id))]
+    async fn resolve_scoped_token_id(&self, id: &str) -> AuthResult<ResolvedToken> {
+        let row: Option<(Vec<u8>, Option<String>)> = sqlx::query_as(
+            "SELECT user_id, scope FROM auth_tokens \
+             WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > $2)",
+        )
+        .bind(id)
+        .bind(now_unix_secs())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let (bytes, scope) = row.ok_or(AuthError::InvalidToken)?;
+        let uuid =
+            Uuid::from_slice(&bytes).map_err(|e| AuthError::Backend(format!("bad uuid: {e}")))?;
+        Ok(ResolvedToken {
+            user: UserId(uuid),
+            scope: TokenScope::from_stored(scope.as_deref())?,
+        })
+    }
+
     #[tracing::instrument(skip(self, token))]
     async fn device_for_token(&self, token: &str) -> AuthResult<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
@@ -4718,7 +4738,8 @@ impl TokenStore for PostgresStore {
     ) -> AuthResult<u32> {
         let (n,): (i64,) = sqlx::query_as(
             "SELECT COUNT(DISTINCT device_id) FROM auth_tokens \
-             WHERE user_id = $1 AND (scope IS NULL OR scope = $2) AND parent_hash IS NULL \
+             WHERE user_id = $1 AND (((scope IS NULL OR scope = $2) AND parent_hash IS NULL) \
+                  OR (scope LIKE 'guest:%' AND parent_hash IS NOT NULL)) \
              AND (expires_at IS NULL OR expires_at > $3) \
              AND substr(device_id, 1, length($4)) <> $4 AND device_id <> $5",
         )

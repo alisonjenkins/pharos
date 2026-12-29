@@ -87,6 +87,10 @@ pub const NOT_COPIED: &[(&str, &str)] = &[
     ),
     ("sqlite_sequence", "SQLite's own AUTOINCREMENT bookkeeping"),
     (
+        "guest_passes",
+        "one evening's passes for live groups, which a migration's restart ends; their guest tokens stay behind too (copied_rows)",
+    ),
+    (
         "language_codes",
         "the postgres migration seeds the same rows",
     ),
@@ -103,6 +107,29 @@ pub const NOT_COPIED: &[(&str, &str)] = &[
     ("media_fts_docsize", "SQLite full-text index shadow table"),
     ("media_fts_idx", "SQLite full-text index shadow table"),
 ];
+
+/// Rows a copied table leaves behind on purpose, as a `WHERE` clause over the
+/// SQLite table; the count check reads through the same clause.
+///
+/// Guest tokens (a pass's root and the guest's child) go with
+/// `guest_passes`, which is not copied: carried alone, a child would still
+/// count as one of its minter's sessions on the new backend, with no pass
+/// row for the sweeper to end it by, until it expired.
+fn copied_rows(table: &str) -> Option<String> {
+    match table {
+        "auth_tokens" => Some(format!(
+            "scope IS NULL OR scope NOT LIKE '{}%'",
+            pharos_core::GUEST_SCOPE_PREFIX
+        )),
+        _ => None,
+    }
+}
+
+fn where_clause(table: &str) -> String {
+    copied_rows(table)
+        .map(|w| format!(" WHERE {w}"))
+        .unwrap_or_default()
+}
 
 /// Copy every table in [`COPIED_TABLES`] from `src` (SQLite) into `dst`
 /// (Postgres). `dst` must be an empty database: the postgres schema
@@ -292,7 +319,8 @@ async fn copy_table(
     let cols = columns(sp, tx, table).await?;
     let list = quoted(&cols);
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {list} FROM \"{table}\""
+        "SELECT {list} FROM \"{table}\"{}",
+        where_clause(table)
     )))
     .fetch_all(sp)
     .await
@@ -365,11 +393,13 @@ async fn verify_counts(
     tables: &[(String, u64)],
 ) -> Result<(), StoreError> {
     for (table, _) in tables {
-        let (sqlite_count,): (i64,) =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-                .fetch_one(sp)
-                .await
-                .map_err(StoreError::Sqlx)?;
+        let (sqlite_count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table}{}",
+            where_clause(table)
+        )))
+        .fetch_one(sp)
+        .await
+        .map_err(StoreError::Sqlx)?;
         let (pg_count,): (i64,) =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
                 .fetch_one(dp)
