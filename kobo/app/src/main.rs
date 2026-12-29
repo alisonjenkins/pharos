@@ -46,8 +46,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ACCOUNT_KEY: &str = "account";
 /// The server the owner typed, kept in the app's store.
 const SERVER_KEY: &str = "server";
+/// [`SERVER_KEY`]'s value while a server change waits for an address: the
+/// next start asks, and never falls back to the build's server.
+const ASK_SERVER: &str = "ask";
 /// What opens the address field, and the button that uses the build's server.
 const TYPE_SERVER: &str = "type-server";
+const EDIT_SERVER: &str = "edit-server";
 const USE_BUILD_SERVER: &str = "use-build-server";
 const HOME_MENU: &str = "home-menu";
 const POLL_SECONDS: u32 = 3;
@@ -92,6 +96,8 @@ enum View {
     /// Asking whether to change server, which signs out and forgets the
     /// downloads.
     ConfirmServer,
+    /// Changing server: waiting for the reader's storage.
+    ChangingServer,
     /// Asking for, or showing, a Quick Connect code.
     SignIn {
         code: Option<String>,
@@ -107,6 +113,34 @@ enum View {
     Player,
     Problem(String),
 }
+
+/// A server change under way (FR-901). Each step waits for the reader's
+/// storage to confirm the last, so a restart never pairs a saved account
+/// with a server it was not signed in to (review findings 5080808564,
+/// 5080808572). Nothing is removed until the change itself is saved: a
+/// restart part way through asks for an address again, and keeping one
+/// takes up the cleanup where it stopped (review finding 5081309925).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Change {
+    /// Saving the change: the account cleared and the server marked as
+    /// asked for. Nothing is removed yet.
+    Marking { account: bool, server: bool },
+    /// Keeping a chosen server: reading the download index first, so the
+    /// books of whatever server came before go, with their sync records
+    /// (review findings 5080808577, 5081309921).
+    Index { server: String },
+    /// Waiting for the emptied download index to be kept.
+    Emptying { server: String, write: u64 },
+    /// The account cleared again, then the address saved.
+    Committing { server: String, account: bool },
+}
+
+/// Why a chosen server was not kept when the download index could not be
+/// read: its books cannot be told apart, so they cannot be removed, and
+/// they are not left for the next server to judge (review finding
+/// 5081309930).
+const INDEX_UNREADABLE: &str =
+    "Your downloaded books could not be read, so they could not be removed. The server was not changed.";
 
 /// What a network task was for.
 #[derive(Clone, Debug)]
@@ -215,6 +249,8 @@ struct Pharos {
     server_known: bool,
     /// The address field.
     entry: TextEntry,
+    /// A server change, or a chosen server's commit, waiting on the store.
+    changing: Option<Change>,
     account: Option<Account>,
     tasks: Vec<(TaskId, Work)>,
     /// The sections, once pharos has said which libraries there are.
@@ -273,6 +309,7 @@ impl Default for Pharos {
             server: None,
             server_known: false,
             entry: TextEntry::new().address().opened_by(TYPE_SERVER),
+            changing: None,
             account: None,
             tasks: Vec::new(),
             sections: None,
@@ -333,7 +370,13 @@ impl Pharos {
         self.track(context, task, work);
     }
 
-    fn post(&mut self, context: &mut Context, url: String, body: String, work: Work) {
+    fn post(
+        &mut self,
+        context: &mut Context,
+        url: String,
+        body: String,
+        work: Work,
+    ) -> Option<TaskId> {
         let task = context.spawn(Task::Post {
             url,
             body,
@@ -343,6 +386,7 @@ impl Pharos {
             max_bytes: MAX_JSON,
         });
         self.track(context, task, work);
+        task
     }
 
     fn sleep(&mut self, context: &mut Context, seconds: u32, work: Work) -> Option<TaskId> {
@@ -376,11 +420,7 @@ impl Pharos {
         match api::server_address(text) {
             Ok(server) => {
                 context.log(LogLevel::Info, "pharos: server address taken");
-                context
-                    .store()
-                    .save(SERVER_KEY, server.clone().into_bytes());
-                self.use_server(server);
-                self.sign_in(context);
+                self.commit_server(context, server);
             }
             Err(reason) => {
                 context.log(
@@ -395,11 +435,154 @@ impl Pharos {
         }
     }
 
+    /// Keeps `server` as the one chosen. The downloads of whatever server
+    /// came before go first (a legacy reader's too, review finding
+    /// 5081309921), once the store has kept the emptied index; then the
+    /// saved account, and only once the store confirms that is the address
+    /// saved, so no account is ever read against a server it did not sign
+    /// in to (review finding 5080808564: a legacy reader can hold an
+    /// account with no server).
+    fn commit_server(&mut self, context: &mut Context, server: String) {
+        self.entry.close();
+        self.view = View::ChangingServer;
+        // An index that could not be read is read again: a try after the
+        // reader's storage recovers goes on without a restart (review
+        // finding 5081772515), and a second failure holds the change again.
+        let reread = self.reading.reload_blocked_index(context);
+        if self.reading.index_settled() && !reread {
+            self.index_read_for(context, server);
+            return;
+        }
+        self.changing = Some(Change::Index { server });
+        self.reading.load_index(context);
+        self.show(context);
+    }
+
+    /// The download index read for keeping `server`: its books go, or the
+    /// change holds on the address screen when it could not be read.
+    fn index_read_for(&mut self, context: &mut Context, server: String) {
+        match self.reading.forget_downloads(context) {
+            reading::Forgot::Writing(write) => {
+                self.changing = Some(Change::Emptying { server, write });
+            }
+            forgot @ (reading::Forgot::Unreadable | reading::Forgot::Unwritable) => {
+                context.log(
+                    LogLevel::Warn,
+                    format!("pharos: server change held outcome={forgot:?} step=downloads"),
+                );
+                self.changing = None;
+                self.view = View::Address {
+                    problem: Some(INDEX_UNREADABLE),
+                };
+            }
+        }
+        self.show(context);
+    }
+
+    /// The store's answer to the emptied download index; `false` when no
+    /// change waits on it.
+    fn index_emptied(&mut self, context: &mut Context, result: &StoreResult) -> bool {
+        let Some(Change::Emptying { server, write }) = self.changing.clone() else {
+            return false;
+        };
+        let saved = matches!(result, StoreResult::Saved { .. });
+        context.log(
+            LogLevel::Info,
+            format!(
+                "pharos: server change step key={} saved={saved} write={write}",
+                books::KEY
+            ),
+        );
+        if self.reading.write_landed(write) {
+            self.changing = Some(Change::Committing {
+                server,
+                account: false,
+            });
+            context.store().save(ACCOUNT_KEY, Vec::new());
+        } else if !saved {
+            self.changing = None;
+            self.view = View::Address {
+                problem: Some("The reader could not remove the old server's books. Try again."),
+            };
+        }
+        self.show(context);
+        true
+    }
+
+    /// A store answer to a step of [`Change`]; `false` when none waits on it.
+    fn change_saved(&mut self, context: &mut Context, key: &str, result: &StoreResult) -> bool {
+        if key != ACCOUNT_KEY && key != SERVER_KEY {
+            return false;
+        }
+        let Some(change) = self.changing.clone() else {
+            return false;
+        };
+        let saved = matches!(result, StoreResult::Saved { .. });
+        context.log(
+            LogLevel::Info,
+            format!("pharos: server change step key={key} saved={saved} result={result:?}"),
+        );
+        match change {
+            Change::Index { .. } | Change::Emptying { .. } => return false,
+            Change::Marking { .. } if !saved => {
+                self.changing = None;
+                self.problem(
+                    "The server was not changed: the reader could not save it. Try again.",
+                );
+            }
+            Change::Marking { account, server } => {
+                let (account, server) =
+                    (account || key == ACCOUNT_KEY, server || key == SERVER_KEY);
+                if account && server {
+                    self.changing = None;
+                    self.server = None;
+                    self.reading.set_server("");
+                    context.log(LogLevel::Info, "pharos: server change cleared, asking");
+                    self.ask_server(context, None);
+                    return true;
+                }
+                self.changing = Some(Change::Marking { account, server });
+            }
+            Change::Committing { .. } if !saved => {
+                self.changing = None;
+                self.view = View::Address {
+                    problem: Some("The reader could not keep the address. Try again."),
+                };
+            }
+            Change::Committing { server, .. } if key == ACCOUNT_KEY => {
+                context
+                    .store()
+                    .save(SERVER_KEY, server.clone().into_bytes());
+                self.changing = Some(Change::Committing {
+                    server,
+                    account: true,
+                });
+            }
+            Change::Committing { server, account } => {
+                if !account {
+                    return true;
+                }
+                self.changing = None;
+                self.use_server(server);
+                self.sign_in(context);
+            }
+        }
+        self.show(context);
+        true
+    }
+
     /// What follows once the saved server, if any, has been read.
     fn server_read(&mut self, context: &mut Context, saved: Option<&[u8]>) {
-        let saved = saved
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|text| api::server_address(text).ok());
+        let text = saved.and_then(|bytes| std::str::from_utf8(bytes).ok());
+        // A change that stopped before an address was kept asks again,
+        // rather than going back to the build's server.
+        if text == Some(ASK_SERVER) {
+            context.log(LogLevel::Info, "pharos: server change pending, asking");
+            self.view = View::Address { problem: None };
+            self.show(context);
+            return;
+        }
+        let saved = text.and_then(|text| api::server_address(text).ok());
         let source = if saved.is_some() { "saved" } else { "build" };
         if let Some(server) =
             saved.or_else(|| BUILD_SERVER.and_then(|build| api::server_address(build).ok()))
@@ -416,12 +599,23 @@ impl Pharos {
 
     fn sign_in(&mut self, context: &mut Context) {
         self.view = View::SignIn { code: None };
-        self.post(
+        let sent = self.post(
             context,
             api::initiate_url(self.server()),
             String::new(),
             Work::Initiate,
         );
+        // The runtime holds only a few requests at once (detached reports
+        // among them): a refused one is said, with Try again, rather than
+        // left as a code screen with nothing on its way (review body
+        // finding). Nothing else is cancelled to make room.
+        if sent.is_none() {
+            context.log(
+                LogLevel::Warn,
+                "pharos: sign-in outcome=not_sent reason=no_task_slot",
+            );
+            self.problem("The reader is busy. Try again in a moment.");
+        }
     }
 
     fn sign_out(&mut self, context: &mut Context) {
@@ -429,19 +623,86 @@ impl Pharos {
         self.sign_in(context);
     }
 
-    /// Changes server, once confirmed: signs out, forgets the server and the
-    /// downloads that came from it, and asks for an address.
+    /// Changes server, once confirmed: stops playing, signs out and asks
+    /// for an address. The change itself is saved first: the saved account
+    /// cleared and the server marked as asked for, and the address screen
+    /// shows only once the store has confirmed both (5080808572). Nothing
+    /// is removed here: the old server's downloads go when the next address
+    /// is kept ([`Self::commit_server`]), so a restart part way through
+    /// loses nothing it has not also unmarked (review finding 5081309925).
     fn change_server(&mut self, context: &mut Context) {
         context.log(LogLevel::Info, "pharos: changing server");
-        self.reading.forget_downloads(context);
-        self.forget_account(context);
-        context.store().forget(SERVER_KEY);
-        self.server = None;
-        self.reading.set_server("");
-        self.ask_server(context, None);
+        // The last play report goes before the old server's work stops, so
+        // it is detached with the rest (review finding 5079671841).
+        self.stop_playing(context);
+        self.cancel_server_work(context);
+        self.drop_account(context);
+        self.view = View::ChangingServer;
+        self.changing = Some(Change::Marking {
+            account: false,
+            server: false,
+        });
+        context.store().save(ACCOUNT_KEY, Vec::new());
+        context
+            .store()
+            .save(SERVER_KEY, ASK_SERVER.as_bytes().to_vec());
+        self.show(context);
+    }
+
+    /// Stops every request still on its way to the server being left, and
+    /// the waits that would send more (review finding 5079671841): a reply that
+    /// came back after the change would act for the old server. The last
+    /// play report, sent as playback stopped, still goes, but detached: its
+    /// answer is no longer looked at, so an old server's 401 cannot sign out
+    /// the account signed in after it (review 2 of 5079671841).
+    fn cancel_server_work(&mut self, context: &mut Context) {
+        let mut cancelled = 0usize;
+        let mut detached = 0usize;
+        let held = std::mem::take(&mut self.tasks);
+        for (task, work) in held {
+            if matches!(work, Work::Report(_)) {
+                detached += 1;
+                continue;
+            }
+            if matches!(work, Work::DrawWait) {
+                self.tasks.push((task, work));
+                continue;
+            }
+            context.cancel(task);
+            cancelled += 1;
+            if self.report_timer == Some(task) {
+                self.report_timer = None;
+            }
+            if self.cover_retry == Some(task) {
+                self.cover_retry = None;
+            }
+        }
+        context.log(
+            LogLevel::Info,
+            format!("pharos: server change cancelled={cancelled} detached_reports={detached}"),
+        );
+    }
+
+    /// Change server from before a sign-in (the problem screen, or the
+    /// sign-in screens, review finding 5079671834): asked first, as from
+    /// home, since it removes this reader's downloads too.
+    /// The sign-in's requests stop as the question opens, so a code that
+    /// comes back while it shows cannot leave it (review finding
+    /// 5081309928); keeping the server signs in again.
+    fn edit_server(&mut self, context: &mut Context) {
+        context.log(LogLevel::Info, "pharos: server change asked before sign-in");
+        self.cancel_server_work(context);
+        self.view = View::ConfirmServer;
     }
 
     fn forget_account(&mut self, context: &mut Context) {
+        self.drop_account(context);
+        context.store().forget(ACCOUNT_KEY);
+    }
+
+    /// Forgets the signed-in account here, leaving the saved one to the
+    /// caller.
+    fn drop_account(&mut self, context: &mut Context) {
         self.stop_playing(context);
         self.account = None;
         self.sections = None;
@@ -452,7 +713,6 @@ impl Pharos {
         self.shelf.clear();
         self.drop_covers(context);
         self.reading.reset(context);
-        context.store().forget(ACCOUNT_KEY);
     }
 
     fn load_views(&mut self, context: &mut Context) {
@@ -1129,7 +1389,13 @@ impl Pharos {
         let Some(account) = &self.account else {
             return;
         };
-        let url = api::albums_url(self.server(), account, library, start, self.search.as_deref());
+        let url = api::albums_url(
+            self.server(),
+            account,
+            library,
+            start,
+            self.search.as_deref(),
+        );
         let kind = self.kind;
         self.fetch(context, url, Work::Shelf { kind, start });
     }
@@ -1573,6 +1839,10 @@ impl Pharos {
                 // password changed): forget the token and sign in again.
                 self.sign_out(context);
             }
+            // The libraries failing while Change server is asked leave the
+            // question showing (review finding 5082269691): Keep it asks for
+            // them again, as nothing was kept.
+            (Work::Views, _) if matches!(self.view, View::ConfirmServer) => {}
             // A lost report only costs the server a moment of the listener's
             // place, and the home screen does without its Continue listening
             // row until it is shown again.
@@ -1735,9 +2005,14 @@ impl Pharos {
                     ("server-keep", "Keep it"),
                 )
                 .build(),
+            View::ChangingServer => ScreenBuilder::new("pharos-changing-server")
+                .top_bar("Pharos")
+                .activity("Changing server", None)
+                .build(),
             View::SignIn { code: None } => ScreenBuilder::new("pharos-sign-in")
                 .top_bar("Sign in to Pharos")
                 .activity("Asking Pharos for a sign-in code", None)
+                .button(EDIT_SERVER, "Change server")
                 .build(),
             View::SignIn { code: Some(code) } => ScreenBuilder::new("pharos-sign-in")
                 .top_bar("Sign in to Pharos")
@@ -1746,6 +2021,7 @@ impl Pharos {
                     "On a phone or computer signed in to Pharos, open Quick Connect \
                      and enter this code.",
                 )
+                .button(EDIT_SERVER, "Change server")
                 .build(),
             View::Home => self.home_screen(context),
             View::Library(kind) => self.library_screen(context, *kind),
@@ -1788,6 +2064,14 @@ impl Pharos {
                     .error_state("Nothing is playing.")
                     .build(),
             },
+            // Before signing in, the address may be what is wrong: offer to
+            // change it.
+            View::Problem(why) if self.account.is_none() => ScreenBuilder::new("pharos-problem")
+                .top_bar("Pharos")
+                .error_state(why.clone())
+                .primary_button("retry", "Try again")
+                .button(EDIT_SERVER, "Change server")
+                .build(),
             View::Problem(why) => ScreenBuilder::new("pharos-problem")
                 .top_bar("Pharos")
                 .error_state(why.clone())
@@ -2026,9 +2310,11 @@ impl Pharos {
                     }
                     self.show(context);
                 } else if action == action_id(USE_BUILD_SERVER) {
+                    // Kept as the choice, as a typed one is, so a restart
+                    // does not go back to an address saved before (review
+                    // finding 5079671834).
                     if let Some(build) = BUILD_SERVER.and_then(|b| api::server_address(b).ok()) {
-                        self.use_server(build);
-                        self.sign_in(context);
+                        self.commit_server(context, build);
                     }
                     self.show(context);
                 } else {
@@ -2051,10 +2337,25 @@ impl Pharos {
             View::ConfirmServer => {
                 if action == action_id("server-change") {
                     self.change_server(context);
+                } else if self.account.is_some() {
+                    let asking = self.tasks.iter().any(|(_, w)| matches!(w, Work::Views));
+                    if self.sections.is_none() && !asking {
+                        self.load_views(context);
+                    } else {
+                        self.go_home(context);
+                    }
+                    self.show(context);
                 } else {
-                    self.go_home(context);
+                    // Kept before a sign-in: sign in to it again.
+                    self.cancel_server_work(context);
+                    self.sign_in(context);
                     self.show(context);
                 }
+                true
+            }
+            // Nothing to do but wait for the store.
+            View::ChangingServer => {
+                self.show(context);
                 true
             }
             _ => false,
@@ -2283,6 +2584,7 @@ impl Pharos {
             View::Opening => "opening",
             View::Address { .. } => "address",
             View::ConfirmServer => "confirm-server",
+            View::ChangingServer => "changing-server",
             View::SignIn { .. } => "sign-in",
             View::Home => "home",
             View::Library(_) => "shelf",
@@ -2394,6 +2696,10 @@ impl KoboApp for Pharos {
         }
         if key == books::KEY {
             self.reading.loaded(&result);
+            if let Some(Change::Index { server }) = self.changing.clone() {
+                self.index_read_for(context, server);
+                return;
+            }
             // Places kept while offline are told again at start-up.
             self.reading.flush(context);
             self.reading.fetch_known(context);
@@ -2414,8 +2720,14 @@ impl KoboApp for Pharos {
         if Reading::sync_saved(context, key, &result) {
             return;
         }
+        if self.change_saved(context, key, &result) {
+            return;
+        }
         if key == books::KEY {
             self.reading.saved(context, &result);
+            if self.index_emptied(context, &result) {
+                return;
+            }
             self.show(context);
         } else {
             self.on_store(context, result);
@@ -2476,6 +2788,11 @@ impl KoboApp for Pharos {
         }
         if action == ActionId::BACK {
             self.back(context);
+        } else if action == action_id(EDIT_SERVER)
+            && self.account.is_none()
+            && matches!(self.view, View::Problem(_) | View::SignIn { .. })
+        {
+            self.edit_server(context);
         } else if action == action_id("retry") {
             match self.account {
                 Some(_) => self.load_views(context),

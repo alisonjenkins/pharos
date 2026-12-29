@@ -202,14 +202,60 @@ pub fn server_address(raw: &str) -> Result<String, &'static str> {
     if rest.contains(['?', '#']) {
         return Err("Leave off anything after a ? or #.");
     }
-    let host = rest.split('/').next().unwrap_or_default();
-    if host.contains('@') {
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
         return Err("Leave out a name and password.");
     }
-    if host.is_empty() {
-        return Err("That is not a server address.");
-    }
+    authority_ok(authority)?;
     Ok(format!("https://{rest}"))
+}
+
+/// `host[:port]` checked apart (review finding 5079671826): a host that is a
+/// name, an IPv4 address or a bracketed IPv6 one, and a port, when given,
+/// of 1 to 65535. `https://:8920` has no host.
+fn authority_ok(authority: &str) -> Result<(), &'static str> {
+    let not_an_address = Err("That is not a server address.");
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((inside, after)) = v6.split_once(']') else {
+            return not_an_address;
+        };
+        if inside.is_empty()
+            || !inside
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return not_an_address;
+        }
+        match after {
+            "" => (inside, None),
+            _ => match after.strip_prefix(':') {
+                Some(port) => (inside, Some(port)),
+                None => return not_an_address,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let name_ok = !host.is_empty()
+        && !host.starts_with(['.', '-'])
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    if !name_ok {
+        return not_an_address;
+    }
+    if let Some(port) = port {
+        let number = (!port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+            .then(|| port.parse::<u32>().ok())
+            .flatten();
+        if !number.is_some_and(|n| (1..=65_535).contains(&n)) {
+            return Err("The port must be a number from 1 to 65535.");
+        }
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -932,6 +978,9 @@ mod tests {
                 "https://pharos.example:8920/base/",
                 "https://pharos.example:8920/base",
             ),
+            ("https://192.168.1.10:8920", "https://192.168.1.10:8920"),
+            ("https://[fd00::1]:8920", "https://[fd00::1]:8920"),
+            ("https://[fd00::1]", "https://[fd00::1]"),
         ] {
             assert_eq!(server_address(raw), Ok(taken.to_owned()), "{raw}");
         }
@@ -949,6 +998,17 @@ mod tests {
             "https://pharos example",
             "https://user:pw@pharos.example",
             "https://@",
+            // CodeRabbit 5079671826 (disarm check, run once: the old guard
+            // took the first three).
+            "https://:8920",
+            "https://pharos.example:",
+            "https://pharos.example:bad",
+            "https://pharos.example:0",
+            "https://pharos.example:70000",
+            "https://[fd00::1",
+            "https://[]:8920",
+            "https://pharos.example:89:20",
+            "https://-pharos.example",
         ] {
             assert!(server_address(raw).is_err(), "{raw:?} was taken");
         }
@@ -967,6 +1027,10 @@ mod tests {
         assert_eq!(
             server_address("https://a b"),
             Err("The address cannot have spaces.")
+        );
+        assert_eq!(
+            server_address("https://h.example:bad"),
+            Err("The port must be a number from 1 to 65535.")
         );
     }
 

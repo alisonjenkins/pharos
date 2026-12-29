@@ -47,6 +47,17 @@ pub enum Leave {
     SignOut,
 }
 
+/// What [`Reading::forget_downloads`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forgot {
+    /// The index could not be read: nothing removed, the index kept.
+    Unreadable,
+    /// The books removed; the emptied index is the shelf write numbered so.
+    Writing(u64),
+    /// The books removed, but the emptied index cannot be written.
+    Unwritable,
+}
+
 #[derive(Debug, Default, PartialEq)]
 enum Load {
     #[default]
@@ -344,13 +355,70 @@ impl Reading {
     }
 
     /// Removes every downloaded book and the record of them, as they belong
-    /// to the server being left. Books whose record has not loaded are not
-    /// known to remove.
-    pub fn forget_downloads(&mut self, context: &mut Context) {
-        for saved in &self.shelf.saved {
-            context.shelf().remove(saved.file.clone());
+    /// to the server being left, and writes the emptied record: the change
+    /// goes on once the store has kept it ([`Self::write_landed`]), so the
+    /// index never lists the books of a server no longer in use.
+    pub fn forget_downloads(&mut self, context: &mut Context) -> Forgot {
+        // An index that could not be read lists no books, so their sync
+        // records cannot be told apart: it is kept, with them, rather than
+        // dropped and its records left to judge a fresh download (review
+        // finding 5080808577). The reader still says it could not read it.
+        if self.load != Load::Ready {
+            context.log(
+                LogLevel::Warn,
+                format!(
+                    "pharos: server change kept the download index load={:?}: its books' sync records cannot be told",
+                    self.load
+                ),
+            );
+            return Forgot::Unreadable;
         }
-        context.store().forget(books::KEY);
+        let files: Vec<String> = self.shelf.saved.iter().map(|s| s.file.clone()).collect();
+        let removed = files.len();
+        for file in files {
+            // Each book's sync record and queued sync go too, as a single
+            // removal's do (review finding 5079671853).
+            self.forget_sync_record(context, &file);
+            context.shelf().remove(file);
+        }
+        self.shelf = Shelf::default();
+        let written = self.save(context);
+        context.log(
+            LogLevel::Info,
+            format!("pharos: server change removed downloads={removed} write={written:?}"),
+        );
+        written.map_or(Forgot::Unwritable, Forgot::Writing)
+    }
+
+    /// Whether the shelf write numbered `write` has been kept.
+    #[must_use]
+    pub fn write_landed(&self, write: u64) -> bool {
+        self.landed >= write
+    }
+
+    /// Whether the download index has been read, or found unreadable.
+    #[must_use]
+    pub fn index_settled(&self) -> bool {
+        matches!(self.load, Load::Ready | Load::Blocked)
+    }
+
+    /// Reads an index that could not be read again: the reader's storage
+    /// may have recovered since. `true` when a read is on its way.
+    pub fn reload_blocked_index(&mut self, context: &mut Context) -> bool {
+        if self.load != Load::Blocked {
+            return false;
+        }
+        self.load = Load::Loading;
+        context.store().load(books::KEY);
+        true
+    }
+
+    /// Reads the download index, if nothing has asked for it yet.
+    pub fn load_index(&mut self, context: &mut Context) {
+        if self.load == Load::Unloaded {
+            self.load = Load::Loading;
+            context.store().load(books::KEY);
+        }
     }
 
     /// Forgets everything of the signed-in account.
@@ -2323,7 +2391,7 @@ impl Reading {
             return false;
         }
         let task = context.spawn(Task::Post {
-            url: books::place_url(self.server, id),
+            url: books::place_url(&self.server, id),
             body: place.body(),
             content_type: "application/json".to_owned(),
             credential: None,
@@ -2445,7 +2513,7 @@ impl Reading {
             return;
         }
         let task = context.spawn(Task::Fetch {
-            url: books::place_url(self.server, &id),
+            url: books::place_url(&self.server, &id),
             offset: 0,
             max_bytes: MAX_JSON,
             credential: None,
@@ -2811,7 +2879,7 @@ impl Reading {
         start: usize,
     ) -> Option<TaskId> {
         context.spawn(Task::Fetch {
-            url: sync::page_url(self.server, user, book, start),
+            url: sync::page_url(&self.server, user, book, start),
             offset: 0,
             max_bytes: MAX_SYNC_LIST,
             credential: None,
@@ -3123,7 +3191,7 @@ impl Reading {
     /// Sends the next step, one at a time; ends the sync when none is left.
     fn sync_pump(&mut self, context: &mut Context) {
         let headers = self.headers();
-        let server = self.server;
+        let server = self.server.clone();
         let Some(run) = self.sync.as_mut() else {
             return;
         };
@@ -3135,15 +3203,15 @@ impl Reading {
         };
         let (url, body) = match &step {
             SyncStep::Add(mark) => (
-                sync::list_url(server, &run.user, &run.book),
+                sync::list_url(&server, &run.user, &run.book),
                 mark.add_body(),
             ),
             SyncStep::Note(id, mark) => (
-                sync::edit_url(server, &run.user, &run.book, *id),
+                sync::edit_url(&server, &run.user, &run.book, *id),
                 sync::note_body_if(mark.note(), run.stamps.get(id).copied()),
             ),
             SyncStep::Delete(id, _, _) => (
-                sync::delete_url(server, &run.user, &run.book, *id),
+                sync::delete_url(&server, &run.user, &run.book, *id),
                 String::new(),
             ),
         };
