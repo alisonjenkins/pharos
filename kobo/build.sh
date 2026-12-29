@@ -15,7 +15,9 @@
 # CC_armv7_unknown_linux_musleabihf and AR_armv7_unknown_linux_musleabihf.
 # With zig and neither variable set, the script writes the same wrappers
 # default.nix uses. glibc's armhf gcc does not link bundled SQLite.
-# PHAROS_KOBO_SERVER sets the server the app talks to.
+# PHAROS_KOBO_SERVER sets the server the app talks to when nothing else was
+# chosen on the reader. Set it empty to build a Kobo that asks for the address
+# (no server is compiled in); unset keeps the owner's default.
 set -euo pipefail
 
 setup=false
@@ -46,7 +48,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="${KOBO_COBALT_DIR:-$here/.cobalt}"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
-export PHAROS_KOBO_SERVER="${PHAROS_KOBO_SERVER:-https://prototype.aliflix.alison-jenkins.com}"
+export PHAROS_KOBO_SERVER="${PHAROS_KOBO_SERVER-https://prototype.aliflix.alison-jenkins.com}"
 
 if [ ! -d "$work/.git" ]; then
   git init --quiet "$work"
