@@ -10,6 +10,7 @@ pub mod events;
 pub mod extras;
 pub mod font_subset;
 pub mod group_seen;
+pub mod guest_pass;
 pub mod languages;
 pub mod library;
 pub mod lyrics;
