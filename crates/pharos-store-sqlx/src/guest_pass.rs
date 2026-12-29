@@ -1,4 +1,4 @@
-//! `GuestPassStore` for both backends (051 FR-902, ADR-0173, migration 0088).
+//! `GuestPassStore` for both backends (051 FR-902, ADR-0173, migration 0089).
 //! The secret is never stored: `secret_hash` is its SHA-256, hashed by the
 //! server.
 
