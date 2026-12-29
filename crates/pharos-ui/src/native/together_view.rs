@@ -318,6 +318,9 @@ pub struct GuestsView {
     pub passes: Vec<GuestPass>,
     /// The link just minted, whole: shown once, until Done.
     pub link: Option<String>,
+    /// The pass the shown link redeems, so a remove of it, or its leaving
+    /// the list, takes the dead link off the page.
+    pub link_pass: Option<String>,
     /// Why the last mint or remove was refused, in words.
     pub refusal: Option<String>,
     /// A mint is on its way.
@@ -360,6 +363,7 @@ pub fn GuestInvite(guests: GuestsView, on_guest: EventHandler<GuestAction>) -> E
     let GuestsView {
         passes,
         link,
+        link_pass: _,
         refusal,
         busy,
         note,
@@ -426,7 +430,14 @@ pub fn GuestInvite(guests: GuestsView, on_guest: EventHandler<GuestAction>) -> E
                         button {
                             class: "pharos-button pharos-button-quiet is-small",
                             r#type: "button",
-                            onclick: move |_| naming.set(false),
+                            // A mint still on its way is dismissed with the
+                            // form: its link does not show after a Cancel,
+                            // though its pass stays listed for Remove
+                            // (CodeRabbit 5081772508).
+                            onclick: move |_| {
+                                naming.set(false);
+                                on_guest.call(GuestAction::Dismiss);
+                            },
                             "Cancel"
                         }
                     }

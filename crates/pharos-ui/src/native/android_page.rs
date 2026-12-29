@@ -1017,7 +1017,7 @@ pub async fn open_guest(
     ))
 }
 
-pub async fn guest_playback_info(_item: &str, _token: &str) -> Result<String, String> {
+pub async fn guest_playback_info(_item: &str, _token: &str, _body: &str) -> Result<String, String> {
     Err("the guest page opens in a browser".to_owned())
 }
 
