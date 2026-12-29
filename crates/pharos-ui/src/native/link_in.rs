@@ -205,6 +205,21 @@ mod tests {
         }
     }
 
+    /// FR-901: before a server is chosen the app's server is empty, which
+    /// no link names, so a link to the build's server opens in a browser.
+    #[test]
+    fn with_no_server_chosen_a_link_opens_in_a_browser() {
+        let (verdict, reason) = decide(
+            "https://media.example/ui/watch/7",
+            "",
+            "https://media.example",
+            true,
+        );
+        assert_eq!((verdict, reason), (Verdict::Browser, "other_server"));
+        let (verdict, _) = decide("https://media.example/ui/watch/7", "", "", true);
+        assert_eq!(verdict, Verdict::Refused);
+    }
+
     #[test]
     fn an_invite_opens_its_group() {
         assert_eq!(

@@ -59,12 +59,15 @@ fn main() {
     let links = pharos_ui::native::link_in::register(pharos_ui::native::link_in::LinkHost {
         take: pharos_android::take_link,
         signed_in: || pharos_ui::native::android::load_token().is_some(),
+        // No server chosen yet (a build that names none, before the address
+        // screen): empty, which no link names, so a link opens in a browser.
         server: || {
             pharos_ui::native::tv_page::server_base(
                 pharos_ui::native::android::load_server().as_deref(),
             )
+            .unwrap_or_default()
         },
-        link_server: pharos_ui::native::tv_page::DEFAULT_SERVER,
+        link_server: pharos_ui::native::tv_page::BUILD_SERVER_OR_EMPTY,
         open_in_browser: activity::open_in_browser,
     });
     log::info!(

@@ -214,6 +214,21 @@ impl SignedOut {
     }
 }
 
+/// Whether a sign-out leaves nothing a crash could bring back, so a new
+/// server address may be kept beside it (CodeRabbit 5081772492): a removal
+/// on disk or a synced revocation marker. A removal whose folder would not
+/// sync is refused too, every time it is tried, since an absent token whose
+/// folder still will not sync is no safer the second time.
+pub fn lets_an_address_be_kept(signed_out: &SignedOut) -> Result<(), String> {
+    match signed_out {
+        SignedOut::Saved | SignedOut::Marked(_) => Ok(()),
+        SignedOut::SavedNotDurable(why) => Err(format!(
+            "the old sign-in was removed but the device could not save that: {why}"
+        )),
+        SignedOut::NotSaved(why) => Err(format!("could not forget the old sign-in: {why}")),
+    }
+}
+
 /// A sign-out's removal of the token ([`forget`]), as the verdict the app
 /// reports: an unlink that failed is kept apart from an unlink whose
 /// folder sync failed.
@@ -354,6 +369,22 @@ mod sign_out_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// CodeRabbit 5081772492 (review 5): an address is kept only beside a
+    /// sign-out a crash cannot undo. A first try that could neither remove
+    /// nor mark the token, then a retry whose removal would not sync, are
+    /// both refused; a durable removal or a synced marker is let through.
+    #[test]
+    fn an_address_is_kept_only_beside_a_durable_sign_out() {
+        assert!(lets_an_address_be_kept(&SignedOut::NotSaved("eio".into())).is_err());
+        let retry = lets_an_address_be_kept(&SignedOut::SavedNotDurable("fsync".into()));
+        assert!(
+            retry.as_ref().is_err_and(|why| why.contains("fsync")),
+            "{retry:?}"
+        );
+        assert!(lets_an_address_be_kept(&SignedOut::Saved).is_ok());
+        assert!(lets_an_address_be_kept(&SignedOut::Marked("unlink".into())).is_ok());
+    }
 
     /// CR 4644634569: a sign-out whose folder would not sync is not
     /// answered as a plain 204: the sign-in screen is told it may come

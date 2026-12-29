@@ -5,7 +5,10 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 /// Used when the app has stored no `https://` server (`credentials::SERVER_FILE`).
-pub(crate) const DEFAULT_SERVER: &str = "https://prototype.aliflix.alison-jenkins.com";
+/// The server the build names (`PHAROS_TV_SERVER`, as the app's), if any;
+/// with none and nothing stored the car waits for the app to choose one
+/// (spec 051 FR-901).
+pub(crate) const DEFAULT_SERVER: Option<&str> = option_env!("PHAROS_TV_SERVER");
 
 /// Sends the `log` crate's records (the content layer's) to logcat.
 pub(crate) struct ContentLog;
@@ -478,9 +481,40 @@ pub(crate) fn connect_library(env: &mut Env, ctx: &JObject) -> R<()> {
         ::log::set_max_level(::log::LevelFilter::Info);
     }
     let files = files_dir(env, ctx)?;
-    let stored = content::credentials::load_server(Path::new(&files));
-    let server_from = if stored.is_some() { "file" } else { "default" };
-    let server = stored.unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let dir = Path::new(&files);
+    // A start with no server recorded is a change (CodeRabbit 5081772499):
+    // an older build's music goes before the cache opens.
+    if let Err(e) = content::credentials::mark_unrecorded_server(dir, DEFAULT_SERVER) {
+        log(&format!("unrecorded server not marked error={e}"));
+        return Err(format!("library: unrecorded server not marked: {e}"));
+    }
+    let stored = content::credentials::load_server(dir).is_some();
+    // A server change waiting for an address does not fall back to the
+    // build's server: the device token is not that server's.
+    let Some(server) = content::credentials::server_choice(dir, DEFAULT_SERVER) else {
+        // Nothing published: the next call tries again, once the app has
+        // stored the address its first screen asked for.
+        return Err("library server_from=none: no server chosen yet".to_owned());
+    };
+    let server_from = if stored { "file" } else { "default" };
+    // A server change marked the old server's music for removal; the cache
+    // does not open over it until it is gone.
+    match content::credentials::clear_marked(
+        dir,
+        content::credentials::WIPE_AUDIO_FILE,
+        &dir.join("audio-cache"),
+    ) {
+        Ok(content::credentials::Cleared::NotMarked) => {}
+        Ok(content::credentials::Cleared::Removed) => {
+            log("cache removed after a server change ok=true");
+        }
+        Err(e) => {
+            log(&format!(
+                "cache removed after a server change ok=false error={e}"
+            ));
+            return Err(format!("library: old server's music not removed: {e}"));
+        }
+    }
     let lib = content::Library::connect(
         &server,
         &content::credentials::token_path(Path::new(&files)),
@@ -881,13 +915,20 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosMediaService_onG
 #[no_mangle]
 pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosMediaService_onLoadChildren<'l>(
     mut env: EnvUnowned<'l>,
-    _this: JObject<'l>,
+    this: JObject<'l>,
     parent: JString<'l>,
     result: JObject<'l>,
 ) {
     guarded_native(&mut env, "onLoadChildren", (), |env| {
         let parent = string(env, &parent)?;
         log(&format!("onLoadChildren parent={parent}"));
+        // A service that started before the app's first screen chose a
+        // server has no library yet: try again now (reads files only).
+        if LIBRARY.get().is_none() {
+            if let Err(e) = connect_library(env, &this) {
+                log(&format!("onLoadChildren: library not connected: {e}"));
+            }
+        }
         answer_later(env, "onLoadChildren", &result, move || {
             let kids = children(&parent);
             log(&format!(
