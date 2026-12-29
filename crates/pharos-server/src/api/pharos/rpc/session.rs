@@ -1200,6 +1200,9 @@ impl server::session::Handler for GuestSession {
         reader_passwords(ReaderPasswordsParams, ReaderPasswordsResults);
         create_reader_password(CreateReaderPasswordParams, CreateReaderPasswordResults);
         revoke_reader_password(RevokeReaderPasswordParams, RevokeReaderPasswordResults);
+        playlists(PlaylistsParams, PlaylistsResults);
+        sign_out_device(SignOutDeviceParams, SignOutDeviceResults);
+        sign_out_other_devices(SignOutOtherDevicesParams, SignOutOtherDevicesResults);
     }
 }
 

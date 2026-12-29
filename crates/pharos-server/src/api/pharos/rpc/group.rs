@@ -1075,7 +1075,17 @@ impl Membership {
         if !in_group {
             return Err(Denial::NotFound { what: "group" });
         }
-        Ok(user)
+        // The roster, not only this socket's registration: a member the
+        // group pruned for silence is out of it while its socket lingers,
+        // and loses the right to manage passes at removal.
+        match self.group.snapshot().await {
+            Some(snap) if snap.participant_ids.contains(&self.member_id) => Ok(user),
+            Some(_) => Err(Denial::NotFound { what: "group" }),
+            None if self.group.tx.is_closed() => Err(Denial::NotFound { what: "group" }),
+            None => Err(Denial::Unavailable {
+                dependency: "group",
+            }),
+        }
     }
 
     /// Sends the group a command from this member through the routing the

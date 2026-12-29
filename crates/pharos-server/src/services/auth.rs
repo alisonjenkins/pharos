@@ -105,6 +105,19 @@ pub async fn scoped_user_for_token(
 /// [`user_for_token`] for a token known only by its
 /// [`token_id`](TokenStore::token_id), as a play session holds it: refused
 /// once that token is revoked or expired, or its user is gone or disabled.
+/// [`user_for_token_id`], with the scope the token was issued with.
+pub async fn scoped_user_for_token_id(
+    stores: &Stores,
+    id: &str,
+) -> Result<(User, TokenScope), TokenRefusal> {
+    let resolved = stores
+        .resolve_scoped_token_id(id)
+        .await
+        .map_err(|e| classify(e, TokenRefusal::InvalidToken))?;
+    let user = live_user(stores, resolved.user).await?;
+    Ok((user, resolved.scope))
+}
+
 pub async fn user_for_token_id(stores: &Stores, id: &str) -> Result<User, TokenRefusal> {
     let uid = stores
         .resolve_token_id(id)

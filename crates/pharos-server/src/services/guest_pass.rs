@@ -99,10 +99,13 @@ pub enum Outcome {
     RefusedInvalid,
     /// A caller who may not mint (T9), or a minter who lost group access.
     RefusedNotPermitted,
+    /// What decides the request could not be read (the group held by
+    /// another replica); nothing is ended on its account.
+    RefusedUnavailable,
 }
 
 impl Outcome {
-    pub const ALL: [Outcome; 13] = [
+    pub const ALL: [Outcome; 14] = [
         Outcome::Minted,
         Outcome::Redeemed,
         Outcome::RefusedLimit,
@@ -116,6 +119,7 @@ impl Outcome {
         Outcome::RefusedDisabled,
         Outcome::RefusedInvalid,
         Outcome::RefusedNotPermitted,
+        Outcome::RefusedUnavailable,
     ];
 
     pub fn label(self) -> &'static str {
@@ -133,6 +137,7 @@ impl Outcome {
             Outcome::RefusedDisabled => "refused_disabled",
             Outcome::RefusedInvalid => "refused_invalid",
             Outcome::RefusedNotPermitted => "refused_not_permitted",
+            Outcome::RefusedUnavailable => "refused_unavailable",
         }
     }
 }
@@ -324,6 +329,11 @@ pub struct GuestPasses {
     enabled: AtomicBool,
     per_ip: WindowThrottle<IpAddr>,
     per_pass: WindowThrottle<GuestPassId>,
+    /// Held from a mint's limit checks to its insert, so two mints cannot
+    /// both pass the checks and both insert. A mint runs only on the replica
+    /// that owns the group (a remote handle answers no snapshot, and the
+    /// mint is refused there), so the group caps hold across replicas.
+    mint_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for GuestPasses {
@@ -332,6 +342,7 @@ impl Default for GuestPasses {
             enabled: AtomicBool::new(true),
             per_ip: WindowThrottle::new(REDEEMS_PER_IP, REDEEM_WINDOW),
             per_pass: WindowThrottle::new(REDEEMS_PER_PASS, REDEEM_WINDOW),
+            mint_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -383,7 +394,30 @@ pub struct Minted {
 
 /// Mints a pass for `group` named `name`, for `minter`, a member of it on a
 /// full token. The caller has checked that `minter` is in the group.
+///
+/// Every refusal is counted once (V1614): the named ones where they are
+/// decided, an unavailable store or group here (CodeRabbit 5080808520).
 pub async fn mint(
+    state: &AppState,
+    minter: &User,
+    group: &GroupHandle,
+    name: &str,
+) -> Result<Minted, MintRefusal> {
+    let result = mint_inner(state, minter, group, name).await;
+    if let Err(MintRefusal::Unavailable(detail)) = &result {
+        let gid = group.group_id.to_string();
+        record(
+            Outcome::RefusedUnavailable,
+            None,
+            Some(&gid),
+            Some(minter.id),
+            detail,
+        );
+    }
+    result
+}
+
+async fn mint_inner(
     state: &AppState,
     minter: &User,
     group: &GroupHandle,
@@ -413,12 +447,20 @@ pub async fn mint(
         Err(why) => return refuse(Outcome::RefusedInvalid, MintRefusal::Name(why), why),
     };
     let Some(snapshot) = group.snapshot().await else {
-        return refuse(
-            Outcome::RefusedExpired,
-            MintRefusal::GroupGone,
-            "group ended",
-        );
+        // A closed actor has ended; an open handle that answers no
+        // snapshot is another replica's, which cannot be read from here.
+        if group.tx.is_closed() {
+            return refuse(
+                Outcome::RefusedExpired,
+                MintRefusal::GroupGone,
+                "group ended",
+            );
+        }
+        return Err(MintRefusal::Unavailable(
+            "group snapshot unanswered: the group is held by another replica".into(),
+        ));
     };
+    let _checked = state.guest_passes.mint_lock.lock().await;
     let now = unix_now();
     let minted = state
         .stores
@@ -551,8 +593,8 @@ pub enum RedeemRefusal {
 }
 
 impl RedeemRefusal {
-    pub fn outcome(&self) -> Option<Outcome> {
-        Some(match self {
+    pub fn outcome(&self) -> Outcome {
+        match self {
             RedeemRefusal::Disabled => Outcome::RefusedDisabled,
             RedeemRefusal::Limit { .. } => Outcome::RefusedLimit,
             RedeemRefusal::Secret => Outcome::RefusedSecret,
@@ -560,8 +602,8 @@ impl RedeemRefusal {
             RedeemRefusal::Used => Outcome::RefusedUsed,
             RedeemRefusal::Expired => Outcome::RefusedExpired,
             RedeemRefusal::NotPermitted => Outcome::RefusedNotPermitted,
-            RedeemRefusal::Unavailable(_) => return None,
-        })
+            RedeemRefusal::Unavailable(_) => Outcome::RefusedUnavailable,
+        }
     }
 }
 
@@ -595,10 +637,7 @@ pub async fn redeem(
                 (Some(p.group_id.as_str()), Some(p.minter))
             });
             let reason = match refusal {
-                RedeemRefusal::Unavailable(detail) => {
-                    tracing::warn!(pass_id = ?parsed.map(|p| p.to_string()), error = %detail, "guest pass redeem: store unavailable");
-                    return Err(refusal.clone());
-                }
+                RedeemRefusal::Unavailable(detail) => detail.as_str(),
                 RedeemRefusal::Limit { .. } => "throttled",
                 RedeemRefusal::Secret if pass.is_none() => "unknown pass",
                 RedeemRefusal::Secret => "wrong secret",
@@ -608,16 +647,14 @@ pub async fn redeem(
                 RedeemRefusal::NotPermitted => "minter lost group access",
                 RedeemRefusal::Disabled => "switched off",
             };
-            if let Some(outcome) = refusal.outcome() {
-                let reason = format!("{reason}; client {client_ip}");
-                record(outcome, parsed, group, minter, &reason);
-            }
+            let reason = format!("{reason}; client {client_ip}");
+            record(refusal.outcome(), parsed, group, minter, &reason);
         }
     }
     result.map_err(|(refusal, _)| refusal)
 }
 
-type RedeemResult = Result<Redeemed, (RedeemRefusal, Option<GuestPassRecord>)>;
+type RedeemResult = Result<Redeemed, (RedeemRefusal, Option<Box<GuestPassRecord>>)>;
 
 async fn redeem_inner(
     state: &AppState,
@@ -646,7 +683,7 @@ async fn redeem_inner(
     else {
         return Err((RedeemRefusal::Secret, None));
     };
-    let fail = |r: RedeemRefusal, p: &GuestPassRecord| Err((r, Some(p.clone())));
+    let fail = |r: RedeemRefusal, p: &GuestPassRecord| Err((r, Some(Box::new(p.clone()))));
     // A locked pass answers "locked" whatever the throttle says, so a
     // guess-runner learns it is over rather than to wait and retry.
     if pass.failed_attempts >= LOCK_AFTER_FAILURES {
@@ -691,13 +728,15 @@ async fn redeem_inner(
             .await;
             return fail(RedeemRefusal::Expired, &pass);
         }
-        GroupNow::Unknown(detail) => return Err((RedeemRefusal::Unavailable(detail), Some(pass))),
+        GroupNow::Unknown(detail) => {
+            return Err((RedeemRefusal::Unavailable(detail), Some(Box::new(pass))))
+        }
         GroupNow::Live(_) | GroupNow::Elsewhere => {}
     }
     let minter = match crate::services::auth::live_user(&state.stores, pass.minter).await {
         Ok(user) => user,
         Err(TokenRefusal::Unavailable(detail)) => {
-            return Err((RedeemRefusal::Unavailable(detail), Some(pass)))
+            return Err((RedeemRefusal::Unavailable(detail), Some(Box::new(pass))))
         }
         Err(_) => return fail(RedeemRefusal::NotPermitted, &pass),
     };
@@ -724,7 +763,10 @@ async fn redeem_inner(
             )
         }
         Err(crate::services::auth::LoginGateError::Store(e)) => {
-            return Err((RedeemRefusal::Unavailable(e.to_string()), Some(pass)))
+            return Err((
+                RedeemRefusal::Unavailable(e.to_string()),
+                Some(Box::new(pass)),
+            ))
         }
     };
     if !state
@@ -751,7 +793,10 @@ async fn redeem_inner(
             // The pass is spent; end it rather than leave it redeemed with
             // no token.
             end(state, &pass, Ending::Revoked, "token issue failed").await;
-            return Err((RedeemRefusal::Unavailable(e.to_string()), Some(pass)));
+            return Err((
+                RedeemRefusal::Unavailable(e.to_string()),
+                Some(Box::new(pass)),
+            ));
         }
     };
     record(
@@ -792,10 +837,18 @@ pub async fn group_now(state: &AppState, group_id: &str) -> GroupNow {
     };
     match locate_group(&state.stores, &deps.registry, gid).await {
         Ok(GroupLocation::Live(h)) => {
-            if h.tx.is_closed() || h.snapshot().await.is_none() {
-                GroupNow::Gone
-            } else {
-                GroupNow::Live(h)
+            if h.tx.is_closed() {
+                return GroupNow::Gone;
+            }
+            if h.snapshot().await.is_some() {
+                return GroupNow::Live(h);
+            }
+            // A remote handle answers no snapshot: the group is another
+            // replica's, not ended.
+            match deps.registry.is_owned(gid).await {
+                Ok(true) => GroupNow::Gone,
+                Ok(false) => GroupNow::Elsewhere,
+                Err(e) => GroupNow::Unknown(format!("{e:?}")),
             }
         }
         Ok(GroupLocation::Cold) => GroupNow::Elsewhere,
@@ -842,25 +895,47 @@ impl Ending {
 /// closes, and takes the guest out of its group. Counted and audited once;
 /// a pass already ended is left as it is. Returns whether this call ended it.
 pub async fn end(state: &AppState, pass: &GuestPassRecord, ending: Ending, reason: &str) -> bool {
+    try_end(state, pass, ending, reason).await.unwrap_or(false)
+}
+
+/// [`end`], telling a store failure (`Err`, nothing marked: a later call or
+/// the sweeper ends it) from a pass already ended (`Ok(false)`).
+///
+/// The root token goes first, the pass row after: a token revoke that
+/// fails leaves the row unrevoked, so the sweeper (which reads unrevoked
+/// passes) tries again, and the guest's session never outlives a pass that
+/// shows as ended. Revoking a token already gone is a no-op.
+pub async fn try_end(
+    state: &AppState,
+    pass: &GuestPassRecord,
+    ending: Ending,
+    reason: &str,
+) -> Result<bool, String> {
     let now = unix_now();
+    if pass.revoked_at.is_some() {
+        return Ok(false);
+    }
+    if !pass.root_token.is_empty() {
+        if let Err(e) = state
+            .stores
+            .revoke_by_id(&TokenId(pass.root_token.clone()))
+            .await
+        {
+            tracing::warn!(pass_id = %pass.id, error = %e, "guest pass: could not revoke the root token; the pass stays live to be ended again");
+            return Err(e.to_string());
+        }
+    }
     match state
         .stores
         .revoke_guest_pass(pass.id, now, ending.label())
         .await
     {
         Ok(true) => {}
-        Ok(false) => return false,
+        Ok(false) => return Ok(false),
         Err(e) => {
             tracing::warn!(pass_id = %pass.id, error = %e, "guest pass: could not end pass");
-            return false;
+            return Err(e.to_string());
         }
-    }
-    if let Err(e) = state
-        .stores
-        .revoke_by_id(&TokenId(pass.root_token.clone()))
-        .await
-    {
-        tracing::warn!(pass_id = %pass.id, error = %e, "guest pass: could not revoke the root token; its expiry still ends it");
     }
     state
         .revocations
@@ -873,7 +948,7 @@ pub async fn end(state: &AppState, pass: &GuestPassRecord, ending: Ending, reaso
         Some(pass.minter),
         reason,
     );
-    true
+    Ok(true)
 }
 
 /// Takes an ended pass's guest out of its group, as a leave: out of the
@@ -930,7 +1005,11 @@ pub async fn revoke_by_member(
         Some(_) => format!("revoked by member {}", by.id.0.simple()),
         None => format!("revoked by admin {}", by.id.0.simple()),
     };
-    end(state, &pass, Ending::Revoked, &reason).await;
+    // A pass another call ended meanwhile is ended: done. A store that
+    // could not end it is not reported as done.
+    try_end(state, &pass, Ending::Revoked, &reason)
+        .await
+        .map_err(RevokeRefusal::Unavailable)?;
     Ok(())
 }
 
@@ -1034,10 +1113,32 @@ impl ItemRefusal {
 /// Whether `item` (an item id as a route spelled it) is in the guest's
 /// group's queue right now. The item's visibility is then checked against
 /// the minter by the route itself, as for any request.
+/// What a guest route needs of its item (ADR-0173 T4, T5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestNeed {
+    /// In the group's queue: the art of an item, as the queue shows it.
+    Queued,
+    /// The item the group is playing now: negotiating and streaming it.
+    Playing,
+}
+
+impl GuestNeed {
+    /// What a route `pattern` needs: images the queue, everything else
+    /// (playback info, video and audio streams) the playing item.
+    pub fn of_route(pattern: &str) -> Self {
+        if pattern.contains("/images/") {
+            GuestNeed::Queued
+        } else {
+            GuestNeed::Playing
+        }
+    }
+}
+
 pub async fn check_queued_item(
     state: &AppState,
     guest: &GuestCaller,
     item: &str,
+    need: GuestNeed,
 ) -> Result<(), ItemRefusal> {
     let canonical = crate::api::jellyfin::items::canonical_wire_id(item);
     let Some(wanted) = pharos_jellyfin_api::dto::parse_item_id(canonical.as_ref()) else {
@@ -1057,12 +1158,19 @@ pub async fn check_queued_item(
     let Some(snapshot) = handle.snapshot().await else {
         return Err(ItemRefusal::GroupGone);
     };
-    let queued = snapshot
-        .queue_item_ids
-        .iter()
-        .filter_map(|w| pharos_jellyfin_api::dto::parse_item_id(w))
-        .any(|q| q == wanted);
-    if queued {
+    let allowed = match need {
+        GuestNeed::Queued => snapshot
+            .queue_item_ids
+            .iter()
+            .filter_map(|w| pharos_jellyfin_api::dto::parse_item_id(w))
+            .any(|q| q == wanted),
+        GuestNeed::Playing => snapshot
+            .current_item_id
+            .as_deref()
+            .and_then(pharos_jellyfin_api::dto::parse_item_id)
+            .is_some_and(|q| q == wanted),
+    };
+    if allowed {
         Ok(())
     } else {
         Err(ItemRefusal::NotQueued)
