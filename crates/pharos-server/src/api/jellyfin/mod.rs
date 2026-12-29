@@ -101,10 +101,17 @@ pub(crate) async fn require_item_access(
 }
 
 /// The response for a withheld item: 404 when hidden, 503 when the store
-/// could not say.
+/// (or a guest's group) could not say.
 pub(crate) fn access_error(hidden: crate::services::access::ItemHidden) -> actix_web::Error {
     use crate::services::access::ItemHidden;
     match hidden {
+        // A guest's unreadable group keeps its cause; a store's failure
+        // stays generic, its detail logged where it happened.
+        ItemHidden::Unavailable(detail)
+            if detail.starts_with(auth_extractor::GUEST_GROUP_UNAVAILABLE) =>
+        {
+            actix_web::error::ErrorServiceUnavailable(detail)
+        }
         ItemHidden::Unavailable(_) => {
             actix_web::error::ErrorServiceUnavailable("store unavailable")
         }
@@ -183,7 +190,8 @@ pub(crate) async fn optional_bearer(
     use crate::services::access::ItemHidden;
     match resolve_optional_bearer(state, req, id, route).await {
         Ok(user) => Ok(user),
-        Err(detail) => {
+        Err(BearerFailure::Denied(e)) => Err(e),
+        Err(BearerFailure::Unavailable(detail)) => {
             let hidden = ItemHidden::Unavailable(detail);
             metrics::counter!("pharos_item_access_denied_total", "reason" => hidden.label())
                 .increment(1);
@@ -193,6 +201,17 @@ pub(crate) async fn optional_bearer(
     }
 }
 
+/// Why [`resolve_optional_bearer`] gave no bearer.
+pub(crate) enum BearerFailure {
+    /// The store could not say; carries its detail, for a route that
+    /// answers it otherwise.
+    Unavailable(String),
+    /// A live token its scope turns away from this item (a guest's, for an
+    /// item outside its group's queue): already counted, and answered as is,
+    /// never served as to an anonymous caller.
+    Denied(actix_web::Error),
+}
+
 /// [`optional_bearer`] without its answer to a store that could not say:
 /// `Err` carries the store's detail, for a route that answers it otherwise.
 pub(crate) async fn resolve_optional_bearer(
@@ -200,7 +219,7 @@ pub(crate) async fn resolve_optional_bearer(
     req: &actix_web::HttpRequest,
     id: &str,
     route: &'static str,
-) -> Result<Option<pharos_core::User>, String> {
+) -> Result<Option<pharos_core::User>, BearerFailure> {
     use crate::services::auth::TokenRefusal;
     let Some(token) = auth_extractor::media_token(Some(state), req).await else {
         tracing::debug!(item_id = id, route, "anonymous image request");
@@ -212,7 +231,11 @@ pub(crate) async fn resolve_optional_bearer(
         // like an anonymous one, which an image route permits anyway.
         Ok((user, scope)) => {
             let pattern = req.match_pattern();
-            if !auth_extractor::scope_permits(scope, req.method().as_str(), pattern.as_deref()) {
+            // A guest token is never served as anonymous: outside its
+            // allowlist it is refused and counted (V1615), as on any route.
+            if scope.guest_pass().is_none()
+                && !auth_extractor::scope_permits(scope, req.method().as_str(), pattern.as_deref())
+            {
                 tracing::debug!(
                     item_id = id,
                     route,
@@ -232,11 +255,11 @@ pub(crate) async fn resolve_optional_bearer(
                 Some(id),
             )
             .await
-            .map_err(auth_extractor::ScopeDenied::into_error)?;
+            .map_err(|denied| BearerFailure::Denied(denied.into_error()))?;
             auth_extractor::note_header_credential(req);
             Ok(Some(user))
         }
-        Err(TokenRefusal::Unavailable(detail)) => Err(detail),
+        Err(TokenRefusal::Unavailable(detail)) => Err(BearerFailure::Unavailable(detail)),
         Err(refusal) => {
             tracing::debug!(
                 item_id = id,
