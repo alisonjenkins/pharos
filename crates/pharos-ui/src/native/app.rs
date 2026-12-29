@@ -8729,8 +8729,9 @@ fn Player(
     // What the last invite copy did, for the invite panel.
     let invite_note = use_signal(|| None::<String>);
     // The invite panel's guest half and the strip's Remove guest (FR-902).
-    let (guests, on_guest) = super::guest_invite::use_guest_invites(together.clone(), &group);
     let invite_open = group.active && group.id.is_some() && *invite_for.read() == group.id;
+    let (guests, on_guest) =
+        super::guest_invite::use_guest_invites(together.clone(), &group, invite_open);
     let invite = group
         .id
         .as_ref()
@@ -11021,6 +11022,11 @@ fn Player(
                 Control::ShowInvite(open) => {
                     let (mut invite_for, mut note) = (invite_for, invite_note);
                     note.set(None);
+                    // Every close drops the guest link, and a mint still on
+                    // its way with it (CodeRabbit 5079662552).
+                    if !open {
+                        on_guest.call(together_view::GuestAction::Dismiss);
+                    }
                     invite_for.set(if open { group_id.clone() } else { None });
                 }
                 Control::CopyLinkAt(at) => {

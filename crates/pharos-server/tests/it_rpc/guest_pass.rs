@@ -429,6 +429,85 @@ async fn a_guest_redeems_joins_and_drives_play_pause_and_seek() {
     assert_eq!(r.status, StatusCode::OK);
 }
 
+/// A native session resumed with `token` over an in-memory byte stream,
+/// served on this thread (so this thread's metric recorder sees it).
+async fn session_over_stream(rig: &Rig, token: &str) -> session::Client {
+    use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty, RpcSystem};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+    let ctx = rpc::ConnectionCtx::admit(None, LOCAL, &rpc::limits::ConnectionLimits::default(), 16)
+        .unwrap();
+    let conn = Rc::new(Connection::new());
+    let served = rpc::bootstrap_client(rig.fx.state.clone(), ctx, &conn);
+    let (sr, sw) = tokio::io::split(server_end);
+    actix_web::rt::spawn(rpc::serve(sr, sw, served));
+    let (cr, cw) = tokio::io::split(client_end);
+    let network = twoparty::VatNetwork::new(
+        cr.compat(),
+        cw.compat_write(),
+        Side::Client,
+        Default::default(),
+    );
+    let mut system = RpcSystem::new(Box::new(network), None);
+    let client: bootstrap::Client = system.bootstrap(Side::Server);
+    actix_web::rt::spawn(async move {
+        let _ = system.await;
+    });
+    let session = crate::revocation::signed_in(&client, token).await;
+    rig.keep.borrow_mut().push(client);
+    session
+}
+
+/// What the guest page opens on its session (`guest_group`) asks for
+/// nothing the Guest scope refuses: a page load that joins and plays adds no
+/// `pharos_token_scope_refused_total{scope="guest"}`, so that counter stays a
+/// signal of a guest reaching for something it may not have.
+///
+/// Disarm check (run once, went red with 5): `guest_group` building the whole
+/// `NativeApi` and handing back its group, as the guest page first did.
+#[actix_web::test]
+async fn the_guest_page_session_makes_no_refused_call() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, mut host_seen, gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let refused_now = || {
+        crate::telemetry::counter(
+            &snapshotter,
+            "pharos_token_scope_refused_total",
+            &[("scope", "guest")],
+        )
+    };
+    let before = refused_now();
+    // Over a byte stream, as the browser's socket: a call is sent as it is
+    // made, where an in-thread capability runs one only when awaited.
+    let session = session_over_stream(&rig, &token).await;
+    let (on_update, mut seen) = collector();
+    let guest = pharos_client::guest::guest_group(&session)
+        .join(&call("guest-page"), &gid, on_update)
+        .await
+        .unwrap();
+    ready(&host, &mut host_seen).await;
+    ready(&guest, &mut seen).await;
+    guest.pause(&call("guest-page")).await.unwrap();
+    // A round trip after the pipelined calls, so any refusal has landed.
+    assert_eq!(
+        crate::login::me_name(&session).await.as_deref(),
+        Some("Sam (guest)")
+    );
+    assert_eq!(
+        refused_now() - before,
+        0,
+        "the guest page asked for nothing refused"
+    );
+    drop(app);
+}
+
 /// T5: a guest may pause and seek but not change what the group plays, nor
 /// mint, list or revoke passes, nor reach any other group.
 #[actix_web::test]
@@ -752,6 +831,93 @@ async fn an_item_outside_the_queue_is_refused_on_every_route() {
             r.body
         );
     }
+}
+
+/// T4, T5: a guest's playback capability (the PlaySessionId PlaybackInfo
+/// handed it, presented as `?tag=` with no token) streams only while the
+/// item is the one its group is playing; once the host moves the group on,
+/// the same capability is refused, and the new item's art is the guest's.
+#[actix_web::test]
+async fn a_guest_capability_ends_when_its_item_stops_playing() {
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, _seen, _gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let movie = wire_item_id(MOVIE);
+    let r = send!(
+        app,
+        with_token("POST", &format!("/Items/{movie}/PlaybackInfo"), &token)
+    );
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let psid = r.json()["PlaySessionId"].as_str().unwrap().to_owned();
+    let tagged =
+        || test::TestRequest::get().uri(&format!("/Videos/{movie}/stream?static=true&tag={psid}"));
+    let r = send!(app, tagged());
+    assert_ne!(r.status, StatusCode::FORBIDDEN, "playing: {r:?}");
+    assert_ne!(r.status, StatusCode::UNAUTHORIZED, "playing: {r:?}");
+
+    host.set_item(&call("dev-host"), ItemRef::Real(rig.fx.rich_item_id), 0, "")
+        .await
+        .unwrap();
+    let r = send!(app, tagged());
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "moved on: {r:?}");
+    let r = send!(
+        app,
+        with_token("POST", &format!("/Items/{movie}/PlaybackInfo"), &token)
+    );
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "negotiating it again: {r:?}"
+    );
+    let now = wire_item_id(rig.fx.rich_item_id);
+    let r = send!(
+        app,
+        with_token("GET", &format!("/Items/{now}/Images/Primary"), &token)
+    );
+    assert_ne!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "the playing item's art: {r:?}"
+    );
+}
+
+/// A guest session refuses every session method it does not serve with the
+/// guest denial, the playlists getter and both sign-out calls included.
+#[actix_web::test]
+async fn a_guest_session_refuses_playlists_and_sign_out() {
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, _seen, gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let (session, _guest, _seen) = guest_joins(&rig, &token, &gid).await;
+    use pharos_api::pharos_capnp::{playlists_result, signed_out_result};
+    let lists = session.playlists_request().send().pipeline.get_playlists();
+    let reply = lists
+        .list_request()
+        .send()
+        .promise
+        .await
+        .expect("the playlists getter answers a refused capability, not unimplemented");
+    let result = reply.get().unwrap().get_result().unwrap();
+    assert!(
+        matches!(result.which().unwrap(), playlists_result::Which::Error(_)),
+        "playlists refused"
+    );
+    let reply = session
+        .sign_out_other_devices_request()
+        .send()
+        .promise
+        .await
+        .expect("answered, not unimplemented");
+    let result = reply.get().unwrap().get_result().unwrap();
+    assert!(
+        matches!(result.which().unwrap(), signed_out_result::Which::Error(_)),
+        "sign-out refused"
+    );
+    drop(app);
 }
 
 /// T6: everything the guest sees is checked against its minter. A queue
@@ -1177,4 +1343,340 @@ async fn an_admin_lists_and_revokes_any_pass() {
         )
     );
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{r:?}");
+}
+
+fn sqlite_of(stores: &pharos_server::state::Stores) -> &pharos_store_sqlx::sqlite::SqliteStore {
+    #[cfg(feature = "postgres")]
+    let sqlite = match stores {
+        pharos_store_sqlx::any::AnyStore::Sqlite(s) => s,
+        pharos_store_sqlx::any::AnyStore::Postgres(_) => panic!("the fixture is sqlite"),
+    };
+    #[cfg(not(feature = "postgres"))]
+    let sqlite = stores;
+    sqlite
+}
+
+async fn exec(rig: &Rig, sql: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(sqlite_of(&rig.fx.state.stores).pool())
+        .await
+        .unwrap();
+}
+
+/// 5079662415 / 5079662408: a revoke the store cannot save is refused, not
+/// reported done, and the pass stays live so a later revoke (or the
+/// sweeper) ends it. The root token goes first: while it cannot be removed
+/// the pass row is left unrevoked, so nothing shows a pass as ended whose
+/// guest still holds a session.
+///
+/// Disarm check (run once each, went red): with `revoke_by_member` dropping
+/// `try_end`'s error, the first revoke answered done; with `try_end` going
+/// on past a failed root-token revoke (as `end` did), the revoke answered
+/// done and marked the row while the guest's token still played.
+#[actix_web::test]
+async fn a_revoke_the_store_cannot_save_is_refused_and_can_be_retried() {
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, _seen, _gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let pass = GuestPassId::parse(&link.id).unwrap();
+    let movie = wire_item_id(MOVIE);
+    let plays = |app_status: StatusCode| app_status == StatusCode::OK;
+
+    // The token store refuses: nothing is ended.
+    exec(
+        &rig,
+        "CREATE TRIGGER test_no_token_delete BEFORE DELETE ON auth_tokens \
+         BEGIN SELECT RAISE(ABORT, 'test: token store down'); END",
+    )
+    .await;
+    let (kind, _) = refused(host.revoke_guest_pass(&call("dev-host"), &link.id).await);
+    assert_eq!(kind, "unavailable");
+    let row = rig.fx.state.stores.guest_pass(pass).await.unwrap().unwrap();
+    assert_eq!(row.revoked_at, None, "the pass is not shown as ended");
+    let r = send!(
+        app,
+        with_token("POST", &format!("/Items/{movie}/PlaybackInfo"), &token)
+    );
+    assert!(plays(r.status), "still the guest's: {r:?}");
+    exec(&rig, "DROP TRIGGER test_no_token_delete").await;
+
+    // The pass store refuses after the token went: refused again, and the
+    // retry ends it.
+    exec(
+        &rig,
+        "CREATE TRIGGER test_no_pass_update BEFORE UPDATE ON guest_passes \
+         BEGIN SELECT RAISE(ABORT, 'test: pass store down'); END",
+    )
+    .await;
+    let (kind, _) = refused(host.revoke_guest_pass(&call("dev-host"), &link.id).await);
+    assert_eq!(kind, "unavailable");
+    let r = send!(
+        app,
+        with_token("POST", &format!("/Items/{movie}/PlaybackInfo"), &token)
+    );
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "the token went first: {r:?}"
+    );
+    exec(&rig, "DROP TRIGGER test_no_pass_update").await;
+
+    host.revoke_guest_pass(&call("dev-host"), &link.id)
+        .await
+        .unwrap();
+    let row = rig.fx.state.stores.guest_pass(pass).await.unwrap().unwrap();
+    assert_eq!(row.revoke_cause.as_deref(), Some("revoked"));
+}
+
+/// 5080808520: a mint or redeem the store cannot decide is counted under
+/// `refused_unavailable` once, with its audit line, like every refusal
+/// (V1614).
+///
+/// Disarm check (run once, went red): with `mint` no longer recording its
+/// unavailable refusals, the mint's count was 0.
+#[actix_web::test]
+async fn unavailable_mints_and_redeems_are_counted_once() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, _seen, _gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let unavailable = || {
+        crate::telemetry::counter(
+            &snapshotter,
+            "pharos_guest_pass_total",
+            &[("outcome", Outcome::RefusedUnavailable.label())],
+        )
+    };
+    assert_eq!(unavailable(), 0);
+
+    exec(
+        &rig,
+        "CREATE TRIGGER test_no_pass_insert BEFORE INSERT ON guest_passes \
+         BEGIN SELECT RAISE(ABORT, 'test: pass store down'); END",
+    )
+    .await;
+    let (kind, _) = refused(mint(&host, "Kim").await);
+    assert_eq!(kind, "unavailable");
+    assert_eq!(unavailable(), 1, "the mint is counted once");
+    exec(&rig, "DROP TRIGGER test_no_pass_insert").await;
+
+    exec(
+        &rig,
+        "CREATE TRIGGER test_no_token_insert BEFORE INSERT ON auth_tokens \
+         BEGIN SELECT RAISE(ABORT, 'test: token store down'); END",
+    )
+    .await;
+    let r = send!(app, redeem_req(&link.redeem_body(), "10.0.0.2"));
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{r:?}");
+    assert_eq!(unavailable(), 2, "the redeem is counted once");
+    exec(&rig, "DROP TRIGGER test_no_token_insert").await;
+}
+
+/// 5079662367: a member the group pruned is out of the roster while its
+/// socket lingers, and may no longer mint, list or revoke the group's
+/// passes.
+///
+/// Disarm check (run once, went red): with `pass_holder` checking only the
+/// socket's registration, the pruned member minted.
+#[actix_web::test]
+async fn a_pruned_member_may_not_manage_guest_passes() {
+    let rig = rig().await;
+    let (host, mut host_seen, gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let session = rig.session(&rig.fx.user_token).await;
+    let (on_update, _bob_seen) = collector();
+    let bob = NativeGroup::new(&session)
+        .join(&call("dev-bob"), &gid, on_update)
+        .await
+        .unwrap();
+    let bob_id = until(&mut host_seen, |u| match u {
+        GroupUpdate::Member(m) if m.name != "ali" => Some(m.id.clone()),
+        _ => None,
+    })
+    .await;
+    let (link, _) = mint(&bob, "Sam").await.unwrap();
+
+    let group = rig
+        .deps
+        .registry
+        .get(pharos_sync::GroupId(gid.parse().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    group
+        .tx
+        .send(pharos_sync::group::GroupMsg::RemoveMember {
+            member_id: pharos_sync::MemberId(bob_id.parse().unwrap()),
+        })
+        .await
+        .unwrap();
+    until(&mut host_seen, |u| match u {
+        GroupUpdate::Left(id) if *id == bob_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let (kind, _) = refused(mint(&bob, "Kim").await);
+    assert_eq!(kind, "notFound");
+    let (kind, _) = refused(bob.guest_passes(&call("dev-bob")).await);
+    assert_eq!(kind, "notFound");
+    let (kind, _) = refused(bob.revoke_guest_pass(&call("dev-bob"), &link.id).await);
+    assert_eq!(kind, "notFound");
+    // The host still may.
+    host.revoke_guest_pass(&call("dev-host"), &link.id)
+        .await
+        .unwrap();
+}
+
+/// 5079662381 / 5079662397: a handle that answers no snapshot while its
+/// channel is open is a group another replica holds: a mint there is
+/// refused as unavailable (retryable), not as a group that ended. A closed
+/// handle is the group gone.
+///
+/// Disarm check (run once, went red): with `mint` treating every missing
+/// snapshot as gone, the open handle read `GroupGone`.
+#[actix_web::test]
+async fn a_mint_on_a_group_held_elsewhere_is_unavailable_not_gone() {
+    let rig = rig().await;
+    let admin = rig.fx.state.stores.get(rig.fx.admin_id).await.unwrap();
+    let minter = pharos_core::User {
+        id: admin.id,
+        name: admin.name,
+        policy: admin.policy,
+        has_password: true,
+    };
+    let (tx, mut rx) = mpsc::channel::<pharos_sync::group::GroupMsg>(4);
+    let held = pharos_sync::group::GroupHandle {
+        group_id: pharos_sync::GroupId::new(),
+        tx,
+        epoch_unix_ms: 0,
+    };
+    // Every snapshot request goes unanswered, as a remote handle's does.
+    let answering = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let r = guest_pass::mint(&rig.fx.state, &minter, &held, "Sam").await;
+    assert!(
+        matches!(r, Err(MintRefusal::Unavailable(_))),
+        "held elsewhere: {:?}",
+        r.err()
+    );
+    answering.abort();
+    let _ = answering.await;
+    let r = guest_pass::mint(&rig.fx.state, &minter, &held, "Sam").await;
+    assert!(
+        matches!(r, Err(MintRefusal::GroupGone)),
+        "closed: {:?}",
+        r.err()
+    );
+}
+
+/// 5079662360: a guest token on a route that would serve an anonymous
+/// caller (a channel logo) is refused by its scope and counted, not served
+/// as anonymous.
+///
+/// Disarm check (run once, went red): with `resolve_optional_bearer`
+/// treating a guest token like any other restricted one, the logo route
+/// answered as to an anonymous caller.
+#[actix_web::test]
+async fn a_guest_token_is_not_served_as_anonymous() {
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, _seen, _gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let r = send!(
+        app,
+        with_token("GET", "/LiveTv/Channels/abc/Images/Primary", &token)
+    );
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{r:?}");
+    assert!(r.body.contains("guest token may not call"), "{r:?}");
+}
+
+/// 5079662497: on the guest's own browser another account may be signed in
+/// to the same site, its cookie riding every element request. A cookie
+/// refused for the item does not shadow the playback capability the
+/// guest's URL names; a token the request names itself still decides.
+///
+/// Disarm checks (run once each, went red): with `authorize_media` returning
+/// the cookie's refusal as before, the tagged stream answered 404; with
+/// `capability_over_cookie` answering `None`, the HLS playlist did.
+#[actix_web::test]
+async fn a_refused_ambient_cookie_does_not_shadow_the_guests_capability() {
+    let rig = rig().await;
+    let app = test::init_service(app(rig.fx.state.clone())).await;
+    let (host, _seen, _gid) = hosted(&rig, &rig.fx.admin_token).await;
+    let (link, _) = mint(&host, "Sam").await.unwrap();
+    let token = redeemed_token(&send!(app, redeem_req(&link.redeem_body(), "10.0.0.2")));
+    let movie = wire_item_id(MOVIE);
+    let r = send!(
+        app,
+        with_token("POST", &format!("/Items/{movie}/PlaybackInfo"), &token)
+    );
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let psid = r.json()["PlaySessionId"].as_str().unwrap().to_owned();
+    // The other account sees no library at all.
+    rig.fx
+        .state
+        .stores
+        .set_policy(
+            rig.fx.user_id,
+            pharos_core::UserPolicy {
+                enable_all_folders: false,
+                enabled_folders: vec![],
+                ..pharos_core::UserPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let uri = format!("/Videos/{movie}/stream?static=true&tag={psid}");
+    let with_cookie = test::TestRequest::get()
+        .uri(&uri)
+        .cookie(actix_web::cookie::Cookie::new(
+            "pharos_media",
+            rig.fx.user_token.clone(),
+        ));
+    // The fixture's file is not on disk: past the credential check, the
+    // stream answers that, rather than the cookie's refusal.
+    const PAST_AUTH: &str = "media source unreadable";
+    let r = send!(app, with_cookie);
+    assert!(
+        r.body.contains(PAST_AUTH),
+        "the capability serves it: {r:?}"
+    );
+    let named = test::TestRequest::get()
+        .uri(&uri)
+        .insert_header(("X-Emby-Token", rig.fx.user_token.clone()));
+    let r = send!(app, named);
+    assert!(
+        !r.body.contains(PAST_AUTH) && !r.status.is_success(),
+        "a named token is refused as named: {r:?}"
+    );
+
+    // The transcode routes too (review 2 of 5079662497): HLS checks the
+    // item against the user the credential gave it, so a cookie for an
+    // account that cannot see the item must not be that user.
+    let hls = format!("/Videos/{movie}/master.m3u8?PlaySessionId={psid}");
+    let named = send!(
+        app,
+        test::TestRequest::get()
+            .uri(&hls)
+            .insert_header(("X-Emby-Token", rig.fx.user_token.clone()))
+    );
+    assert_eq!(named.status, StatusCode::NOT_FOUND, "named: {named:?}");
+    let with_cookie = send!(
+        app,
+        test::TestRequest::get()
+            .uri(&hls)
+            .cookie(actix_web::cookie::Cookie::new(
+                "pharos_media",
+                rig.fx.user_token.clone(),
+            ))
+    );
+    assert!(
+        !matches!(with_cookie.status.as_u16(), 401 | 403 | 404),
+        "the capability serves the playlist: {with_cookie:?}"
+    );
 }

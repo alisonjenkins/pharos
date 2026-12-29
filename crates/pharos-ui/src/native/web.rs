@@ -1646,8 +1646,9 @@ pub async fn redeem_guest(body: String) -> super::guest_page::RedeemReply {
     }
 }
 
-/// Opens `/pharos/rpc` and resumes the guest's `token`. The returned
-/// future holds the connection and resolves with its close reason.
+/// Opens `/pharos/rpc` and resumes the guest's `token`, asking the session
+/// for its group alone. The returned future holds the connection and
+/// resolves with its close reason.
 pub async fn open_guest(
     call: &CallInfo,
     token: &str,
@@ -1666,19 +1667,19 @@ pub async fn open_guest(
             }
         })?;
     Ok(GuestOpen {
-        api: NativeApi::new(&session),
+        groups: Groups::of_group(pharos_client::guest::guest_group(&session), group_device()),
         closed: Box::pin(async move { conn.closed().await.reason }),
     })
 }
 
 /// `POST /Items/{item}/PlaybackInfo` on the guest token, which the server
 /// answers only for an item in the guest's group's queue.
-pub async fn guest_playback_info(item: &str, token: &str) -> Result<String, String> {
+pub async fn guest_playback_info(item: &str, token: &str, body: &str) -> Result<String, String> {
     let request = Request::post(&format!("/Items/{item}/PlaybackInfo"))
         .header("X-Emby-Token", token)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .body(super::guest_page::PLAYBACK_INFO_BODY)
+        .body(body)
         .map_err(|e| e.to_string())?;
     let resp = request.send().await.map_err(|e| e.to_string())?;
     if !resp.ok() {

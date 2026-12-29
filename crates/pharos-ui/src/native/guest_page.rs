@@ -21,7 +21,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt as _;
-use pharos_client::api::{ItemRef, NativeApi};
+use pharos_client::api::ItemRef;
 use pharos_client::guest::GuestLink;
 use pharos_client::CallInfo;
 use serde::Deserialize;
@@ -33,7 +33,7 @@ use super::playback::{
     resolve_engine, Engine, FragmentEvent, MediaEvent, OnFatal, OnFragment, PlaybackEngine,
 };
 use super::route::Route;
-use super::together::group_api;
+use super::together::Groups;
 use super::track_follow::{TrackMap, TrackPicks};
 use super::watch_view::{Control, Controls, WatchView, VIDEO_ID};
 
@@ -98,7 +98,9 @@ pub enum GuestFailure {
     Busy { retry_after: Option<u64> },
     /// 503, or the server could not be reached.
     Unreachable(String),
-    /// Redeemed, but the group could not be joined.
+    /// Redeemed, but the group could not be joined just now (a join that
+    /// timed out, say); the held pass joins again on Try again. A group that
+    /// is gone ends the party instead.
     Join(String),
 }
 
@@ -174,7 +176,10 @@ impl GuestFailure {
 
     /// Whether trying again later may work, so the page offers Try again.
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::Busy { .. } | Self::Unreachable(_))
+        matches!(
+            self,
+            Self::Busy { .. } | Self::Unreachable(_) | Self::Join(_)
+        )
     }
 }
 
@@ -198,8 +203,11 @@ pub fn link_of(fragment: Option<&str>) -> Result<GuestLink, GuestFailure> {
 
 /// A session opened with the guest token, and the socket's close: it
 /// resolves with the close reason, and holds the connection until then.
+/// Only the session's group: a guest session refuses (and counts) every
+/// other capability, so the page asks for none
+/// ([`guest_group`](pharos_client::guest::guest_group)).
 pub struct GuestOpen {
-    pub api: NativeApi,
+    pub groups: Groups,
     pub closed: LocalBoxFuture<'static, String>,
 }
 
@@ -223,8 +231,94 @@ pub fn wire_id(item: ItemRef) -> String {
 /// played as is, anything else as an HLS transcode.
 pub const PLAYBACK_INFO_BODY: &str = r#"{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mp4,m4v","VideoCodec":"h264","AudioCodec":"aac,mp3"}],"TranscodingProfiles":[{"Type":"Video","Container":"ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac"}]}}"#;
 
+/// The PlaybackInfo body for the guest's player, asking for the group's
+/// tracks when it has picked any. The guest declares
+/// no subtitle profiles, so a chosen subtitle is burned into the stream: the
+/// guest page renders no text tracks of its own.
+pub fn guest_info_body(picks: GuestPicks) -> String {
+    let mut body: serde_json::Value =
+        serde_json::from_str(PLAYBACK_INFO_BODY).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(map) = body.as_object_mut() {
+        if let Some(audio) = picks.audio {
+            map.insert("AudioStreamIndex".into(), audio.into());
+        }
+        if let Some(subtitle) = picks.subtitle {
+            // Jellyfin's "off" is -1.
+            let index = subtitle.map_or(-1, i64::from);
+            map.insert("SubtitleStreamIndex".into(), index.into());
+        }
+        if picks.transcode {
+            // The file as it is would play the browser's own audio track,
+            // not the group's: only the server's stream carries the pick.
+            map.insert("EnableDirectPlay".into(), false.into());
+            map.insert("EnableDirectStream".into(), false.into());
+        }
+    }
+    body.to_string()
+}
+
+/// The tracks the guest's stream was asked with: `None` leaves each to the
+/// server's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestPicks {
+    pub audio: Option<u32>,
+    /// `Some(None)`: subtitles off.
+    pub subtitle: Option<Option<u32>>,
+    /// Play the server's stream, never the file as it is: the group's
+    /// audio is not the one a browser plays from the file.
+    pub transcode: bool,
+}
+
+/// The guest's picks after the group's: `None` when they change nothing,
+/// so the stream is asked again only for a real change. `direct_audio` is
+/// the audio track the guest hears now when it plays the file as it is
+/// (`None` on the server's stream, which carries the pick itself): a group
+/// pick of another track moves the guest to the server's stream (CodeRabbit
+/// 5081309912, review 3), since a browser plays a file's default track and
+/// the file's URL names none.
+pub fn after_group_tracks(
+    asked: GuestPicks,
+    group: TrackPicks,
+    direct_audio: Option<u32>,
+) -> Option<GuestPicks> {
+    let audio = group.audio.or(asked.audio);
+    let other_track = matches!((audio, direct_audio), (Some(a), Some(d)) if a != d);
+    let next = GuestPicks {
+        audio,
+        subtitle: group.subtitle.or(asked.subtitle),
+        transcode: asked.transcode || other_track,
+    };
+    (next != asked).then_some(next)
+}
+
+/// The audio track a browser plays from a file with `audio`: the one
+/// flagged default, else the first.
+pub fn file_default_audio(audio: &[pharos_client::api::Track]) -> Option<u32> {
+    audio
+        .iter()
+        .find(|t| t.is_default)
+        .or_else(|| audio.first())
+        .map(|t| t.index)
+}
+
+/// What a PlaybackInfo answer was asked for: the Try again count and the
+/// tracks. The guest's player is keyed on it, so it remounts when the
+/// answer for a new try or new tracks lands, not before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answered {
+    pub attempt: u32,
+    pub picks: GuestPicks,
+}
+
+impl Answered {
+    /// The player's key.
+    pub fn key(&self) -> String {
+        format!("{}-{:?}", self.attempt, self.picks)
+    }
+}
+
 /// The stream the guest plays.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GuestStream {
     /// Same-origin and token-free: it carries the playback's session id,
     /// which the server takes as the credential for that playback's URLs.
@@ -232,6 +326,13 @@ pub struct GuestStream {
     pub is_hls: bool,
     pub title: String,
     pub runtime_ms: u64,
+    /// The source's streams, by their indexes in the item's file: what the
+    /// group's picks name.
+    pub audio: Vec<pharos_client::api::Track>,
+    pub subtitles: Vec<pharos_client::api::Track>,
+    /// The audio track heard when `url` is the file as it is; `None` on
+    /// the server's stream.
+    pub direct_audio: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -260,10 +361,57 @@ struct SourceWire {
     supports_direct_stream: bool,
     #[serde(default)]
     transcoding_url: Option<String>,
+    #[serde(default)]
+    media_streams: Vec<StreamWire>,
 }
 
 /// The stream for `item` from its `PlaybackInfo` answer: the file as is when
 /// the server lets this browser play it, else its HLS transcode.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StreamWire {
+    #[serde(default, rename = "Type")]
+    kind: String,
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    codec: Option<String>,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    is_forced: bool,
+    #[serde(default)]
+    is_hearing_impaired: bool,
+    #[serde(default)]
+    channels: Option<u16>,
+}
+
+impl StreamWire {
+    fn track(&self) -> pharos_client::api::Track {
+        pharos_client::api::Track {
+            index: self.index,
+            language: self.language.clone().unwrap_or_default(),
+            title: self
+                .display_title
+                .clone()
+                .or_else(|| self.title.clone())
+                .unwrap_or_default(),
+            codec: self.codec.clone().unwrap_or_default(),
+            is_default: self.is_default,
+            is_forced: self.is_forced,
+            is_hearing_impaired: self.is_hearing_impaired,
+            channels: self.channels.unwrap_or(0),
+            ..pharos_client::api::Track::default()
+        }
+    }
+}
+
 pub fn pick_stream(item: ItemRef, json: &str) -> Result<GuestStream, String> {
     let info: PlaybackInfoWire =
         serde_json::from_str(json).map_err(|e| format!("unreadable playback answer: {e}"))?;
@@ -273,6 +421,15 @@ pub fn pick_stream(item: ItemRef, json: &str) -> Result<GuestStream, String> {
             .unwrap_or_else(|| "no media source".to_owned())
     })?;
     let runtime_ms = source.run_time_ticks.unwrap_or(0) / 10_000;
+    let of = |kind: &str| {
+        source
+            .media_streams
+            .iter()
+            .filter(|s| s.kind.eq_ignore_ascii_case(kind))
+            .map(StreamWire::track)
+            .collect::<Vec<_>>()
+    };
+    let (audio, subtitles) = (of("Audio"), of("Subtitle"));
     let (url, is_hls) = if source.supports_direct_play || source.supports_direct_stream {
         (
             format!(
@@ -290,11 +447,15 @@ pub fn pick_stream(item: ItemRef, json: &str) -> Result<GuestStream, String> {
             .error_code
             .unwrap_or_else(|| "this browser can't play it".to_owned()));
     };
+    let direct_audio = (!is_hls).then(|| file_default_audio(&audio)).flatten();
     Ok(GuestStream {
         url,
         is_hls,
         title: source.name,
         runtime_ms,
+        audio,
+        subtitles,
+        direct_audio,
     })
 }
 
@@ -387,7 +548,11 @@ pub fn GuestRoot() -> Element {
     // after a dropped connection opens the session with it again.
     let mut held = use_signal(|| None::<Redeemed>);
     use_effect(move || {
-        let _ = attempt();
+        // Read before any wait, so every answer below can tell whether a
+        // Try again has started another attempt since (CodeRabbit
+        // 5080808545): a stale attempt's result changes nothing.
+        let mine = attempt();
+        let stale = move || *attempt.peek() != mine;
         let link = match link_of(fragment.as_deref()) {
             Ok(link) => link,
             Err(failure) => {
@@ -400,6 +565,16 @@ pub fn GuestRoot() -> Element {
             }
         };
         stage.set(Stage::Opening);
+        // The party a Try again replaces leaves its group first, so the
+        // server is not left counting a member nobody follows (CodeRabbit
+        // 5081309908).
+        if let Some(old) = party.peek().clone() {
+            platform::info(&format!(
+                "pharos: guest attempt verdict=left_previous attempt={mine} group={}",
+                old.group
+            ));
+            spawn(async move { old.session.leave().await });
+        }
         party.set(None);
         spawn(async move {
             let kept = held.peek().clone();
@@ -411,6 +586,12 @@ pub fn GuestRoot() -> Element {
                         RedeemReply::Status { status, .. } => status.to_string(),
                         RedeemReply::Failed(_) => "none".to_owned(),
                     };
+                    if stale() {
+                        platform::info(&format!(
+                            "pharos: guest attempt verdict=dropped reason=retried attempt={mine} step=redeem"
+                        ));
+                        return;
+                    }
                     match redeemed(&reply) {
                         Ok(pass) => {
                             platform::info(&format!(
@@ -432,7 +613,14 @@ pub fn GuestRoot() -> Element {
                     }
                 }
             };
-            let open = match platform::open_guest(&call("open"), &pass.token).await {
+            let open = platform::open_guest(&call("open"), &pass.token).await;
+            if stale() {
+                platform::info(&format!(
+                    "pharos: guest attempt verdict=dropped reason=retried attempt={mine} step=open"
+                ));
+                return;
+            }
+            let open = match open {
                 Ok(open) => open,
                 Err(e) => {
                     platform::warn(&format!("pharos: guest session open failed: {e:?}"));
@@ -443,11 +631,12 @@ pub fn GuestRoot() -> Element {
                     return;
                 }
             };
-            let GuestOpen { api, closed } = open;
-            // Holds the connection for the page's life; its close ends the party.
+            let GuestOpen { groups, closed } = open;
+            // Holds the connection for the page's life; its close ends the
+            // party, unless a Try again has opened another since.
             spawn(async move {
                 let reason = closed.await;
-                if !matches!(*stage.peek(), Stage::Watching | Stage::Opening) {
+                if stale() || !matches!(*stage.peek(), Stage::Watching | Stage::Opening) {
                     return;
                 }
                 let next = after_close(&reason);
@@ -460,8 +649,19 @@ pub fn GuestRoot() -> Element {
                 ));
                 stage.set(next);
             });
-            let session = Session::new(group_api(&api), AppEnv::new(ui));
-            match session.join(&pass.group_id).await {
+            let session = Session::new(groups, AppEnv::new(ui));
+            let joined = session.join(&pass.group_id).await;
+            if stale() {
+                platform::info(&format!(
+                    "pharos: guest attempt verdict=dropped reason=retried attempt={mine} step=join"
+                ));
+                // A join that landed after the retry leaves again.
+                if joined.is_ok() {
+                    session.leave().await;
+                }
+                return;
+            }
+            match joined {
                 Ok(group) => {
                     platform::info(&format!(
                         "pharos: guest join outcome=joined group={}",
@@ -597,29 +797,103 @@ fn GuestPlayer(
     on_leave: EventHandler<()>,
 ) -> Element {
     let token = party.token.clone();
+    // Moved on by Try again: asks PlaybackInfo again on the held token and
+    // mounts a fresh player (CodeRabbit 5079662513, 5079662527).
+    let mut tries = use_signal(|| 0u32);
+    let mut fatal = use_signal(|| None::<String>);
+    // The group's tracks, as the stream is asked for them: a change asks
+    // PlaybackInfo again and mounts the player at the group's place.
+    let mut picks = use_signal(GuestPicks::default);
+    // Each answer carries the try and the picks it was asked for, and the
+    // player is keyed on those: a restarted request keeps showing its last
+    // answer until the new one lands, so keying on the picks asked would
+    // remount the player on the old stream, then never again once the new
+    // one arrived (CodeRabbit 5082269681).
     let stream = use_resource(move || {
         let token = token.clone();
+        let asked = Answered {
+            attempt: tries(),
+            picks: picks(),
+        };
         async move {
-            let json = platform::guest_playback_info(&wire_id(item), &token).await?;
-            pick_stream(item, &json)
+            let body = guest_info_body(asked.picks);
+            let answer = match platform::guest_playback_info(&wire_id(item), &token, &body).await {
+                Ok(json) => pick_stream(item, &json),
+                Err(e) => Err(e),
+            };
+            (asked, answer)
         }
     });
-    let picked = stream.read().clone();
+    let on_tracks = move |(group, direct_audio): (TrackPicks, Option<u32>)| {
+        let asked = *picks.peek();
+        match after_group_tracks(asked, group, direct_audio) {
+            Some(next) => {
+                platform::info(&format!(
+                    "pharos: guest tracks verdict=renegotiate item={item} from={asked:?} to={next:?}"
+                ));
+                picks.set(next);
+            }
+            None => platform::info(&format!(
+                "pharos: guest tracks verdict=unchanged item={item} picks={group:?}"
+            )),
+        }
+    };
+    let retry = move |_| {
+        platform::info(&format!(
+            "pharos: guest playback retry item={item} try={}",
+            *tries.peek() + 1
+        ));
+        fatal.set(None);
+        tries += 1;
+    };
+    let answered = stream.read().clone();
+    let key = answered
+        .as_ref()
+        .map(|(asked, _)| asked.key())
+        .unwrap_or_default();
+    let picked = answered.map(|(_, answer)| answer);
+    let failed: Option<String> = fatal().or_else(|| match &picked {
+        Some(Err(e)) => Some(e.clone()),
+        _ => None,
+    });
+    if let Some(e) = failed {
+        return rsx! {
+            GuestPlaybackFailed { reason: e, on_retry: retry }
+        };
+    }
     match picked {
-        None => rsx! {
+        None | Some(Err(_)) => rsx! {
             p { class: "pharos-guest-wait", role: "status", "Loading the video…" }
         },
-        Some(Err(e)) => {
-            platform::warn(&format!(
-                "pharos: guest playback outcome=failed item={item} reason={e}"
-            ));
-            rsx! {
-                p { class: "pharos-guest-wait", role: "alert", "Couldn't load the video ({e})." }
+        Some(Ok(s)) => rsx! {
+            GuestVideo {
+                key: "{key}",
+                on_tracks,
+                item,
+                stream: s,
+                party,
+                view,
+                on_leave,
+                on_fatal: move |reason: String| fatal.set(Some(reason)),
+            }
+        },
+    }
+}
+
+/// The video could not be loaded or stopped for good: why, and Try again,
+/// which keeps the redeemed pass (a reload would lose it).
+#[component]
+pub fn GuestPlaybackFailed(reason: String, on_retry: EventHandler<()>) -> Element {
+    rsx! {
+        section { class: "pharos-guest-wait",
+            p { role: "alert", "Couldn't play the video ({reason})." }
+            button {
+                class: "pharos-button is-small",
+                r#type: "button",
+                onclick: move |_| on_retry.call(()),
+                "Try again"
             }
         }
-        Some(Ok(s)) => rsx! {
-            GuestVideo { item, stream: s, party, view, on_leave }
-        },
     }
 }
 
@@ -630,18 +904,20 @@ fn GuestVideo(
     party: Party,
     view: GroupView,
     on_leave: EventHandler<()>,
+    on_fatal: EventHandler<String>,
+    on_tracks: EventHandler<(TrackPicks, Option<u32>)>,
 ) -> Element {
     let session = Rc::clone(&party.session);
     let mut controls = use_signal(|| Controls {
         runtime_ms: stream.runtime_ms,
         ..Controls::default()
     });
-    // The guest follows the group's tracks; its own pick is not offered.
-    let tracks = use_coroutine(|mut rx: UnboundedReceiver<TrackPicks>| async move {
+    // The guest follows the group's tracks; its own
+    // pick is not offered, since the guest page shows no track menu.
+    let direct_audio = stream.direct_audio;
+    let tracks = use_coroutine(move |mut rx: UnboundedReceiver<TrackPicks>| async move {
         while let Some(picks) = rx.next().await {
-            platform::info(&format!(
-                "pharos: guest tracks pick ignored picks={picks:?}"
-            ));
+            on_tracks.call((picks, direct_audio));
         }
     });
     let engine = use_hook(|| Rc::new(std::cell::RefCell::new(None::<Box<dyn PlaybackEngine>>)));
@@ -651,14 +927,20 @@ fn GuestVideo(
                 platform::warn(&format!(
                     "pharos: guest playback outcome=fatal item={item} reason={reason}"
                 ));
+                // The engine is dead: the page says so and offers Try again,
+                // which mounts a fresh one.
+                on_fatal.call(reason);
             }
         });
     let video: Rc<dyn GroupPlayer> = use_hook(|| {
+        // The guest plays the item's primary file, whose indexes the
+        // group's picks name.
+        let own = (stream.audio.as_slice(), stream.subtitles.as_slice());
         Rc::new(VideoPlayer {
             id: VIDEO_ID,
-            audio: Vec::new(),
-            subtitles: Vec::new(),
-            map: TrackMap::default(),
+            audio: stream.audio.clone(),
+            subtitles: stream.subtitles.clone(),
+            map: TrackMap::new(own, own),
             version: String::new(),
             tracks,
         })
@@ -683,24 +965,34 @@ fn GuestVideo(
                 platform::sleep_ms(0).await;
                 if verdict.engine == Engine::Unsupported {
                     platform::warn("pharos: guest playback outcome=failed reason=no_hls");
+                    // Said on the page, not left as a player that never
+                    // starts.
+                    let _ = fatal.send("this browser can't play this video".to_owned());
                     return;
                 }
                 let on_fatal: OnFatal = Rc::new(move |f: super::playback::Fatal| {
                     let _ = fatal.send(f.reason);
                 });
                 let on_fragment: OnFragment = Rc::new(|_: FragmentEvent| {});
-                match platform::engine(verdict.engine).await {
-                    Ok(mut e) => {
-                        match e.attach(VIDEO_ID, &stream.url, start_ms, on_fatal, on_fragment) {
-                            Ok(()) => *engine.borrow_mut() = Some(e),
-                            Err(e) => platform::warn(&format!(
-                                "pharos: guest playback outcome=failed item={item} reason={e}"
-                            )),
-                        }
+                // An engine that cannot be made or attached is the page's
+                // failure, with Try again, not a player that never starts:
+                // no player is registered for it (review body finding).
+                let attached = match platform::engine(verdict.engine).await {
+                    Ok(mut e) => e
+                        .attach(VIDEO_ID, &stream.url, start_ms, on_fatal, on_fragment)
+                        .map(|()| e)
+                        .map_err(|why| format!("could not start the player: {why}")),
+                    Err(why) => Err(format!("could not start the player: {why}")),
+                };
+                match attached {
+                    Ok(e) => *engine.borrow_mut() = Some(e),
+                    Err(reason) => {
+                        platform::warn(&format!(
+                            "pharos: guest playback outcome=failed item={item} reason={reason}"
+                        ));
+                        let _ = fatal.send(reason);
+                        return;
                     }
-                    Err(e) => platform::warn(&format!(
-                        "pharos: guest playback outcome=failed item={item} reason={e}"
-                    )),
                 }
                 session.set_watching(Some(item));
                 session.set_player(Some(video));
@@ -846,6 +1138,9 @@ mod tests {
         let down = redeemed(&status(503, None, "")).unwrap_err();
         assert!(down.retryable());
         assert!(!GuestFailure::Used.retryable());
+        // CodeRabbit 5079662506: a join that failed for now (a timeout) can
+        // be tried again on the held pass.
+        assert!(GuestFailure::Join("timed out".into()).retryable());
         assert!(matches!(
             redeemed(&RedeemReply::Failed("offline".into())),
             Err(GuestFailure::Unreachable(_))
@@ -886,6 +1181,127 @@ mod tests {
             pick_stream(ItemRef::Real(1), none).unwrap_err(),
             "NoCompatibleStream"
         );
+    }
+
+    /// The guest's player knows the source's tracks, so the group's picks
+    /// map onto them, and a pick asks the stream again with those indexes:
+    /// the guest hears and sees what the group chose.
+    #[test]
+    fn the_guest_follows_the_groups_audio_and_subtitles() {
+        let json = r#"{"MediaSources":[{"Id":"src","TranscodingUrl":"/videos/ff/master.m3u8?PlaySessionId=ps1","MediaStreams":[
+            {"Type":"Video","Index":0},
+            {"Type":"Audio","Index":1,"Language":"eng","IsDefault":true,"Channels":6},
+            {"Type":"Audio","Index":2,"Language":"fra"},
+            {"Type":"Subtitle","Index":3,"Language":"eng","DisplayTitle":"English"}]}]}"#;
+        let s = pick_stream(ItemRef::Real(255), json).unwrap();
+        let indexes =
+            |t: &[pharos_client::api::Track]| t.iter().map(|t| t.index).collect::<Vec<_>>();
+        assert_eq!(indexes(&s.audio), [1, 2]);
+        assert_eq!(indexes(&s.subtitles), [3]);
+        assert_eq!(
+            (s.audio[0].channels, s.subtitles[0].title.as_str()),
+            (6, "English")
+        );
+
+        let own = (s.audio.as_slice(), s.subtitles.as_slice());
+        let map = TrackMap::new(own, own);
+        let group = TrackPicks {
+            audio: Some(2),
+            subtitle: Some(Some(3)),
+        };
+        assert_eq!(map.picks_to_own(group), group);
+
+        // On the server's stream (`None`), the pick rides on its URL.
+        let next = after_group_tracks(GuestPicks::default(), group, None).unwrap();
+        assert_eq!(
+            next,
+            GuestPicks {
+                audio: Some(2),
+                subtitle: Some(Some(3)),
+                transcode: false,
+            }
+        );
+        // The same picks again ask nothing.
+        assert_eq!(after_group_tracks(next, group, None), None);
+        // Subtitles off is a change; an unset pick keeps what was asked.
+        let off = TrackPicks {
+            audio: None,
+            subtitle: Some(None),
+        };
+        let after = after_group_tracks(next, off, None).unwrap();
+        assert_eq!(
+            after,
+            GuestPicks {
+                audio: Some(2),
+                subtitle: Some(None),
+                transcode: false,
+            }
+        );
+
+        let body: serde_json::Value = serde_json::from_str(&guest_info_body(next)).unwrap();
+        assert_eq!(body["AudioStreamIndex"], 2);
+        assert_eq!(body["SubtitleStreamIndex"], 3);
+        assert!(body["DeviceProfile"].is_object());
+        let body: serde_json::Value = serde_json::from_str(&guest_info_body(after)).unwrap();
+        assert_eq!(body["SubtitleStreamIndex"], -1);
+        let body: serde_json::Value =
+            serde_json::from_str(&guest_info_body(GuestPicks::default())).unwrap();
+        assert!(body.get("AudioStreamIndex").is_none());
+        assert!(body.get("SubtitleStreamIndex").is_none());
+        assert!(body.get("EnableDirectPlay").is_none());
+    }
+
+    /// A file played as it is gives the browser's default audio track, and
+    /// its URL names none: a group pick of another track asks for the
+    /// server's stream instead, which carries the pick; a pick of the track
+    /// already heard keeps the file (CodeRabbit 5081309912, review 3).
+    #[test]
+    fn a_direct_played_file_moves_to_the_stream_for_another_audio_track() {
+        let json = r#"{"MediaSources":[{"Id":"src","ETag":"ps1","SupportsDirectPlay":true,"MediaStreams":[
+            {"Type":"Video","Index":0},
+            {"Type":"Audio","Index":1,"Language":"eng","IsDefault":true},
+            {"Type":"Audio","Index":2,"Language":"fra"}]}]}"#;
+        let s = pick_stream(ItemRef::Real(255), json).unwrap();
+        assert!(!s.is_hls);
+        assert_eq!(s.direct_audio, Some(1));
+        let pick = |audio| TrackPicks {
+            audio: Some(audio),
+            subtitle: None,
+        };
+        let same = after_group_tracks(GuestPicks::default(), pick(1), s.direct_audio).unwrap();
+        assert!(!same.transcode, "the track already heard keeps the file");
+        let other = after_group_tracks(same, pick(2), s.direct_audio).unwrap();
+        assert!(other.transcode);
+        let body: serde_json::Value = serde_json::from_str(&guest_info_body(other)).unwrap();
+        assert_eq!(body["EnableDirectPlay"], false);
+        assert_eq!(body["EnableDirectStream"], false);
+        assert_eq!(body["AudioStreamIndex"], 2);
+        // On the stream, back to the first track stays on the stream.
+        let back = after_group_tracks(other, pick(1), None).unwrap();
+        assert!(back.transcode);
+        // No default flag: the first audio track is the one heard.
+        let plain = [pharos_client::api::Track {
+            index: 4,
+            ..Default::default()
+        }];
+        assert_eq!(file_default_audio(&plain), Some(4));
+        assert_eq!(file_default_audio(&[]), None);
+    }
+
+    /// The player's key follows the answer's try and tracks, so an answer
+    /// for new tracks remounts it, and only a change does.
+    #[test]
+    fn the_player_is_keyed_on_what_the_answer_was_asked_for() {
+        let at = |attempt, audio| Answered {
+            attempt,
+            picks: GuestPicks {
+                audio,
+                ..GuestPicks::default()
+            },
+        };
+        assert_eq!(at(0, None).key(), at(0, None).key());
+        assert_ne!(at(0, None).key(), at(0, Some(2)).key());
+        assert_ne!(at(0, Some(2)).key(), at(1, Some(2)).key());
     }
 
     /// A revoked close is the party's end; any other is the connection,
@@ -962,5 +1378,22 @@ mod tests {
         let busy = frame(Stage::Failed(GuestFailure::Busy { retry_after: None }));
         assert!(busy.contains("Try again"), "{busy}");
         assert!(frame(Stage::Ended).contains("This watch party has ended"));
+    }
+
+    /// CodeRabbit 5079662513 / 5079662527: a video that could not load, or
+    /// whose engine stopped for good, says why as an alert and offers Try
+    /// again.
+    #[test]
+    fn a_playback_failure_is_an_alert_with_try_again() {
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                GuestPlaybackFailed { reason: "manifest unreadable".to_owned(), on_retry: |_| {} }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("role=\"alert\""), "{html}");
+        assert!(html.contains("manifest unreadable"), "{html}");
+        assert!(html.contains("Try again"), "{html}");
     }
 }
