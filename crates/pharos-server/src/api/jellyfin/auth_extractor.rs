@@ -269,13 +269,41 @@ pub(crate) enum ScopeDenied {
     /// A guest token whose pass no longer checks out, or a store that could
     /// not say: answered as the token refusal it is.
     Token(TokenRefusal),
+    /// A guest's group could not be read on this replica: a retryable 503,
+    /// kept apart from [`ScopeDenied::Forbidden`] so every caller answers it
+    /// as unavailable rather than out of scope (CodeRabbit 5080808517).
+    Unavailable(String),
 }
+
+/// How an unreadable guest group's refusal begins, on the scope check's
+/// answer and on an item route's, so a client and an operator see the same
+/// cause on both (CodeRabbit 5079662426).
+pub(crate) const GUEST_GROUP_UNAVAILABLE: &str = "guest group unavailable";
 
 impl ScopeDenied {
     pub(crate) fn into_error(self) -> actix_web::Error {
         match self {
             ScopeDenied::Forbidden(e) => e,
             ScopeDenied::Token(refusal) => auth_failure(refusal),
+            ScopeDenied::Unavailable(detail) => actix_web::error::ErrorServiceUnavailable(format!(
+                "{GUEST_GROUP_UNAVAILABLE}: {detail}"
+            )),
+        }
+    }
+
+    /// The item-route answer ([`crate::services::access::authenticate`]):
+    /// out of scope, unavailable (kept retryable), or not signed in.
+    pub(crate) fn into_hidden(self) -> crate::services::access::ItemHidden {
+        use crate::services::access::ItemHidden;
+        match self {
+            ScopeDenied::Forbidden(_) => ItemHidden::OutOfScope,
+            ScopeDenied::Unavailable(detail) => {
+                ItemHidden::Unavailable(format!("{GUEST_GROUP_UNAVAILABLE}: {detail}"))
+            }
+            ScopeDenied::Token(TokenRefusal::Unavailable(detail)) => {
+                ItemHidden::Unavailable(detail)
+            }
+            ScopeDenied::Token(_) => ItemHidden::Unauthenticated,
         }
     }
 }
@@ -333,8 +361,10 @@ pub(crate) async fn admit_scope(
         let Some(item) = item else {
             return Err(guest_item_refusal(&guest, method, pattern, None, "no item"));
         };
+        use crate::services::guest_pass::GuestNeed;
         use crate::services::guest_pass::ItemRefusal;
-        match crate::services::guest_pass::check_queued_item(state, &guest, item).await {
+        let need = GuestNeed::of_route(pattern);
+        match crate::services::guest_pass::check_queued_item(state, &guest, item, need).await {
             Ok(()) => {}
             Err(ItemRefusal::NotQueued) => {
                 return Err(guest_item_refusal(
@@ -342,14 +372,25 @@ pub(crate) async fn admit_scope(
                     method,
                     pattern,
                     Some(item),
-                    "not in the group's queue",
+                    match need {
+                        GuestNeed::Queued => "not in the group's queue",
+                        GuestNeed::Playing => "not the item the group is playing",
+                    },
                 ))
             }
             Err(ItemRefusal::GroupGone) => {
                 return Err(ScopeDenied::Token(TokenRefusal::InvalidToken))
             }
+            // The group, not the token store, could not be read (held by
+            // another replica during a deploy's overlap): say so.
             Err(ItemRefusal::Unavailable(detail)) => {
-                return Err(ScopeDenied::Token(TokenRefusal::Unavailable(detail)))
+                tracing::warn!(
+                    pass_id = %guest.pass,
+                    group_id = %guest.group_id,
+                    detail = %detail,
+                    "guest item check: the group could not be read here; answering 503"
+                );
+                return Err(ScopeDenied::Unavailable(detail));
             }
         }
     }
@@ -736,6 +777,41 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// CodeRabbit 5080808517 — a guest group this replica cannot read is a
+    /// retryable 503 on every caller: the extractor's error and the item
+    /// routes' answer (subtitles go through the latter), never a scope 403.
+    /// Disarm check (run once, went red): with the unavailable group mapped
+    /// to `Forbidden` as before, the item answer was `OutOfScope`.
+    #[test]
+    fn an_unreadable_guest_group_stays_unavailable_everywhere() {
+        let denied = || ScopeDenied::Unavailable("group not held here".into());
+        let err = denied().into_error();
+        assert_eq!(
+            err.as_response_error().status_code(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(err.to_string().contains("group not held here"), "{err}");
+        let hidden = denied().into_hidden();
+        assert!(
+            matches!(hidden, crate::services::access::ItemHidden::Unavailable(ref d) if d.contains("group not held here")),
+            "{hidden:?}"
+        );
+        let answered = crate::api::jellyfin::access_error(hidden);
+        assert_eq!(
+            answered.as_response_error().status_code(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        // The item route says the same cause, not the store's generic one.
+        assert_eq!(
+            answered.to_string(),
+            "guest group unavailable: group not held here"
+        );
+        let store = crate::api::jellyfin::access_error(
+            crate::services::access::ItemHidden::Unavailable("pool timed out".into()),
+        );
+        assert_eq!(store.to_string(), "store unavailable");
+    }
 
     /// B216 — a store that could not answer is not a bad token. During a
     /// database stall every request was answered 401, which drops a client's

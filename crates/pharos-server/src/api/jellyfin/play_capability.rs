@@ -47,6 +47,8 @@ pub(crate) enum Outcome {
     HolderEnded,
     /// The session or token store could not answer.
     Unavailable,
+    /// A guest's session for an item its group no longer plays.
+    GuestNotPlaying,
 }
 
 impl Outcome {
@@ -57,6 +59,7 @@ impl Outcome {
             Self::WrongItem => "wrong_item",
             Self::HolderEnded => "holder_ended",
             Self::Unavailable => "unavailable",
+            Self::GuestNotPlaying => "guest_not_playing",
         }
     }
 }
@@ -84,7 +87,7 @@ pub(crate) async fn capability_user(
     req: &HttpRequest,
     media_id: MediaId,
 ) -> Result<Option<User>, actix_web::Error> {
-    use crate::services::auth::{user_for_token_id, TokenRefusal};
+    use crate::services::auth::{scoped_user_for_token_id, TokenRefusal};
     let mut outcome = None;
     for cap in presented(req) {
         let psid = PlaySessionId::from(cap.as_str());
@@ -112,12 +115,17 @@ pub(crate) async fn capability_user(
             );
             continue;
         }
-        return match user_for_token_id(&state.stores, &session.holder.token_id).await {
-            Ok(user) if user.id == session.holder.user_id => {
+        return match scoped_user_for_token_id(&state.stores, &session.holder.token_id).await {
+            Ok((user, scope)) if user.id == session.holder.user_id => {
+                // A guest's capability carries the guest's limits (ADR-0173
+                // T4, T5): only while the item is the one its group plays.
+                if let Some(pass) = scope.guest_pass() {
+                    return guest_capability(state, user, pass, media_id).await;
+                }
                 count(Outcome::Granted);
                 Ok(Some(user))
             }
-            Ok(user) => {
+            Ok((user, _)) => {
                 count(Outcome::HolderEnded);
                 tracing::info!(
                     media.id = media_id,
@@ -152,6 +160,54 @@ pub(crate) async fn capability_user(
         );
     }
     Ok(None)
+}
+
+/// A guest holder's capability: granted (as the minter, labelled as the
+/// guest) only while its pass checks out and `media_id` is the item its
+/// group is playing now, so a session negotiated earlier does not outlive
+/// the item's place in the group.
+async fn guest_capability(
+    state: &AppState,
+    minter: User,
+    pass: pharos_core::GuestPassId,
+    media_id: MediaId,
+) -> Result<Option<User>, actix_web::Error> {
+    use crate::services::auth::TokenRefusal;
+    use crate::services::guest_pass::{check_queued_item, guest_caller, GuestNeed, ItemRefusal};
+    let guest = match guest_caller(state, minter, pass).await {
+        Ok(guest) => guest,
+        Err(TokenRefusal::Unavailable(detail)) => {
+            count(Outcome::Unavailable);
+            tracing::warn!(media.id = media_id, error = %detail, "play capability: guest pass unavailable");
+            return Err(error::ErrorServiceUnavailable("token store unavailable"));
+        }
+        Err(refusal) => {
+            count(Outcome::HolderEnded);
+            tracing::info!(media.id = media_id, reason = refusal.label(), pass_id = %pass, "play capability: guest pass no longer live");
+            return Err(error::ErrorUnauthorized("session ended"));
+        }
+    };
+    let wire = pharos_jellyfin_api::dto::wire_item_id(media_id);
+    match check_queued_item(state, &guest, &wire, GuestNeed::Playing).await {
+        Ok(()) => {
+            count(Outcome::Granted);
+            Ok(Some(guest.user))
+        }
+        Err(ItemRefusal::NotQueued) => {
+            count(Outcome::GuestNotPlaying);
+            tracing::info!(media.id = media_id, pass_id = %pass, group_id = %guest.group_id, "play capability: the guest's group is not playing this item");
+            Err(error::ErrorForbidden("not the item the group is playing"))
+        }
+        Err(ItemRefusal::GroupGone) => {
+            count(Outcome::HolderEnded);
+            Err(error::ErrorUnauthorized("session ended"))
+        }
+        Err(ItemRefusal::Unavailable(detail)) => {
+            count(Outcome::Unavailable);
+            tracing::warn!(media.id = media_id, error = %detail, "play capability: guest group unavailable");
+            Err(error::ErrorServiceUnavailable("group unavailable"))
+        }
+    }
 }
 
 /// How a playback request authenticated. The label is a dashboard contract
@@ -237,6 +293,41 @@ async fn bind_if_live(state: &AppState, req: &HttpRequest, media_id: MediaId, us
     }
 }
 
+/// The capability's user, for a request whose only credential was an
+/// ambient cookie for `cookie_user` who may not see `media_id` while the URL
+/// presents a capability live for it. `Ok(None)` keeps the cookie's user:
+/// a token the request named, no capability in the URL, a cookie user who
+/// may see the item, or a capability that does not speak for it.
+async fn capability_over_cookie(
+    state: &AppState,
+    req: &HttpRequest,
+    media_id: MediaId,
+    cookie_user: &User,
+) -> Result<Option<User>, actix_web::Error> {
+    if auth_extractor::extract_token(req).is_some() || presented(req).next().is_none() {
+        return Ok(None);
+    }
+    match crate::services::access::check_item(state, cookie_user, media_id, "playback_cookie").await
+    {
+        Ok(()) => return Ok(None),
+        Err(crate::services::access::ItemHidden::Unavailable(_)) => {
+            return Err(error::ErrorServiceUnavailable("store unavailable"))
+        }
+        Err(_) => {}
+    }
+    let Some(user) = capability_user(state, req, media_id).await? else {
+        return Ok(None);
+    };
+    tracing::info!(
+        media.id = media_id,
+        cookie_user = %cookie_user.id,
+        "playback credential: the URL's capability, over an ambient cookie that may not see the item"
+    );
+    req.extensions_mut().insert(CapabilityBound);
+    count_credential(Credential::Capability);
+    Ok(Some(user))
+}
+
 /// [`MediaUser`] for a transcode route: a token from a header, `api_key` or a
 /// cookie, else the PlaySessionId of a live playback of the route's item.
 /// Each request counts under `pharos_playback_credential_total`.
@@ -260,6 +351,19 @@ impl FromRequest for PlaybackUser {
             if let Some(fut) = by_token.take_if(|_| has_token) {
                 match fut.await {
                     Ok(MediaUser(user)) => {
+                        // An ambient cookie (no token the request named) for an
+                        // account that may not see this item does not shadow
+                        // the capability the URL presents (CodeRabbit
+                        // 5079662497): the guest's player, on a browser where
+                        // another account is signed in, on every transcode
+                        // route. Asked only when the URL presents one.
+                        if let (Some(state), Some(id)) = (&state, media_id) {
+                            if let Some(by_url) =
+                                capability_over_cookie(state, &req, id, &user).await?
+                            {
+                                return Ok(PlaybackUser(by_url));
+                            }
+                        }
                         count_credential(Credential::of_token(&req));
                         let is_playlist = req.match_pattern().is_some_and(|p| p.ends_with(".m3u8"));
                         if let (true, Some(state), Some(id)) = (is_playlist, &state, media_id) {
@@ -267,10 +371,14 @@ impl FromRequest for PlaybackUser {
                         }
                         return Ok(PlaybackUser(user));
                     }
-                    // A dead token may still ride with a live capability.
+                    // A dead token may still ride with a live capability, and
+                    // so may a refused ambient cookie (CodeRabbit
+                    // 5079662497); a refused token the request named is
+                    // refused as named.
                     Err(e)
                         if e.as_response_error().status_code()
-                            != actix_web::http::StatusCode::UNAUTHORIZED =>
+                            != actix_web::http::StatusCode::UNAUTHORIZED
+                            && auth_extractor::extract_token(&req).is_some() =>
                     {
                         return Err(e);
                     }

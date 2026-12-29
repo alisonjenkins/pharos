@@ -658,17 +658,48 @@ async fn authorize_media(
     //    scoped token (a cast TV's) reaches only the routes its scope allows.
     if let Some(token) = crate::api::jellyfin::auth_extractor::media_token(Some(state), req).await {
         let pattern = req.match_pattern();
-        if let Some(user) = media_credential(
-            state,
-            &token,
-            req.method().as_str(),
-            pattern.as_deref(),
-            &pharos_jellyfin_api::dto::wire_item_id(media_id),
-        )
-        .await?
-        {
-            crate::api::jellyfin::require_item_access(state, &user, media_id, "stream").await?;
-            return Ok(user);
+        let judged: Result<Option<pharos_core::User>, actix_web::Error> = async {
+            match media_credential(
+                state,
+                &token,
+                req.method().as_str(),
+                pattern.as_deref(),
+                &pharos_jellyfin_api::dto::wire_item_id(media_id),
+            )
+            .await?
+            {
+                Some(user) => {
+                    crate::api::jellyfin::require_item_access(state, &user, media_id, "stream")
+                        .await?;
+                    Ok(Some(user))
+                }
+                None => Ok(None),
+            }
+        }
+        .await;
+        match judged {
+            Ok(Some(user)) => return Ok(user),
+            Ok(None) => {}
+            // A browser's ambient cookie (another account signed in on the
+            // same site) must not shadow the playback capability the URL
+            // names (CodeRabbit 5079662497, the guest page). A token the
+            // request named itself is refused as named.
+            Err(e) if crate::api::jellyfin::auth_extractor::extract_token(req).is_none() => {
+                if let Some(user) =
+                    super::play_capability::capability_user(state, req, media_id).await?
+                {
+                    tracing::info!(
+                        item_id = media_id,
+                        refused = e.as_response_error().status_code().as_u16(),
+                        "stream: the cookie's account was refused; the playback capability serves it"
+                    );
+                    crate::api::jellyfin::require_item_access(state, &user, media_id, "stream")
+                        .await?;
+                    return Ok(user);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
         }
     }
     // 2. Capability token forwarded by a native app (tag == our ETag): a
