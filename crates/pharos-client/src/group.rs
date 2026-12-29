@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use pharos_api::pharos_capnp::{
     clock_result, group, group_member, group_sink, group_summary, group_tracks, group_update,
-    groups_result, member_seen, membership, membership_result, seen_result, session,
+    groups_result, guest_pass, guest_passes_result, member_seen, membership, membership_result,
+    minted_guest_pass_result, seen_result, session,
 };
 use pharos_api::{server, Connection};
 
@@ -178,6 +179,46 @@ pub enum GroupUpdate {
     },
     /// The group is over for this member, whatever the reason.
     Ended,
+}
+
+/// A guest pass as a member sees it listed (spec 051 FR-902, ADR-0173).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestPass {
+    pub id: String,
+    /// The guest's chosen name; the group shows it as "<name> (guest)".
+    pub name: String,
+    pub group_id: String,
+    /// The user name of the member who minted it.
+    pub minted_by: String,
+    pub created_at_ms: i64,
+    /// When it stops working: the redeem window's end, or once redeemed the
+    /// end of the guest's evening.
+    pub expires_at_ms: i64,
+    pub redeemed: bool,
+    /// The guest's member id in the group once it joins: match it against
+    /// [`GroupMember::id`] to offer "Remove guest" on the member strip.
+    pub member_id: String,
+}
+
+/// A freshly minted pass and its link, which holds the secret and is shown
+/// once: `/ui/guest#<id>.<secret>`, relative to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedGuestPass {
+    pub pass: GuestPass,
+    pub link: String,
+}
+
+fn read_guest_pass(p: guest_pass::Reader<'_>) -> Result<GuestPass, ClientError> {
+    Ok(GuestPass {
+        id: text(p.get_id())?,
+        name: text(p.get_name())?,
+        group_id: text(p.get_group_id())?,
+        minted_by: text(p.get_minted_by())?,
+        created_at_ms: p.get_created_at_ms(),
+        expires_at_ms: p.get_expires_at_ms(),
+        redeemed: p.get_redeemed(),
+        member_id: text(p.get_member_id())?,
+    })
 }
 
 /// `Session.group`.
@@ -445,6 +486,68 @@ impl NativeMembership {
                 .collect::<Result<_, _>>()?),
             seen_result::Error(e) => Err(ClientError::from_api(e?)),
         }
+    }
+
+    /// Mints a guest pass for this group named `name` (FR-902). Refused to a
+    /// guest, past the limits, or when the server has guest passes off
+    /// (`notPermitted` "guest passes are switched off"). Since schemaVersion
+    /// 61.
+    pub async fn mint_guest_pass(
+        &self,
+        call: &CallInfo,
+        name: &str,
+    ) -> Result<MintedGuestPass, ClientError> {
+        let mut req = self.0.mint_guest_pass_request();
+        {
+            let mut p = req.get();
+            call.write(p.reborrow().init_ctx());
+            p.set_name(name);
+        }
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            minted_guest_pass_result::Minted(m) => {
+                let m = m?;
+                Ok(MintedGuestPass {
+                    pass: read_guest_pass(m.get_pass()?)?,
+                    link: text(m.get_link())?,
+                })
+            }
+            minted_guest_pass_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// This group's live guest passes. Refused like `mint_guest_pass` when
+    /// the switch is off, so the UI can tell whether to offer the button.
+    /// Since schemaVersion 61.
+    pub async fn guest_passes(&self, call: &CallInfo) -> Result<Vec<GuestPass>, ClientError> {
+        let mut req = self.0.guest_passes_request();
+        call.write(req.get().init_ctx());
+        let reply = req.send().promise.await?;
+        match reply
+            .get()?
+            .get_result()?
+            .which()
+            .map_err(capnp::Error::from)?
+        {
+            guest_passes_result::Passes(list) => Ok(list?
+                .iter()
+                .map(read_guest_pass)
+                .collect::<Result<_, _>>()?),
+            guest_passes_result::Error(e) => Err(ClientError::from_api(e?)),
+        }
+    }
+
+    /// Ends one of this group's guest passes at once: the guest leaves the
+    /// group and its token stops working. Since schemaVersion 61.
+    pub async fn revoke_guest_pass(&self, call: &CallInfo, id: &str) -> Result<(), ClientError> {
+        command!(self, call, revoke_guest_pass_request, |p| {
+            p.set_id(id);
+        })
     }
 
     /// Closes a clock round trip for the server's own estimate of the RTT.
