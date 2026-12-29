@@ -10,6 +10,7 @@
 #   PHAROS_ANDROID_APK_OUT             output path (default target/pharos-tv-<profile>.apk)
 #   PHAROS_ANDROID_VERSION_CODE        versionCode (default minutes since 2026-01-01 UTC)
 #   PHAROS_ANDROID_VERSION_NAME        versionName (default dx's, from the crate version)
+#   PHAROS_TV_SERVER                   server the app names (default Alison's; empty = ask on first run)
 #   CARGO_TARGET_DIR                   cargo/dx target dir (default <repo>/target)
 
 profile=debug
@@ -20,6 +21,14 @@ for arg in "$@"; do
     *) echo "android-apk: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+
+# Spec 051 FR-901: the server the app talks to until its Settings change it.
+# Set PHAROS_TV_SERVER empty to build an app that asks for one on first run.
+export PHAROS_TV_SERVER="${PHAROS_TV_SERVER-https://prototype.aliflix.alison-jenkins.com}"
+if [ -z "$PHAROS_TV_SERVER" ]; then
+  unset PHAROS_TV_SERVER
+  echo "android: building with no server named; the app asks on first run" >&2
+fi
 
 missing=0
 for var in PHAROS_ANDROID_KEYSTORE PHAROS_ANDROID_KEYSTORE_PASS_FILE PHAROS_ANDROID_KEY_ALIAS; do

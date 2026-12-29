@@ -8,11 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use super::shell::Shell;
 
-/// The server a build points at when nothing is stored: `PHAROS_TV_SERVER`
-/// at build time, else Alison's prototype server (spec 025 slice 0).
-pub const DEFAULT_SERVER: &str = match option_env!("PHAROS_TV_SERVER") {
+/// The server a build names (`PHAROS_TV_SERVER` at build time), if any. A
+/// build that names none asks on first run (spec 051 FR-901, V1609); the
+/// build scripts name Alison's server so her builds behave as before.
+pub const BUILD_SERVER: Option<&str> = option_env!("PHAROS_TV_SERVER");
+
+/// The build's server for the plain-http token rule: empty when it names
+/// none, which no URL's origin matches.
+pub const BUILD_SERVER_OR_EMPTY: &str = match BUILD_SERVER {
     Some(server) => server,
-    None => "https://prototype.aliflix.alison-jenkins.com",
+    None => "",
 };
 
 /// The user agent the shared UI reads: `device_class` takes "Android TV" for
@@ -43,15 +48,41 @@ pub fn search_of(path: &str) -> &str {
 /// The first page the app opens on.
 pub const START_PATH: &str = "/ui/";
 
+/// `raw` as a server address the app takes: trimmed, `https://` with a
+/// host, no trailing slash (FR-901: only `https://` addresses are taken).
+/// The error is the sentence the address screen shows.
+pub fn usable_server(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return Err("Enter your server's address.");
+    }
+    let Some(rest) = s.strip_prefix("https://") else {
+        return Err("The address must start with https://");
+    };
+    // Parsed as the HTTP client will (CodeRabbit 5079662536): a host, a
+    // port that is a port, and no user-info, whitespace, query or fragment
+    // anywhere (the parser would quietly encode a space in the path).
+    let not_an_address = Err("That is not a server address.");
+    if rest.contains(char::is_whitespace) || rest.contains(['?', '#']) {
+        return not_an_address;
+    }
+    let Ok(url) = url::Url::parse(s) else {
+        return not_an_address;
+    };
+    let host_ok = url.host_str().is_some_and(|h| !h.is_empty());
+    if url.scheme() != "https" || !host_ok || !url.username().is_empty() || url.password().is_some()
+    {
+        return not_an_address;
+    }
+    Ok(s.to_owned())
+}
+
 /// The server address to use: the stored one when it is a usable `https://`
-/// address, else the build's default. A trailing slash is dropped.
-pub fn server_base(stored: Option<&str>) -> String {
+/// address, else the build's own; `None` when neither, and the app asks.
+pub fn server_base(stored: Option<&str>) -> Option<String> {
     stored
-        .map(str::trim)
-        .filter(|s| s.starts_with("https://") && s.len() > "https://".len())
-        .unwrap_or(DEFAULT_SERVER)
-        .trim_end_matches('/')
-        .to_owned()
+        .and_then(|s| usable_server(s).ok())
+        .or_else(|| BUILD_SERVER.and_then(|s| usable_server(s).ok()))
 }
 
 /// The app's own history: the WebView has no address bar, so the pages the
@@ -3426,13 +3457,55 @@ mod tests {
 
     #[test]
     fn a_stored_https_server_wins_and_anything_else_falls_back() {
+        let build = BUILD_SERVER.and_then(|s| usable_server(s).ok());
         assert_eq!(
-            server_base(Some("https://media.example/ ")),
-            "https://media.example"
+            server_base(Some("https://media.example/ ")).as_deref(),
+            Some("https://media.example")
         );
-        assert_eq!(server_base(Some("http://media.example")), DEFAULT_SERVER);
-        assert_eq!(server_base(Some("https://")), DEFAULT_SERVER);
-        assert_eq!(server_base(None), DEFAULT_SERVER.trim_end_matches('/'));
+        assert_eq!(server_base(Some("http://media.example")), build);
+        assert_eq!(server_base(Some("https://")), build);
+        assert_eq!(server_base(None), build);
+    }
+
+    /// V1609: only an `https://` address with a host is taken, and each
+    /// refusal says why.
+    #[test]
+    fn only_an_https_address_is_taken() {
+        assert_eq!(
+            usable_server(" https://media.example:8443/ ").as_deref(),
+            Ok("https://media.example:8443")
+        );
+        assert_eq!(
+            usable_server("https://media.example/pharos").as_deref(),
+            Ok("https://media.example/pharos")
+        );
+        assert_eq!(
+            usable_server("https://[::1]:8920/pharos/").as_deref(),
+            Ok("https://[::1]:8920/pharos")
+        );
+        for bad in [
+            "",
+            "  ",
+            "http://media.example",
+            "media.example",
+            "https://",
+            "https://a b",
+            "https://m.example/?x=1",
+            // CodeRabbit 5079662536 (disarm check, run once: the old guard
+            // took all four).
+            "https://user:pw@media.example",
+            "https://user@media.example",
+            "https://media.example/a b",
+            "https://media.example:bad",
+            "https://media.example:99999",
+            "https://:8920",
+        ] {
+            assert!(usable_server(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            usable_server("ftp://x"),
+            Err("The address must start with https://")
+        );
     }
 
     /// B1508 / V1507: Back closes the music queue while the focus is in it,

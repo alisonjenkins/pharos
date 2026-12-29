@@ -121,7 +121,7 @@ pub async fn connect(base: &str) -> Result<(bootstrap::Client, RpcSystem, Closed
 }
 
 /// This app's private files directory, from its package name.
-fn files_dir() -> Result<PathBuf, String> {
+pub(crate) fn files_dir() -> Result<PathBuf, String> {
     let cmdline = std::fs::read("/proc/self/cmdline").map_err(|e| format!("cmdline: {e}"))?;
     let raw =
         String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
@@ -379,6 +379,89 @@ pub async fn login(
 pub fn load_server() -> Option<String> {
     let path = files_dir().ok()?.join("server");
     std::fs::read_to_string(path).ok()
+}
+
+/// FR-901 — writes (or with `None` removes) the app's `server` file, which
+/// the car service reads too (`pharos_content::credentials::SERVER_FILE`):
+/// written whole, then renamed into place.
+pub fn store_server(server: Option<&str>) -> Result<(), String> {
+    let path = files_dir()?.join("server");
+    let Some(server) = server else {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("server file: {e}")),
+        };
+    };
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, server)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| format!("server file: {e}"))
+}
+
+/// FR-901 — the markers a server change leaves for the next start: the
+/// address screen shows (`ask-server`), and the downloads from the old
+/// server go before anything opens them (`wipe-video`, and `wipe-audio-cache`,
+/// read by the car service as `pharos_content::credentials::WIPE_AUDIO_FILE`).
+pub use pharos_content::credentials::{WIPE_AUDIO_FILE, WIPE_VIDEO_FILE};
+
+/// Marks a server change, as one record written whole
+/// (`pharos_content::credentials::commit_server_change`): all or an error,
+/// and an error leaves nothing the next start would act on.
+pub fn mark_server_change() -> Result<(), String> {
+    let dir = files_dir()?;
+    pharos_content::credentials::commit_server_change(&dir)
+        .map_err(|e| format!("server change record: {e}"))
+}
+
+/// Marks a start with no server recorded as a server change
+/// (`pharos_content::credentials::mark_unrecorded_server`), once a process:
+/// an older build's compiled-in server left a sign-in and downloads with no
+/// address saying whose they are. `Ok(true)` when this call marked one.
+///
+/// Only a success is kept: a failed write is tried again by the next
+/// caller, so a store whose opening was refused for it can open once the
+/// storage recovers, without a restart (CodeRabbit 5082269663).
+pub fn mark_unrecorded_server(build: Option<&str>) -> Result<bool, String> {
+    static MARKED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+    let mut held = MARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(marked) = *held {
+        return Ok(marked);
+    }
+    let dir = files_dir()?;
+    let marked = pharos_content::credentials::mark_unrecorded_server(&dir, build)
+        .map_err(|e| format!("server change record: {e}"));
+    log::info!(
+        "pharos: unrecorded server verdict={} build_names_server={}",
+        match &marked {
+            Ok(true) => "marked_as_change",
+            Ok(false) => "recorded",
+            Err(_) => "mark_failed",
+        },
+        build.is_some_and(|b| !b.trim().is_empty())
+    );
+    if let Ok(done) = marked {
+        *held = Some(done);
+    }
+    marked
+}
+
+/// Whether a server change asked for the address screen and no address has
+/// been given since.
+pub fn ask_server_pending() -> bool {
+    files_dir().is_ok_and(|d| pharos_content::credentials::ask_server_pending(&d))
+}
+
+/// Removes `tree` if a server change marked it with `marker`, keeping the
+/// marker until it is gone; `Err` while the tree is still there.
+pub fn clear_marked(
+    marker: &str,
+    tree: &std::path::Path,
+) -> Result<pharos_content::credentials::Cleared, String> {
+    let dir = files_dir()?;
+    pharos_content::credentials::clear_marked(&dir, marker, tree)
 }
 
 /// A preference's file: `pref-` and the key, kept to safe file name bytes.

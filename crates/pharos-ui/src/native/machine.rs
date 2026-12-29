@@ -25,6 +25,11 @@ pub enum Phase {
     },
     /// Signed in; screens may call the API.
     Ready,
+    /// FR-901: the app knows no server (its build names none and none is
+    /// stored), or the viewer chose to change it; the address screen shows.
+    ServerAddress {
+        error: Option<String>,
+    },
 }
 
 /// `GET /pharos/session` after the socket would not open. Browsers hide a
@@ -105,6 +110,15 @@ pub enum Event {
     SignOutSubmitted,
     SignOutAnswered(SignOutReply),
     Retry,
+    /// FR-901: the attempt found no server to open.
+    NoServer {
+        epoch: u32,
+    },
+    /// The viewer asked to change server: the address screen shows.
+    ChangeServer,
+    /// The address screen's answer: `Ok` once the address is stored, and a
+    /// new attempt connects to it; `Err` with the sentence to show.
+    ServerChosen(Result<(), String>),
 }
 
 /// The sign-in screen's warning when a refused token could not be dropped.
@@ -418,6 +432,22 @@ impl Machine {
                 self.attempt = 0;
                 self.connect();
             }
+            Event::NoServer { epoch } if open(epoch) => {
+                self.phase = Phase::ServerAddress { error: None };
+            }
+            Event::ChangeServer => {
+                self.had_session = false;
+                self.phase = Phase::ServerAddress { error: None };
+            }
+            Event::ServerChosen(Ok(())) if matches!(self.phase, Phase::ServerAddress { .. }) => {
+                self.attempt = 0;
+                self.connect();
+            }
+            Event::ServerChosen(Err(error))
+                if matches!(self.phase, Phase::ServerAddress { .. }) =>
+            {
+                self.phase = Phase::ServerAddress { error: Some(error) };
+            }
             // A stale attempt's event, or one the current phase ignores.
             _ => {}
         }
@@ -442,6 +472,35 @@ impl Machine {
         self.epoch = self.epoch.wrapping_add(1);
         self.notice = None;
         self.phase = Phase::Connecting;
+    }
+
+    /// Adds `message` to what the sign-in screen says, while it shows: for
+    /// an outcome the screen that started it can no longer show, because
+    /// signing out unmounted it (a server change that then failed).
+    pub fn tell_sign_in(&mut self, message: String) {
+        if let Phase::SignIn { error, .. } = &mut self.phase {
+            *error = Some(match error.take() {
+                Some(said) => format!("{said} {message}"),
+                None => message,
+            });
+        }
+    }
+
+    /// A server change from before any session that could not be made:
+    /// said on the sign-in screen while it shows, else as the reason the app
+    /// cannot connect, its retry stopped so the viewer reads it (CodeRabbit
+    /// 5080808551).
+    pub fn server_change_failed(&mut self, reason: String) {
+        let message = format!("The server was not changed: {reason}");
+        if matches!(self.phase, Phase::SignIn { .. }) {
+            self.tell_sign_in(message);
+            return;
+        }
+        // Whatever attempt was in flight is stale now.
+        self.epoch = self.epoch.wrapping_add(1);
+        self.phase = Phase::Unreachable { detail: message };
+        self.reconnecting = false;
+        self.waiting = None;
     }
 
     fn sign_in(&mut self, error: Option<String>) {
@@ -553,6 +612,38 @@ mod tests {
             Phase::SignIn { error, .. } => error.as_deref(),
             other => panic!("not signing in: {other:?}"),
         }
+    }
+
+    /// FR-901 (V1610): no server shows the address screen; a refused
+    /// address stays there with its reason; a stored one connects anew; a
+    /// change from a session leaves it.
+    #[test]
+    fn the_address_screen_shows_until_a_server_is_chosen() {
+        let mut m = Machine::new();
+        m.apply(Event::NoServer { epoch: 0 });
+        assert_eq!(m.phase(), &Phase::ServerAddress { error: None });
+        m.apply(Event::ServerChosen(Err(
+            "The address must start with https://".into(),
+        )));
+        assert_eq!(
+            m.phase(),
+            &Phase::ServerAddress {
+                error: Some("The address must start with https://".into())
+            }
+        );
+        m.apply(Event::ServerChosen(Ok(())));
+        assert_eq!(m.phase(), &Phase::Connecting);
+        let epoch = m.epoch();
+        assert_ne!(epoch, 0, "a new attempt");
+        m.apply(Event::Resumed { epoch });
+        assert_eq!(m.phase(), &Phase::Ready);
+
+        m.apply(Event::ChangeServer);
+        assert_eq!(m.phase(), &Phase::ServerAddress { error: None });
+        // A stale attempt's answer does not leave the screen.
+        m.apply(Event::NoServer { epoch: 0 });
+        m.apply(Event::Resumed { epoch });
+        assert_eq!(m.phase(), &Phase::ServerAddress { error: None });
     }
 
     #[test]
@@ -961,6 +1052,60 @@ mod tests {
         m.apply(Event::SessionNeedsSignIn { session: now });
         assert!(sign_in_error_of(&m).is_some(), "the refusal was dropped");
         assert_eq!(ENDED.with(std::cell::Cell::get), 1);
+    }
+
+    /// CodeRabbit 5080808551: a Change server from before any session that
+    /// fails is said where the viewer is: on the sign-in screen there, else
+    /// as why the app cannot connect, with the attempt in flight dropped and
+    /// Try again still working.
+    #[test]
+    fn a_failed_change_from_before_a_session_is_said_where_it_was_made() {
+        let mut m = signing_in();
+        m.server_change_failed("disk".into());
+        assert_eq!(
+            sign_in_error_of(&m),
+            Some("The server was not changed: disk")
+        );
+
+        let mut m = Machine::new();
+        let stale = m.epoch();
+        m.server_change_failed("disk".into());
+        assert_eq!(
+            m.phase(),
+            &Phase::Unreachable {
+                detail: "The server was not changed: disk".into()
+            }
+        );
+        m.apply(Event::Resumed { epoch: stale });
+        assert!(
+            matches!(m.phase(), Phase::Unreachable { .. }),
+            "the stale attempt changed nothing"
+        );
+        m.apply(Event::Retry);
+        assert_eq!(m.phase(), &Phase::Connecting);
+    }
+
+    /// CodeRabbit 5079662471: a server change that fails after its sign-out
+    /// says so on the sign-in screen, which is what shows by then; nothing
+    /// is said once the app has left that screen.
+    #[test]
+    fn a_failed_server_change_is_told_on_the_sign_in_screen() {
+        let mut m = ready();
+        m.tell_sign_in("not yet".into());
+        assert_eq!(m.phase(), &Phase::Ready, "nothing to tell while signed in");
+        m.apply(Event::SignOutSubmitted);
+        m.apply(Event::SignOutAnswered(SignOutReply::Status(204)));
+        assert_eq!(sign_in_error_of(&m), None);
+        m.tell_sign_in("The server was not changed: disk".into());
+        assert_eq!(
+            sign_in_error_of(&m),
+            Some("The server was not changed: disk")
+        );
+        m.tell_sign_in("again".into());
+        assert_eq!(
+            sign_in_error_of(&m),
+            Some("The server was not changed: disk again")
+        );
     }
 
     /// Review 5987743326 (machine.rs:301): a socket close at the current

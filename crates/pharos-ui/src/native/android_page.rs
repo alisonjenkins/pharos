@@ -72,12 +72,77 @@ pub enum OpenError {
     Resume(String),
 }
 
-/// The server this app talks to.
+/// The server this app talks to: the stored address, else the build's
+/// (FR-901); empty while there is neither and the address screen shows.
 pub fn server() -> String {
-    // Read once: nothing in the app writes the file, and artwork asks per image.
-    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    BASE.get_or_init(|| tv_page::server_base(android::load_server().as_deref()))
-        .clone()
+    current_server().unwrap_or_default()
+}
+
+/// The server this app talks to, `None` when the build names none and none
+/// is stored yet. Read from the file once, then kept; [`set_server`] changes
+/// it.
+pub fn current_server() -> Option<String> {
+    let cell = SERVER.get_or_init(|| {
+        // Before anything reads the address: a start with none recorded is
+        // a server change (CodeRabbit 5081772492, 5081772499).
+        if let Err(e) = android::mark_unrecorded_server(tv_page::BUILD_SERVER) {
+            log::warn!("pharos: unrecorded server not marked error={e}");
+        }
+        std::sync::RwLock::new(tv_page::server_base(android::load_server().as_deref()))
+    });
+    cell.read().ok().and_then(|s| s.clone())
+}
+
+static SERVER: std::sync::OnceLock<std::sync::RwLock<Option<String>>> = std::sync::OnceLock::new();
+
+/// FR-901 — store `server` (an address [`tv_page::usable_server`] took) as
+/// the one to talk to, or with `None` forget the stored one so the build's,
+/// if any, applies again. The car service reads the same file when it next
+/// connects.
+pub fn set_server(server: Option<&str>) -> Result<(), String> {
+    if server.is_some() {
+        // A start with no server recorded must be marked as a change before
+        // any address is kept, or the next start opens the old server's
+        // downloads; a failure is the address screen's, to try again
+        // (CodeRabbit 5082269648).
+        if let Err(e) = android::mark_unrecorded_server(tv_page::BUILD_SERVER) {
+            log::warn!("pharos: server set verdict=refused reason=change_not_marked error={e}");
+            return Err(format!("could not mark the old server's downloads: {e}"));
+        }
+        // An address is kept only from the address screen, which shows
+        // signed out: a token still on file is from before the change, or
+        // from an older build's compiled-in server, and must not reach the
+        // address chosen now (CodeRabbit 5081772492). Only a removal that
+        // is on disk, or a revocation marker that is, lets it be kept: a
+        // crash must not bring the old token back beside the new address.
+        let signed_out = android::forget_token();
+        log::info!("pharos: server set token_forgotten={signed_out:?}");
+        if let Err(why) = super::token_file::lets_an_address_be_kept(&signed_out) {
+            log::warn!("pharos: server set verdict=refused reason=token_not_durable why={why}");
+            return Err(why);
+        }
+    }
+    android::store_server(server)?;
+    if server.is_some() {
+        // The record settles before the address marker goes (a later start
+        // would turn it back into the markers, the address screen included),
+        // and a failure is the address screen's to show (CodeRabbit
+        // 5080808532).
+        let dir = android::files_dir()?;
+        pharos_content::credentials::accept_server_choice(&dir)
+            .map_err(|e| format!("server change record: {e}"))?;
+    }
+    let next = tv_page::server_base(server);
+    let cell = SERVER.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut held) = cell.write() {
+        *held = next.clone();
+    }
+    log::info!(
+        "pharos: server set to={} source={}",
+        next.as_deref().unwrap_or(""),
+        if server.is_some() { "chosen" } else { "build" }
+    );
+    Ok(())
 }
 
 /// Artwork on the TV straight from the server, which serves it without the
@@ -294,6 +359,34 @@ pub async fn sign_in(name: &str, password: &str) -> SignInReply {
 /// The TV signs in by Quick Connect too.
 pub fn offers_quick_connect() -> bool {
     true
+}
+
+/// FR-901: the app has no server to open until one is chosen, or a server
+/// change asked for the address screen.
+pub fn needs_server() -> bool {
+    current_server().is_none() || android::ask_server_pending()
+}
+
+/// FR-901 — after the viewer confirmed and was signed out: marks this
+/// device's downloads for removal and the address screen for the next
+/// start, forgets the stored server, then ends the process, because the car
+/// service in it holds a library open on the old server. Returns only on
+/// failure, having changed nothing the next start would act on.
+pub fn change_server() -> Result<(), String> {
+    android::mark_server_change()?;
+    let from = server();
+    // The record is the change: once it is written the next start acts on
+    // it whatever else fails, and no stored address is used while it waits.
+    // So a failure past here still restarts, said in the log, rather than
+    // telling the viewer nothing changed (CodeRabbit 5082269656).
+    let forgot = android::store_server(None);
+    if let Err(e) = &forgot {
+        log::warn!(
+            "pharos: server change address_forgotten=false error={e} (the change record holds)"
+        );
+    }
+    log::info!("pharos: server change verdict=restarting from={from}");
+    std::process::exit(0)
 }
 
 /// Sign in by Quick Connect: show each code minted, and answer as a
@@ -3265,7 +3358,7 @@ fn token_for(url: &str, what: &str) -> Option<String> {
 /// `token` for a request to `url`, when it may go there; logged as
 /// [`token_for`] logs a withheld one.
 fn allowed_token(url: &str, what: &str, token: String) -> Option<String> {
-    match tv_page::token_allowed(url, tv_page::DEFAULT_SERVER) {
+    match tv_page::token_allowed(url, tv_page::BUILD_SERVER_OR_EMPTY) {
         Ok(()) => Some(token),
         Err(reason) => {
             static WARNED: std::sync::atomic::AtomicBool =
@@ -3355,7 +3448,7 @@ async fn fetch_server(
             url,
             token,
             headers,
-            build_server: tv_page::DEFAULT_SERVER,
+            build_server: tv_page::BUILD_SERVER_OR_EMPTY,
             passed_back: &PASSED_BACK,
             max_hops: PROXY_REDIRECTS,
         },
@@ -3542,6 +3635,32 @@ pub fn register_video_store(
     budget: Arc<dyn Budget>,
 ) -> Result<(), super::ports::RegisterFailed> {
     use super::ports::RegisterFailed;
+    // A start with no server recorded is a change too, so an older build's
+    // videos go before the store opens (CodeRabbit 5081772499).
+    if let Err(e) = android::mark_unrecorded_server(tv_page::BUILD_SERVER) {
+        log::warn!("pharos: unrecorded server not marked error={e}");
+        return Err(RegisterFailed::BeforeOpen(format!(
+            "could not mark the old server's downloads: {e}"
+        )));
+    }
+    // FR-901: a server change left the old server's videos for removal
+    // before anything opens them.
+    // The marker stays until the tree is gone, and the store does not open
+    // over the old server's videos meanwhile.
+    match android::clear_marked(android::WIPE_VIDEO_FILE, &root) {
+        Ok(pharos_content::credentials::Cleared::NotMarked) => {}
+        Ok(pharos_content::credentials::Cleared::Removed) => {
+            log::info!("pharos: downloads removed after a server change kind=video ok=true");
+        }
+        Err(e) => {
+            log::warn!(
+                "pharos: downloads removed after a server change kind=video ok=false error={e}"
+            );
+            return Err(RegisterFailed::BeforeOpen(format!(
+                "old server's downloads not removed: {e}"
+            )));
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
