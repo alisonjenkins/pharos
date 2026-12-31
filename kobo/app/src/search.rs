@@ -104,7 +104,7 @@ pub fn title(term: &str, count: usize, noun: &str) -> String {
 
 /// What the offline banner says over the results of a search made offline.
 pub const OFFLINE: &str =
-    "The reader is offline, so only what is on this reader was searched. Turn on Wi-Fi to search Pharos.";
+    "The reader is offline, so only what is on this device was searched. Turn on Wi-Fi to search Pharos.";
 
 #[cfg(test)]
 mod tests {

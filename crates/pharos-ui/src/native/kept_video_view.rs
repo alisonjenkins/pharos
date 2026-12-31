@@ -587,7 +587,7 @@ fn row_line(state: &RowState, estimate: u64) -> String {
             in_secs,
         } => {
             let kept = if *bytes > 0 {
-                format!(" \u{b7} {} kept", format_bytes(*bytes))
+                format!(" \u{b7} {} saved", format_bytes(*bytes))
             } else {
                 String::new()
             };
@@ -595,7 +595,7 @@ fn row_line(state: &RowState, estimate: u64) -> String {
         }
         RowState::Queued => "Queued".to_owned(),
         RowState::Paused { percent, bytes } => {
-            format!("Paused at {percent}% \u{b7} {} kept", format_bytes(*bytes))
+            format!("Paused at {percent}% \u{b7} {} saved", format_bytes(*bytes))
         }
         RowState::Failed { reason } => format!("Failed: {reason}"),
     }
@@ -658,7 +658,7 @@ fn VideoQueue(listing: Signal<Listing>) -> Element {
         return rsx! {};
     }
     rsx! {
-        h3 { id: "video-queue-title", "Queue" }
+        h4 { id: "video-queue-title", "Queue" }
         ol { class: "pharos-download-list", id: "pharos-video-queue", aria_labelledby: "video-queue-title",
             for row in rows {
                 QueueRow { key: "{row.item}", row: row.clone(), user: user.clone(), store: StoreRef(store.clone()) }
@@ -773,7 +773,7 @@ fn QueueRow(row: download_queue::Row, user: String, store: StoreRef) -> Element 
     }
 }
 
-/// The Downloads page's videos. Nothing without a registered store.
+/// Settings, Downloads, its videos. Nothing without a registered store.
 #[component]
 pub fn VideoDownloads(
     /// Show the space allowance picker.
@@ -817,7 +817,7 @@ pub fn VideoDownloads(
     let cap_store = store.clone();
     rsx! {
         section { class: "pharos-downloads", aria_labelledby: "video-downloads-title",
-            h2 { id: "video-downloads-title", "Downloaded videos" }
+            h3 { id: "video-downloads-title", "Videos" }
             if settings {
                 VideoCapSetting {
                 cap,
@@ -1161,7 +1161,7 @@ mod tests {
                 },
                 2048
             ),
-            "Waiting for a connection \u{b7} tries again in 5 s \u{b7} 1 KiB kept"
+            "Waiting for a connection \u{b7} tries again in 5 s \u{b7} 1 KiB saved"
         );
         assert_eq!(row_kind(&RowState::Queued), "queued");
     }

@@ -157,7 +157,7 @@ fn note_name(container: &ContainerRef, released: bool, title: &str, subtitle: Op
     names.save();
 }
 
-/// The "Keep for offline" toggle and its state chip, for an album or mix
+/// The Download / Remove download toggle and its state chip, for an album or mix
 /// page. Draws nothing without the offline store.
 #[component]
 pub fn KeepForOffline(
@@ -192,7 +192,6 @@ pub fn KeepToggle(
             button {
                 class: "pharos-button pharos-button-secondary is-small",
                 r#type: "button",
-                aria_pressed: if kept { "true" } else { "false" },
                 onclick: {
                     let store = store.clone();
                     move |_| {
@@ -215,17 +214,17 @@ pub fn KeepToggle(
                         snap.set(Snapshot::read(&*store.0));
                     }
                 },
-                "Keep for offline"
+                if kept { "Remove download" } else { "Download" }
             }
             span { class: "pharos-offline-chip", role: "status", "data-state": state.name(), "{label}" }
             if let Some(text) = problem() {
-                span { class: "pharos-keep-offline-problem", role: "alert", "Couldn't keep it: {text}" }
+                span { class: "pharos-keep-offline-problem", role: "alert", "Couldn't download it: {text}" }
             }
         }
     }
 }
 
-/// The Downloads view. Nothing without the offline store.
+/// Settings, Downloads, its music. Nothing without the offline store.
 #[component]
 pub fn DownloadsScreen() -> Element {
     match offline_store() {
@@ -243,7 +242,7 @@ pub fn DownloadsPanel(store: Store) -> Element {
     now.downloads = names.fill(now.downloads);
     rsx! {
         section { class: "pharos-downloads", aria_labelledby: "downloads-title",
-            h2 { id: "downloads-title", "Downloads" }
+            h3 { id: "downloads-title", "Music" }
             if !now.online {
                 p { class: "pharos-offline-banner", role: "status", "{OFFLINE_BANNER}" }
             }
@@ -255,7 +254,7 @@ pub fn DownloadsPanel(store: Store) -> Element {
             }
             if now.downloads.is_empty() {
                 p { class: "pharos-empty",
-                    "Nothing is kept for offline yet. Use Keep for offline on an album or a mix."
+                    "Nothing is downloaded yet. Use Download on an album or a mix."
                 }
             }
             ul { class: "pharos-download-list",
@@ -316,9 +315,9 @@ fn DownloadRow(download: Download, on_remove: EventHandler<()>) -> Element {
                 button {
                     class: "pharos-button pharos-button-danger is-small",
                     r#type: "button",
-                    aria_label: "Remove {title} from this phone",
+                    aria_label: "Remove download: {title}",
                     onclick: move |_| on_remove.call(()),
-                    "Remove"
+                    "Remove download"
                 }
             }
             details { class: "pharos-download-tracks",
@@ -336,7 +335,7 @@ fn DownloadRow(download: Download, on_remove: EventHandler<()>) -> Element {
     }
 }
 
-/// Settings, Offline music. Nothing without the offline store.
+/// Settings, Downloads, the music part's storage. Nothing without the offline store.
 #[component]
 pub fn OfflineMusicSettings() -> Element {
     match offline_store() {
@@ -354,9 +353,9 @@ pub fn OfflineMusicPanel(store: Store) -> Element {
     let tracks: usize = now.downloads.iter().map(|d| d.tracks.len()).sum();
     let nothing_kept = now.downloads.is_empty();
     rsx! {
-        section { class: "pharos-settings-page pharos-offline-music",
-            h2 { "Offline music" }
-            p { class: "pharos-settings-lede", "Albums and mixes kept on this phone play without a connection." }
+        section { class: "pharos-downloads pharos-offline-music", aria_labelledby: "music-storage-title",
+            h4 { id: "music-storage-title", "Music storage" }
+            p { class: "pharos-setting-help", "Downloaded albums and mixes play without a connection." }
             if let Some((error, text)) = notice() {
                 p {
                     class: "pharos-notice",
@@ -369,7 +368,7 @@ pub fn OfflineMusicPanel(store: Store) -> Element {
                     div { class: "pharos-setting-text",
                         span { id: "offline-cap-label", class: "pharos-setting-name", "Storage cap" }
                         span { id: "offline-cap-help", class: "pharos-setting-help",
-                            "The most space kept music may use."
+                            "The most space downloaded music may use."
                         }
                     }
                     Choices {
@@ -418,9 +417,9 @@ pub fn OfflineMusicPanel(store: Store) -> Element {
                         span { class: "pharos-setting-name", "Clear downloads" }
                         span { class: "pharos-setting-help",
                             if nothing_kept {
-                                "Nothing is kept on this phone."
+                                "Nothing is downloaded on this phone."
                             } else {
-                                "Removes every kept album and mix from this phone. They stay in your library."
+                                "Removes every downloaded album and mix from this phone. They stay in your library."
                             }
                         }
                     }
@@ -458,7 +457,7 @@ pub fn OfflineMusicPanel(store: Store) -> Element {
                                 class: "pharos-button pharos-button-quiet",
                                 r#type: "button",
                                 onclick: move |_| confirming.set(false),
-                                "Keep them"
+                                "Don't clear"
                             }
                         }
                     } else {
@@ -651,23 +650,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unkept_album_shows_an_unpressed_toggle_and_not_kept() {
+    fn an_album_not_downloaded_offers_download() {
         let fake = pinned_fake("a");
         let html = render_toggle(&fake, album("a"));
-        assert!(html.contains("aria-pressed=\"false\""), "{html}");
-        assert!(html.contains("Keep for offline"), "{html}");
-        assert!(html.contains("Not kept"), "{html}");
+        assert!(html.contains(">Download<"), "{html}");
+        assert!(html.contains("Not downloaded"), "{html}");
         assert!(html.contains("pharos-button-secondary"), "{html}");
     }
 
     #[test]
-    fn a_kept_album_shows_a_pressed_toggle_and_kept() {
+    fn a_downloaded_album_offers_remove_download() {
         let fake = pinned_fake("a");
         assert_eq!(fake.pin(&album("a")), Ok(()));
         let html = render_toggle(&fake, album("a"));
-        assert!(html.contains("aria-pressed=\"true\""), "{html}");
+        assert!(html.contains(">Remove download<"), "{html}");
         assert!(html.contains("data-state=\"kept\""), "{html}");
-        assert!(html.contains(">Kept<"), "{html}");
+        assert!(html.contains(">Downloaded<"), "{html}");
     }
 
     #[test]
@@ -677,7 +675,7 @@ mod tests {
         fake.fail_track("a-2");
         let html = render_toggle(&fake, album("a"));
         assert!(html.contains("1 track failed"), "{html}");
-        assert!(!html.contains(">Kept<"), "{html}");
+        assert!(!html.contains(">Downloaded<"), "{html}");
     }
 
     #[test]
@@ -710,10 +708,10 @@ mod tests {
         fake.add_container(mix.clone(), vec![("m-1".into(), 10)]);
         assert_eq!(toggle_keep(&*fake, &mix, false), Ok(()));
         let html = render_toggle(&fake, mix);
-        assert!(html.contains(">Kept<"), "{html}");
+        assert!(html.contains(">Downloaded<"), "{html}");
         assert_eq!(
             render_toggle(&fake, album("Morning"))
-                .matches("Not kept")
+                .matches("Not downloaded")
                 .count(),
             1
         );
@@ -735,7 +733,7 @@ mod tests {
     #[test]
     fn an_empty_downloads_view_says_how_to_keep_something() {
         let html = render_downloads(&store_with(&[]));
-        assert!(html.contains("Nothing is kept for offline yet"), "{html}");
+        assert!(html.contains("Nothing is downloaded yet"), "{html}");
         assert!(!html.contains("<li class=\"pharos-download\""), "{html}");
     }
 
@@ -768,7 +766,7 @@ mod tests {
         assert!(html.contains("1 of 2 saved"), "{html}");
         assert!(html.contains("Saved"), "{html}");
         assert!(html.contains("Failed"), "{html}");
-        assert!(html.contains("Remove Album One from this phone"), "{html}");
+        assert!(html.contains("Remove download: Album One"), "{html}");
     }
 
     #[test]
