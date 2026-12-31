@@ -48,18 +48,18 @@
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
         # `dx build` requires wasm-bindgen-cli to EXACTLY match the
-        # wasm-bindgen crate the project locks (0.2.130 in Cargo.lock),
+        # wasm-bindgen crate the project locks (0.2.132 in Cargo.lock),
         # but the pinned nixpkgs ships 0.2.121. Build the matching version
         # from crates.io. (Bump version + both hashes together when dioxus
         # bumps its wasm-bindgen pin.)
         wasmBindgenCli = pkgs.rustPlatform.buildRustPackage rec {
           pname = "wasm-bindgen-cli";
-          version = "0.2.130";
+          version = "0.2.132";
           src = pkgs.fetchCrate {
             inherit pname version;
-            hash = "sha256-9Og1O/6/VC3sc5hBjoIWBErmLW2UHGMsTQO+6+m/dng=";
+            hash = "sha256-0pbTFWToqP5jwtI3gB4b22w3nOTHJX79sV8hlV+4Vr4=";
           };
-          cargoHash = "sha256-j81sUf1m5yXU4FJfGj7GV+hdqVCV8mRmNb0QIsMCjqw=";
+          cargoHash = "sha256-yvbjaXTk8Mk0ETP4NJAzbS8hJffCgxFDoMsVeE25YH0=";
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.openssl ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.curl ];
