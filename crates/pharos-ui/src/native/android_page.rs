@@ -1188,16 +1188,19 @@ pub fn stop_page_focus_watch() {
 pub fn focus_page_start(main_id: &str) -> &'static str {
     run(format!(
         "if (window.__pharosHeadingWatch) {{ window.__pharosHeadingWatch.disconnect(); window.__pharosHeadingWatch = null; }} \
+         window.__pharosPageFocused = null; \
          const m = document.getElementById({}); \
          const a = document.activeElement; \
          const go = (h) => {{ \
            if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
            h.focus({{preventScroll: true}}); \
+           window.__pharosPageFocused = h; \
          }}; \
          if (m && !(a && a !== m && m.contains(a))) {{ \
            const h = m.querySelector('h1, h2'); \
            if (h) go(h); else {{ \
              m.focus({{preventScroll: true}}); \
+             window.__pharosPageFocused = m; \
              const o = new MutationObserver(() => {{ \
                if (document.activeElement !== m) {{ o.disconnect(); return; }} \
                const h = m.querySelector('h1, h2'); \
@@ -1356,7 +1359,7 @@ pub fn step_tab(_step: i8) -> bool {
 pub fn focus_arrival(id: &str) {
     run(format!(
         "const a = document.activeElement; \
-         if (!(a && a.closest('main'))) {{ \
+         if (!(a && a.closest('main')) || a === window.__pharosPageFocused) {{ \
            const el = document.getElementById({}); \
            const t = el && (el.matches({targets}) ? el : el.querySelector({targets})); \
            if (t) t.focus({{preventScroll: true}}); \
