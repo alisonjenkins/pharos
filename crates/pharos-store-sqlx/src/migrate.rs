@@ -53,6 +53,7 @@ pub const COPIED_TABLES: &[&str] = &[
     // Dependents.
     "auth_tokens",
     "user_data",
+    "offline_record_history",
     "user_configuration",
     "display_preferences",
     "user_prefs",

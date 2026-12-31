@@ -127,6 +127,21 @@ mod reader_password;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod translations;
 
+/// How many accepted offline record ids each user's item keeps
+/// (`offline_record_history`): a retry of any of them is a repeat. A device
+/// holds one record per item until it is answered, so this many covers
+/// every device a user plays an item on between one device's send and its
+/// retry (ADR-0167).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const OFFLINE_RECORD_HISTORY: i64 = 32;
+
+/// An offline record's id as stored in `user_data.offline_record_id`: the
+/// same 64 bits as a signed integer, `None` for 0 (no id sent).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn offline_record_id(id: u64) -> Option<i64> {
+    (id != 0).then(|| i64::from_ne_bytes(id.to_ne_bytes()))
+}
+
 // JSON adapter for the Vec<String> metadata columns —
 // production_locations + trailers (T67). Same pattern.
 pub mod string_list_json;
