@@ -77,8 +77,7 @@ async fn a_flood_of_messages_closes_with_rate_limited() {
 }
 
 /// Continuation frames each under the cap but adding up past it hit the same
-/// limit. actix-ws reports this one only as error text, so this test is what
-/// notices a change in that text.
+/// limit.
 #[actix_web::test]
 async fn continuations_adding_up_past_the_cap_close_with_size() {
     use actix_ws::Item;

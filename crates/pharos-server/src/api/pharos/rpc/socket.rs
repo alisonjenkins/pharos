@@ -356,16 +356,6 @@ pub fn record_closed(cause: &CloseCause, connection: u64, signed_in: bool, lived
     );
 }
 
-/// A frame over `max_frame_size` is `Overflow`; continuations adding up past
-/// `max_continuation_size` arrive as an `Io` error carrying only text.
-fn is_oversized(e: &actix_ws::ProtocolError) -> bool {
-    match e {
-        actix_ws::ProtocolError::Overflow => true,
-        actix_ws::ProtocolError::Io(io) => io.to_string().contains("maximum continuation size"),
-        _ => false,
-    }
-}
-
 /// Whether every token a connection resumed with still resolves (T025a). A
 /// store outage keeps the connection (B216: ours and transient); only a
 /// definite refusal ends it.
@@ -564,7 +554,9 @@ async fn run<S>(
             seen.set(now);
             match msg {
                 None => return CloseCause::StreamEnd,
-                Some(Err(e)) if is_oversized(&e) => return CloseCause::MessageTooLarge,
+                // A frame over `max_frame_size`, or continuations adding up past
+                // `max_continuation_size`.
+                Some(Err(actix_ws::ProtocolError::Overflow)) => return CloseCause::MessageTooLarge,
                 Some(Err(e)) => return CloseCause::ReadError(e.to_string()),
                 Some(Ok(AggregatedMessage::Binary(bytes))) => {
                     binaries = binaries.saturating_add(1);
