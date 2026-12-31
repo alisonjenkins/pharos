@@ -77,6 +77,10 @@ pub fn spoken(to: &Route, name: Option<&str>) -> Option<String> {
 pub const SKIP_LINK: &str = "Skip to content";
 /// The id of the live line that names a page after a page change.
 pub const ANNOUNCER_ID: &str = "pharos-page-announcer";
+/// The last page's content, kept up dimmed while the next one loads
+/// (`views::Busy`, B822). Its heading is not the new page's start, so the
+/// page-change focus waits until it is replaced.
+pub const RETAINED: &str = "[aria-busy=\"true\"]";
 
 #[cfg(test)]
 mod tests {

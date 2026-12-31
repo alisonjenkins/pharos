@@ -3467,6 +3467,18 @@ mod tests {
 
     /// V1596 (FR-704): the skip link is the first thing in the frame, ahead
     /// of the bar, and names the page's main region.
+    /// FR-704: the page-change focus passes over the kept last page's
+    /// heading by `page_focus::RETAINED`, so the busy frame must carry it.
+    #[test]
+    fn a_kept_last_page_is_marked_for_the_page_focus_to_pass_over() {
+        let busy = render(|| rsx! { Busy { busy: true, h2 { "Last library" } } });
+        let selector = super::super::page_focus::RETAINED;
+        let attribute = selector.trim_start_matches('[').trim_end_matches(']');
+        assert!(busy.contains(attribute), "{busy}");
+        let idle = render(|| rsx! { Busy { busy: false, h2 { "This library" } } });
+        assert!(!idle.contains(attribute), "{idle}");
+    }
+
     #[test]
     fn the_skip_link_comes_first_and_jumps_to_the_page() {
         let html = render(
