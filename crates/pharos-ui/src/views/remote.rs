@@ -38,6 +38,10 @@ pub fn RemoteControlView(
     /// control itself, so we render the row without action buttons.
     self_session_id: Option<String>,
     status: Option<String>,
+    /// The status line says something went wrong: read out at once
+    /// (`alert`) rather than politely (`status`), FR-703.
+    #[props(default)]
+    failed: bool,
     on_action: EventHandler<RemoteAction>,
 ) -> Element {
     rsx! {
@@ -53,7 +57,11 @@ pub fn RemoteControlView(
                 }
             }
             if let Some(s) = status.as_ref() {
-                p { class: "pharos-remote-status", role: "status", "{s}" }
+                p {
+                    class: "pharos-remote-status",
+                    role: if failed { "alert" } else { "status" },
+                    "{s}"
+                }
             }
             if sessions.is_empty() {
                 p { class: "pharos-empty pharos-remote-empty", "No active sessions" }
