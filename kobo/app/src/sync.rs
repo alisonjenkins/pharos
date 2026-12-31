@@ -683,6 +683,7 @@ pub fn delete_url(server: &str, user: &str, book: &str, id: u64) -> String {
 
 /// The body of a note edit.
 #[must_use]
+#[cfg(test)]
 pub fn note_body(note: &str) -> String {
     note_body_if(note, None)
 }
