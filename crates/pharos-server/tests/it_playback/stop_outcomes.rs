@@ -111,6 +111,7 @@ fn stop_outcome_labels_are_distinct_and_stable() {
             ("store_error", "item_read"),
             ("store_error", "user_data_read"),
             ("store_error", "user_data_write"),
+            ("skipped", "newer_play"),
             ("below_minimum", "video"),
             ("below_minimum", "song"),
             ("skipped", "superseded"),
@@ -206,11 +207,16 @@ fn sqlite_of(stores: &Stores) -> &pharos_store_sqlx::sqlite::SqliteStore {
     sqlite
 }
 
-/// A stop whose play-state read fails is counted as a store error and
-/// answered 503, so the client can send it again (FR-108).
+/// ADR-0167: a stop taken before the play the row holds (an offline place
+/// sent meanwhile, stamped later than the stop by more than the replicas'
+/// clocks can differ) writes nothing and is counted `skipped/newer_play`;
+/// the stored play, its count and its place stand. A stop is one
+/// conditional write, so it no longer reads the row first.
+/// Disarm check: with the `last_played_at` condition removed from the
+/// store's stop upsert, the stop writes over the row and is counted saved.
 #[actix_web::test]
-async fn a_stop_whose_user_data_read_fails_is_counted() {
-    let (state, token, _uid) = seed().await;
+async fn a_stop_never_undoes_a_newer_play() {
+    let (state, token, uid) = seed().await;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -221,18 +227,30 @@ async fn a_stop_whose_user_data_read_fails_is_counted() {
     let recorder = DebuggingRecorder::new();
     let snap = pharos_test_metrics::snapshotter(&recorder);
     let _metrics = metrics::set_default_local_recorder(&recorder);
-    sqlx::query("DROP TABLE user_data")
-        .execute(sqlite_of(&state.stores).pool())
-        .await
-        .unwrap();
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let newer = pharos_core::UserItemData {
+        played: true,
+        play_count: 1,
+        last_played_position_ticks: 0,
+        last_played_at: now + 60,
+        ..Default::default()
+    };
+    state.stores.set_user_data(uid, ITEM, newer).await.unwrap();
 
     let body = format!(
         r#"{{"ItemId":"{}","PositionTicks":{TEN_MIN}}}"#,
         item_wire()
     );
-    assert_eq!(stop!(app, token.as_str(), body), 503);
-    assert_eq!(stops(&snap, StopOutcome::UserDataReadFailed), 1);
+    assert_eq!(stop!(app, token.as_str(), body), 204);
+    assert_eq!(stops(&snap, StopOutcome::NewerHeld), 1);
     assert_eq!(stops(&snap, StopOutcome::Saved), 0);
+    assert_eq!(state.stores.get_user_data(uid, ITEM).await.unwrap(), newer);
 }
 
 /// A stop whose play-state write fails is counted and answered 503 (FR-108).
