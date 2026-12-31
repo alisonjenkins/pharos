@@ -67,7 +67,10 @@ impl UserDataStore for SqliteStore {
                last_played_at = excluded.last_played_at,
                audio_stream_index = COALESCE(excluded.audio_stream_index, user_data.audio_stream_index),
                subtitle_stream_index = COALESCE(excluded.subtitle_stream_index, user_data.subtitle_stream_index)
-             WHERE ? = 0 OR user_data.last_played_at < excluded.last_played_at
+             WHERE CASE WHEN ? = 1
+                     THEN user_data.last_played_at < excluded.last_played_at
+                     ELSE user_data.last_played_at <= excluded.last_played_at + ?
+                   END
              RETURNING played, play_count, last_played_position_ticks, is_favorite,
                        last_played_at, audio_stream_index, subtitle_stream_index",
         )
@@ -78,6 +81,7 @@ impl UserDataStore for SqliteStore {
         .bind(progress.audio_stream_index.map(i64::from))
         .bind(progress.subtitle_stream_index.map(i64::from))
         .bind(i64::from(progress.only_if_newer))
+        .bind(pharos_core::LIVE_WRITE_SKEW_SECS)
         .fetch_optional(self.pool())
         .await
         .map_err(map_err)?;
@@ -87,6 +91,53 @@ impl UserDataStore for SqliteStore {
             // a later write, e.g. a Stopped, got there first): keep the row.
             None => self.get_user_data(user, item).await,
         }
+    }
+
+    #[tracing::instrument(skip(self, stop), fields(user.id = %user.0, media.id = %item))]
+    async fn record_playback_stop(
+        &self,
+        user: UserId,
+        item: MediaId,
+        stop: pharos_core::PlaybackStop,
+    ) -> DomainResult<Option<UserItemData>> {
+        let pos = if stop.finished {
+            0
+        } else {
+            stop.position_ticks
+        };
+        let pos_i64 = i64::try_from(pos)
+            .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
+        // The inserted row is the stop on its own: played and a count of 1
+        // when finished. On conflict those columns carry the increment.
+        let row: Option<UserDataRow> = sqlx::query_as(
+            "INSERT INTO user_data
+               (user_id, item_id, played, play_count, last_played_position_ticks,
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+               played = MAX(user_data.played, excluded.played),
+               play_count = user_data.play_count + excluded.play_count,
+               last_played_position_ticks = excluded.last_played_position_ticks,
+               last_played_at = excluded.last_played_at,
+               audio_stream_index = COALESCE(excluded.audio_stream_index, user_data.audio_stream_index),
+               subtitle_stream_index = COALESCE(excluded.subtitle_stream_index, user_data.subtitle_stream_index)
+             WHERE user_data.last_played_at <= excluded.last_played_at + ?
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(user.0.as_bytes().to_vec())
+        .bind(media_id_i64(item)?)
+        .bind(i64::from(stop.finished))
+        .bind(i64::from(stop.finished))
+        .bind(pos_i64)
+        .bind(stop.at)
+        .bind(stop.audio_stream_index.map(i64::from))
+        .bind(stop.subtitle_stream_index.map(i64::from))
+        .bind(pharos_core::LIVE_WRITE_SKEW_SECS)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(row_to_data))
     }
 
     #[tracing::instrument(skip(self, play), fields(user.id = %user.0, media.id = %item))]
@@ -575,25 +626,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_live_report_is_applied_whatever_the_stored_timestamp() {
+    async fn a_live_report_is_applied_within_the_skew_and_never_over_a_newer_play() {
         let (s, uid, id) = fixture().await;
-        s.set_user_data(
-            uid,
-            id,
-            UserItemData {
-                last_played_at: 5_000,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        // A replica whose clock is behind the one that wrote the row.
+        let stored = UserItemData {
+            last_played_position_ticks: 300,
+            last_played_at: 5_000,
+            ..Default::default()
+        };
+        s.set_user_data(uid, id, stored).await.unwrap();
+        // Stamped further back than the replicas' clocks can differ: a play
+        // stored after the report was taken (ADR-0167). Nothing written.
+        let stalled = 5_000 - pharos_core::LIVE_WRITE_SKEW_SECS - 1;
         let got = s
-            .record_playback_progress(uid, id, progress(700, 4_000))
+            .record_playback_progress(uid, id, progress(900, stalled))
+            .await
+            .unwrap();
+        assert_eq!(got, stored, "a stalled live report undid a newer play");
+        // A replica whose clock is a little behind the one that wrote the row.
+        let behind = 5_000 - pharos_core::LIVE_WRITE_SKEW_SECS;
+        let got = s
+            .record_playback_progress(uid, id, progress(700, behind))
             .await
             .unwrap();
         assert_eq!(got.last_played_position_ticks, 700);
-        assert_eq!(got.last_played_at, 4_000);
+        assert_eq!(got.last_played_at, behind);
+    }
+
+    #[tokio::test]
+    async fn a_stop_adds_its_play_to_the_row_as_stored_and_never_undoes_a_newer_one() {
+        let (s, uid, id) = fixture().await;
+        let stop = |position_ticks, finished, at| pharos_core::PlaybackStop {
+            position_ticks,
+            finished,
+            at,
+            audio_stream_index: None,
+            subtitle_stream_index: Some(4),
+        };
+        let first = s
+            .record_playback_stop(uid, id, stop(800, false, 1_000))
+            .await
+            .unwrap()
+            .expect("no row yet: the stop is the row");
+        assert_eq!(
+            (
+                first.last_played_position_ticks,
+                first.play_count,
+                first.subtitle_stream_index
+            ),
+            (800, 0, Some(4))
+        );
+        // Stored meanwhile (another replica, an offline record): one play,
+        // a favourite and a track. The finished stop adds to it.
+        let meanwhile = UserItemData {
+            played: true,
+            play_count: 3,
+            is_favorite: true,
+            last_played_at: 1_010,
+            audio_stream_index: Some(2),
+            ..first
+        };
+        s.set_user_data(uid, id, meanwhile).await.unwrap();
+        let done = s
+            .record_playback_stop(uid, id, stop(9_000, true, 1_012))
+            .await
+            .unwrap()
+            .expect("newer: written");
+        assert_eq!(
+            done,
+            UserItemData {
+                played: true,
+                play_count: 4,
+                last_played_position_ticks: 0,
+                is_favorite: true,
+                last_played_at: 1_012,
+                audio_stream_index: Some(2),
+                subtitle_stream_index: Some(4),
+            }
+        );
+        let stalled = 1_012 - pharos_core::LIVE_WRITE_SKEW_SECS - 1;
+        assert_eq!(
+            s.record_playback_stop(uid, id, stop(500, false, stalled))
+                .await
+                .unwrap(),
+            None,
+            "a stop taken before the stored play undid it"
+        );
+        assert_eq!(s.get_user_data(uid, id).await.unwrap(), done);
     }
 
     #[tokio::test]
