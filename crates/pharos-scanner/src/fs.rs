@@ -77,7 +77,13 @@ pub fn stable_id(path: &Path) -> u64 {
 /// same "no signature yet, must re-probe" sentinel the store uses, so a
 /// degenerate mtime simply forces a probe rather than skipping wrongly.
 pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
+    unix_secs(meta.modified())
+}
+
+/// [`mtime_secs`] for a modified time read some other way: walkdir has its
+/// own `Metadata` type.
+fn unix_secs(modified: std::io::Result<std::time::SystemTime>) -> i64 {
+    modified
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
@@ -6195,7 +6201,7 @@ async fn walk(root: PathBuf, exts: HashSet<String>) -> DomainResult<WalkOutcome>
                     if ext == "nfo" {
                         match e.metadata() {
                             Ok(meta) => {
-                                nfos.insert(e.path().to_path_buf(), mtime_secs(&meta));
+                                nfos.insert(e.path().to_path_buf(), unix_secs(meta.modified()));
                             }
                             // An NFO whose time is unknown counts as edited, so
                             // its video is re-read rather than stamped past it.
@@ -8499,6 +8505,27 @@ mod tests {
             1,
             "the sidecars must not even reach the prober"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walk_follows_a_linked_root_but_no_link_inside_it() {
+        // A library root may itself be a symlink; a link inside it is left
+        // alone, so a loop or a second copy never enters the library.
+        let td = TempDir::new().unwrap();
+        write_file(td.path(), "real/good.mkv", b"aaaa").await;
+        write_file(td.path(), "elsewhere/other.mkv", b"bbbb").await;
+        let real = td.path().join("real");
+        std::os::unix::fs::symlink(td.path().join("elsewhere"), real.join("linked")).unwrap();
+        std::os::unix::fs::symlink(real.join("good.mkv"), real.join("again.mkv")).unwrap();
+        let root = td.path().join("library");
+        std::os::unix::fs::symlink(&real, &root).unwrap();
+
+        let outcome = walk(root.clone(), HashSet::from(["mkv".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(outcome.files, vec![root.join("good.mkv")]);
+        assert_eq!(outcome.errors, 0);
     }
 
     #[cfg(unix)]
