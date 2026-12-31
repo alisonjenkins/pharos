@@ -154,12 +154,18 @@ pub fn Root() -> Element {
     use_context_provider(|| PageNames(names));
     // Page changes since the page loaded: the first page is not announced.
     let mut page_changes = use_signal(|| 0u32);
-    let announcer =
-        use_context_provider(|| PageAnnouncer(Signal::new(String::new()), Signal::new(None)));
+    let announcer = use_context_provider(|| {
+        PageAnnouncer(
+            Signal::new(String::new()),
+            Signal::new(None),
+            Signal::new(false),
+        )
+    });
     let mut announced = announcer.0;
     // The visit and name last said: a second page with the same name (one
     // Together group after the list) is a new visit, said again.
     let mut last_said = announcer.1;
+    let signed_out = announcer.2;
     use_effect(move || {
         let at = route();
         let names = names.read();
@@ -168,7 +174,15 @@ pub fn Root() -> Element {
         // FR-704: a page change names the new page in the live line, once
         // its name is known.
         let visit = page_changes();
-        if visit == 0 {
+        // Signed out, the sign-in form is what shows whatever the route says:
+        // no page of the last session is named over it.
+        if !super::page_focus::may_announce(visit, signed_out()) {
+            if last_said.peek().is_some() {
+                last_said.set(None);
+            }
+            if !announced.peek().is_empty() {
+                announced.set(String::new());
+            }
             return;
         }
         let Some(said) = super::page_focus::spoken(&at, name) else {
@@ -193,7 +207,7 @@ pub fn Root() -> Element {
         announced.set(String::new());
         spawn(async move {
             platform::sleep_ms(ANNOUNCE_AFTER_MS).await;
-            if *last_said.peek() == now {
+            if *last_said.peek() == now && !*signed_out.peek() {
                 announced.set(said);
             }
         });
@@ -389,11 +403,13 @@ pub fn Root() -> Element {
     }
 }
 
-/// The live line that names a page after a page change (FR-704), and the
-/// visit and name it is about to say; both emptied at sign-out with the page
-/// names they may carry, which also calls off a name still on its way.
+/// The live line that names a page after a page change (FR-704), the visit
+/// and name it is about to say, and whether the session is signed out. The
+/// first two are emptied at sign-out with the page names they may carry,
+/// which also calls off a name still on its way; the third keeps a page of
+/// the last session from being named over the sign-in form.
 #[derive(Clone, Copy)]
-struct PageAnnouncer(Signal<String>, Signal<Option<(u32, String)>>);
+struct PageAnnouncer(Signal<String>, Signal<Option<(u32, String)>>, Signal<bool>);
 
 /// How long the emptied live line waits before the page's name goes in.
 const ANNOUNCE_AFTER_MS: u32 = 100;
@@ -3075,7 +3091,12 @@ fn NativeApp(route: Route) -> Element {
     let announcer = use_context::<PageAnnouncer>();
     let mut revisit = try_use_context::<super::revisit::Revisit>();
     use_effect(move || {
-        if matches!(machine.read().phase(), Phase::SignIn { .. }) {
+        let signing_in = matches!(machine.read().phase(), Phase::SignIn { .. });
+        if *announcer.2.peek() != signing_in {
+            let mut quiet = announcer.2;
+            quiet.set(signing_in);
+        }
+        if signing_in {
             // Every road to sign-in, a revoked session or a refused resume
             // included: the next user's report must not carry this trail.
             report::forget();
