@@ -164,7 +164,7 @@ pub fn ItemDetailView(
             }
 
             if let Some(err) = error.as_ref() {
-                p { class: "pharos-error", "{err}" }
+                p { class: "pharos-error", role: "alert", "{err}" }
             }
 
             dl {

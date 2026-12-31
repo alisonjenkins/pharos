@@ -139,9 +139,9 @@ pub fn ReaderPasswordsView(
                         }
                     }
                     match copied {
-                        Some(true) => rsx! { p { class: "pharos-notice", "Copied." } },
+                        Some(true) => rsx! { p { class: "pharos-notice", role: "status", "Copied." } },
                         Some(false) => rsx! {
-                            p { class: "pharos-notice", "Couldn't copy here: select the password and copy it." }
+                            p { class: "pharos-notice", role: "alert", "Couldn't copy here: select the password and copy it." }
                         },
                         None => rsx! {},
                     }
