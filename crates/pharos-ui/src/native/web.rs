@@ -1451,6 +1451,17 @@ impl Drop for HeadingWatch {
 
 thread_local! {
     static HEADING_WATCH: RefCell<Option<HeadingWatch>> = const { RefCell::new(None) };
+    /// Where the last page change put the focus (a heading, or `main`), so
+    /// the page's own arrival target can still take it (spec 029).
+    static PAGE_FOCUSED: RefCell<Option<web_sys::Element>> = const { RefCell::new(None) };
+}
+
+fn note_page_focused(el: Option<&web_sys::Element>) {
+    PAGE_FOCUSED.with(|p| *p.borrow_mut() = el.cloned());
+}
+
+fn focus_is_from_page_change(el: &web_sys::Element) -> bool {
+    PAGE_FOCUSED.with(|p| p.borrow().as_ref() == Some(el))
 }
 
 /// Ends the watch for a heading still loading, if one runs.
@@ -1483,6 +1494,7 @@ fn focus_without_scroll(el: &web_sys::Element) -> Result<(), JsValue> {
 pub fn focus_page_start(main_id: &str) -> &'static str {
     // The last page's watch, if it still runs, ends here.
     stop_page_focus_watch();
+    note_page_focused(None);
     let Some(doc) = document() else {
         return "none";
     };
@@ -1497,7 +1509,10 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
     }
     if let Some(h) = main.query_selector("h1, h2").ok().flatten() {
         return match focus_heading(&h) {
-            Ok(()) => "heading",
+            Ok(()) => {
+                note_page_focused(Some(&h));
+                "heading"
+            }
             Err(e) => {
                 warn(&format!(
                     "pharos: page focus refused target=heading error={e:?}"
@@ -1512,6 +1527,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
         ));
         return "none";
     }
+    note_page_focused(Some(&main));
     let observer_slot = Rc::new(RefCell::new(None::<web_sys::MutationObserver>));
     let watched = main.clone();
     let slot = observer_slot.clone();
@@ -1534,7 +1550,10 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
         };
         stop();
         match focus_heading(&h) {
-            Ok(()) => info("pharos: page focus late verdict=heading"),
+            Ok(()) => {
+                note_page_focused(Some(&h));
+                info("pharos: page focus late verdict=heading");
+            }
             Err(e) => warn(&format!(
                 "pharos: page focus refused target=heading error={e:?}"
             )),
@@ -3018,7 +3037,12 @@ pub fn step_radio(step: i32) -> bool {
 /// search box, a tile, the palette) puts it on its main action, and one
 /// opened by Back keeps its scroll.
 pub fn focus_arrival(id: &str) {
-    if focused().is_some_and(|el| el.closest("main").ok().flatten().is_some()) {
+    let now = focused();
+    let in_main = now
+        .as_ref()
+        .is_some_and(|el| el.closest("main").ok().flatten().is_some());
+    let from_page_change = now.as_ref().is_some_and(focus_is_from_page_change);
+    if !super::page_focus::arrival_may_take(in_main, from_page_change) {
         return;
     }
     let Some(el) = document().and_then(|d| d.get_element_by_id(id)) else {
