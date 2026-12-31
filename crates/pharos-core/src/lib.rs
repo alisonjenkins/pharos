@@ -5098,6 +5098,22 @@ pub struct OfflinePlay {
     /// carries a later `at`, so a finished one is not written over a row
     /// that is already finished: it counts no second play.
     pub at_moved: bool,
+    /// The device's id for this record, the same on every send of it; 0 when
+    /// the device sent none. Stored on the row, so a retry of a record that
+    /// was already stored is refused whatever its time says.
+    pub record_id: u64,
+}
+
+/// What [`UserDataStore::record_offline_play`] did with a play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineWrite {
+    /// Stored; the row as it now stands.
+    Stored(UserItemData),
+    /// The stored play is as new or newer: nothing written.
+    NotNewer,
+    /// The row was last written by this very record (its `record_id`):
+    /// a retry, nothing written.
+    Repeat,
 }
 
 pub trait UserDataStore: Send + Sync {
@@ -5130,18 +5146,20 @@ pub trait UserDataStore: Send + Sync {
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
 
     /// Record an offline play in one statement, only when `play.at` is
-    /// strictly newer than the stored `last_played_at`, and return the row as
-    /// stored; `None` when the stored play is as new or newer and nothing was
-    /// written. The comparison is in the write itself, so a play stored
-    /// meanwhile by another replica is never overwritten (V1569). Touches the
-    /// resume point and `last_played_at`; a finished play also sets `played`
-    /// and adds one to `play_count`. Favourite and tracks are left as stored.
+    /// strictly newer than the stored `last_played_at` and the row was not
+    /// last written by the same record (`play.record_id`, when not 0), and
+    /// return what it did. The comparisons are in the write itself, so a play
+    /// stored meanwhile by another replica is never overwritten (V1569) and a
+    /// retry is never stored twice. Touches the resume point,
+    /// `last_played_at` and the stored record id; a finished play also sets
+    /// `played` and adds one to `play_count`. Favourite and tracks are left
+    /// as stored.
     fn record_offline_play(
         &self,
         user: UserId,
         item: MediaId,
         play: OfflinePlay,
-    ) -> impl std::future::Future<Output = DomainResult<Option<UserItemData>>> + Send;
+    ) -> impl std::future::Future<Output = DomainResult<OfflineWrite>> + Send;
 
     /// Set the resume position alone, in one statement, and only while the
     /// row still holds `expect` (051 FR-401). `last_played_at`, played, play

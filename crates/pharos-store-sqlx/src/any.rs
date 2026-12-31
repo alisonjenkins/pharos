@@ -2226,7 +2226,7 @@ impl UserDataStore for AnyStore {
         user: UserId,
         item: MediaId,
         play: pharos_core::OfflinePlay,
-    ) -> DomainResult<Option<UserItemData>> {
+    ) -> DomainResult<pharos_core::OfflineWrite> {
         match self {
             AnyStore::Sqlite(s) => s.record_offline_play(user, item, play).await,
             AnyStore::Postgres(p) => p.record_offline_play(user, item, play).await,
