@@ -52,6 +52,10 @@ pub fn PrefsView(
     config: UserConfiguration,
     active_tab: PrefsTab,
     status: Option<String>,
+    /// The status line says something went wrong: read out at once
+    /// (`alert`) rather than politely (`status`), FR-703.
+    #[props(default)]
+    failed: bool,
     /// T26 phase 2 — Languages tab dropdowns are sourced from
     /// `/Localization/Cultures`. Empty falls back to the text-input
     /// shape that Playback uses.
@@ -98,7 +102,11 @@ pub fn PrefsView(
             div {
                 class: "pharos-prefs-footer",
                 if let Some(s) = status.as_ref() {
-                    p { class: "pharos-prefs-status", role: "status", "{s}" }
+                    p {
+                        class: "pharos-prefs-status",
+                        role: if failed { "alert" } else { "status" },
+                        "{s}"
+                    }
                 }
                 button {
                     class: "pharos-prefs-save",
