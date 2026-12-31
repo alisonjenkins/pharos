@@ -31,6 +31,10 @@ pub type TokenResolverData = Arc<dyn TokenResolver>;
 /// registered, and an older insert avoid clobbering a newer one (B56).
 static WS_CONN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Cap on an inbound message, whole or fragmented. Both limits are set because
+/// actix-ws allows a single frame up to 1 MiB unless told otherwise.
+const MAX_INBOUND_BYTES: usize = 64 * 1024;
+
 pub fn register(cfg: &mut web::ServiceConfig) {
     cfg.route("/sync/v1/ws", web::get().to(ws_entry));
 }
@@ -44,8 +48,9 @@ async fn ws_entry(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (response, session, stream) = actix_ws::handle(&req, body)?;
     let stream = stream
+        .max_frame_size(MAX_INBOUND_BYTES)
         .aggregate_continuations()
-        .max_continuation_size(64 * 1024);
+        .max_continuation_size(MAX_INBOUND_BYTES);
     actix_web::rt::spawn(handle_connection(
         session,
         stream,
