@@ -13935,7 +13935,7 @@ mod tests {
         for key in &keys[1..] {
             *props.key.borrow_mut() = (*key).to_owned();
             dom.mark_dirty(ScopeId::APP);
-            dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            dom.render_immediate(&mut dioxus::dioxus_vdom::NoOpMutations);
         }
         props.mounts.get()
     }
