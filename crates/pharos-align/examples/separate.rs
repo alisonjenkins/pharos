@@ -38,9 +38,9 @@ fn decode(ffmpeg: &str, path: &str) -> Result<Stereo, Error> {
         .into());
     }
     let mut stereo: Stereo = [Vec::new(), Vec::new()];
-    for frame in out.stdout.chunks_exact(8) {
-        for (c, s) in stereo.iter_mut().zip(frame.chunks_exact(4)) {
-            c.push(f32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    for frame in out.stdout.as_chunks::<8>().0 {
+        for (c, s) in stereo.iter_mut().zip(frame.as_chunks::<4>().0) {
+            c.push(f32::from_le_bytes(*s));
         }
     }
     Ok(stereo)

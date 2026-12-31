@@ -49,26 +49,25 @@ pub fn exp_neg(x: f32) -> f32 {
 #[inline(always)]
 pub fn sum(x: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
-    let mut it = x.chunks_exact(8);
-    for c in &mut it {
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
         for i in 0..8 {
             acc[i] += c[i];
         }
     }
-    acc.iter().sum::<f32>() + it.remainder().iter().sum::<f32>()
+    acc.iter().sum::<f32>() + rest.iter().sum::<f32>()
 }
 
 #[inline(always)]
 pub fn max(x: &[f32]) -> f32 {
     let mut acc = [f32::NEG_INFINITY; 8];
-    let mut it = x.chunks_exact(8);
-    for c in &mut it {
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
         for i in 0..8 {
             acc[i] = acc[i].max(c[i]);
         }
     }
-    it.remainder()
-        .iter()
+    rest.iter()
         .chain(acc.iter())
         .copied()
         .fold(f32::NEG_INFINITY, f32::max)
@@ -78,18 +77,14 @@ pub fn max(x: &[f32]) -> f32 {
 #[inline(always)]
 pub fn sq_dev(x: &[f32], mean: f32) -> f32 {
     let mut acc = [0f32; 8];
-    let mut it = x.chunks_exact(8);
-    for c in &mut it {
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
         for i in 0..8 {
             let d = c[i] - mean;
             acc[i] += d * d;
         }
     }
-    acc.iter().sum::<f32>()
-        + it.remainder()
-            .iter()
-            .map(|e| (e - mean) * (e - mean))
-            .sum::<f32>()
+    acc.iter().sum::<f32>() + rest.iter().map(|e| (e - mean) * (e - mean)).sum::<f32>()
 }
 
 #[cfg(test)]

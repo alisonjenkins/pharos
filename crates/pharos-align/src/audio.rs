@@ -146,7 +146,7 @@ pub fn decode_stereo(
     }
     let bytes = run(ffmpeg, args, None, until(deadline), (0, SONG_MS))?;
     let mut out = [Vec::new(), Vec::new()];
-    for frame in f32s(&bytes).chunks_exact(2) {
+    for frame in f32s(&bytes).as_chunks::<2>().0 {
         out[0].push(frame[0]);
         out[1].push(frame[1]);
     }
@@ -183,7 +183,9 @@ pub fn resample_mono(
 
 fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect()
 }
