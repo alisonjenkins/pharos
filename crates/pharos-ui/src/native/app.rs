@@ -154,11 +154,12 @@ pub fn Root() -> Element {
     use_context_provider(|| PageNames(names));
     // Page changes since the page loaded: the first page is not announced.
     let mut page_changes = use_signal(|| 0u32);
-    let announcer = use_context_provider(|| PageAnnouncer(Signal::new(String::new())));
+    let announcer =
+        use_context_provider(|| PageAnnouncer(Signal::new(String::new()), Signal::new(None)));
     let mut announced = announcer.0;
     // The visit and name last said: a second page with the same name (one
     // Together group after the list) is a new visit, said again.
-    let mut last_said = use_signal(|| None::<(u32, String)>);
+    let mut last_said = announcer.1;
     use_effect(move || {
         let at = route();
         let names = names.read();
@@ -171,6 +172,14 @@ pub fn Root() -> Element {
             return;
         }
         let Some(said) = super::page_focus::spoken(&at, name) else {
+            // A page with no name to say (yet): the last page's, if still on
+            // its way, must not land on this one.
+            if last_said.peek().is_some() {
+                last_said.set(None);
+            }
+            if !announced.peek().is_empty() {
+                announced.set(String::new());
+            }
             return;
         };
         let now = Some((visit, said.clone()));
@@ -217,6 +226,14 @@ pub fn Root() -> Element {
         spawn(async move {
             // After the render that puts the new page in.
             platform::sleep_ms(0).await;
+            // Another page change came first: that one's focus, not this.
+            if *focused_for.peek() != at {
+                platform::info(&format!(
+                    "pharos: page focus route={} verdict=leave reason=superseded",
+                    at.name()
+                ));
+                return;
+            }
             // A page still loading has no heading yet: the platform keeps
             // watch and moves the focus when one is added (`waiting`).
             let landed = platform::focus_page_start(super::views::MAIN_ID);
@@ -372,10 +389,11 @@ pub fn Root() -> Element {
     }
 }
 
-/// The live line that names a page after a page change (FR-704); emptied
-/// at sign-out with the page names it may carry.
+/// The live line that names a page after a page change (FR-704), and the
+/// visit and name it is about to say; both emptied at sign-out with the page
+/// names they may carry, which also calls off a name still on its way.
 #[derive(Clone, Copy)]
-struct PageAnnouncer(Signal<String>);
+struct PageAnnouncer(Signal<String>, Signal<Option<(u32, String)>>);
 
 /// How long the emptied live line waits before the page's name goes in.
 const ANNOUNCE_AFTER_MS: u32 = 100;
@@ -3077,6 +3095,11 @@ fn NativeApp(route: Route) -> Element {
             if !announcer.0.peek().is_empty() {
                 let mut line = announcer.0;
                 line.set(String::new());
+            }
+            // And a name still on its way to it.
+            if announcer.1.peek().is_some() {
+                let mut pending = announcer.1;
+                pending.set(None);
             }
             // The queue, kept for the tab (B1281), is not the next user's,
             // nor is one still held from before a reload.

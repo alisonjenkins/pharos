@@ -1191,26 +1191,28 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
          window.__pharosPageFocused = null; \
          const m = document.getElementById({}); \
          const a = document.activeElement; \
+         const cur = () => m && Array.from(m.querySelectorAll('h1, h2')).find((h) => !h.closest({})); \
          const go = (h) => {{ \
            if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); \
            h.focus({{preventScroll: true}}); \
            window.__pharosPageFocused = h; \
          }}; \
          if (m && !(a && a !== m && m.contains(a))) {{ \
-           const h = m.querySelector('h1, h2'); \
+           const h = cur(); \
            if (h) go(h); else {{ \
              m.focus({{preventScroll: true}}); \
              window.__pharosPageFocused = m; \
              const o = new MutationObserver(() => {{ \
                if (document.activeElement !== m) {{ o.disconnect(); return; }} \
-               const h = m.querySelector('h1, h2'); \
+               const h = cur(); \
                if (h) {{ o.disconnect(); go(h); }} \
              }}); \
-             o.observe(m, {{childList: true, subtree: true}}); \
+             o.observe(m, {{childList: true, subtree: true, attributeFilter: ['aria-busy']}}); \
              window.__pharosHeadingWatch = o; \
            }} \
          }}",
-        js_str(main_id)
+        js_str(main_id),
+        js_str(super::page_focus::RETAINED)
     ));
     "asked"
 }
