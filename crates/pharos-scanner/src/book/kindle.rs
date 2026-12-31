@@ -399,6 +399,15 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
 
+    // boko unescapes a Kindle chapter title with quick-xml 0.42, which knows
+    // HTML names only with `escape-html` on. Cargo gives this crate and boko
+    // the same copy, so what resolves here resolves there.
+    #[test]
+    fn boko_s_quick_xml_still_knows_html_entity_names() {
+        let title = quick_xml_boko::escape::unescape("War&mdash;and&nbsp;Peace").unwrap();
+        assert_eq!(title, "War\u{2014}and\u{a0}Peace");
+    }
+
     /// A minimal but spec-valid EPUB, built rather than checked in as a blob
     /// so the fixture's contents are visible in the test that reads them (the
     /// same choice the epub and comic fixtures make).

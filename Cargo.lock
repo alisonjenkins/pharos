@@ -1191,7 +1191,7 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "precomputed-hash",
- "quick-xml",
+ "quick-xml 0.42.0",
  "rustc-hash 2.1.5",
  "selectors 0.42.0",
  "sha1_smol",
@@ -8469,7 +8469,8 @@ dependencies = [
  "pharos-test-metrics",
  "pharos-transcode",
  "proptest",
- "quick-xml",
+ "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "regex",
  "serde",
  "serde_json",
@@ -8534,7 +8535,7 @@ dependencies = [
  "pharos-transcode",
  "png",
  "proptest",
- "quick-xml",
+ "quick-xml 0.43.0",
  "quire",
  "quire-pdf",
  "read-fonts 0.47.0",
@@ -9352,11 +9353,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quire"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "quick-xml",
+ "quick-xml 0.43.0",
  "thiserror 2.0.28",
  "zip 9.10.1",
 ]
@@ -13764,7 +13774,7 @@ dependencies = [
  "percent-encoding",
  "potential_utf",
  "proc-macro2",
- "quick-xml",
+ "quick-xml 0.42.0",
  "rand 0.10.5",
  "rand 0.9.5",
  "rapidhash",

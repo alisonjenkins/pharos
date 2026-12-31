@@ -282,6 +282,15 @@ mod tests {
         );
     }
 
+    // quick-xml before 0.43 resolved these to unrelated characters
+    // (`&alpha;` came back as `;`).
+    #[test]
+    fn greek_and_extended_latin_entities_resolve() {
+        let root = parse(r#"<p title="&Omega;">&alpha;&beta;&Aopf;</p>"#).unwrap();
+        assert_eq!(root.text(), "\u{3b1}\u{3b2}\u{1d538}");
+        assert_eq!(root.attr("title"), Some("\u{3a9}"));
+    }
+
     #[test]
     fn attributes_resolve_html_entities_and_keep_prefixes() {
         let root = parse(r#"<a xlink:href="a&amp;b" title="&hellip;"/>"#).unwrap();

@@ -39,6 +39,10 @@ flate2 = { workspace = true }
 # manifest for why this crate rather than a hand-written decoder, and
 # deny.toml for the GPL/AGPL licence pairing.
 boko = { workspace = true }
+# `boko` still pins quick-xml 0.42 and unescapes Kindle chapter titles with it.
+# Without `escape-html` on THAT copy, a title's `&mdash;` stays literal text.
+# Drop this, and its test in `book/kindle.rs`, once boko moves to 0.43 (B1601).
+quick-xml-boko = { package = "quick-xml", version = "0.42", features = ["escape-html"] }
 # Episode-number extraction: a faithful port of Emby.Naming's ordered
 # expression list (SxxEyy, 1x02, EP12, absolute anime numbering, …).
 regex = "1"

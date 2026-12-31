@@ -75,7 +75,7 @@ png 0.18.1: MIT OR Apache-2.0
 polycool 0.4.0: MIT OR Apache-2.0
 proc-macro2 1.0.107: MIT OR Apache-2.0
 pxfm 0.1.30: BSD-3-Clause OR Apache-2.0
-quick-xml 0.42.0: MIT
+quick-xml 0.43.0: MIT
 quote 1.0.47: MIT OR Apache-2.0
 read-fonts 0.46.0: MIT OR Apache-2.0
 rustc-hash 2.1.3: Apache-2.0 OR MIT
