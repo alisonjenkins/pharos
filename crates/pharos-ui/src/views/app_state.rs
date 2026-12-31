@@ -508,6 +508,8 @@ fn DetailPane(
     };
 
     let value = detail_resource.read_unchecked();
+    // Still loading: said as a status, not an error (V1594).
+    let pending = value.is_none();
     let (detail_opt, fetch_err) = match value.as_ref() {
         None => (None, Some("loading…".to_string())),
         Some(Ok(d)) => (Some(d.clone()), None),
@@ -550,7 +552,9 @@ fn DetailPane(
                     onclick: move |_| on_back.call(()),
                     "← Back"
                 }
-                if let Some(s) = combined_status.as_ref() {
+                if pending {
+                    p { class: "pharos-detail-loading-status", role: "status", "loading…" }
+                } else if let Some(s) = combined_status.as_ref() {
                     p { class: "pharos-error", role: "alert", "{s}" }
                 } else {
                     p { "loading…" }
