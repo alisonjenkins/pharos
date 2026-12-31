@@ -73,6 +73,12 @@ pub fn page_holds_focus(focus_in_main: bool, focus_in_retained: bool) -> bool {
     focus_in_main && !focus_in_retained
 }
 
+/// Whether a page change is named in the live line: not the first page, and
+/// never while signed out, when the sign-in form shows over any route.
+pub fn may_announce(visit: u32, signed_out: bool) -> bool {
+    visit > 0 && !signed_out
+}
+
 /// What the live line says after a page change: the page's name, or `None`
 /// while an item's name has not loaded (it is said once it has).
 pub fn spoken(to: &Route, name: Option<&str>) -> Option<String> {
@@ -132,6 +138,15 @@ mod tests {
     /// V1596 with spec 029: the title page focuses Play once it loads,
     /// after the page change put the focus on `main` (or the heading); Play
     /// wins. Focus the visitor put in the page stays where it is.
+    /// FR-704: a page of the last session (Account, after Sign out) is
+    /// never named over the sign-in form; the first page is not named.
+    #[test]
+    fn nothing_is_announced_while_signed_out() {
+        assert!(!may_announce(3, true));
+        assert!(!may_announce(0, false));
+        assert!(may_announce(3, false));
+    }
+
     /// B1584: a keyboard-activated tile in the kept busy listing is the last
     /// page's focus, so the page change still moves it (delayed load).
     #[test]
