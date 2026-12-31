@@ -177,7 +177,7 @@ webpki-roots = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 # 017: Instant that works on wasm32 (std's panics there); pharos-api times RPC calls on both targets.
 web-time = "1"
-walkdir = "2"
+walkdir = "3"
 
 # Dev/test profile: drop full DWARF, keep line tables. Backtraces +
 # assertion file:line still work; link step generates less. Note:
