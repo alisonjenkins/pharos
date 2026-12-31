@@ -1518,10 +1518,15 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
     let Some(main) = doc.get_element_by_id(main_id) else {
         return "none";
     };
-    if doc
-        .active_element()
-        .is_some_and(|a| a != main && main.contains(Some(&*a)))
-    {
+    if doc.active_element().is_some_and(|a| {
+        super::page_focus::page_holds_focus(
+            a != main && main.contains(Some(&*a)),
+            a.closest(super::page_focus::RETAINED)
+                .ok()
+                .flatten()
+                .is_some(),
+        )
+    }) {
         return "kept_in_page";
     }
     if let Some(h) = current_heading(&main) {
