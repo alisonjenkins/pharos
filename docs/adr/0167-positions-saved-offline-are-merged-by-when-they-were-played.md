@@ -45,11 +45,14 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   record newer than the held report keeps it out.
 - Each record carries its own id (`recordId`, since schema 62): a hash of
   what the device holds for it, so every send of one record has the same
-  id with nothing more to store on the device. The row keeps the id of the
-  offline record that last wrote it (`user_data.offline_record_id`), and
-  the store's conditional write refuses a record whose id is the row's,
-  whatever time it carries: that is its own retry after a lost answer, and
-  it is answered and counted `repeat`. A record without an id (a client
+  id with nothing more to store on the device. Each item keeps the ids of
+  the offline records it accepted, the newest 32
+  (`offline_record_history`, also `user_data.offline_record_id` for the
+  last), and the store refuses a record whose id is among them, whatever
+  time it carries and whatever wrote the row since: that is its own retry
+  after a lost answer, and it is answered and counted `repeat`. The id is
+  taken in the same transaction as the write, so two replicas racing on one
+  retry store it once; a record that is not newer keeps no id. A record without an id (a client
   older than schema 62) falls back to the earlier guard: finished, put at
   now (no time, or one ahead of the server's clock), over a row already
   finished, it counts no second play (`OfflinePlay.at_moved`), in the same
@@ -89,16 +92,32 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   is), so neither an older-stamped live write between the sends, nor a
   fast device clock, nor the server's clock passing the device's time lets
   the retry through as a new play. A device that watches a finished item
-  again offline counts it again, as the second watch is a new record. The
-  row keeps only the latest offline record's id: a retry of an earlier
-  record after a later one was stored is refused by time instead (it is
-  older), and a client older than schema 62 keeps the limits this ADR first
+  again offline counts it again, as the second watch is a new record. A
+  retry of a record more than 32 accepted records ago is judged by time
+  alone; a device holds one record per item until it is answered, so that
+  would take 32 other plays of the item between a send and its retry. A
+  client older than schema 62 keeps the limits this ADR first
   recorded for records with no identity (a retry passes as a newer play
   when a live write, a fast clock or the server's clock passing the
   device's time left the row older than the record between the sends).
-- An older-stamped live write that lands after a newer offline record also
-  undoes that record's place on its own, as it does a newer live stop from
-  another device today: live writes are last-writer-wins.
+- Live writes never undo a newer play either. A live progress report and a
+  stop are stamped with the server's now and written in one conditional
+  statement each (`record_playback_progress`, `record_playback_stop`): they
+  are applied unless the row holds a play more than `LIVE_WRITE_SKEW_SECS`
+  (5 s) newer than their stamp, which can only be a play stored after they
+  were taken (an offline place sent meanwhile, a later report). The
+  allowance is the clock skew between replicas: a replica whose clock runs
+  a little behind is not silenced, and inside those 5 s a stalled live
+  write can still undo a newer offline place, as before. A dropped report
+  counts `pharos_progress_writes_total{outcome="dropped_stale"}` and a
+  dropped stop `pharos_play_stop_total{outcome="skipped",
+  reason="newer_play"}`. A finished stop adds its play in the write, so a
+  play stored meanwhile is never lost to a stale read (the stop no longer
+  reads the row first; `store_error/user_data_read` is no longer counted).
+  A replica whose clock runs more than 5 s behind another's has its live
+  writes for a title dropped for as long as the other's latest write for
+  it is ahead of its own now; keeping replicas' clocks in step (NTP) is
+  assumed. Mark played still writes the row it read.
 - The minimum resume point and the played threshold stay the server's, so
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
