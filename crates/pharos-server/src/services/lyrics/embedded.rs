@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use lofty::config::ParseOptions;
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::id3::v2::{Frame, Id3v2Tag, SynchronizedTextFrame, TimestampFormat};
 use lofty::mpeg::MpegFile;
@@ -66,7 +66,11 @@ fn sylt(tag: &Id3v2Tag) -> Option<Lyrics> {
         let Frame::Binary(binary) = frame else {
             return None;
         };
-        let parsed = match SynchronizedTextFrame::parse(&binary.data, binary.flags()) {
+        let parsed = match SynchronizedTextFrame::parse(
+            &binary.data,
+            ParsingMode::default(),
+            binary.flags(),
+        ) {
             Ok(parsed) => parsed,
             Err(e) => {
                 tracing::debug!(error = %e, "lyrics: SYLT frame unreadable");
