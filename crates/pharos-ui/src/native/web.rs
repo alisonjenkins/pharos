@@ -1469,6 +1469,22 @@ pub fn stop_page_focus_watch() {
     HEADING_WATCH.with(|w| w.borrow_mut().take());
 }
 
+/// The first heading in `main` that belongs to the page now shown. A
+/// listing kept up, dimmed and `aria-busy`, while the next page loads
+/// (B822) is the last page's: its heading is not this page's start.
+fn current_heading(main: &web_sys::Element) -> Option<web_sys::Element> {
+    let found = main.query_selector_all("h1, h2").ok()?;
+    (0..found.length())
+        .filter_map(|i| found.item(i))
+        .filter_map(|n| n.dyn_into::<web_sys::Element>().ok())
+        .find(|h| {
+            h.closest(super::page_focus::RETAINED)
+                .ok()
+                .flatten()
+                .is_none()
+        })
+}
+
 /// Gives `h` the focus without scrolling, made focusable first.
 fn focus_heading(h: &web_sys::Element) -> Result<(), JsValue> {
     if !h.has_attribute("tabindex") {
@@ -1487,7 +1503,8 @@ fn focus_without_scroll(el: &web_sys::Element) -> Result<(), JsValue> {
 /// After a page change (spec 051 FR-704): the focus goes to the first
 /// heading in `main_id`, unless the new page already put the focus inside
 /// it. Says which: `heading`, `kept_in_page`, `waiting` or `none` (no such
-/// element). Never scrolls. A page still loading has no heading yet: the
+/// element). Never scrolls. A page still loading has no heading of its own
+/// yet (none at all, or only the kept last page's, see `current_heading`): the
 /// focus waits on `main_id`, and a watch on its content moves it to the
 /// heading when one is added, for as long as the focus stays on `main_id`
 /// itself; the next page change ends the watch.
@@ -1507,7 +1524,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
     {
         return "kept_in_page";
     }
-    if let Some(h) = main.query_selector("h1, h2").ok().flatten() {
+    if let Some(h) = current_heading(&main) {
         return match focus_heading(&h) {
             Ok(()) => {
                 note_page_focused(Some(&h));
@@ -1545,7 +1562,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
             info("pharos: page focus late verdict=left");
             return stop();
         }
-        let Some(h) = watched.query_selector("h1, h2").ok().flatten() else {
+        let Some(h) = current_heading(&watched) else {
             return;
         };
         stop();
@@ -1565,6 +1582,8 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
     let init = web_sys::MutationObserverInit::new();
     init.set_child_list(true);
     init.set_subtree(true);
+    // The kept listing going un-busy is a change too.
+    init.set_attribute_filter(&js_sys::Array::of1(&"aria-busy".into()));
     if observer.observe_with_options(&main, &init).is_err() {
         return "main";
     }

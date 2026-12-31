@@ -1254,6 +1254,18 @@ input:focus-visible {
   white-space: nowrap;
   border: 0;
 }
+/* A page change focuses it (FR-704): shown, with its ring, while it holds
+   a keyboard focus, so that focus is never on something nobody can see. A
+   pointer user gets no ring for it (below), so it stays hidden for them. */
+.pharos-browse-library > h2:focus-visible {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0 0 0.5rem;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+}
 
 /* The A to Z rail on the right edge (V252). Room is kept for it so it never
    covers the last column of posters. */
