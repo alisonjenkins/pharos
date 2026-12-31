@@ -757,9 +757,9 @@ pub fn GuestFrame(
                     {children}
                 },
                 Stage::Failed(failure) => rsx! {
-                    section { class: "pharos-guest-status",
+                    section { class: "pharos-guest-status", role: "alert",
                         h1 { "Can't join this watch party" }
-                        p { role: "alert", {failure.text()} }
+                        p { {failure.text()} }
                         if failure.retryable() {
                             button {
                                 class: "pharos-button is-small",
@@ -771,14 +771,14 @@ pub fn GuestFrame(
                     }
                 },
                 Stage::Ended => rsx! {
-                    section { class: "pharos-guest-status",
-                        h1 { role: "status", "This watch party has ended" }
+                    section { class: "pharos-guest-status", role: "status",
+                        h1 { "This watch party has ended" }
                         p { "Thanks for watching. You can close this page." }
                     }
                 },
                 Stage::Left => rsx! {
-                    section { class: "pharos-guest-status",
-                        h1 { role: "status", "You left the watch party" }
+                    section { class: "pharos-guest-status", role: "status",
+                        h1 { "You left the watch party" }
                         p { "This guest link works only once, so ask for a new one to come back." }
                     }
                 },
