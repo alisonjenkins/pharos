@@ -5078,9 +5078,33 @@ pub struct PlaybackProgress {
     /// older than `at`. Set for a report that was held back and is written
     /// late: anything stored since (a stop, on this replica or another) is
     /// newer than the moment the report was taken and must win. A live report
-    /// leaves it unset and is always applied, so a replica whose clock runs
-    /// behind another's is never silenced.
+    /// leaves it unset and is applied unless the stored play is more than
+    /// [`LIVE_WRITE_SKEW_SECS`] newer than `at`, so a replica whose clock
+    /// runs a little behind another's is not silenced, and a report that
+    /// stalled on its way never undoes a newer play (ADR-0167).
     pub only_if_newer: bool,
+}
+
+/// How far a live write's time (a progress report or a stop, stamped with
+/// the server's now) may be behind the stored `last_played_at` and still be
+/// applied: the clock skew allowed between replicas. A stored play newer than
+/// that was written after the live write was stamped (an offline place sent
+/// meanwhile, or a later report), and a live write never undoes it.
+pub const LIVE_WRITE_SKEW_SECS: i64 = 5;
+
+/// A playback's end as a stop reports it, written by
+/// [`UserDataStore::record_playback_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackStop {
+    /// The resume point; ignored (stored as 0) when `finished`.
+    pub position_ticks: u64,
+    /// Past the played threshold: marks played and counts one more play.
+    pub finished: bool,
+    /// Unix seconds the stop was taken (the server's now).
+    pub at: i64,
+    /// The tracks the stop names; `None` keeps the stored one.
+    pub audio_stream_index: Option<i32>,
+    pub subtitle_stream_index: Option<i32>,
 }
 
 /// A place played from a download while the server could not be told, sent
@@ -5144,6 +5168,21 @@ pub trait UserDataStore: Send + Sync {
         item: MediaId,
         data: UserItemData,
     ) -> impl std::future::Future<Output = DomainResult<()>> + Send;
+
+    /// Record a playback's end in one statement and return the row as
+    /// stored: the resume point (0 when finished), `last_played_at`, the
+    /// tracks it names, and for a finished stop `played` and one more play,
+    /// added in the write so a play stored meanwhile (an offline record, a
+    /// stop on another replica) is never lost to a stale read. `None` when
+    /// the stored play is more than [`LIVE_WRITE_SKEW_SECS`] newer than
+    /// `stop.at` and nothing was written: a stop never undoes a newer play.
+    /// Favourite is left as stored.
+    fn record_playback_stop(
+        &self,
+        user: UserId,
+        item: MediaId,
+        stop: PlaybackStop,
+    ) -> impl std::future::Future<Output = DomainResult<Option<UserItemData>>> + Send;
 
     /// Record an offline play in one statement, only when `play.at` is
     /// strictly newer than the stored `last_played_at` and the row was not

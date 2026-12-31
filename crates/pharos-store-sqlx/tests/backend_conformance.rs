@@ -1760,6 +1760,110 @@ where
         4
     );
 
+    // Live writes (ADR-0167): a progress report or a stop is applied unless
+    // the stored play is more than LIVE_WRITE_SKEW_SECS newer than it; a
+    // finished stop adds its play in the write itself.
+    let live_id: MediaId = 9_103;
+    MediaStore::put(&store, media_item(live_id, "Live Item"))
+        .await
+        .unwrap();
+    let skew = pharos_core::LIVE_WRITE_SKEW_SECS;
+    let stop = |position_ticks, finished, at| pharos_core::PlaybackStop {
+        position_ticks,
+        finished,
+        at,
+        audio_stream_index: Some(1),
+        subtitle_stream_index: None,
+    };
+    let stored = UserItemData {
+        played: true,
+        play_count: 2,
+        last_played_position_ticks: 0,
+        is_favorite: true,
+        last_played_at: 1_700_002_000,
+        audio_stream_index: Some(5),
+        subtitle_stream_index: Some(-1),
+    };
+    UserDataStore::set_user_data(&store, uid, live_id, stored)
+        .await
+        .unwrap();
+    let live = |position_ticks, at| pharos_core::PlaybackProgress {
+        position_ticks,
+        at,
+        audio_stream_index: None,
+        subtitle_stream_index: None,
+        only_if_newer: false,
+    };
+    let stalled = UserDataStore::record_playback_progress(
+        &store,
+        uid,
+        live_id,
+        live(7_000, 1_700_002_000 - skew - 1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stalled, stored, "a stalled live report undid a newer play");
+    let behind = UserDataStore::record_playback_progress(
+        &store,
+        uid,
+        live_id,
+        live(7_000, 1_700_002_000 - skew),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (behind.last_played_position_ticks, behind.last_played_at),
+        (7_000, 1_700_002_000 - skew),
+        "a replica a little behind is not silenced"
+    );
+    assert_eq!(
+        UserDataStore::record_playback_stop(
+            &store,
+            uid,
+            live_id,
+            stop(3_000, false, 1_700_002_000 - 2 * skew - 1)
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let finished =
+        UserDataStore::record_playback_stop(&store, uid, live_id, stop(9_000, true, 1_700_002_100))
+            .await
+            .unwrap();
+    assert_eq!(
+        finished,
+        Some(UserItemData {
+            play_count: 3,
+            last_played_position_ticks: 0,
+            last_played_at: 1_700_002_100,
+            audio_stream_index: Some(1),
+            ..stored
+        })
+    );
+    let stop_fresh_id: MediaId = 9_104;
+    MediaStore::put(&store, media_item(stop_fresh_id, "Fresh Item"))
+        .await
+        .unwrap();
+    let stop_fresh = UserDataStore::record_playback_stop(
+        &store,
+        uid,
+        stop_fresh_id,
+        stop(4_000, false, 1_700_002_200),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_fresh,
+        Some(UserItemData {
+            last_played_position_ticks: 4_000,
+            last_played_at: 1_700_002_200,
+            audio_stream_index: Some(1),
+            ..Default::default()
+        }),
+        "no row yet: the stop is the row"
+    );
+
     // Folding a copy's row into its item keeps the furthest state of the
     // two: played and favourite stay set, resume follows the later play.
     let copy_id: MediaId = 9_001;
