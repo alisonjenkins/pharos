@@ -4,7 +4,6 @@
 
 use dioxus::prelude::*;
 
-use super::ports::offline_store;
 use super::route::Route;
 use super::views::Link;
 
@@ -16,30 +15,26 @@ pub enum Section {
     Account,
     Devices,
     Privacy,
-    Offline,
-    /// Music kept on the phone; listed only where the offline store exists.
-    OfflineMusic,
+    /// What is downloaded to this device: videos, music and books, one
+    /// part each (spec 051 FR-702).
+    Downloads,
 }
 
 impl Section {
     /// Sidebar order.
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Playback,
         Section::Account,
         Section::Devices,
         Section::Privacy,
-        Section::Offline,
-        Section::OfflineMusic,
+        Section::Downloads,
     ];
 
-    /// The sections the sidebar shows: offline music only with the phone's
-    /// offline store.
-    pub fn listed(has_offline_store: bool) -> Vec<Section> {
-        Section::ALL
-            .into_iter()
-            .filter(|s| has_offline_store || *s != Section::OfflineMusic)
-            .collect()
+    /// The sections the sidebar shows: every one. Downloads has a books
+    /// part on every build, and its other parts show where their store is.
+    pub fn listed() -> Vec<Section> {
+        Section::ALL.to_vec()
     }
 
     /// The section a route shows, if it is a settings page.
@@ -50,8 +45,7 @@ impl Section {
             Route::Account => Some(Section::Account),
             Route::ApproveDevice => Some(Section::Devices),
             Route::Privacy => Some(Section::Privacy),
-            Route::Offline => Some(Section::Offline),
-            Route::OfflineMusic => Some(Section::OfflineMusic),
+            Route::Downloads => Some(Section::Downloads),
             _ => None,
         }
     }
@@ -63,8 +57,7 @@ impl Section {
             Section::Account => Route::Account,
             Section::Devices => Route::ApproveDevice,
             Section::Privacy => Route::Privacy,
-            Section::Offline => Route::Offline,
-            Section::OfflineMusic => Route::OfflineMusic,
+            Section::Downloads => Route::Downloads,
         }
     }
 
@@ -75,8 +68,7 @@ impl Section {
             Section::Account => "Account",
             Section::Devices => "Devices",
             Section::Privacy => "Privacy",
-            Section::Offline => "Offline",
-            Section::OfflineMusic => "Offline music",
+            Section::Downloads => "Downloads",
         }
     }
 
@@ -88,7 +80,7 @@ impl Section {
             Section::Account => "M12 12a4 4 0 1 0 0-8a4 4 0 0 0 0 8zM4 21c1-4 4.5-6 8-6s7 2 8 6",
             Section::Devices => "M3 5h18v12H3zM8 21h8M12 17v4",
             Section::Privacy => "M12 3l8 3v6c0 5-3.5 8-8 9c-4.5-1-8-4-8-9V6z",
-            Section::Offline | Section::OfflineMusic => "M12 4v11M7 11l5 5l5-5M5 20h14",
+            Section::Downloads => "M12 4v11M7 11l5 5l5-5M5 20h14",
         }
     }
 }
@@ -103,7 +95,7 @@ pub fn SettingsLayout(current: Section, children: Element) -> Element {
             nav { class: "pharos-settings-nav", aria_label: "Settings",
                 p { class: "pharos-settings-title", "Settings" }
                 ul {
-                    for section in Section::listed(offline_store().is_some()) {
+                    for section in Section::listed() {
                         li { key: "{section.label()}",
                             Link {
                                 to: section.route(),
@@ -175,12 +167,17 @@ mod tests {
         assert_eq!(Section::of(&Route::Home), None);
     }
 
+    /// V1595 (FR-702): one Downloads section, where Offline and Offline
+    /// music were two.
     #[test]
-    fn offline_music_is_listed_only_with_the_offline_store() {
-        assert!(!Section::listed(false).contains(&Section::OfflineMusic));
-        assert!(Section::listed(true).contains(&Section::OfflineMusic));
-        assert_eq!(Section::listed(true).len(), Section::ALL.len());
-        assert_eq!(Section::listed(false).len(), Section::ALL.len() - 1);
+    fn one_downloads_section_is_listed() {
+        let labels: Vec<_> = Section::listed().into_iter().map(Section::label).collect();
+        assert_eq!(
+            labels.iter().filter(|l| **l == "Downloads").count(),
+            1,
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|l| l.contains("Offline")), "{labels:?}");
     }
 
     #[test]
@@ -193,7 +190,7 @@ mod tests {
         });
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
-        for section in Section::listed(false) {
+        for section in Section::listed() {
             assert!(
                 html.contains(&format!("href=\"{}\"", section.route().path())),
                 "{section:?}: {html}"
