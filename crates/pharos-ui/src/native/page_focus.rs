@@ -63,6 +63,16 @@ pub fn arrival_may_take(focus_in_main: bool, focus_from_page_change: bool) -> bo
     !focus_in_main || focus_from_page_change
 }
 
+/// Whether the new page already holds the focus, so the page change leaves
+/// it be: the focus is inside `main` (not `main` itself) and not inside the
+/// last page's listing kept up while this one loads (`RETAINED`). A tile
+/// activated by keyboard in that listing keeps the focus until the listing
+/// is replaced, and the page change must still move it, or it is lost
+/// with the tile.
+pub fn page_holds_focus(focus_in_main: bool, focus_in_retained: bool) -> bool {
+    focus_in_main && !focus_in_retained
+}
+
 /// What the live line says after a page change: the page's name, or `None`
 /// while an item's name has not loaded (it is said once it has).
 pub fn spoken(to: &Route, name: Option<&str>) -> Option<String> {
@@ -122,6 +132,19 @@ mod tests {
     /// V1596 with spec 029: the title page focuses Play once it loads,
     /// after the page change put the focus on `main` (or the heading); Play
     /// wins. Focus the visitor put in the page stays where it is.
+    /// B1584: a keyboard-activated tile in the kept busy listing is the last
+    /// page's focus, so the page change still moves it (delayed load).
+    #[test]
+    fn a_tile_focused_in_the_kept_listing_does_not_keep_the_focus() {
+        // Opened by keyboard, the next page still loading: the tile is in
+        // `main` but in the kept listing.
+        assert!(!page_holds_focus(true, true));
+        // The new page put the focus on its own control.
+        assert!(page_holds_focus(true, false));
+        // Focus outside `main` (the top bar).
+        assert!(!page_holds_focus(false, false));
+    }
+
     #[test]
     fn the_page_focuses_its_main_action_after_the_heading_loaded() {
         // The page change put it on the heading or main: Play takes it.
