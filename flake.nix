@@ -1172,7 +1172,7 @@
                 # overwrote `https` with this listener's own `http`, so every
                 # absolute URL pharos derives from it came back plaintext —
                 # `/System/Info/Public` advertised
-                # `LocalAddress: http://prototype.aliflix...` on an HTTPS-only
+                # `LocalAddress: http://<public host>` on an HTTPS-only
                 # deployment. Honour an inbound value; fall back to $scheme
                 # only when there is nothing in front of us.
                 map $http_x_forwarded_proto $forwarded_proto {
