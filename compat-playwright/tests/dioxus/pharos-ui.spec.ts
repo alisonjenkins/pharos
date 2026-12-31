@@ -3550,7 +3550,7 @@ test.describe("pharos Dioxus UI", () => {
         await page.locator("#theme-import-paste-go").click();
       };
       await paste(pasted);
-      await expect(page.getByRole("status")).toContainText("Imported Pasted");
+      await expect(page.getByRole("status").filter({ hasText: "Imported" })).toContainText("Imported Pasted");
       await expect(page.locator("#theme-delete-pasted")).toBeVisible();
       const download = page.waitForEvent("download");
       await page.locator("#theme-export-pasted").click();
