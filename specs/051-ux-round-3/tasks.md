@@ -31,7 +31,7 @@ Schema and migration numbers come from the merge queue when a task needs one.
 - [x] T051-107 "Furthest place" offer when opening a book (FR-106).
 - [x] T051-108 Start time on a watch URL and "Copy link at the current time" (FR-107).
 - [x] T051-109 Each offline record carries its own id and the row keeps it, so a retry after a lost answer is stored once (`repeat`), whatever time it carries (ADR 0167; schema 62, migration 0090).
-- [ ] T051-110 Live progress and stops never overwrite a newer play (ADR 0167 follow-up).
+- [x] T051-110 Live progress and stops never overwrite a newer play (ADR 0167 follow-up).
 
 ## G2 — Playback with nobody watching
 
