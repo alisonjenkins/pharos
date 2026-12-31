@@ -20,7 +20,7 @@ metrics.workspace = true
 # LIB-A8 — filesystem watcher (optional). Pure-Rust cross-platform fs
 # notification (inotify / kqueue / ReadDirectoryChangesW). Pulled in only
 # behind the `watch` feature so the default build stays lean.
-notify = { version = "8", optional = true }
+notify = { version = "9", optional = true }
 # LIB-D2 — Kodi NFO XML reader (high-priority local MetadataProvider).
 # Manual event-reader API (no serde feature): Kodi NFOs carry repeated
 # `<genre>`/`<actor>`/`<uniqueid>` elements and tolerate extra/unknown

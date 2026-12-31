@@ -156,6 +156,7 @@ where
     // its own thread; `try_send` never blocks it (a full channel drops the
     // event, logged — a later full scan reconciles).
     let (raw_tx, raw_rx) = mpsc::channel::<Event>(opts.channel_capacity);
+    let watched = root.clone();
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| match res {
             Ok(ev) => {
@@ -163,8 +164,15 @@ where
                     tracing::warn!("watch event channel full or closed; dropping event");
                 }
             }
+            // Includes a folder below the root that could not be watched:
+            // the rest of the tree stays watched, and the periodic rescan
+            // covers the gap.
             Err(err) => {
-                tracing::warn!(error = %err, "watch backend reported an error event");
+                tracing::warn!(
+                    root = %watched.display(),
+                    error = %err,
+                    "watch backend reported an error event",
+                );
             }
         },
         NotifyConfig::default(),
