@@ -10,7 +10,9 @@
 #   PHAROS_ANDROID_APK_OUT             output path (default target/pharos-tv-<profile>.apk)
 #   PHAROS_ANDROID_VERSION_CODE        versionCode (default minutes since 2026-01-01 UTC)
 #   PHAROS_ANDROID_VERSION_NAME        versionName (default dx's, from the crate version)
-#   PHAROS_TV_SERVER                   server the app names (default Alison's; empty = ask on first run)
+#   PHAROS_TV_SERVER                   server the app names (default: the first line of
+#                                      ~/.config/pharos/server if there is one, else none
+#                                      and the app asks on first run; empty = none)
 #   CARGO_TARGET_DIR                   cargo/dx target dir (default <repo>/target)
 
 profile=debug
@@ -23,8 +25,15 @@ for arg in "$@"; do
 done
 
 # Spec 051 FR-901: the server the app talks to until its Settings change it.
-# Set PHAROS_TV_SERVER empty to build an app that asks for one on first run.
-export PHAROS_TV_SERVER="${PHAROS_TV_SERVER-https://prototype.aliflix.alison-jenkins.com}"
+# No address lives in the repo. PHAROS_TV_SERVER names one (set it empty for
+# none); unset, the first line of ${XDG_CONFIG_HOME:-~/.config}/pharos/server
+# is used when that file exists; else no server is named and the app asks on
+# first run.
+server_file=${XDG_CONFIG_HOME:-$HOME/.config}/pharos/server
+if [ -z "${PHAROS_TV_SERVER+set}" ] && [ -f "$server_file" ]; then
+  PHAROS_TV_SERVER=$(head -n 1 "$server_file" | tr -d '[:space:]')
+fi
+export PHAROS_TV_SERVER="${PHAROS_TV_SERVER-}"
 if [ -z "$PHAROS_TV_SERVER" ]; then
   unset PHAROS_TV_SERVER
   echo "android: building with no server named; the app asks on first run" >&2

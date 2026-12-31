@@ -10,7 +10,7 @@ use super::shell::Shell;
 
 /// The server a build names (`PHAROS_TV_SERVER` at build time), if any. A
 /// build that names none asks on first run (spec 051 FR-901, V1609); the
-/// build scripts name Alison's server so her builds behave as before.
+/// build scripts name one only when given (see scripts/android-apk.sh).
 pub const BUILD_SERVER: Option<&str> = option_env!("PHAROS_TV_SERVER");
 
 /// The build's server for the plain-http token rule: empty when it names
