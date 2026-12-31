@@ -612,7 +612,7 @@ fn AudiobookBookmarks(
             p { role: "alert", "{message}" }
         }
         if stale {
-            p { class: "pharos-muted", role: "status", "Showing the bookmarks kept on this device from the last time they loaded." }
+            p { class: "pharos-muted", role: "status", "Showing the bookmarks saved on this device from the last time they loaded." }
         }
         if !list.is_empty() {
             details { class: "pharos-audiobook-chapters",

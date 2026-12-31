@@ -2381,7 +2381,7 @@ pub fn ReaderScreen(id: ItemRef) -> Element {
                         p { class: "pharos-reader-notes-problem", role: "alert", "{message}" }
                     }
                     if stale {
-                        p { class: "pharos-muted", role: "status", "Showing the ones kept on this device from the last time they loaded." }
+                        p { class: "pharos-muted", role: "status", "Showing the ones saved on this device from the last time they loaded." }
                     }
                     h3 { class: "pharos-reader-notes-heading", "Bookmarks" }
                     button {
