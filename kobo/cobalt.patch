@@ -1,14 +1,14 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index ff9a014..48f80fa 100644
+index 77a03cf33..e5f06c0e6 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1559,6 +1559,19 @@ dependencies = [
+@@ -2218,6 +2218,19 @@ dependencies = [
   "kobo-zstory",
  ]
  
 +[[package]]
 +name = "kobo-pharos"
-+version = "0.3.37"
++version = "0.3.92"
 +dependencies = [
 + "kobo-audio",
 + "kobo-bookview",
@@ -21,12 +21,24 @@ index ff9a014..48f80fa 100644
 +
  [[package]]
  name = "kobo-policy"
- version = "0.3.37"
+ version = "0.3.92"
+@@ -3278,9 +3291,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "pulldown-cmark"
+-version = "0.13.5"
++version = "0.13.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "278e9268c93b9e498a2da46c34d90ba93a3255eb99009646398f34bc73ab36eb"
++checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+ dependencies = [
+  "bitflags 2.13.1",
+  "memchr",
 diff --git a/Cargo.toml b/Cargo.toml
-index 209fdaa..68ff56b 100644
+index 8ca1d9f5e..950dabbcc 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -54,6 +54,7 @@ members = [
+@@ -70,6 +70,7 @@ members = [
      "examples/gallery",
      "examples/gutenbird",
      "examples/hello",
@@ -35,11 +47,11 @@ index 209fdaa..68ff56b 100644
      "examples/books",
      "examples/launcher",
 diff --git a/apps/calibre-web/src/reading.rs b/apps/calibre-web/src/reading.rs
-index 8e3f1bb..ebf319f 100644
+index 3d8d5f31f..6568bdd9d 100644
 --- a/apps/calibre-web/src/reading.rs
 +++ b/apps/calibre-web/src/reading.rs
-@@ -1162,7 +1162,7 @@ mod tests {
-             at: 20,
+@@ -1182,7 +1182,7 @@ mod tests {
+             light: Some(0),
              ..Memory::default()
          };
 -        assert!(reading.view.restore(&c, memory));
@@ -48,23 +60,19 @@ index 8e3f1bb..ebf319f 100644
          let encoded = reading.write.clone().unwrap();
          reading.store(
 diff --git a/crates/kobo-bookview/src/comic.rs b/crates/kobo-bookview/src/comic.rs
-index c66322c..99a3779 100644
+index b37fc2b48..6a4ec1755 100644
 --- a/crates/kobo-bookview/src/comic.rs
 +++ b/crates/kobo-bookview/src/comic.rs
-@@ -1,7 +1,11 @@
- //! Shared comic reading controls. Apps own their shelves, imports and durable
+@@ -2,7 +2,7 @@
  //! save acknowledgements; this view owns page navigation and presentation.
  
--use kobo_comic::{reader::Reader, viewport::Fit, ComicError};
-+use kobo_comic::{
-+    reader::{Memory, Reader},
-+    viewport::Fit,
-+    ComicError,
-+};
- use kobo_sdk::{
-     action_id, ActionId, Context, DisplayMetrics, Glyph, PictureHandle, Screen, ScreenBuilder,
-     TilePicture, TileShape,
-@@ -30,6 +34,17 @@ enum Mode {
+ use kobo_comic::{
+-    reader::{Drawn, Reader},
++    reader::{Drawn, Memory, Reader},
+     viewport::Fit,
+     ComicError,
+ };
+@@ -41,6 +41,17 @@ enum Mode {
      Jump,
  }
  
@@ -82,7 +90,7 @@ index c66322c..99a3779 100644
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
  pub enum Outcome {
      Changed,
-@@ -62,6 +77,12 @@ pub struct ComicView {
+@@ -111,6 +122,12 @@ pub struct ComicView {
      /// typed on until the next key.
      jump_refused: Option<String>,
      save_state: SaveState,
@@ -95,12 +103,11 @@ index c66322c..99a3779 100644
  }
  
  impl ComicView {
-@@ -70,7 +91,19 @@ impl ComicView {
-     /// # Errors
-     /// Returns the bounded archive admission error.
-     pub fn open(context: &mut Context, bytes: Vec<u8>, title: &str) -> Result<Self, ComicError> {
--        let reader = Reader::open(bytes)?;
-+        Ok(Self::holding(context, Reader::open(bytes)?, title, None))
+@@ -145,6 +162,23 @@ impl ComicView {
+         let lost = opening
+             .memory
+             .and_then(|memory| reader.restore(Some(memory)).err());
++        Ok(Self::build(context, reader, title, lost))
 +    }
 +
 +    /// A view of a reader somebody else opened, at the saved position
@@ -112,11 +119,15 @@ index c66322c..99a3779 100644
 +        title: &str,
 +        memory: Option<&[u8]>,
 +    ) -> Self {
-+        let restored = memory.map(|bytes| reader.restore(Some(bytes)));
++        let lost = memory.and_then(|bytes| reader.restore(Some(bytes)).err());
++        Self::build(context, reader, title, lost)
++    }
++
++    fn build(context: &mut Context, reader: Reader, title: &str, lost: Option<String>) -> Self {
          let title = reader
              .comic()
              .metadata
-@@ -91,9 +124,131 @@ impl ComicView {
+@@ -168,9 +202,128 @@ impl ComicView {
              notice,
              jump_refused: None,
              save_state: SaveState::Saved,
@@ -124,9 +135,6 @@ index c66322c..99a3779 100644
 +            waiting: None,
 +            unreadable: std::collections::BTreeSet::new(),
          };
-+        if let Some(Err(error)) = restored {
-+            view.notice = Some(error);
-+        }
          view.paint(context);
 -        Ok(view)
 +        view
@@ -249,10 +257,10 @@ index c66322c..99a3779 100644
      }
      #[must_use]
      pub const fn reader(&self) -> &Reader {
-@@ -515,7 +670,20 @@ impl ComicView {
+@@ -594,7 +747,20 @@ impl ComicView {
      fn paint(&mut self, context: &mut Context) {
-         let target = self.target();
-         match self.reader.render(target) {
+         let drawn = self.reader.drawn(self.target());
+         match self.page(&drawn) {
 +            // Stay on what is drawn until the page is in; the view's owner
 +            // reads it and hands it over.
 +            Err(ComicError::Unread(_)) => {
@@ -270,7 +278,7 @@ index c66322c..99a3779 100644
                  self.picture = put_page(context, PAGE, picture);
                  if self.picture.is_none() {
                      self.notice = Some(
-@@ -524,6 +692,7 @@ impl ComicView {
+@@ -603,6 +769,7 @@ impl ComicView {
                  }
              }
              Err(error) => {
@@ -278,7 +286,7 @@ index c66322c..99a3779 100644
                  self.picture = None;
                  self.notice = Some(error.to_string());
              }
-@@ -678,9 +847,9 @@ impl ComicView {
+@@ -846,9 +1013,9 @@ impl ComicView {
                  self.mode = Mode::Page;
              }
              "comic-pages" => {
@@ -291,7 +299,7 @@ index c66322c..99a3779 100644
              }
              "comic-jump" => {
                  self.mode = Mode::Jump;
-@@ -721,12 +890,10 @@ impl ComicView {
+@@ -889,12 +1056,10 @@ impl ComicView {
              "comic-thumbs-next"
                  if self.preview_start + self.thumbs() < self.reader.comic().pages.len() =>
              {
@@ -307,21 +315,22 @@ index c66322c..99a3779 100644
              _ => {}
          }
 diff --git a/crates/kobo-bookview/src/lib.rs b/crates/kobo-bookview/src/lib.rs
-index 9875021..815ee8c 100644
+index 314075690..2c202e9ca 100644
 --- a/crates/kobo-bookview/src/lib.rs
 +++ b/crates/kobo-bookview/src/lib.rs
-@@ -47,22 +47,35 @@ pub mod comic;
- pub mod illustrations;
- pub mod offline;
+@@ -53,24 +53,37 @@ pub mod pdf;
  pub mod positions;
+ mod preview;
+ pub use figures::shrunk_photo;
 +pub mod shelf_comic;
 +mod shelved;
-+
-+pub use shelved::ShelfFault;
+ #[cfg(feature = "raster")]
+ mod vectors;
  
++pub use shelved::ShelfFault;
++
  use kobo_doc::{Block, Document, FORMULA_PICTURE_EM, FORMULA_PICTURE_PREFIX};
--use kobo_read::{Memory, Outcome, Reader};
-+use kobo_read::{Locator, Memory, Outcome, Reader};
+ use kobo_read::{Memory, Outcome, Reader};
  use kobo_sdk::{
 -    Context, DisplayMetrics, PictureHandle, Screen, Task, TaskId, TaskOutcome, TilePicture,
 +    Context, DisplayMetrics, PictureHandle, Screen, StoreError, StoreResult, Task, TaskId,
@@ -354,65 +363,19 @@ index 9875021..815ee8c 100644
  /// The handle illustrations are numbered from.
  ///
  /// An application draws other things through the same runtime -- a shelf of
-@@ -90,6 +103,28 @@ pub const MAX_PICTURE_BYTES: u32 = 4 * 1024 * 1024;
- /// The longest a picture's address may be.
- const MAX_PICTURE_NAME: usize = 512;
- 
-+/// The bytes of the runtime's picture cache a document's pictures may fill.
-+///
-+/// Not all of it: the cache is the runtime's, and evicts the oldest picture
-+/// when it is full, so a document that filled it would have its own page
-+/// evicted to make room for an application's icons, or for the next page's
-+/// plate. The rest is left for whatever else is on screen.
-+const PLATE_BUDGET: usize = kobo_ui::DEFAULT_PICTURE_BUDGET / 4 * 3;
-+
-+/// How much further away a picture behind the reader counts than one ahead.
-+///
-+/// A book is mostly read forwards, so the next plate is worth decoding before
-+/// the last one; but a page turned back is common enough that the plate just
-+/// passed should not be the first to go.
-+const BACKWARD_WEIGHT: u32 = 2;
-+
-+/// The bytes the runtime's cache charges for a picture of this size: one grey
-+/// byte a pixel, and three more for colour when there is any.
-+fn picture_cost(width: u32, height: u32, colour: bool) -> usize {
-+    let pixels = usize::try_from(u64::from(width) * u64::from(height)).unwrap_or(usize::MAX);
-+    pixels.saturating_mul(if colour { 4 } else { 1 })
-+}
-+
- /// How long one pass may spend typesetting formulae.
- ///
- /// Chosen by subtraction from the runtime's 250 ms callback deadline. A pass
-@@ -160,9 +195,22 @@ pub struct BookView {
-     /// arrives late has to be merged into what was reserved at open, and the
-     /// reader takes the whole map or none of it.
-     reserved: BTreeMap<String, TilePicture>,
--    /// Source bytes for pictures with room reserved and no pixels yet, in the
--    /// order the text refers to them.
--    plates: VecDeque<(String, Vec<u8>)>,
-+    /// Pictures to decode next, nearest the place being read first.
-+    plates: VecDeque<String>,
-+    /// Source bytes for every picture with room reserved, kept for as long as
-+    /// the document is open.
-+    ///
-+    /// A picture far from the page being read is handed back to the runtime
-+    /// and decoded again from these when the reader comes near it. The
-+    /// runtime's cache holds megabytes and a book carries hundreds of
-+    /// megapixels, so decoding every plate once, down the book, left the
-+    /// cache holding the last few and the pages near the start blank.
+@@ -307,7 +320,7 @@ pub struct BookView {
+     /// They are the file's own compressed bytes, a fraction of the greys they
+     /// become, and every one of them was already held at once while the
+     /// document opened.
+-    sources: BTreeMap<String, Vec<u8>>,
 +    sources: BTreeMap<String, Source>,
-+    /// What the runtime is holding pixels for, by name, with the bytes it
-+    /// charges for each.
-+    held: BTreeMap<String, usize>,
-+    /// The first block that refers to each picture.
-+    at: BTreeMap<String, Locator>,
-     /// Formulae the document named and nothing has typeset yet, as the LaTeX
-     /// to set them from, in the order the text refers to them.
+     /// The pictures the runtime is holding for this document, with the bytes
+     /// each was charged.
      ///
-@@ -198,6 +246,44 @@ pub struct BookView {
-     fetching: Option<(TaskId, String)>,
-     /// Some formulas in the open HTML were left as text past the picture budget.
-     formulae_as_text: bool,
+@@ -385,6 +398,54 @@ pub struct BookView {
+     /// is drawn with. It is kept so a copy of the notes can be called after
+     /// the book rather than after nothing.
+     titled: std::cell::RefCell<String>,
 +    /// The blob on the shelf the open book is read from, and its size.
 +    blob: Option<(String, usize)>,
 +    /// A book being opened off the shelf, and the place to open it at.
@@ -440,6 +403,16 @@ index 9875021..815ee8c 100644
 +    Shelf(kobo_doc::zip::Location),
 +}
 +
++impl Source {
++    /// The bytes of memory this source takes up.
++    fn held_bytes(&self) -> usize {
++        match self {
++            Self::Bytes(bytes) => bytes.len(),
++            Self::Shelf(_) => 0,
++        }
++    }
++}
++
 +/// What a shelf answer did to the view.
 +#[derive(Debug, Eq, PartialEq)]
 +pub enum ShelfStep {
@@ -454,19 +427,30 @@ index 9875021..815ee8c 100644
  }
  
  impl BookView {
-@@ -260,10 +346,118 @@ impl BookView {
-     /// Opens a document that has already been parsed.
-     ///
-     /// The pictures the container carried are taken off the document rather
--    /// than left on it: the reader owns the document from here, and holding
--    /// the scanned bytes as well as the decoded greyscale meant every plate
--    /// was paid for twice.
--    pub fn open(&mut self, context: &mut Context, mut document: Document, memory: Memory) {
-+    /// than left on it: the reader owns the document from here, and the view
-+    /// keeps each picture's bytes once, to decode it again whenever the reader
-+    /// comes back near it.
-+    pub fn open(&mut self, context: &mut Context, document: Document, memory: Memory) {
-+        self.open_measured(context, document, memory, &BTreeMap::new());
+@@ -521,12 +582,122 @@ impl BookView {
+     /// the scanned bytes as well as the decoded greyscale meant every plate
+     /// was paid for twice.
+     pub fn open(&mut self, context: &mut Context, document: Document, memory: Memory) {
+-        self.open_document(context, document, memory, LayoutMode::Complete);
++        self.open_document(
++            context,
++            document,
++            memory,
++            LayoutMode::Complete,
++            &BTreeMap::new(),
++        );
+     }
+ 
+     /// Shows the reading window before measuring the rest of the book.
+     pub fn open_incremental(&mut self, context: &mut Context, document: Document, memory: Memory) {
+-        self.open_document(context, document, memory, LayoutMode::Incremental);
++        self.open_document(
++            context,
++            document,
++            memory,
++            LayoutMode::Incremental,
++            &BTreeMap::new(),
++        );
 +    }
 +
 +    /// Starts opening the EPUB stored on the shelf as `blob`.
@@ -528,7 +512,7 @@ index 9875021..815ee8c 100644
 +                    ShelfStep::Busy
 +                }
 +                Ok(shelved::Next::Done(document, measured, size)) => {
-+                    self.open_measured(context, document, memory, &measured);
++                    self.open_document(context, document, memory, LayoutMode::Complete, &measured);
 +                    self.blob = Some((blob, size));
 +                    ShelfStep::Opened
 +                }
@@ -565,47 +549,54 @@ index 9875021..815ee8c 100644
 +            self.kick(context);
 +        }
 +        ShelfStep::Busy
-+    }
-+
-+    fn open_measured(
-+        &mut self,
-+        context: &mut Context,
-+        mut document: Document,
-+        memory: Memory,
+     }
+ 
+     fn open_document(
+@@ -535,6 +706,7 @@ impl BookView {
+         mut document: Document,
+         memory: Memory,
+         layout_mode: LayoutMode,
 +        measured: &BTreeMap<String, ((u32, u32), kobo_doc::zip::Location)>,
-+    ) {
+     ) {
          self.formulae_as_text = false;
          // Whatever the last document handed over is about to be replaced, so
-         // it goes back first. Without this, a book reopened from the shelf
-@@ -299,18 +493,25 @@ impl BookView {
+@@ -591,7 +763,7 @@ impl BookView {
                  }
                  continue;
              }
 -            if self.reserved.len() < MAX_PICTURES {
 +            if self.reserved.len() < MAX_BOOK_PICTURES {
-                 if let Some(bytes) = images.get(&name) {
-                     self.reserve(&name, bytes, &metrics);
-+                } else if let Some(&(size, place)) = measured.get(&name) {
-+                    self.claim(&name, size, Source::Shelf(place), &metrics);
+                 // Taken rather than copied, so that opening a book of
+                 // photographs does not hold every one of them twice.
+                 if let Some(bytes) = images.remove(name) {
+@@ -600,6 +772,8 @@ impl BookView {
+                     } else {
+                         self.reserve(name, bytes, &metrics);
+                     }
++                } else if let Some(&(size, place)) = measured.get(name) {
++                    self.claim(name, size, Source::Shelf(place), &metrics);
                  }
              }
          }
-         reader.set_pictures(self.reserved.clone(), &metrics);
-+        self.at = reader
-+            .pictures_at()
-+            .into_iter()
-+            .map(|(name, block)| (name.to_owned(), block))
-+            .collect();
-         self.reader = Some(reader);
-         // Handed to the runtime rather than started here. Opening has already
-         // spent its parse and its pagination, and a plate on top of that is
-         // what puts a lifecycle callback past the watchdog's deadline.
--        self.kick(context);
-+        self.replan(context);
-         self.match_light(context);
-     }
- 
-@@ -526,15 +727,15 @@ impl BookView {
+@@ -701,7 +875,7 @@ impl BookView {
+             return false;
+         }
+         let layout_mode = layout_for_page(&document);
+-        self.open_document(context, document, memory, layout_mode);
++        self.open_document(context, document, memory, layout_mode, &BTreeMap::new());
+         self.formulae_as_text = formulae_as_text;
+         self.origin = Some(origin.to_owned());
+         self.wanted = self.missing_pictures().into_iter().collect();
+@@ -770,7 +944,7 @@ impl BookView {
+             return false;
+         }
+         let layout_mode = layout_for_page(&document);
+-        self.open_document(context, document, memory, layout_mode);
++        self.open_document(context, document, memory, layout_mode, &BTreeMap::new());
+         self.formulae_as_text = formulae_as_text;
+         for (name, bytes) in kept.pictures {
+             self.provide_picture(&name, bytes);
+@@ -927,15 +1101,15 @@ impl BookView {
      /// back to page one of something they were halfway through.
      ///
      /// Answers whether there was a document to put back.
@@ -624,39 +615,52 @@ index 9875021..815ee8c 100644
 +        };
 +        reader.restore(memory, &metrics);
 +        // Somewhere else in the book, so other pictures are the near ones.
-+        self.replan(context);
++        self.kick(context);
 +        true
      }
  
      /// Re-measure an open document after a panel or orientation change.
-@@ -583,6 +784,8 @@ impl BookView {
-             Outcome::Elsewhere => return None,
-             handled => handled,
-         };
-+        // The page may have moved, so what is worth holding may have too.
-+        self.replan(context);
-         if self.plating.is_none()
-             && (!self.plates.is_empty() || self.dithering.is_some() || !self.unset.is_empty())
-         {
-@@ -725,7 +928,7 @@ impl BookView {
-         if let Some(reader) = &mut self.reader {
-             reader.set_pictures(reserved, &metrics);
+@@ -990,7 +1164,7 @@ impl BookView {
+     /// Only wait when a callback is scheduled to finish the work.
+     #[must_use]
+     pub fn preparing_cover(&self) -> bool {
+-        self.plating.is_some()
++        (self.plating.is_some() || self.reading.is_some())
+             && self.reader.as_ref().is_some_and(|reader| {
+                 reader.page_number() == 1
+                     && reader.chrome() == kobo_read::Chrome::Hidden
+@@ -1302,7 +1476,7 @@ impl BookView {
+     #[must_use]
+     pub fn is_drawing(&self) -> bool {
+         // Nothing is being made that no pass has been asked for.
+-        if self.plating.is_none() {
++        if self.plating.is_none() && self.reading.is_none() {
+             return false;
          }
--        self.kick(context);
-+        self.replan(context);
-         true
-     }
- 
-@@ -745,10 +948,21 @@ impl BookView {
+         let Some(reader) = &self.reader else {
+@@ -1369,8 +1543,8 @@ impl BookView {
+         let stored: usize = self
+             .sources
+             .values()
+-            .chain(self.offered.values())
+-            .map(Vec::len)
++            .map(Source::held_bytes)
++            .chain(self.offered.values().map(Vec::len))
+             .sum();
+         if plates >= MAX_PICTURES || bytes.len() > MAX_FIGURE_SOURCES.saturating_sub(stored) {
+             return false;
+@@ -1463,13 +1637,24 @@ impl BookView {
          if !self.room_for(name) {
              return false;
          }
 -        let Some((width, height)) = plate_box(metrics) else {
-+        let Ok(source) = kobo_image::size(bytes) else {
+-            return false;
+-        };
+         let Some(source) = figures::dimensions(&bytes).or_else(|| kobo_image::size(&bytes).ok())
+         else {
              return false;
          };
--        let Ok(source) = kobo_image::size(bytes) else {
-+        self.claim(name, source, Source::Bytes(bytes.to_vec()), metrics)
++        self.claim(name, source, Source::Bytes(bytes), metrics)
 +    }
 +
 +    /// Claims room for a picture `source` pixels in size.
@@ -668,18 +672,12 @@ index 9875021..815ee8c 100644
 +        metrics: &DisplayMetrics,
 +    ) -> bool {
 +        let Some((width, height)) = plate_box(metrics) else {
-             return false;
-         };
++            return false;
++        };
          // The size claimed here is the size the page is laid out at, so it has
-@@ -773,16 +987,16 @@ impl BookView {
-             TilePicture::new(handle, drawn_width, drawn_height),
-         );
-         self.handles.push(handle);
--        self.plates.push_back((name.to_owned(), bytes.to_vec()));
-+        self.sources.insert(name.to_owned(), bytes);
-         true
-     }
- 
+         // to be the size the picture will actually be drawn at. A formula is
+         // sized against the text it stands in rather than fitted to a plate's
+@@ -1502,9 +1687,9 @@ impl BookView {
      /// Whether there is room for one more picture of the kind `name` is.
      ///
      /// Two ceilings, because the two kinds cost different things. A plate is
@@ -692,225 +690,77 @@ index 9875021..815ee8c 100644
      /// for itself, and a paper wants hundreds: measured over a 163-page paper
      /// carrying 231 of them, all of the mathematics together came to 764 KB.
      ///
-@@ -798,8 +1012,101 @@ impl BookView {
-         held < if formula {
-             kobo_doc::MAX_FORMULA_PICTURES
-         } else {
--            MAX_PICTURES
-+            MAX_BOOK_PICTURES
-+        }
-+    }
-+
-+    /// The pictures worth holding decoded from where the reader is, nearest
-+    /// first, as many as fit in [`PLATE_BUDGET`].
-+    ///
-+    /// The page being read comes first and always: those are the pictures
-+    /// somebody is looking at, so they are kept even past the budget.
-+    fn window(&self, colour: bool) -> Vec<String> {
-+        let Some(reader) = &self.reader else {
-+            return Vec::new();
-+        };
-+        let here = reader.memory().at;
-+        let mut window: Vec<String> = reader
-+            .pictures_on_page()
-+            .into_iter()
-+            .filter(|name| self.sources.contains_key(*name))
-+            .map(str::to_owned)
-+            .collect();
-+        let mut used: usize = window.iter().map(|name| self.cost_of(name, colour)).sum();
-+        let mut rest: Vec<(u32, &String)> = self
-+            .sources
-+            .keys()
-+            .filter(|name| !window.contains(name))
-+            .map(|name| {
-+                let distance = self.at.get(name).map_or(u32::MAX, |&at| {
-+                    if at >= here {
-+                        at - here
-+                    } else {
-+                        (here - at).saturating_mul(BACKWARD_WEIGHT)
-+                    }
-+                });
-+                (distance, name)
-+            })
-+            .collect();
-+        rest.sort();
-+        for (_, name) in rest {
-+            let cost = self.cost_of(name, colour);
-+            if used.saturating_add(cost) > PLATE_BUDGET {
-+                break;
-+            }
-+            used += cost;
-+            window.push(name.clone());
-+        }
-+        window
-+    }
-+
-+    /// What a picture costs the runtime: what it was charged, once decoded,
-+    /// and the room reserved for it before that.
-+    fn cost_of(&self, name: &str, colour: bool) -> usize {
-+        if let Some(&cost) = self.held.get(name) {
-+            return cost;
-+        }
-+        self.reserved.get(name).map_or(0, |picture| {
-+            picture_cost(picture.source.0, picture.source.1, colour)
-+        })
-+    }
-+
-+    /// [`BookView::plan`], then asks for the pipeline to carry it out.
-+    fn replan(&mut self, context: &mut Context) {
-+        self.plan(context);
-+        self.kick(context);
-+    }
-+
-+    /// Hands back the pictures far from the page being read and queues the
-+    /// near ones that are not decoded yet, nearest first.
-+    ///
-+    /// Cheap enough to run on every pass: a sort of the book's picture names.
-+    fn plan(&mut self, context: &mut Context) {
-+        let window = self.window(context.panel_shows_colour());
-+        let far: Vec<String> = self
-+            .held
-+            .keys()
-+            .filter(|name| !window.contains(name))
-+            .cloned()
-+            .collect();
-+        for name in far {
-+            self.held.remove(&name);
-+            if let Some(handle) = self.handed(&name) {
-+                context.drop_picture(handle);
-+            }
-         }
-+        if self
-+            .dithering
-+            .as_ref()
-+            .is_some_and(|(name, _)| !window.contains(name))
-+        {
-+            self.dithering = None;
-+        }
-+        let dithering = self.dithering.as_ref().map(|(name, _)| name.clone());
-+        self.plates = window
-+            .into_iter()
-+            .filter(|name| !self.held.contains_key(name) && Some(name) != dithering.as_ref())
-+            .collect();
-     }
- 
-     /// Asks the runtime to carry the pipeline forward, if there is anything
-@@ -810,6 +1117,10 @@ impl BookView {
-         {
+@@ -1537,6 +1722,15 @@ impl BookView {
+         if self.plating.is_some() || self.counting_first() || !self.has_work(context) {
              return;
          }
 +        // The answer to the read in flight carries the pipeline on itself.
-+        if self.reading.is_some() && self.dithering.is_none() && self.unset.is_empty() {
++        if self.reading.is_some()
++            && self.dithering.is_none()
++            && self.reducing.is_none()
++            && self.diagrams.is_empty()
++            && self.unset.is_empty()
++        {
 +            return;
 +        }
          self.plating = context.spawn(Task::Sleep { seconds: 0 });
      }
  
-@@ -848,6 +1159,9 @@ impl BookView {
-                 .map(str::to_owned)
-                 .collect()
-         });
-+        // The reader may have been moved without an action passing through
-+        // here -- restored to a saved place, or reflowed.
-+        self.plan(context);
-         // Formulae first, and their own pass. Typesetting one is a different
-         // shape of work from turning a photograph into sixteen greys -- small
-         // enough to do several of in the time one plate takes -- and mixing
-@@ -865,6 +1179,7 @@ impl BookView {
-             let (drawn_width, drawn_height) = (picture.width(), picture.height());
-             if let Some(reserved) = self.handed(&name) {
-                 let colour = picture.colour().map(<[u8]>::to_vec);
-+                let cost = picture_cost(drawn_width, drawn_height, colour.is_some());
-                 if context
-                     .put_picture_shown(
-                         reserved,
-@@ -874,30 +1189,50 @@ impl BookView {
-                         colour,
-                     )
-                     .is_some()
--                    && showing.contains(&name)
-                 {
--                    on_this_page = true;
-+                    self.held.insert(name.clone(), cost);
-+                    on_this_page = showing.contains(&name);
+@@ -1691,6 +1885,10 @@ impl BookView {
+     /// The page being looked at is decoded first, then the pages either side
+     /// of it, nearest first, until this document's share of the runtime is
+     /// full. Everything further away waits for the reader to come nearer.
++    #[allow(
++        clippy::too_many_lines,
++        reason = "one step of the picture pipeline, from whichever source"
++    )]
+     fn decode_more(&mut self, context: &mut Context) -> Step {
+         let metrics = context.metrics();
+         let Some((width, height)) = plate_box(&metrics) else {
+@@ -1781,8 +1979,23 @@ impl BookView {
+                     // A plate is a pass of its own, whatever time is left.
+                     break;
                  }
-             }
-         } else {
--            self.wanted_first(&showing);
-             // The first half: the file. A plate that will not read costs
-             // nothing, so this goes past it rather than spending a whole round
-             // trip discovering there was nothing to draw, and stops on the
-             // first one that works.
--            while let Some((name, bytes)) = self.plates.pop_front() {
-+            while let Some(name) = self.plates.pop_front() {
-                 if self.handed(&name).is_none() {
-                     continue;
-                 }
+-                let Some(bytes) = self.sources.get(&name) else {
+-                    break;
 +                let read = self.loaded.take_if(|(loaded, _)| *loaded == name);
 +                let bytes = match (&read, self.sources.get(&name)) {
-+                    (_, None) => continue,
++                    (_, None) => break,
 +                    (Some((_, bytes)), _) | (None, Some(Source::Bytes(bytes))) => bytes.as_slice(),
 +                    (None, Some(Source::Shelf(place))) => {
 +                        // Read off the card first; its answer comes back here.
++                        let place = *place;
 +                        if self.reading.is_none() && self.asked.is_none() {
 +                            if let Some((blob, _)) = self.blob.clone() {
 +                                let span = shelved::Span::new(place.at, place.end);
 +                                let first = span.request();
-+                                self.reading = Some((name.clone(), *place, span));
++                                self.reading = Some((name, place, span));
 +                                self.ask(context, &blob, first);
 +                            }
 +                        }
-+                        self.plates.push_front(name);
 +                        break;
 +                    }
-+                };
-                 // Read in colour only for a panel that will show it: a colour
-                 // read costs twice the memory of a grey one at its peak, and a
-                 // greyscale reader draws the same picture either way.
-                 let decoded = if context.panel_shows_colour() {
--                    kobo_image::decode_colour(&bytes)
-+                    kobo_image::decode_colour(bytes)
-                 } else {
--                    kobo_image::decode(&bytes)
-+                    kobo_image::decode(bytes)
                  };
-+                // A picture that will not read is forgotten, so it is not
-+                // tried again every time the reader comes near it.
-                 let Ok(picture) = decoded else {
-+                    self.sources.remove(&name);
-                     continue;
-                 };
-                 let (box_width, box_height) = if name.starts_with(FORMULA_PICTURE_PREFIX) {
-@@ -906,6 +1241,7 @@ impl BookView {
-                     (width, height)
-                 };
-                 let Ok(picture) = picture.fit(box_width, box_height) else {
-+                    self.sources.remove(&name);
-                     continue;
-                 };
-                 self.dithering = Some((name, picture));
-@@ -976,18 +1312,6 @@ impl BookView {
-         self.unset = wanted.into_iter().chain(rest).collect();
-     }
+                 if let Some(reduction) = figures::Large::start(bytes, (width, height)) {
+                     self.reducing = Some((name, reduction));
+@@ -1823,10 +2036,10 @@ impl BookView {
+     /// curve for scattered dots, and the words either side of the formula are
+     /// not drawn that way.
+     fn show_formula(&mut self, context: &mut Context, name: &str, near: &Nearness) -> Option<bool> {
+-        let decoded = self
+-            .sources
+-            .get(name)
+-            .and_then(|bytes| kobo_image::decode(bytes).ok());
++        let decoded = self.sources.get(name).and_then(|source| match source {
++            Source::Bytes(bytes) => kobo_image::decode(bytes).ok(),
++            Source::Shelf(_) => None,
++        });
+         let (Some(picture), Some(handle)) = (decoded, self.handed(name)) else {
+             self.sources.remove(name);
+             return Some(false);
+@@ -1977,6 +2190,13 @@ impl BookView {
  
--    /// Moves the named plates to the front of the queue, keeping their order.
--    fn wanted_first(&mut self, names: &[String]) {
--        if names.is_empty() {
--            return;
--        }
--        let (wanted, rest): (VecDeque<_>, VecDeque<_>) = self
--            .plates
--            .drain(..)
--            .partition(|(name, _)| names.contains(name));
--        self.plates = wanted.into_iter().chain(rest).collect();
--    }
--
-     /// The handle a plate was reserved against, if it was.
-     fn handed(&self, name: &str) -> Option<PictureHandle> {
-         self.reserved.get(name).map(|picture| picture.handle)
-@@ -999,10 +1323,20 @@ impl BookView {
-     /// reading any more. A sleep already in flight is left to land and be
-     /// ignored: cancelling it would cost a message to save nothing.
+     /// Stop continuations and release the previous document’s pictures.
      fn release(&mut self, context: &mut Context) {
 +        if let Some(blob) = self.asked.take() {
 +            *self.stale.entry(blob).or_default() += 1;
@@ -919,24 +769,17 @@ index 9875021..815ee8c 100644
 +        self.opening = None;
 +        self.reading = None;
 +        self.loaded = None;
-         for handle in self.handles.drain(..) {
-             context.drop_picture(handle);
+         if let Some(task) = self.layout_task.take() {
+             context.cancel(task);
          }
-         self.plates.clear();
-+        self.sources.clear();
-+        self.held.clear();
-+        self.at.clear();
-         self.unset.clear();
-         self.offered.clear();
-         self.reserved.clear();
-@@ -1143,10 +1477,15 @@ mod tests {
+@@ -2344,10 +2564,15 @@ mod tests {
          );
      }
  
--    use super::{picture_url, pictures_in, BookView, Step};
-+    #[cfg(feature = "raster")]
-+    use super::{picture_cost, PLATE_BUDGET};
-+    use super::{picture_url, pictures_in, BookView, ShelfStep, Step};
+-    use super::{picture_url, picture_url_from, pictures_in, BookView, PictureHosts, Step};
++    use super::{
++        picture_url, picture_url_from, pictures_in, BookView, PictureHosts, ShelfStep, Step,
++    };
      use kobo_doc::{Block, Document};
      use kobo_read::{Memory, Reader};
 -    use kobo_sdk::{Command, Context, PictureHandle, Task, TaskError, TaskId, TaskOutcome};
@@ -947,7 +790,7 @@ index 9875021..815ee8c 100644
      use std::collections::BTreeMap;
  
      /// Opening a paper draws none of its mathematics.
-@@ -1513,6 +1852,139 @@ mod tests {
+@@ -2888,6 +3113,139 @@ mod tests {
          (passes, longest)
      }
  
@@ -1085,9 +928,9 @@ index 9875021..815ee8c 100644
 +    }
 +
      fn illustrated(plate: &[u8]) -> Document {
-         let mut blocks = prose(12);
-         blocks.push(Block::Picture {
-@@ -1529,6 +2001,199 @@ mod tests {
+         illustrated_after(plate, 12)
+     }
+@@ -2909,6 +3267,199 @@ mod tests {
          }
      }
  
@@ -1224,7 +1067,7 @@ index 9875021..815ee8c 100644
 +        let book_costs: usize = view
 +            .reserved
 +            .values()
-+            .map(|picture| picture_cost(picture.source.0, picture.source.1, false))
++            .map(|picture| picture.source.0 as usize * picture.source.1 as usize)
 +            .sum();
 +        assert!(
 +            book_costs > kobo_ui::DEFAULT_PICTURE_BUDGET,
@@ -1232,7 +1075,7 @@ index 9875021..815ee8c 100644
 +        );
 +        replay(context.take_commands(), &mut cache);
 +        drain_into(&mut view, &mut cache);
-+        assert!(cache.bytes_held() <= PLATE_BUDGET);
++        assert!(cache.bytes_held() <= super::PLATE_SHARE);
 +
 +        // Far down the book, onto a page with a plate on it.
 +        let late = 12 + 13 * (COUNT - 3);
@@ -1261,7 +1104,7 @@ index 9875021..815ee8c 100644
 +                "{handle:?} is on the page and was never decoded"
 +            );
 +        }
-+        assert!(cache.bytes_held() <= PLATE_BUDGET);
++        assert!(cache.bytes_held() <= super::PLATE_SHARE);
 +    }
 +
 +    /// A book carrying more plates than a web page may fetch still has room
@@ -1289,10 +1132,10 @@ index 9875021..815ee8c 100644
              .iter()
 diff --git a/crates/kobo-bookview/src/shelf_comic.rs b/crates/kobo-bookview/src/shelf_comic.rs
 new file mode 100644
-index 0000000..f164033
+index 000000000..2891d4185
 --- /dev/null
 +++ b/crates/kobo-bookview/src/shelf_comic.rs
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,440 @@
 +//! A comic read off the shelf a page at a time.
 +//!
 +//! A book of page pictures, such as a PDF a server drew for this panel, runs
@@ -1310,7 +1153,7 @@ index 0000000..f164033
 +
 +use kobo_comic::{reader::Reader, ComicError};
 +use kobo_doc::zip::{self, Location, Pieces};
-+use kobo_sdk::{ActionId, Context, Screen, StoreError, StoreResult};
++use kobo_sdk::{ActionId, Context, Screen, StoreError, StoreResult, TaskId, TaskOutcome};
 +
 +use crate::comic::{ComicView, Outcome};
 +use crate::shelved::{Span, MAX_DIRECTORY, MAX_PICTURE_SPAN};
@@ -1450,6 +1293,15 @@ index 0000000..f164033
 +        let outcome = open.view.act(context, action);
 +        self.kick(context);
 +        Some(outcome)
++    }
++
++    /// Takes a finished task. True when it was the open comic's: the wake it
++    /// asked for to prepare the next page.
++    pub fn woke(&mut self, context: &mut Context, task: TaskId, outcome: &TaskOutcome) -> bool {
++        match &mut self.state {
++            State::Open(open) => open.view.woke(context, task, outcome),
++            _ => false,
++        }
 +    }
 +
 +    /// Closes the comic. An answer still to come for it is let pass.
@@ -1726,7 +1578,7 @@ index 0000000..f164033
 +mod tests;
 diff --git a/crates/kobo-bookview/src/shelf_comic_tests.rs b/crates/kobo-bookview/src/shelf_comic_tests.rs
 new file mode 100644
-index 0000000..7f0fdc5
+index 000000000..7f0fdc57f
 --- /dev/null
 +++ b/crates/kobo-bookview/src/shelf_comic_tests.rs
 @@ -0,0 +1,330 @@
@@ -2062,7 +1914,7 @@ index 0000000..7f0fdc5
 +}
 diff --git a/crates/kobo-bookview/src/shelved.rs b/crates/kobo-bookview/src/shelved.rs
 new file mode 100644
-index 0000000..f952efe
+index 000000000..f952efe86
 --- /dev/null
 +++ b/crates/kobo-bookview/src/shelved.rs
 @@ -0,0 +1,696 @@
@@ -2763,10 +2615,10 @@ index 0000000..f952efe
 +    }
 +}
 diff --git a/crates/kobo-cli/src/main.rs b/crates/kobo-cli/src/main.rs
-index 6220e12..752dd9f 100644
+index b9e63c26f..e8def93c8 100644
 --- a/crates/kobo-cli/src/main.rs
 +++ b/crates/kobo-cli/src/main.rs
-@@ -106,6 +106,7 @@ const INSTALLED_PACKAGES: &[(&str, Option<&str>)] = &[
+@@ -135,6 +135,7 @@ const INSTALLED_PACKAGES: &[(&str, Option<&str>)] = &[
      ("kobo-settings", None),
      ("kobo-books", None),
      ("kobo-sidekick", None),
@@ -2774,8 +2626,20 @@ index 6220e12..752dd9f 100644
      ("kobo-store", None),
  ];
  /// Applications released through Store, including the initial built-in copies
+diff --git a/crates/kobo-cli/src/ui/store-listing.json b/crates/kobo-cli/src/ui/store-listing.json
+index 5403f384d..94d938c79 100644
+--- a/crates/kobo-cli/src/ui/store-listing.json
++++ b/crates/kobo-cli/src/ui/store-listing.json
+@@ -44,6 +44,7 @@
+       "id": "everyday",
+       "title": "Everyday tools",
+       "apps": [
++        "pharos",
+         "draft",
+         "fieldbook",
+         "flashcards",
 diff --git a/crates/kobo-comic/src/lib.rs b/crates/kobo-comic/src/lib.rs
-index e318402..7e4135e 100644
+index 9b394b8f1..6fcbbc6cd 100644
 --- a/crates/kobo-comic/src/lib.rs
 +++ b/crates/kobo-comic/src/lib.rs
 @@ -33,6 +33,9 @@ pub enum ComicError {
@@ -2822,7 +2686,7 @@ index e318402..7e4135e 100644
  /// Compare numbered paths without converting arbitrarily long digit runs to integers.
  fn natural_order(left: &str, right: &str) -> Ordering {
      let (mut a, mut b) = (left.as_bytes(), right.as_bytes());
-@@ -323,13 +339,21 @@ pub(crate) fn page_with_colour(
+@@ -327,13 +343,21 @@ pub fn page_with_colour(
          .take(kobo_image::MAX_SOURCE_BYTES as u64 + 1)
          .read_to_end(&mut encoded)
          .map_err(damaged)?;
@@ -2847,7 +2711,7 @@ index e318402..7e4135e 100644
      decoded.map_err(|error| ComicError::Image(error.to_string()))
  }
 diff --git a/crates/kobo-comic/src/reader.rs b/crates/kobo-comic/src/reader.rs
-index c9bc925..1109b92 100644
+index 005a35c4a..b1d71f7bc 100644
 --- a/crates/kobo-comic/src/reader.rs
 +++ b/crates/kobo-comic/src/reader.rs
 @@ -11,6 +11,10 @@ use std::collections::VecDeque;
@@ -2861,7 +2725,7 @@ index c9bc925..1109b92 100644
  
  #[derive(Clone, Debug, Eq, PartialEq)]
  pub struct Memory {
-@@ -191,9 +195,18 @@ impl Memory {
+@@ -216,9 +220,18 @@ impl Drawn {
      }
  }
  
@@ -2881,18 +2745,18 @@ index c9bc925..1109b92 100644
      comic: Comic,
      memory: Memory,
      cache: VecDeque<(usize, Picture)>,
-@@ -208,13 +221,64 @@ impl Reader {
+@@ -233,13 +246,64 @@ impl Reader {
          let comic = crate::inspect(&bytes)?;
          let memory = Memory::new(&comic);
          Ok(Self {
 -            bytes,
 +            source: Source::Archive(bytes),
-+            comic,
-+            memory,
-+            cache: VecDeque::new(),
-+            colour: false,
-+        })
-+    }
+             comic,
+             memory,
+             cache: VecDeque::new(),
+             colour: false,
+         })
+     }
 +    /// A comic whose archive stays on the card: `pages`, in reading order,
 +    /// are read in by the caller and handed over with [`Self::hold`].
 +    ///
@@ -2909,12 +2773,12 @@ index c9bc925..1109b92 100644
 +        let memory = Memory::new(&comic);
 +        Ok(Self {
 +            source: Source::Held(VecDeque::new()),
-             comic,
-             memory,
-             cache: VecDeque::new(),
-             colour: false,
-         })
-     }
++            comic,
++            memory,
++            cache: VecDeque::new(),
++            colour: false,
++        })
++    }
 +
 +    /// Whether page `index` can be decoded without reading anything more.
 +    #[must_use]
@@ -2947,7 +2811,7 @@ index c9bc925..1109b92 100644
      #[must_use]
      pub const fn comic(&self) -> &Comic {
          &self.comic
-@@ -247,11 +311,14 @@ impl Reader {
+@@ -272,11 +336,14 @@ impl Reader {
      }
      #[must_use]
      pub fn visible_pages(&self, target: (u32, u32)) -> Vec<usize> {
@@ -2967,7 +2831,7 @@ index c9bc925..1109b92 100644
              && target.0 > target.1
              && page != self.comic.metadata.cover.unwrap_or(0)
              && page + 1 != self.comic.metadata.cover.unwrap_or(0)
-@@ -297,7 +364,23 @@ impl Reader {
+@@ -376,7 +443,23 @@ impl Reader {
              while self.cache.len() >= MAX_CACHED_PAGES {
                  self.cache.pop_back();
              }
@@ -2993,18 +2857,15 @@ index c9bc925..1109b92 100644
              // At most two pages and one maximum-sized RGB+grey decode's bytes.
              let limit = usize::try_from(kobo_image::MAX_PIXELS).unwrap_or(usize::MAX / 4) * 4;
 diff --git a/crates/kobo-doc/src/epub.rs b/crates/kobo-doc/src/epub.rs
-index 1b120a5..c99e36d 100644
+index 15560cdd5..8abdcee59 100644
 --- a/crates/kobo-doc/src/epub.rs
 +++ b/crates/kobo-doc/src/epub.rs
-@@ -128,11 +128,49 @@ fn name_the_book(builder: &mut Builder, package: &Package) {
- /// [`Fault::Archive`] when the bytes are not a readable zip, and
- /// [`Fault::NotABook`] when they are but no readable text could be found.
- pub fn parse(bytes: &[u8]) -> Result<Document, Fault> {
--    let archive = Archive::open(bytes)?;
--    let package_at = find_package(&archive).ok_or(Fault::NotABook)?;
-+    parse_archive(&Archive::open(bytes)?, false)
-+}
-+
+@@ -248,15 +248,58 @@ fn append_part(
+     positions
+ }
+ 
+-fn parse_spine(
+-    bytes: &[u8],
 +/// Reads an EPUB from the parts of it that were read off the card.
 +///
 +/// The parts must hold the archive's tail, its central directory and every
@@ -3016,7 +2877,7 @@ index 1b120a5..c99e36d 100644
 +///
 +/// As [`parse`].
 +pub fn parse_pieces(pieces: &zip::Pieces) -> Result<Document, Fault> {
-+    parse_archive(&Archive::open_pieces(pieces)?, true)
++    parse_archive(&Archive::open_pieces(pieces)?, true, None)
 +}
 +
 +/// Whether a member must be read before a book can be opened from its parts.
@@ -3040,23 +2901,39 @@ index 1b120a5..c99e36d 100644
 +    })
 +}
 +
-+fn parse_archive(archive: &Archive<'_>, sparse: bool) -> Result<Document, Fault> {
++fn parse_spine(bytes: &[u8], opening: Option<&mut dyn FnMut(Opening)>) -> Result<Document, Fault> {
++    parse_archive(&Archive::open(bytes)?, false, opening)
++}
++
++#[allow(
++    clippy::too_many_lines,
++    reason = "one pass over the spine, whole or in parts"
++)]
++fn parse_archive(
++    archive: &Archive<'_>,
++    sparse: bool,
+     mut opening: Option<&mut dyn FnMut(Opening)>,
+ ) -> Result<Document, Fault> {
+-    let archive = Archive::open(bytes)?;
+-    let package_at = find_package(&archive).ok_or(Fault::NotABook)?;
 +    let package_at = find_package(archive).ok_or(Fault::NotABook)?;
      let package = read_package(&text_of(&archive.read(&package_at)?));
      let base = directory_of(&package_at);
 -    let publisher_styles = stylesheets_of(&archive, &package, &base);
 +    let publisher_styles = stylesheets_of(archive, &package, &base);
+     let book_styles = crate::html::BookStyles::new(&publisher_styles.css);
  
-     let mut builder = Builder::new();
-     name_the_book(&mut builder, &package);
-@@ -238,17 +276,23 @@ pub fn parse(bytes: &[u8]) -> Result<Document, Fault> {
+     let mut builder = Builder::keeping_line_breaks();
+@@ -371,19 +414,25 @@ fn parse_spine(
      if parts == 0 {
          return Err(Fault::NotABook);
      }
 -    builder.set_contents(contents_of(&archive, &package, &base, &starts, &anchors));
 +    builder.set_contents(contents_of(archive, &package, &base, &starts, &anchors));
+     name_the_files(&mut anchors, &mut links, &starts);
      builder.set_anchors(anchors);
      builder.set_links(links);
+     builder.set_outside(outside);
 -    builder.set_images(images_of(&archive, &builder));
 +    builder.set_images(images_of(archive, &builder));
      builder.set_fonts(fonts_of(
@@ -3076,7 +2953,7 @@ index 1b120a5..c99e36d 100644
      // The formulae the chapters referred to, which no archive member
      // corresponds to and which nothing has drawn yet.
      document.formulae = formulae;
-@@ -623,12 +667,12 @@ fn read_ncx(xml: &str, base: &str) -> Vec<(String, String, Option<String>, u8)>
+@@ -807,12 +856,12 @@ fn read_ncx(xml: &str, base: &str) -> Vec<(String, String, Option<String>, u8)>
  
  /// The most bytes of pictures carried out of one book.
  ///
@@ -3095,7 +2972,7 @@ index 1b120a5..c99e36d 100644
  
  /// The most bytes one picture may take.
  ///
-@@ -665,6 +709,31 @@ fn images_of(archive: &Archive<'_>, builder: &Builder) -> BTreeMap<String, Vec<u
+@@ -849,6 +898,31 @@ fn images_of(archive: &Archive<'_>, builder: &Builder) -> BTreeMap<String, Vec<u
      images
  }
  
@@ -3127,7 +3004,7 @@ index 1b120a5..c99e36d 100644
  /// Removes a table of contents printed into the middle of the book.
  ///
  /// A book's contents is navigation, not prose, and the reader now has the real
-@@ -693,7 +762,15 @@ fn strip_toc(xml: &str) -> String {
+@@ -877,7 +951,15 @@ fn strip_toc(xml: &str) -> String {
          let inside = &tail[1..end];
          let name = element_name(inside);
          if !inside.starts_with('/') && is_contents_element(inside) {
@@ -3144,7 +3021,7 @@ index 1b120a5..c99e36d 100644
              continue;
          }
          out.push_str(&tail[..=end]);
-@@ -1749,6 +1826,98 @@ mod tests {
+@@ -2067,6 +2149,98 @@ mod tests {
          ])
      }
  
@@ -3241,9 +3118,9 @@ index 1b120a5..c99e36d 100644
 +    }
 +
      #[test]
-     fn a_book_comes_back_in_its_reading_order() {
-         let document = parse(&a_book()).expect("a readable book");
-@@ -2096,6 +2265,40 @@ mod tests {
+     fn a_rule_after_the_licence_does_not_shift_chapter_anchors() {
+         let package = opf(
+@@ -2459,6 +2633,40 @@ mod tests {
          );
      }
  
@@ -3285,13 +3162,13 @@ index 1b120a5..c99e36d 100644
      fn a_class_that_merely_starts_with_toc_is_not_a_contents() {
          // `class` is a list of words and a contents is one of them. Matching
 diff --git a/crates/kobo-doc/src/lib.rs b/crates/kobo-doc/src/lib.rs
-index 7a43abf..93b1882 100644
+index 182f23dc5..54db64f01 100644
 --- a/crates/kobo-doc/src/lib.rs
 +++ b/crates/kobo-doc/src/lib.rs
-@@ -506,6 +506,14 @@ pub struct Document {
-     ///
-     /// [`images`]: Document::images
-     pub formulae: BTreeMap<String, String>,
+@@ -591,6 +591,14 @@ pub struct Document {
+     /// TeX reconstructed from presentation `MathML` for expressions whose
+     /// author macros may not be available on the reader.
+     pub presented_formulae: BTreeMap<String, String>,
 +    /// Where in the archive each picture lives, for a book opened from parts
 +    /// of its file rather than all of it ([`epub::parse_pieces`]).
 +    ///
@@ -3303,7 +3180,7 @@ index 7a43abf..93b1882 100644
      /// Outline fonts embedded by the publisher, keyed by their resolved
      /// archive name.
      ///
-@@ -701,6 +709,10 @@ impl Builder {
+@@ -824,6 +832,10 @@ impl Builder {
      }
  
      /// Records the pictures the book refers to.
@@ -3315,7 +3192,7 @@ index 7a43abf..93b1882 100644
          self.document.images = images;
      }
 diff --git a/crates/kobo-doc/src/zip.rs b/crates/kobo-doc/src/zip.rs
-index 4fa657b..6db36c4 100644
+index 4fa657b0e..6db36c44b 100644
 --- a/crates/kobo-doc/src/zip.rs
 +++ b/crates/kobo-doc/src/zip.rs
 @@ -74,21 +74,305 @@ impl std::fmt::Display for Fault {
@@ -3987,10 +3864,10 @@ index 4fa657b..6db36c4 100644
 +    }
  }
 diff --git a/crates/kobo-frame-plan/src/lib.rs b/crates/kobo-frame-plan/src/lib.rs
-index dbea710..73542f4 100644
+index 54336983a..e076c2eb0 100644
 --- a/crates/kobo-frame-plan/src/lib.rs
 +++ b/crates/kobo-frame-plan/src/lib.rs
-@@ -153,20 +153,21 @@ impl FramePlanner {
+@@ -156,20 +156,21 @@ impl FramePlanner {
                      true,
                  )
              } else {
@@ -4025,7 +3902,7 @@ index dbea710..73542f4 100644
                      self.dirty.saturating_add(flipped),
                      false,
                  )
-@@ -554,6 +555,35 @@ impl FramePlanner {
+@@ -645,6 +646,35 @@ impl FramePlanner {
              .reduce(Self::union)
      }
  
@@ -4061,7 +3938,7 @@ index dbea710..73542f4 100644
      fn limit_regions(regions: &mut Vec<Rect>) {
          while regions.len() > MAX_FRAME_REGIONS {
              let mut best = None;
-@@ -929,6 +959,43 @@ mod tests {
+@@ -1020,6 +1050,43 @@ mod tests {
          assert_eq!(update.dirty, 2);
      }
  
@@ -4106,13 +3983,13 @@ index dbea710..73542f4 100644
      fn known_damage_does_not_hide_changes_elsewhere() {
          let (mut planner, mut frame) = started(32, 32);
 diff --git a/crates/kobo-hal/src/audio.rs b/crates/kobo-hal/src/audio.rs
-index 9f5ad70..b5a5020 100644
+index 2d814a756..7d3f055de 100644
 --- a/crates/kobo-hal/src/audio.rs
 +++ b/crates/kobo-hal/src/audio.rs
-@@ -150,6 +150,12 @@ struct State {
-     sink: Option<SinkEvidence>,
-     /// What the loaded book says about itself.
-     description: Option<Arc<Description>>,
+@@ -158,6 +158,12 @@ struct State {
+     /// The loaded sound is a station, with no length and no other place to
+     /// go to than now.
+     endless: bool,
 +    /// How many times a queued book took over from one that finished
 +    /// without a gap. Counts up, so a reader can tell each hand-over from
 +    /// the last.
@@ -4122,28 +3999,25 @@ index 9f5ad70..b5a5020 100644
  }
  
  impl Default for State {
-@@ -163,13 +169,19 @@ impl Default for State {
-             error: None,
-             sink: None,
+@@ -173,6 +179,8 @@ impl Default for State {
              description: None,
+             short: false,
+             endless: false,
 +            advanced: 0,
 +            queued: false,
          }
      }
  }
- 
- enum Command {
-     Load(Source),
--    Play { restart: bool },
+@@ -182,6 +190,8 @@ enum Command {
+     /// The stream with this number now knows what it is, or that it is
+     /// nothing.
+     Opened(u64),
 +    /// The book to play straight after the loaded one finishes, or none.
 +    Queue(Option<Source>),
-+    Play {
-+        restart: bool,
-+    },
-     Pause,
-     Seek(u32),
-     Stop,
-@@ -283,6 +295,40 @@ impl Audio {
+     Play {
+         restart: bool,
+     },
+@@ -306,6 +316,40 @@ impl Audio {
          )
      }
  
@@ -4184,49 +4058,89 @@ index 9f5ad70..b5a5020 100644
      #[must_use]
      pub fn load(&self, source: Source) -> DeviceResult {
          {
-@@ -497,6 +543,16 @@ impl Media {
+@@ -610,6 +654,53 @@ impl Media {
      }
  }
  
++/// The book queued to follow the loaded one.
++enum Queued {
++    /// A file, opening on its own thread.
++    Book(mpsc::Receiver<Result<Book, DeviceError>>),
++    /// A stream, already being fetched and decoded ahead.
++    Stream { feed: Feed, url: String, id: u64 },
++}
++
++/// What a hand-over needs: the sound, what it says about itself, its length,
++/// whether it is a station, and the stream's number when it is one.
++type Next = (Sound, Arc<Description>, u32, bool, Option<u64>);
++
 +/// The queued book, when it opened in time. The caller publishes the empty
 +/// queue, in the same state update as the hand-over when there is one, so
 +/// a reader never sees the queue gone before the advance.
-+fn take_next(next: &mut Option<mpsc::Receiver<Result<Book, DeviceError>>>) -> Option<Book> {
-+    match next.take()?.try_recv() {
-+        Ok(Ok(book)) => Some(book),
-+        _ => None,
++fn take_next(next: &mut Option<Queued>) -> Option<Next> {
++    match next.take()? {
++        Queued::Book(receiver) => {
++            let book = receiver.try_recv().ok()?.ok()?;
++            let description = Arc::new(book.description().clone());
++            let duration_ms = book.duration_ms();
++            Some((
++                Sound::Book(Box::new(book)),
++                description,
++                duration_ms,
++                false,
++                None,
++            ))
++        }
++        Queued::Stream { feed, url, id } => {
++            let opened = feed.opened()?.ok()?;
++            let sound = Sound::Stream(Streamed {
++                url,
++                feed: Some(feed),
++                position_ms: 0,
++            });
++            Some((
++                sound,
++                opened.description,
++                opened.duration_ms,
++                opened.endless,
++                Some(id),
++            ))
++        }
 +    }
 +}
 +
  fn fault_error(fault: Fault) -> DeviceError {
      match fault {
          Fault::Unreadable => DeviceError::NotFound,
-@@ -529,6 +585,8 @@ struct Worker<'a> {
+@@ -647,6 +738,10 @@ struct Worker<'a> {
      /// When the book was paused, while the stream is kept alive.
      paused_at: Option<Instant>,
      chunk: Vec<i16>,
-+    /// The book queued to follow, opening on its own thread.
-+    next: Option<mpsc::Receiver<Result<Book, DeviceError>>>,
++    /// The book queued to follow.
++    next: Option<Queued>,
++    /// The number of the loaded stream, which a queued one does not share.
++    current_stream: u64,
  }
  
  fn run(
-@@ -549,6 +607,7 @@ fn run(
+@@ -670,6 +765,8 @@ fn run(
          next_write: Instant::now(),
          paused_at: None,
          chunk: Vec::new(),
 +        next: None,
++        current_stream: 0,
      };
      loop {
          let playback = locked(state).playback;
-@@ -580,6 +639,7 @@ impl Worker<'_> {
-     fn handle(&mut self, command: Command) {
+@@ -702,6 +799,7 @@ impl Worker<'_> {
          match command {
              Command::Load(source) => self.load(source),
+             Command::Opened(stream) => self.opened(stream),
 +            Command::Queue(source) => self.queue(source),
              Command::Play { restart } => self.play(restart),
              Command::Pause => {
                  let mut observed = locked(self.state);
-@@ -592,6 +652,7 @@ impl Worker<'_> {
+@@ -714,6 +812,7 @@ impl Worker<'_> {
              }
              Command::Seek(position_ms) => self.seek(position_ms),
              Command::Stop => {
@@ -4234,7 +4148,7 @@ index 9f5ad70..b5a5020 100644
                  stop_sink(&mut self.sink);
                  self.waiting = None;
                  self.paused_at = None;
-@@ -624,7 +685,31 @@ impl Worker<'_> {
+@@ -754,7 +853,45 @@ impl Worker<'_> {
          }
      }
  
@@ -4243,15 +4157,29 @@ index 9f5ad70..b5a5020 100644
 +        let Some(source) = source else {
 +            return;
 +        };
++        let opening: Box<dyn FnOnce() -> Result<Book, Fault> + Send> = match source {
++            Source::Stream(url) => {
++                let Some(opener) = self.opener else {
++                    locked(self.state).queued = false;
++                    return;
++                };
++                self.streams += 1;
++                let id = self.streams;
++                let feed = Feed::start(&url, Arc::clone(opener), 0, id, self.told.clone());
++                self.next = Some(Queued::Stream { feed, url, id });
++                return;
++            }
++            Source::File(path) => Box::new(move || Book::open(&path)),
++            Source::Parts { title, paths } => Box::new(move || Book::open_parts(&title, &paths)),
++        };
 +        let (sender, receiver) = mpsc::channel();
-+        let fetcher = self.fetcher.cloned();
 +        let spawned = thread::Builder::new()
 +            .name("audio-queue".into())
 +            .spawn(move || {
-+                let _ = sender.send(open_source(source, fetcher.as_ref()));
++                let _ = sender.send(opening().map_err(fault_error));
 +            });
 +        match spawned {
-+            Ok(_) => self.next = Some(receiver),
++            Ok(_) => self.next = Some(Queued::Book(receiver)),
 +            Err(_) => locked(self.state).queued = false,
 +        }
 +    }
@@ -4266,40 +4194,63 @@ index 9f5ad70..b5a5020 100644
          stop_sink(&mut self.sink);
          self.waiting = None;
          self.paused_at = None;
-@@ -766,7 +851,31 @@ impl Worker<'_> {
-         let sink = self.sink.as_mut().ok_or(DeviceError::Unreachable)?;
-         let media = self.media.as_mut().ok_or(DeviceError::NotFound)?;
-         let frames = sink.frames_in_ms(CHUNK_MS);
--        if !media.fill(frames)? {
-+        let mut ready = media.fill(frames)?;
-+        if !ready {
+@@ -812,6 +949,7 @@ impl Worker<'_> {
+         };
+         if let Sound::Stream(stream) = &mut media.sound {
+             self.streams += 1;
++            self.current_stream = self.streams;
+             let from_ms = if endless { 0 } else { stream.position_ms };
+             // The old one goes first: two at once would hold twice as much.
+             stream.feed = None;
+@@ -830,7 +968,9 @@ impl Worker<'_> {
+     /// Word from a stream. Only the first of a load matters: a stream that is
+     /// opened again after a stop or a fault is the one already described.
+     fn opened(&mut self, stream: u64) {
+-        if stream != self.streams || locked(self.state).playback != AudioPlaybackState::Loading {
++        if stream != self.current_stream
++            || locked(self.state).playback != AudioPlaybackState::Loading
++        {
+             return;
+         }
+         let Some(Media {
+@@ -992,6 +1132,36 @@ impl Worker<'_> {
+         } else {
+             media.fill(frames)?
+         };
++        let filled = if filled == Filled::End {
 +            let taken = take_next(&mut self.next);
 +            if taken.is_none() {
 +                locked(self.state).queued = false;
 +            }
-+            if let Some(book) = taken {
++            if let Some(next) = taken {
 +                // The queued book takes over at the sink's rate and the
 +                // chosen speed, and the stream stays open: no lead-in, no gap.
 +                let speed = media.stretcher.speed_percent();
-+                let description = Arc::new(book.description().clone());
-+                let duration_ms = book.duration_ms();
-+                *media = Media::new(book, media.sink_rate, speed);
++                let (sound, description, duration_ms, endless, stream) = next;
++                *media = Media::new(sound, media.sink_rate, speed);
++                if let Some(stream) = stream {
++                    self.current_stream = stream;
++                }
 +                {
 +                    let mut observed = locked(self.state);
 +                    observed.position_ms = 0;
 +                    observed.duration_ms = duration_ms;
 +                    observed.description = Some(description);
++                    observed.endless = endless;
 +                    observed.queued = false;
 +                    observed.advanced = observed.advanced.wrapping_add(1);
 +                }
-+                ready = media.fill(frames)?;
++                media.fill(frames)?
++            } else {
++                filled
 +            }
-+        }
-+        if !ready {
-             let mut observed = locked(self.state);
-             observed.position_ms = observed.duration_ms;
-             observed.playback = AudioPlaybackState::Finished;
-@@ -1338,6 +1447,52 @@ mod tests {
++        } else {
++            filled
++        };
+         locked(self.state).short = filled == Filled::Short;
+         match filled {
+             Filled::Ready => {}
+@@ -1562,6 +1732,52 @@ mod tests {
          assert!(audio.is_playing());
      }
  
@@ -4352,45 +4303,77 @@ index 9f5ad70..b5a5020 100644
      /// The patience is finite. A stack that never becomes ready is the
      /// headphones being gone, and the book is paused where it is.
      #[test]
+@@ -1664,6 +1880,8 @@ mod tests {
+             next_write: std::time::Instant::now(),
+             paused_at: None,
+             chunk: Vec::new(),
++            next: None,
++            current_stream: 0,
+         };
+         super::locked(&state).speed_percent = 300;
+         worker.handle(super::Command::Speed(175));
+@@ -1990,6 +2208,56 @@ mod tests {
+         ));
+     }
+ 
++    /// A queued stream is fetched while the loaded one plays and takes over
++    /// on the same open sink: how an application that streams a whole album
++    /// goes from one track to the next.
++    #[test]
++    fn a_queued_stream_follows_on_the_open_stream_when_one_finishes() {
++        let sound = std::fs::read(fixture("stereo.mp3")).expect("a fixture");
++        let opener: super::StreamOpener = Arc::new(move |address, from, _| {
++            let from = usize::try_from(from).unwrap_or(usize::MAX).min(sound.len());
++            Ok(super::StreamPiece {
++                start: from as u64,
++                total: Some(sound.len() as u64),
++                ranges: true,
++                endless: false,
++                content_type: Some("audio/mpeg".to_owned()),
++                address: address.to_owned(),
++                body: Box::new(std::io::Cursor::new(sound[from..].to_vec())),
++            })
++        });
++        let stack = FakeStack::listen("queued-stream", 0, 44_100, 2);
++        let audio = Audio::spawn(Some(opener), stack.sockets.clone(), Duration::from_secs(3));
++        let _ = audio.load(Source::Stream("https://example.com/one.mp3".to_owned()));
++        // Queued while the first is still loading, as a player does.
++        assert_eq!(
++            audio
++                .queue(Some(Source::Stream(
++                    "https://example.com/two.mp3".to_owned()
++                )))
++                .ok(),
++            Some(0)
++        );
++        settled(&audio);
++        let _ = audio.play();
++        assert!(
++            wait_for(|| audio.queue_state().0 == 1, Duration::from_secs(20)),
++            "the queued stream took over"
++        );
++        assert_eq!(audio.queue_state(), (1, false));
++        assert_eq!(stack.starts.load(Ordering::SeqCst), 1);
++        assert!(wait_for(
++            || matches!(
++                audio.state(),
++                DeviceResult::Audio {
++                    state: AudioPlaybackState::Finished,
++                    ..
++                }
++            ),
++            Duration::from_secs(20)
++        ));
++    }
++
+     #[test]
+     fn a_stream_that_is_not_there_fails_to_load_with_the_reason() {
+         let opener: super::StreamOpener = Arc::new(|_, _, _| Err(DeviceError::NotFound));
 diff --git a/crates/kobo-image/src/lib.rs b/crates/kobo-image/src/lib.rs
-index 94c0621..57437f8 100644
+index 785cb12cf..8c3861c9a 100644
 --- a/crates/kobo-image/src/lib.rs
 +++ b/crates/kobo-image/src/lib.rs
-@@ -414,10 +414,17 @@ impl Picture {
-             )
-         };
-         checked_pixels(scaled_width, scaled_height)?;
-+        // A picture already the width or height of its box needs cropping
-+        // only. Resampling it to its own size changes nothing but costs a
-+        // reader's slow processor most of the work of a real resize.
-+        let unscaled = scaled_width == self.width && scaled_height == self.height;
-         let source = image::GrayImage::from_raw(self.width, self.height, self.grey.clone())
-             .ok_or_else(|| ImageError::Undecodable("the picture is not its own size".to_owned()))?;
--        let scaled =
--            image::imageops::resize(&source, scaled_width, scaled_height, FilterType::Lanczos3);
-+        let scaled = if unscaled {
-+            source
-+        } else {
-+            image::imageops::resize(&source, scaled_width, scaled_height, FilterType::Lanczos3)
-+        };
-         let left = (scaled_width - width) / 2;
-         let top = (scaled_height - height) / 2;
-         let cropped = image::imageops::crop_imm(&scaled, left, top, width, height).to_image();
-@@ -427,8 +434,11 @@ impl Picture {
-                 RgbImage::from_raw(self.width, self.height, colour.clone()).ok_or_else(|| {
-                     ImageError::Undecodable("the colour is not its own size".to_owned())
-                 })?;
--            let scaled =
--                image::imageops::resize(&source, scaled_width, scaled_height, FilterType::Lanczos3);
-+            let scaled = if unscaled {
-+                source
-+            } else {
-+                image::imageops::resize(&source, scaled_width, scaled_height, FilterType::Lanczos3)
-+            };
-             let cropped = image::imageops::crop_imm(&scaled, left, top, width, height).to_image();
-             picture.colour = Some(cropped.into_raw());
-         }
-@@ -890,6 +900,31 @@ mod tests {
+@@ -1047,6 +1047,31 @@ mod tests {
          assert_eq!(jpeg.grey(), decode(&tiny_jpeg()).expect("grey").grey());
      }
  
@@ -4422,7 +4405,7 @@ index 94c0621..57437f8 100644
      #[test]
      fn a_colour_picture_scales_both_planes_together_and_can_drop_one() {
          let mut rgb = Vec::new();
-@@ -924,6 +959,42 @@ mod tests {
+@@ -1081,6 +1106,42 @@ mod tests {
          assert_eq!((picture.width(), picture.height()), (1, 2));
      }
  
@@ -4466,10 +4449,10 @@ index 94c0621..57437f8 100644
      fn something_that_is_not_a_picture_is_refused_rather_than_guessed_at() {
          let error = decode(b"<!doctype html><title>not a picture</title>").expect_err("refused");
 diff --git a/crates/kobo-policy/src/services.rs b/crates/kobo-policy/src/services.rs
-index e2d51fa..b7bac4d 100644
+index 1a16aecd1..414b33eb7 100644
 --- a/crates/kobo-policy/src/services.rs
 +++ b/crates/kobo-policy/src/services.rs
-@@ -123,6 +123,10 @@ pub struct DeviceServices {
+@@ -141,6 +141,10 @@ pub struct DeviceServices {
      /// When playing began and where, so the position moves with the clock
      /// the way a reader's does.
      audio_started: Option<(Instant, u32)>,
@@ -4480,16 +4463,16 @@ index e2d51fa..b7bac4d 100644
      /// How the simulator opens a real file for its length and description.
      /// Without one, every source is a half-hour book that says nothing.
      audio_opener: Option<AudioOpener>,
-@@ -214,6 +218,8 @@ impl DeviceServices {
+@@ -333,6 +337,8 @@ impl DeviceServices {
              audio_speed_percent: 100,
              audio_detail: None,
              audio_started: None,
 +            audio_queued: None,
 +            audio_advanced: 0,
              audio_opener: None,
-             dictionaries: kobo_dict::Index::default(),
+             dictionaries: Dictionaries::default(),
              library_roots: None,
-@@ -378,6 +384,8 @@ impl DeviceServices {
+@@ -551,6 +557,8 @@ impl DeviceServices {
              }
              request @ (DeviceRequest::ReadAudio
              | DeviceRequest::LoadAudio { .. }
@@ -4498,7 +4481,7 @@ index e2d51fa..b7bac4d 100644
              | DeviceRequest::PlayAudio
              | DeviceRequest::PauseAudio
              | DeviceRequest::SeekAudio { .. }
-@@ -717,6 +725,21 @@ impl DeviceServices {
+@@ -903,6 +911,21 @@ impl DeviceServices {
          let moved = elapsed.saturating_mul(u64::from(self.audio_speed_percent)) / 100;
          let position = u64::from(from_ms).saturating_add(moved);
          if position >= u64::from(self.audio_duration_ms) {
@@ -4520,7 +4503,7 @@ index e2d51fa..b7bac4d 100644
              self.audio_position_ms = self.audio_duration_ms;
              self.audio_state = AudioPlaybackState::Finished;
              self.audio_started = None;
-@@ -725,6 +748,36 @@ impl DeviceServices {
+@@ -911,6 +934,36 @@ impl DeviceServices {
          }
      }
  
@@ -4557,7 +4540,7 @@ index e2d51fa..b7bac4d 100644
      fn handle_audio(&mut self, request: &DeviceRequest) -> DeviceResult {
          if let Some(reason) = self.refusal(Capability::BluetoothAudio) {
              return DeviceResult::Denied(reason);
-@@ -738,32 +791,21 @@ impl DeviceServices {
+@@ -924,32 +977,21 @@ impl DeviceServices {
              DeviceRequest::ReadAudio => {}
              DeviceRequest::LoadAudio { source } => {
                  self.audio_started = None;
@@ -4601,7 +4584,7 @@ index e2d51fa..b7bac4d 100644
              DeviceRequest::PlayAudio
              | DeviceRequest::SeekAudio { .. }
              | DeviceRequest::ReadAudioDetail
-@@ -926,6 +968,8 @@ pub fn request_capability(request: &DeviceRequest) -> Option<Capability> {
+@@ -1138,6 +1180,8 @@ pub fn request_capability(request: &DeviceRequest) -> Option<Capability> {
          | DeviceRequest::DisconnectWifi => Capability::WifiControl,
          DeviceRequest::ReadAudio
          | DeviceRequest::LoadAudio { .. }
@@ -4610,7 +4593,7 @@ index e2d51fa..b7bac4d 100644
          | DeviceRequest::PlayAudio
          | DeviceRequest::PauseAudio
          | DeviceRequest::SeekAudio { .. }
-@@ -990,6 +1034,35 @@ mod tests {
+@@ -1206,6 +1250,35 @@ mod tests {
      use crate::{Capability, Declared, PowerPolicy};
      use kobo_protocol::{DenyReason, DeviceRequest, DeviceResult, UpdateChannel};
  
@@ -4647,7 +4630,7 @@ index e2d51fa..b7bac4d 100644
          u32::try_from(duration.as_secs()).expect("policy fits in u32")
      }
 diff --git a/crates/kobo-policy/src/shelf.rs b/crates/kobo-policy/src/shelf.rs
-index 0742b92..14965f5 100644
+index 35fd39be0..be73f7a78 100644
 --- a/crates/kobo-policy/src/shelf.rs
 +++ b/crates/kobo-policy/src/shelf.rs
 @@ -39,8 +39,8 @@ use std::io::{Seek, SeekFrom, Write};
@@ -4661,7 +4644,7 @@ index 0742b92..14965f5 100644
  };
  
  /// One application's large data.
-@@ -163,6 +163,9 @@ impl Shelf {
+@@ -196,6 +196,9 @@ impl Shelf {
          if u64::from(offset) != so_far {
              return StoreResult::Denied(StoreError::Missing);
          }
@@ -4671,7 +4654,7 @@ index 0742b92..14965f5 100644
  
          // Counted against what this application already holds, not counting
          // the partial being replaced -- an application that cannot re-download
-@@ -369,7 +372,7 @@ fn read_at(path: &Path, offset: u64, into: &mut [u8]) -> std::io::Result<()> {
+@@ -470,7 +473,7 @@ fn read_at(path: &Path, offset: u64, into: &mut [u8]) -> std::io::Result<()> {
  /// A size as it goes on the wire.
  ///
  /// Saturating rather than wrapping: a blob larger than four gigabytes cannot
@@ -4680,7 +4663,7 @@ index 0742b92..14965f5 100644
  /// wrapped would report a huge file as a tiny one, and a caller would stop
  /// reading it at the wrong place and believe it had the whole thing.
  fn clamp_size(size: u64) -> u32 {
-@@ -693,6 +696,24 @@ mod tests {
+@@ -934,6 +937,24 @@ mod tests {
          );
      }
  
@@ -4706,23 +4689,23 @@ index 0742b92..14965f5 100644
      fn the_list_is_sorted_and_carries_sizes() {
          let shelf = Shelf::new(temporary_root());
 diff --git a/crates/kobo-protocol/src/lib.rs b/crates/kobo-protocol/src/lib.rs
-index cfd97b2..f57092e 100644
+index 375700902..d251909e8 100644
 --- a/crates/kobo-protocol/src/lib.rs
 +++ b/crates/kobo-protocol/src/lib.rs
-@@ -212,6 +212,12 @@ pub const TIME_ZONE_VERSION: u8 = 18;
- /// `America/Argentina/Buenos_Aires`.
- pub const MAX_TIME_ZONE_LEN: usize = 64;
- 
+@@ -416,6 +416,12 @@ pub const PDF_VERSION: u8 = 20;
+ /// on the next page. A reading flag of two selects the narrower EPUB margins.
+ /// Earlier versions keep their original alignment byte and reading flag.
+ pub const SWEEP_VERSION: u8 = 21;
++
 +/// The protocol an application must speak to queue a book behind the
 +/// loaded one ([`DeviceRequest::QueueAudio`], [`DeviceRequest::ReadAudioQueue`],
 +/// answered with [`DeviceResult::AudioQueue`]). On tags of their own, so an
 +/// older runtime refuses the frame and the version did not move.
 +pub const AUDIO_QUEUE_VERSION: u8 = 18;
-+
- pub const VERSION: u8 = 18;
+ pub const VERSION: u8 = 21;
  /// Version introducing server-bound account records.
  pub const SERVER_ACCOUNT_VERSION: u8 = 14;
-@@ -409,7 +415,16 @@ pub const MAX_LISTED_KEYS: usize = MAX_STORE_KEYS + MAX_CACHE_KEYS;
+@@ -714,7 +720,16 @@ pub const MAX_LISTED_KEYS: usize = MAX_STORE_KEYS + 64;
  pub const MAX_SHELF_CHUNK: usize = 256 * 1024;
  
  /// The most bytes one application may keep on the shelf.
@@ -4740,7 +4723,7 @@ index cfd97b2..f57092e 100644
  
  /// The most blobs one application may keep.
  pub const MAX_SHELF_BLOBS: usize = 4_096;
-@@ -421,10 +436,10 @@ pub const MAX_DICTIONARY_DEFINITION_BYTES: usize = 4_096;
+@@ -726,10 +741,10 @@ pub const MAX_DICTIONARY_DEFINITION_BYTES: usize = 4_096;
  ///
  /// `KoboReader.sqlite` shares this partition, and it is the stock reader's
  /// entire library. A database with nowhere to write is a library that comes
@@ -4755,7 +4738,7 @@ index cfd97b2..f57092e 100644
  
  /// A handle to work the runtime is carrying out on an application's behalf.
  #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-@@ -1425,6 +1440,14 @@ pub enum DeviceRequest {
+@@ -1932,6 +1947,14 @@ pub enum DeviceRequest {
      ReadAudio,
      /// Prepare a shelf file or HTTPS stream for playback.
      LoadAudio { source: AudioSource },
@@ -4770,7 +4753,7 @@ index cfd97b2..f57092e 100644
      /// Start or resume the prepared source.
      PlayAudio,
      /// Pause without discarding the prepared source or position.
-@@ -1979,6 +2002,10 @@ pub enum DeviceResult {
+@@ -2512,6 +2535,10 @@ pub enum DeviceResult {
      Denied(DenyReason),
      /// Which published update stream the runtime follows.
      UpdateChannel(UpdateChannel),
@@ -4781,7 +4764,7 @@ index cfd97b2..f57092e 100644
      /// The time zone the owner picked, or `None` when none has been, and
      /// the minutes east of UTC the reader's clock is at now. Requires
      /// [`TIME_ZONE_VERSION`].
-@@ -3439,6 +3466,33 @@ fn encode_device_request(
+@@ -4146,6 +4173,33 @@ fn encode_device_request(
              return Err(ProtocolError::UnsupportedVersion(version));
          }
          DeviceRequest::ReadTimeZone => output.push(61),
@@ -4791,7 +4774,7 @@ index cfd97b2..f57092e 100644
 +            return Err(ProtocolError::UnsupportedVersion(version));
 +        }
 +        DeviceRequest::QueueAudio { source } => {
-+            output.push(63);
++            output.push(220);
 +            match source {
 +                None => output.push(0),
 +                Some(AudioSource::Shelf(name)) if is_valid_key(name) => {
@@ -4811,15 +4794,15 @@ index cfd97b2..f57092e 100644
 +                Some(_) => return Err(ProtocolError::InvalidValue("audio source")),
 +            }
 +        }
-+        DeviceRequest::ReadAudioQueue => output.push(64),
++        DeviceRequest::ReadAudioQueue => output.push(221),
          DeviceRequest::SetTimeZone { zone } if zone.is_empty() || valid_time_zone(zone) => {
              output.push(62);
              push_string(output, zone)?;
-@@ -3958,6 +4012,35 @@ fn decode_device_request(
+@@ -4700,6 +4754,35 @@ fn decode_device_request(
          57 if version >= NOTICES_VERSION => Ok(DeviceRequest::MarkNoticesRead),
          58 if version >= NOTICES_VERSION => Ok(DeviceRequest::ClearNotices),
          59 if version >= NOTICES_VERSION => Ok(DeviceRequest::OpenNotice { id: reader.u64()? }),
-+        63 if version >= AUDIO_QUEUE_VERSION => {
++        220 if version >= AUDIO_QUEUE_VERSION => {
 +            let source = match reader.u8()? {
 +                0 => None,
 +                1 => {
@@ -4847,31 +4830,31 @@ index cfd97b2..f57092e 100644
 +            };
 +            Ok(DeviceRequest::QueueAudio { source })
 +        }
-+        64 if version >= AUDIO_QUEUE_VERSION => Ok(DeviceRequest::ReadAudioQueue),
++        221 if version >= AUDIO_QUEUE_VERSION => Ok(DeviceRequest::ReadAudioQueue),
          60 if version >= ARTICLES_VERSION => {
              let id = reader.string()?;
              if !valid_library_id(&id) {
-@@ -4209,6 +4292,11 @@ fn encode_device_result(
+@@ -4981,6 +5064,11 @@ fn encode_device_result(
              output.extend_from_slice(&[17, radio_flags(*cobalt, *apps)]);
          }
          DeviceResult::UpdateChannel(channel) => output.extend_from_slice(&[18, channel.wire()]),
 +        DeviceResult::AudioQueue { advanced, queued } => {
-+            output.push(26);
++            output.push(220);
 +            push_u32(output, *advanced);
 +            output.push(u8::from(*queued));
 +        }
          DeviceResult::TimeZone {
              zone,
              offset_minutes,
-@@ -4552,6 +4640,7 @@ fn decode_device_result(
+@@ -5348,6 +5436,7 @@ fn decode_device_result(
          20 => decode_library_document(reader),
          23 if version >= AUDIOBOOK_VERSION => decode_audio_library(reader),
          24 if version >= AUDIOBOOK_VERSION => decode_audio_detail(reader),
-+        26 if version >= AUDIO_QUEUE_VERSION => decode_audio_queue(reader),
++        220 if version >= AUDIO_QUEUE_VERSION => decode_audio_queue(reader),
          25 if version >= TIME_ZONE_VERSION => {
              let zone = reader.string()?;
              let offset_minutes = i16::from_be_bytes(reader.u16()?.to_be_bytes());
-@@ -4672,6 +4761,16 @@ fn decode_audio_library(reader: &mut Reader<'_>) -> Result<DeviceResult, Protoco
+@@ -5485,6 +5574,16 @@ fn decode_audio_library(reader: &mut Reader<'_>) -> Result<DeviceResult, Protoco
      Ok(DeviceResult::AudioLibrary { entries, truncated })
  }
  
@@ -4889,10 +4872,10 @@ index cfd97b2..f57092e 100644
      let title = reader.string()?;
      let author = reader.string()?;
 diff --git a/crates/kobo-protocol/src/tests.rs b/crates/kobo-protocol/src/tests.rs
-index 97eefa2..f2def7a 100644
+index 0a68ec7db..db71badf0 100644
 --- a/crates/kobo-protocol/src/tests.rs
 +++ b/crates/kobo-protocol/src/tests.rs
-@@ -575,6 +575,52 @@ fn a_time_zone_travels_both_ways_and_nothing_that_is_not_one_does() {
+@@ -708,6 +708,52 @@ fn a_time_zone_travels_both_ways_and_nothing_that_is_not_one_does() {
      assert!(encode(&old).is_err());
  }
  
@@ -4946,10 +4929,10 @@ index 97eefa2..f2def7a 100644
  fn update_channel_variants_round_trip() {
      for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
 diff --git a/crates/kobo-read/src/lib.rs b/crates/kobo-read/src/lib.rs
-index b6e6ed5..811a2e3 100644
+index 8e5b6e5e6..7888d0149 100644
 --- a/crates/kobo-read/src/lib.rs
 +++ b/crates/kobo-read/src/lib.rs
-@@ -2602,6 +2602,32 @@ impl Reader {
+@@ -3948,6 +3948,32 @@ impl Reader {
          wanted
      }
  
@@ -4983,10 +4966,10 @@ index b6e6ed5..811a2e3 100644
      ///
      /// The subset of [`Self::pictures_wanted`] that is actually on screen, and
 diff --git a/crates/kobo-sdk/src/audio.rs b/crates/kobo-sdk/src/audio.rs
-index fa08894..484b4ca 100644
+index 0837b372e..0e089f213 100644
 --- a/crates/kobo-sdk/src/audio.rs
 +++ b/crates/kobo-sdk/src/audio.rs
-@@ -281,6 +281,13 @@ pub struct AudioPlayer {
+@@ -282,6 +282,13 @@ pub struct AudioPlayer {
      /// says another. A listing names a book by its file; a book made by
      /// the application itself has a name its files do not carry.
      keep_title: bool,
@@ -5000,7 +4983,7 @@ index fa08894..484b4ca 100644
  }
  
  impl AudioPlayer {
-@@ -325,6 +332,67 @@ impl AudioPlayer {
+@@ -326,6 +333,67 @@ impl AudioPlayer {
              secondary_action: None,
              owns_back: false,
              keep_title: false,
@@ -5068,7 +5051,7 @@ index fa08894..484b4ca 100644
          }
      }
  
-@@ -1474,6 +1542,13 @@ impl AudioPlayer {
+@@ -1548,6 +1616,13 @@ impl AudioPlayer {
          request: &DeviceRequest,
          result: &DeviceResult,
      ) -> bool {
@@ -5082,7 +5065,7 @@ index fa08894..484b4ca 100644
          if is_audio_request(request) {
              self.audio_result(context, request, result);
              return true;
-@@ -1522,6 +1597,11 @@ impl AudioPlayer {
+@@ -1623,6 +1698,11 @@ impl AudioPlayer {
                      } else {
                          LoadState::Loaded
                      };
@@ -5094,7 +5077,7 @@ index fa08894..484b4ca 100644
                      self.pending_ready = self.loaded == LoadState::Loaded;
                      self.detail_asked = false;
                  }
-@@ -1727,6 +1807,9 @@ impl AudioPlayer {
+@@ -1871,6 +1951,9 @@ impl AudioPlayer {
          if self.poll == Some(task) {
              self.poll = None;
              if poll_worthy(self.playback) {
@@ -5104,7 +5087,7 @@ index fa08894..484b4ca 100644
                  context.device().read_audio();
              }
              return true;
-@@ -1880,6 +1963,8 @@ fn is_audio_request(request: &DeviceRequest) -> bool {
+@@ -2024,6 +2107,8 @@ fn is_audio_request(request: &DeviceRequest) -> bool {
          request,
          DeviceRequest::ReadAudio
              | DeviceRequest::LoadAudio { .. }
@@ -5114,23 +5097,22 @@ index fa08894..484b4ca 100644
              | DeviceRequest::PauseAudio
              | DeviceRequest::SeekAudio { .. }
 diff --git a/crates/kobo-sdk/src/builder.rs b/crates/kobo-sdk/src/builder.rs
-index d2e8c26..ec846f0 100644
+index 80c87c8b3..98b21aafc 100644
 --- a/crates/kobo-sdk/src/builder.rs
 +++ b/crates/kobo-sdk/src/builder.rs
-@@ -6,9 +6,9 @@ use crate::{
-     Emphasis, Failure, FieldKind, Fold, FontHandle, Freeform, Glyph, InlineFormula, LayoutIssue,
+@@ -7,8 +7,9 @@ use crate::{
      LayoutIssueKind, NavBar, Node, NodeId, OptionRow, Overlay, OverlayKind, ParagraphPresentation,
      Percent, QuoteRole, RichTextSpan, Row, RowLead, RowState, Screen, ScreenAccent, ScreenBuilder,
--    SlotWidth, Space, StandardState, Tile, TilePicture, TileShape, TopBar, TransferFailure,
--    JOIN_WIFI, MAX_BAND_SLOTS, MAX_CELLS, MAX_CHOICE_OPTIONS, MAX_COLUMNS, MAX_OPTIONS,
--    MAX_QUOTE_DEPTH, MAX_ROWS, MAX_SELECTION_ACTIONS, MAX_STEPS, MAX_TERMINAL_ROWS,
-+    SlotWidth, Space, StandardState, Tile, TilePicture, TileShape, TileState, TopBar,
-+    TransferFailure, JOIN_WIFI, MAX_BAND_SLOTS, MAX_CELLS, MAX_CHOICE_OPTIONS, MAX_COLUMNS,
-+    MAX_OPTIONS, MAX_QUOTE_DEPTH, MAX_ROWS, MAX_SELECTION_ACTIONS, MAX_STEPS, MAX_TERMINAL_ROWS,
+     SlotWidth, Space, StandardState, TerminalLook, TerminalRun, Tile, TilePicture, TileShape,
+-    TopBar, TransferFailure, JOIN_WIFI, MAX_BAND_SLOTS, MAX_CELLS, MAX_CHOICE_OPTIONS, MAX_COLUMNS,
+-    MAX_OPTIONS, MAX_QUOTE_DEPTH, MAX_ROWS, MAX_SELECTION_ACTIONS, MAX_STEPS, MAX_TERMINAL_ROWS,
++    TileState, TopBar, TransferFailure, JOIN_WIFI, MAX_BAND_SLOTS, MAX_CELLS, MAX_CHOICE_OPTIONS,
++    MAX_COLUMNS, MAX_OPTIONS, MAX_QUOTE_DEPTH, MAX_ROWS, MAX_SELECTION_ACTIONS, MAX_STEPS,
++    MAX_TERMINAL_ROWS,
  };
  
  impl ScreenBuilder {
-@@ -1913,6 +1913,41 @@ impl ScreenBuilder {
+@@ -2314,6 +2315,41 @@ impl ScreenBuilder {
          self
      }
  
@@ -5173,21 +5155,21 @@ index d2e8c26..ec846f0 100644
      ///
      /// The height is a physical measurement rather than a pixel count so that
 diff --git a/crates/kobo-sdk/src/lib.rs b/crates/kobo-sdk/src/lib.rs
-index 7d672a0..7170e5f 100644
+index 47c3033b0..08de63d19 100644
 --- a/crates/kobo-sdk/src/lib.rs
 +++ b/crates/kobo-sdk/src/lib.rs
-@@ -31,8 +31,8 @@ pub use kobo_protocol::{
-     TaskId, TaskOutcome, UpdateChannel, UpdateMethod, WifiNetwork, CACHE_PREFIX, MAX_CACHE_KEYS,
+@@ -50,8 +50,8 @@ pub use kobo_protocol::{
      MAX_FONT_BYTES, MAX_HEADERS, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_INLINE_PICTURE_BYTES,
+     MAX_LIBRARY_DOCUMENT_BYTES, MAX_LIBRARY_OPENABLE_BYTES, MAX_LIBRARY_RANGE_BYTES,
      MAX_LOOKUP_WORD_BYTES, MAX_PICTURE_BYTES, MAX_PICTURE_CHUNK_BYTES, MAX_RADIO_DEVICES,
 -    MAX_RADIO_NAME, MAX_SHELF_CHUNK, MAX_SHELL_CHUNK, MAX_STORE_KEYS, MAX_STORE_VALUE,
--    MAX_TASK_BYTES, MAX_URL_LEN,
+-    MAX_TASK_BYTES, MAX_TASK_URL_LEN, MAX_URL_LEN,
 +    MAX_RADIO_NAME, MAX_SHELF_BLOB_BYTES, MAX_SHELF_BYTES, MAX_SHELF_CHUNK, MAX_SHELL_CHUNK,
-+    MAX_STORE_KEYS, MAX_STORE_VALUE, MAX_TASK_BYTES, MAX_URL_LEN,
++    MAX_STORE_KEYS, MAX_STORE_VALUE, MAX_TASK_BYTES, MAX_TASK_URL_LEN, MAX_URL_LEN,
  };
- /// The runtime's notices, as the launcher shows them.
- pub use kobo_protocol::{Notice, NoticeList, NoticeTarget, MAX_NOTICES, NOTICES_VERSION};
-@@ -2088,12 +2088,14 @@ impl AppShelf<'_> {
+ /// A key pressed on a connected keyboard, as [`KoboApp::on_key`] hears it.
+ pub use kobo_protocol::{Key, KeyModifiers, KeyPress, HOLD_VERSION, KEYBOARD_VERSION};
+@@ -2369,12 +2369,14 @@ impl AppShelf<'_> {
  
  /// The most an application may pull back into memory in one download.
  ///
@@ -5208,7 +5190,7 @@ index 7d672a0..7170e5f 100644
  
  /// How a transfer answered the last result it was shown.
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-@@ -2817,6 +2819,20 @@ impl Device<'_> {
+@@ -3183,6 +3185,20 @@ impl Device<'_> {
          self.load_audio(AudioSource::Library(id.into()));
      }
  
@@ -5230,10 +5212,10 @@ index 7d672a0..7170e5f 100644
      /// [`DeviceResult::AudioDetail`] once a load has finished.
      pub fn read_audio_detail(&mut self) {
 diff --git a/crates/kobo-ui/src/lib.rs b/crates/kobo-ui/src/lib.rs
-index b834cea..cefd140 100644
+index a32bc9342..3245f55c7 100644
 --- a/crates/kobo-ui/src/lib.rs
 +++ b/crates/kobo-ui/src/lib.rs
-@@ -16617,13 +16617,16 @@ const fn rect_is_inside(rect: Rect, bounds: Rect) -> bool {
+@@ -19340,13 +19340,16 @@ const fn rect_is_inside(rect: Rect, bounds: Rect) -> bool {
          && rect.y.saturating_add(rect.height) <= bounds.y.saturating_add(bounds.height)
  }
  
@@ -5255,10 +5237,10 @@ index b834cea..cefd140 100644
  struct HeldPicture {
      handle: PictureHandle,
 diff --git a/crates/kobod/src/app_store.rs b/crates/kobod/src/app_store.rs
-index fb5d866..8c4a7ae 100644
+index 1f9a41f09..127c8206b 100644
 --- a/crates/kobod/src/app_store.rs
 +++ b/crates/kobod/src/app_store.rs
-@@ -127,6 +127,17 @@ const MANAGED_BUILTINS: &[BuiltinApp] = &[
+@@ -136,6 +136,17 @@ const MANAGED_BUILTINS: &[BuiltinApp] = &[
          glyph: Glyph::Rss,
          capabilities: &["network"],
      },
@@ -5277,10 +5259,10 @@ index fb5d866..8c4a7ae 100644
          id: "sidekick",
          title: "Sidekick",
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 3328b02..a5adfad 100644
+index 893c0fa51..e7a2935a1 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
-@@ -3822,6 +3822,82 @@ fn host_applications(
+@@ -7281,6 +7281,82 @@ fn host_applications(
                                              },
                                          )
                                      }
@@ -5364,12 +5346,12 @@ index 3328b02..a5adfad 100644
                                          audio.as_ref().map_or(
                                              kobo_protocol::DeviceResult::Denied(
 diff --git a/crates/kobod/src/update.rs b/crates/kobod/src/update.rs
-index f136bcf..bf8710d 100644
+index d32acfa1b..4a14797bb 100644
 --- a/crates/kobod/src/update.rs
 +++ b/crates/kobod/src/update.rs
-@@ -16,6 +16,9 @@
- use crate::blackbox::trace;
+@@ -27,6 +27,9 @@ use crate::blackbox::trace;
  use kobo_protocol::DeviceError;
+ use std::sync::OnceLock;
  
 +/// This runtime was built with the Pharos app added (see `apply`).
 +const PHAROS_BUILD: bool = true;
@@ -5377,7 +5359,7 @@ index f136bcf..bf8710d 100644
  /// Where the trace goes when there is no device to write one on.
  ///
  /// `install` is built for the host too, so that the unpacking and the
-@@ -112,6 +115,16 @@ const BLOCK: usize = 512;
+@@ -159,6 +162,16 @@ pub fn apply_requested(url: &str, sha256: &str) -> Result<(), DeviceError> {
  /// [`DeviceError::Backend`] when the book partition refuses a write.
  #[cfg(feature = "device-write")]
  pub fn apply(url: &str, sha256: &str) -> Result<(), DeviceError> {
@@ -5391,15 +5373,15 @@ index f136bcf..bf8710d 100644
 +        let _ = sha256;
 +        return Err(DeviceError::InvalidInput);
 +    }
-     // Traced before it is returned, because the reply an owner sees is one of
-     // seven shared codes and several failures here map to the same one. An
-     // update that could not be downloaded and an update whose archive would
+     // The background check compares what is published with the version this
+     // process was built as, and that stays the old one until Cobalt restarts,
+     // so the same release looks new at every check of a long session. Each
 diff --git a/examples/settings/src/main.rs b/examples/settings/src/main.rs
-index 2caa63a..5ad39e2 100644
+index 95530c10f..f543eaa9a 100644
 --- a/examples/settings/src/main.rs
 +++ b/examples/settings/src/main.rs
-@@ -2375,6 +2375,7 @@ impl KoboApp for Settings {
-             | DeviceResult::LibraryDocument { .. }
+@@ -3957,6 +3957,7 @@ impl KoboApp for Settings {
+             | DeviceResult::LibraryRange { .. }
              | DeviceResult::AudioLibrary { .. }
              | DeviceResult::AudioDetail(_)
 +            | DeviceResult::AudioQueue { .. }

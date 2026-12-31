@@ -10,7 +10,8 @@
 # KOBO_COBALT_DIR picks the work directory (default kobo/.cobalt, git-ignored).
 # Needs: git, rustup (it installs Cobalt's toolchain from rust-toolchain.toml),
 # a host C compiler named cc and the lld linker (build scripts link
-# for this machine with cc -fuse-ld=lld),
+# for this machine with cc -fuse-ld=lld), curl, make and shasum (Cobalt's PDF
+# worker is built from a MuPDF source archive it downloads),
 # and either zig on PATH or a musl C toolchain for the reader named by
 # CC_armv7_unknown_linux_musleabihf and AR_armv7_unknown_linux_musleabihf.
 # With zig and neither variable set, the script writes the same wrappers

@@ -268,7 +268,7 @@ apps' data to `.adds/cobalt.recovery.N` on the Kobo first.
   command to rerun it on its own. Check with
   `ssh -o PubkeyAuthentication=no root@KOBO-IP`, which should be refused.
 
-Cobalt's full guide: [docs/INSTALL.md](https://github.com/BandarLabs/Cobalt/blob/5ac30a46efce23d7fa0d1cb12a499c9b57b816b0/docs/INSTALL.md).
+Cobalt's full guide: [docs/INSTALL.md](https://github.com/BandarLabs/Cobalt/blob/bfc6adcafc4b9020ceb18ae9d93326161b296305/docs/INSTALL.md).
 
 ## Running in the simulator
 
