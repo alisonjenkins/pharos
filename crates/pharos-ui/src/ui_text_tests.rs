@@ -238,23 +238,82 @@ fn attribute_list(body: &str, open: usize) -> Vec<(String, String)> {
 }
 
 /// Why `role`'s value (its source text) is wrong for a line of `kind`, or
-/// `None`: an error line says `alert`, a status line `status` or, when it
-/// can carry an error, `alert`. Every role the value can take is a string
-/// literal in it, so a role worked out elsewhere is refused too. A
-/// countdown's status line may be a `timer`, the live role for one.
+/// `None`: an error line says `alert`, a status line `status`, `alert` or,
+/// for a countdown, `timer` (the live role for one). The value must be a
+/// string literal, or an `if … { … } else { … }` whose every branch is one
+/// in turn; any other value (a call, a variable, a `match`) cannot be
+/// checked here and is refused.
 fn role_problem(kind: &str, value: &str) -> Option<String> {
     let allowed: &[&str] = if kind == "error" {
         &["alert"]
     } else {
         &["status", "alert", "timer"]
     };
-    let said: Vec<&str> = value.split('"').skip(1).step_by(2).collect();
-    if said.is_empty() {
-        return Some(format!("role {value} is not a literal"));
-    }
+    let said = match role_literals(value) {
+        Ok(said) => said,
+        Err(part) => return Some(format!("role part {part} is not a literal")),
+    };
     said.iter()
         .find(|r| !allowed.contains(r))
         .map(|r| format!("role \"{r}\" (wants {})", allowed.join(" or ")))
+}
+
+/// Every role `value` can give: a string literal, or an if/else chain of
+/// them. `Err` names the first part that is neither.
+fn role_literals(value: &str) -> Result<Vec<&str>, String> {
+    let v = value.trim();
+    if let Some(inner) = v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        if !inner.contains('"') {
+            return Ok(vec![inner]);
+        }
+    }
+    let Some(rest) = v.strip_prefix("if ") else {
+        return Err(v.to_owned());
+    };
+    // The condition runs to the first `{`; the branch to its match.
+    let open = rest.find('{').ok_or_else(|| v.to_owned())?;
+    let (branch, after) = braced(&rest[open..]).ok_or_else(|| v.to_owned())?;
+    let mut out = role_literals(branch)?;
+    let after = after.trim_start();
+    let Some(other) = after.strip_prefix("else") else {
+        return Err(format!("{v} (no else)"));
+    };
+    let other = other.trim();
+    if other.starts_with("if ") {
+        out.extend(role_literals(other)?);
+    } else {
+        let (branch, tail) = braced(other).ok_or_else(|| other.to_owned())?;
+        if !tail.trim().is_empty() {
+            return Err(tail.trim().to_owned());
+        }
+        out.extend(role_literals(branch)?);
+    }
+    Ok(out)
+}
+
+/// `{ inner } rest` → (inner, rest), braces in string literals aside.
+fn braced(text: &str) -> Option<(&str, &str)> {
+    let body = text.strip_prefix('{')?;
+    let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
+    for (i, c) in body.char_indices() {
+        if in_str {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some((&body[..i], &body[i + 1..])),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What a class token marks: an error line or a status line.
@@ -381,4 +440,16 @@ fn a_role_must_be_the_one_its_line_needs() {
     assert!(role_problem("error", r#"if e { "alert" } else { "status" }"#).is_some());
     assert!(role_problem("status", "\"none\"").is_some());
     assert!(role_problem("status", "role_of(x)").is_some());
+    // A branch it cannot read is refused, however the others read.
+    assert!(role_problem("status", r#"if e { "alert" } else { role_of(x) }"#).is_some());
+    assert!(role_problem("error", r#"if e { "alert" } else { r }"#).is_some());
+    assert!(role_problem("status", r#"match e { _ => "status" }"#).is_some());
+    assert!(role_problem("status", r#"if e { "alert" }"#).is_some());
+    assert_eq!(
+        role_problem(
+            "status",
+            r#"if a { "alert" } else if b { "timer" } else { "status" }"#
+        ),
+        None
+    );
 }
