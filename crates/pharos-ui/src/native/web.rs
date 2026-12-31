@@ -1521,7 +1521,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
     if doc.active_element().is_some_and(|a| {
         super::page_focus::page_holds_focus(
             a != main && main.contains(Some(&*a)),
-            a.closest(super::page_focus::RETAINED)
+            a.closest(super::page_focus::SURVIVED)
                 .ok()
                 .flatten()
                 .is_some(),
