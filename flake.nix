@@ -49,9 +49,9 @@
 
         # `dx build` requires wasm-bindgen-cli to EXACTLY match the
         # wasm-bindgen crate the project locks (0.2.132 in Cargo.lock),
-        # but the pinned nixpkgs ships 0.2.121. Build the matching version
-        # from crates.io. (Bump version + both hashes together when dioxus
-        # bumps its wasm-bindgen pin.)
+        # and nixpkgs' default moves on its own schedule, so build the matching
+        # version from crates.io. (Bump version + both hashes together when
+        # dioxus bumps its wasm-bindgen pin.)
         wasmBindgenCli = pkgs.rustPlatform.buildRustPackage rec {
           pname = "wasm-bindgen-cli";
           version = "0.2.132";
@@ -81,6 +81,9 @@
           cargoHash = "sha256-nqGrW0Sf7DWdrSXSKcSl+FlO+1NY4uZA7G7G4AGItuw=";
           buildFeatures = [ "no-downloads" "disable-telemetry" ];
           env.OPENSSL_NO_VENDOR = 1;
+          # nixpkgs' cargoSetupHook otherwise sets AWS_LC_SYS_USE_SYSTEM, and
+          # there is no system AWS-LC here: aws-lc-sys builds its vendored one.
+          dontCargoUseSystemLibs = true;
           nativeBuildInputs = [ pkgs.pkg-config pkgs.cacert pkgs.makeWrapper ];
           buildInputs = [ pkgs.openssl ];
           doCheck = false;
