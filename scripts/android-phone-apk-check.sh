@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check a built Pharos phone APK carries what the phone and the car need
-# (spec 044, T17): the Pharos label, minSdk 26, the car's media service,
+# (spec 044, T17): the Pharos label, minSdk 26, targetSdk 36, the car's media service,
 # art provider and voice search entry, a dex holding the car's entry
 # classes, and libmain.so exporting every `Java_` symbol those
 # classes call. An APK whose library lost its exports (no `link()` use)
@@ -66,6 +66,10 @@ if [ -n "$package" ]; then pass "package is $package"; else fail "no package nam
 
 min_sdk=$(printf '%s\n' "$badging" | sed -n "s/^minSdkVersion:'\(.*\)'$/\1/p")
 if [ "$min_sdk" = "26" ]; then pass "minSdk is 26"; else fail "minSdk is '$min_sdk', want '26'"; fi
+
+# Google Play refuses a phone app or update below this; dx's default is 34.
+target_sdk=$(printf '%s\n' "$badging" | sed -n "s/^targetSdkVersion:'\(.*\)'$/\1/p")
+if [ "$target_sdk" = "36" ]; then pass "targetSdk is 36"; else fail "targetSdk is '$target_sdk', want '36'"; fi
 
 for name in \
   com.alisonjenkins.pharos.auto.PharosMediaService \
