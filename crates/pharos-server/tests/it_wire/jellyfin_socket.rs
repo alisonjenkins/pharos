@@ -152,3 +152,89 @@ async fn socket_without_device_id_registers_under_the_tokens_device() {
         "an unauthenticated upgrade must be refused"
     );
 }
+
+/// Both sync sockets take small JSON messages, so one unfragmented frame over
+/// 64 KiB is refused, not only fragments adding up past it. actix-ws allows a
+/// 1 MiB frame by default.
+#[actix_web::test]
+async fn a_frame_over_64_kib_is_refused_on_both_sync_sockets() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    const CAP: usize = 64 * 1024;
+
+    let (state, registry, hub, sinks, token) = seed().await;
+    let resolver = web::Data::new(pharos_server::sync_resolver::build(
+        state.clone().into_inner(),
+    ));
+    let server = actix_test::start(move || {
+        App::new()
+            .app_data(state.clone())
+            .app_data(registry.clone())
+            .app_data(hub.clone())
+            .app_data(sinks.clone())
+            .app_data(resolver.clone())
+            .configure(jellyfin::configure)
+            .configure(pharos_sync::ws::register)
+    });
+    let url = |path: &str| server.url(path).replacen("http", "ws", 1);
+    let wait = std::time::Duration::from_secs(5);
+
+    let (_resp, mut jellyfin_ws) = awc::Client::new()
+        .ws(url(&format!("/socket?ApiKey={token}")))
+        .connect()
+        .await
+        .expect("upgrade");
+    // At the cap the frame is read and ignored: the ping behind it is answered.
+    jellyfin_ws
+        .send(awc::ws::Message::Binary(vec![0u8; CAP].into()))
+        .await
+        .unwrap();
+    jellyfin_ws
+        .send(awc::ws::Message::Ping("after".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(wait, async {
+        loop {
+            let frame = jellyfin_ws.next().await.expect("still open").unwrap();
+            if matches!(frame, awc::ws::Frame::Pong(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a frame at the cap keeps the socket open");
+    jellyfin_ws
+        .send(awc::ws::Message::Binary(vec![0u8; CAP + 1].into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(wait, async {
+        while let Some(Ok(frame)) = jellyfin_ws.next().await {
+            if matches!(frame, awc::ws::Frame::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("an oversized frame ends the /socket connection");
+
+    let (_resp, mut native_ws) = awc::Client::new()
+        .ws(url("/sync/v1/ws"))
+        .connect()
+        .await
+        .expect("upgrade");
+    native_ws
+        .send(awc::ws::Message::Text("x".repeat(CAP + 1).into()))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(wait, native_ws.next())
+        .await
+        .expect("an answer")
+        .expect("a frame")
+        .unwrap();
+    let awc::ws::Frame::Text(reply) = frame else {
+        panic!("expected the error message, got {frame:?}");
+    };
+    // The read failed on size. A frame that got through would be refused as
+    // an unparseable Hello instead.
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.contains("size limit"), "{reply}");
+}

@@ -170,6 +170,10 @@ pub fn register(cfg: &mut web::ServiceConfig) {
     cfg.route("/socket", web::get().to(ws_entry));
 }
 
+/// Cap on an inbound message, whole or fragmented. Both limits are set because
+/// actix-ws allows a single frame up to 1 MiB unless told otherwise.
+const MAX_INBOUND_BYTES: usize = 64 * 1024;
+
 async fn ws_entry(
     req: HttpRequest,
     body: web::Payload,
@@ -181,8 +185,9 @@ async fn ws_entry(
 ) -> Result<HttpResponse, actix_web::Error> {
     let (response, session, stream) = actix_ws::handle(&req, body)?;
     let stream = stream
+        .max_frame_size(MAX_INBOUND_BYTES)
         .aggregate_continuations()
-        .max_continuation_size(64 * 1024);
+        .max_continuation_size(MAX_INBOUND_BYTES);
     let bus_rx = state.bus.subscribe();
     let user_id_str = user.0.id.0.simple().to_string();
     // `deviceId` (WS query string) is the key the HTTP SyncPlay handlers use to
