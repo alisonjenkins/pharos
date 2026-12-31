@@ -4844,7 +4844,10 @@ impl UserDataStore for PostgresStore {
                  COALESCE(EXCLUDED.audio_stream_index, user_data.audio_stream_index),
                subtitle_stream_index =
                  COALESCE(EXCLUDED.subtitle_stream_index, user_data.subtitle_stream_index)
-             WHERE NOT $7 OR user_data.last_played_at < EXCLUDED.last_played_at
+             WHERE CASE WHEN $7
+                     THEN user_data.last_played_at < EXCLUDED.last_played_at
+                     ELSE user_data.last_played_at <= EXCLUDED.last_played_at + $8
+                   END
              RETURNING played, play_count, last_played_position_ticks, is_favorite,
                        last_played_at, audio_stream_index, subtitle_stream_index",
         )
@@ -4855,6 +4858,7 @@ impl UserDataStore for PostgresStore {
         .bind(progress.audio_stream_index)
         .bind(progress.subtitle_stream_index)
         .bind(progress.only_if_newer)
+        .bind(pharos_core::LIVE_WRITE_SKEW_SECS)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DomainError::Backend(e.to_string()))?;
@@ -4864,6 +4868,54 @@ impl UserDataStore for PostgresStore {
             // a later write, e.g. a Stopped, got there first): keep the row.
             None => self.get_user_data(user, item).await,
         }
+    }
+
+    #[tracing::instrument(skip(self, stop), fields(user.id = %user.0, media.id = %item))]
+    async fn record_playback_stop(
+        &self,
+        user: UserId,
+        item: MediaId,
+        stop: pharos_core::PlaybackStop,
+    ) -> DomainResult<Option<UserItemData>> {
+        let pos = if stop.finished {
+            0
+        } else {
+            stop.position_ticks
+        };
+        let pos_i64 = i64::try_from(pos)
+            .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
+        // The inserted row is the stop on its own: played and a count of 1
+        // when finished. On conflict those columns carry the increment.
+        let row: Option<PgUserDataRow> = sqlx::query_as(
+            "INSERT INTO user_data
+               (user_id, item_id, played, play_count, last_played_position_ticks,
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
+             VALUES ($1, $2, $3, $3, $4, 0, $5, $6, $7)
+             ON CONFLICT (user_id, item_id) DO UPDATE SET
+               played = GREATEST(user_data.played, EXCLUDED.played),
+               play_count = user_data.play_count + EXCLUDED.play_count,
+               last_played_position_ticks = EXCLUDED.last_played_position_ticks,
+               last_played_at = EXCLUDED.last_played_at,
+               audio_stream_index =
+                 COALESCE(EXCLUDED.audio_stream_index, user_data.audio_stream_index),
+               subtitle_stream_index =
+                 COALESCE(EXCLUDED.subtitle_stream_index, user_data.subtitle_stream_index)
+             WHERE user_data.last_played_at <= EXCLUDED.last_played_at + $8
+             RETURNING played, play_count, last_played_position_ticks, is_favorite,
+                       last_played_at, audio_stream_index, subtitle_stream_index",
+        )
+        .bind(user.0.as_bytes().to_vec())
+        .bind(media_id_i64(item)?)
+        .bind(i32::from(stop.finished))
+        .bind(pos_i64)
+        .bind(stop.at)
+        .bind(stop.audio_stream_index)
+        .bind(stop.subtitle_stream_index)
+        .bind(pharos_core::LIVE_WRITE_SKEW_SECS)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Backend(e.to_string()))?;
+        Ok(row.map(row_to_user_data))
     }
 
     #[tracing::instrument(skip(self, play), fields(user.id = %user.0, media.id = %item))]
