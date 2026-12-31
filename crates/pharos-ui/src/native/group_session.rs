@@ -3859,7 +3859,7 @@ mod tests {
             position_ms: 2_000,
             playing: false,
         }]);
-        let mut joined = Box::pin(session.join("g1"));
+        let mut joined = std::pin::pin!(session.join("g1"));
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(std::future::Future::poll(joined.as_mut(), &mut cx).is_pending());
         // Before the answer: the item's seek runs, then the engine applies
