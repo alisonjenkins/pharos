@@ -1631,6 +1631,10 @@ impl Reading {
                 return Some(self.piece(context, outcome));
             }
         }
+        // A page book prepares its next page on a wake of its own.
+        if self.comic.woke(context, id, outcome) {
+            return Some(Leave::Stay);
+        }
         (self.view.woke(context, id, outcome) != Step::Elsewhere).then_some(Leave::Stay)
     }
 

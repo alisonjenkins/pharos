@@ -5,12 +5,14 @@
   lib,
   stdenv,
   fetchFromGitHub,
+  fetchurl,
   applyPatches,
   makeRustPlatform,
   rust-bin,
   writeShellScript,
   zig,
   pkg-config,
+  perl,
   # The server the app signs in to when none was chosen on the reader. The
   # device build bakes it in. "" bakes in none (an empty PHAROS_KOBO_SERVER is
   # read as no server), so the Kobo asks for the address on first start. No
@@ -21,12 +23,12 @@
 }:
 let
   # Keep in step with cobalt.env.
-  rev = "5ac30a46efce23d7fa0d1cb12a499c9b57b816b0";
+  rev = "bfc6adcafc4b9020ceb18ae9d93326161b296305";
   cobalt = fetchFromGitHub {
     owner = "BandarLabs";
     repo = "Cobalt";
     inherit rev;
-    hash = "sha256-wR0ItVpdRgst+81QqIE0YbjFSze3GLAcR9jST5Cq4BY=";
+    hash = "sha256-RK3AKiQxTQ0xUGgUpCwO9Kn5uTdn6HSBae+sEl9KBg8=";
   };
   # The lock the build checks is the patched one (it gains kobo-pharos), so
   # vendor from the patched tree rather than Cobalt's own.
@@ -34,6 +36,14 @@ let
     name = "cobalt-pharos-src";
     src = cobalt;
     patches = [ ./cobalt.patch ];
+  };
+  # `kobo package` builds Cobalt's PDF worker from MuPDF, which its
+  # tools/pdf/build.sh downloads unless the archive is already there. Version
+  # and hash are that script's; keep them in step when bumping Cobalt.
+  mupdfArchive = "mupdf-1.28.7-source.tar.gz";
+  mupdf = fetchurl {
+    url = "https://github.com/ArtifexSoftware/mupdf-downloads/releases/download/1.28.7/${mupdfArchive}";
+    sha256 = "4052527c5064dc15033f8c2d842665afd409be520c9f52945ef703e5dec9d3ea";
   };
   target = "armv7-unknown-linux-musleabihf";
   # Cobalt's rust-toolchain.toml.
@@ -77,12 +87,15 @@ stdenv.mkDerivation {
     mkdir -p examples/pharos
     cp -r ${./app}/. examples/pharos/
     chmod -R u+w examples/pharos
+    mkdir -p target/pdf
+    cp ${mupdf} target/pdf/${mupdfArchive}
   '';
 
   nativeBuildInputs = [
     toolchain
     rustPlatform.cargoSetupHook
     pkg-config
+    perl # shasum, for tools/pdf/build.sh
   ];
 
   env = {
