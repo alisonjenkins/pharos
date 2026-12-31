@@ -1197,7 +1197,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
            h.focus({{preventScroll: true}}); \
            window.__pharosPageFocused = h; \
          }}; \
-         if (m && !(a && a !== m && m.contains(a))) {{ \
+         if (m && !(a && a !== m && m.contains(a) && !a.closest({}))) {{ \
            const h = cur(); \
            if (h) go(h); else {{ \
              m.focus({{preventScroll: true}}); \
@@ -1212,6 +1212,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
            }} \
          }}",
         js_str(main_id),
+        js_str(super::page_focus::RETAINED),
         js_str(super::page_focus::RETAINED)
     ));
     "asked"
