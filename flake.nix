@@ -123,7 +123,9 @@
           # correctly — the correctness reason crate2nix was ruled out.
           # capnp: pharos-api's build.rs runs capnpc, which shells out to the
           # Cap'n Proto compiler (017).
-          nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook pkgs.capnproto ];
+          # mold: .cargo/config.toml links the native target with
+          # `-fuse-ld=mold` (ADR 0174), so every cargo build here needs ld.mold.
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook pkgs.capnproto pkgs.mold ];
           # openblas: pharos-align's CPU forward pass calls cblas_sgemm (spec 039).
           buildInputs = [ pkgs.ffmpeg-headless.dev pkgs.openblas ];
         };
@@ -1001,6 +1003,9 @@
             pkgs.binaryen
             # pharos-api's build script compiles the schema with `capnp`.
             pkgs.capnproto
+            # Build scripts and proc macros link for the build machine with
+            # .cargo/config.toml's `-fuse-ld=mold` (ADR 0174).
+            pkgs.mold
             pkgs.rustPlatform.cargoSetupHook
           ];
           cargoDeps = pkgs.rustPlatform.importCargoLock {
@@ -1547,10 +1552,11 @@
         devShells.default = pkgs.mkShell {
           packages = [
             rustToolchain
-            # ld.lld for the `-fuse-ld=lld` link flag in .cargo/config.toml —
+            # ld.mold for the `-fuse-ld=mold` link flag in .cargo/config.toml —
             # faster native-target links across every cargo build (test job +
             # local dev + compat-playwright). wasm links stay on wasm-ld.
-            pkgs.lld
+            # ADR 0174.
+            pkgs.mold
             pkgs.cargo-nextest
             pkgs.cargo-watch
             pkgs.cargo-deny
@@ -1742,6 +1748,9 @@
               pkgs.esbuild
               pkgs.capnproto
               pkgs.pkg-config
+              # Build scripts and proc macros link for this machine with
+              # .cargo/config.toml's `-fuse-ld=mold` (ADR 0174).
+              pkgs.mold
               apkgs.jdk17
               sdk.platform-tools
             ];
