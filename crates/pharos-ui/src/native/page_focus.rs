@@ -53,6 +53,16 @@ pub fn on_page_change(to: &Route, remote_driven: bool) -> Decision {
     }
 }
 
+/// Whether a page's own arrival target (a title page's Play, spec 029) may
+/// take the focus: yes when the focus is outside `main`, or still where the
+/// page change put it (the heading, or `main` while the page loads); no when
+/// the visitor or the page has put it on something else in `main` (V1596,
+/// B1584). The arrival target is the better start, so it wins over the
+/// heading the page change chose.
+pub fn arrival_may_take(focus_in_main: bool, focus_from_page_change: bool) -> bool {
+    !focus_in_main || focus_from_page_change
+}
+
 /// What the live line says after a page change: the page's name, or `None`
 /// while an item's name has not loaded (it is said once it has).
 pub fn spoken(to: &Route, name: Option<&str>) -> Option<String> {
@@ -103,6 +113,19 @@ mod tests {
             on_page_change(&Route::parse("/ui/downloads"), false),
             Decision::Leave("moved")
         );
+    }
+
+    /// V1596 with spec 029: the title page focuses Play once it loads,
+    /// after the page change put the focus on `main` (or the heading); Play
+    /// wins. Focus the visitor put in the page stays where it is.
+    #[test]
+    fn the_page_focuses_its_main_action_after_the_heading_loaded() {
+        // The page change put it on the heading or main: Play takes it.
+        assert!(arrival_may_take(true, true));
+        // Nothing in the page has it yet: Play takes it.
+        assert!(arrival_may_take(false, false));
+        // The visitor (or the page) chose something in main: it stays.
+        assert!(!arrival_may_take(true, false));
     }
 
     #[test]
