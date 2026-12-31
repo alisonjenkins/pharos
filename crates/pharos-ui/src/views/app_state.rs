@@ -1978,6 +1978,9 @@ fn RemotePane(access_token: String, server_base: String) -> Element {
         Some(Ok(v)) => (v.clone(), None),
         Some(Err(e)) => (Vec::new(), Some(e.clone())),
     };
+    // Every line but "loading…" is a failure: a load or a command refused.
+    let failed =
+        matches!(value.as_ref(), Some(Err(_))) || (fetch_err.is_none() && status.read().is_some());
     let combined_status = fetch_err.or_else(|| status.read().clone());
 
     rsx! {
@@ -1985,6 +1988,7 @@ fn RemotePane(access_token: String, server_base: String) -> Element {
             sessions: sessions,
             self_session_id: None,
             status: combined_status,
+            failed,
             on_action: action_handler,
         }
     }
@@ -2000,6 +2004,8 @@ fn PrefsPane(
 ) -> Element {
     let reload = use_signal(|| 0u32);
     let status = use_signal::<Option<String>>(|| None);
+    // The last save was refused: its line is an alert, not a status.
+    let save_failed = use_signal(|| false);
     let config_resource = {
         let base = server_base.clone();
         let token = access_token.clone();
@@ -2027,6 +2033,7 @@ fn PrefsPane(
         let user_id_for_handler = current_user_id.clone();
         let mut reload_signal = reload;
         let mut status_signal = status;
+        let mut save_failed = save_failed;
         let on_select_tab = on_select_tab;
         move |action: PrefsAction| match action {
             PrefsAction::SelectTab(t) => on_select_tab.call(t),
@@ -2037,11 +2044,15 @@ fn PrefsPane(
                 spawn(async move {
                     match save_user_configuration(&base, &token, &user_id, &cfg).await {
                         Ok(()) => {
+                            save_failed.set(false);
                             status_signal.set(Some("Saved.".into()));
                             let n = *reload_signal.read();
                             reload_signal.set(n.wrapping_add(1));
                         }
-                        Err(e) => status_signal.set(Some(format!("Save failed: {e}"))),
+                        Err(e) => {
+                            save_failed.set(true);
+                            status_signal.set(Some(format!("Save failed: {e}")));
+                        }
                     }
                 });
             }
@@ -2058,6 +2069,7 @@ fn PrefsPane(
         Some(Ok(v)) => v.clone(),
         _ => Vec::new(),
     };
+    let failed = matches!(value.as_ref(), Some(Err(_))) || (fetch_err.is_none() && save_failed());
     let combined_status = fetch_err.or_else(|| status.read().clone());
 
     rsx! {
@@ -2065,6 +2077,7 @@ fn PrefsPane(
             config: config,
             active_tab: active_tab,
             status: combined_status,
+            failed,
             cultures: cultures,
             on_action: action_handler,
         }
@@ -2264,10 +2277,13 @@ fn QuickConnectAuthorizePane(
     on_done: EventHandler<()>,
 ) -> Element {
     let status = use_signal::<Option<String>>(|| None);
+    // The last authorize was refused: its line is an alert, not a status.
+    let failed = use_signal(|| false);
     let action_handler = {
         let access_token = access_token.clone();
         let server_base = server_base.clone();
         let mut status_signal = status;
+        let mut failed_signal = failed;
         let on_done = on_done;
         move |action: QuickConnectAuthorizeAction| match action {
             QuickConnectAuthorizeAction::Submit { code } => {
@@ -2277,10 +2293,14 @@ fn QuickConnectAuthorizePane(
                 spawn(async move {
                     match authorize_quick_connect(&base, &token, &code).await {
                         Ok(()) => {
+                            failed_signal.set(false);
                             status_signal.set(Some(format!("Authorized {code}")));
                             on_done.call(());
                         }
-                        Err(e) => status_signal.set(Some(format!("Authorize failed: {e}"))),
+                        Err(e) => {
+                            failed_signal.set(true);
+                            status_signal.set(Some(format!("Authorize failed: {e}")));
+                        }
                     }
                 });
             }
@@ -2290,6 +2310,7 @@ fn QuickConnectAuthorizePane(
     rsx! {
         QuickConnectAuthorizeView {
             status: status_now,
+            failed: failed(),
             on_action: action_handler,
         }
     }

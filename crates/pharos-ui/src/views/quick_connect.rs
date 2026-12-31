@@ -87,6 +87,10 @@ pub enum QuickConnectAuthorizeAction {
 #[component]
 pub fn QuickConnectAuthorizeView(
     status: Option<String>,
+    /// The status line says something went wrong: read out at once
+    /// (`alert`) rather than politely (`status`), FR-703.
+    #[props(default)]
+    failed: bool,
     on_action: EventHandler<QuickConnectAuthorizeAction>,
 ) -> Element {
     let mut code = use_signal(String::new);
@@ -127,7 +131,11 @@ pub fn QuickConnectAuthorizeView(
                 }
             }
             if let Some(s) = status.as_ref() {
-                p { class: "pharos-qc-authorize-status", role: "status", "{s}" }
+                p {
+                    class: "pharos-qc-authorize-status",
+                    role: if failed { "alert" } else { "status" },
+                    "{s}"
+                }
             }
         }
     }
@@ -151,5 +159,32 @@ mod tests {
             code: "123456".into(),
         };
         assert_eq!(a, a.clone());
+    }
+
+    fn authorize_html(status: &str, failed: bool) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            |(status, failed): (String, bool)| {
+                rsx! {
+                    QuickConnectAuthorizeView {
+                        status: Some(status),
+                        failed,
+                        on_action: |_| {},
+                    }
+                }
+            },
+            (status.to_owned(), failed),
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    /// FR-703: a refused authorize is read out at once; a done one politely.
+    #[test]
+    fn a_failed_authorize_is_an_alert_and_a_done_one_a_status() {
+        let failed = authorize_html("Authorize failed: refused", true);
+        assert!(failed.contains(r#"role="alert""#), "{failed}");
+        let done = authorize_html("Authorized 123456", false);
+        assert!(done.contains(r#"role="status""#), "{done}");
+        assert!(!done.contains(r#"role="alert""#), "{done}");
     }
 }
