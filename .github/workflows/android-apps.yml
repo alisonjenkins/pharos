@@ -89,6 +89,8 @@ jobs:
           PHAROS_ANDROID_VERSION_CODE: ${{ needs.version.outputs.code }}
           PHAROS_ANDROID_VERSION_NAME: ${{ needs.version.outputs.name }}
           PHAROS_ANDROID_APK_OUT: ${{ runner.temp }}/apks/pharos-tv-${{ needs.version.outputs.name }}.apk
+          # Empty unless the variable is set: the app then asks for its server (FR-901).
+          PHAROS_TV_SERVER: ${{ vars.PHAROS_APPS_SERVER }}
         run: nix run .#android-apk -- --release
 
       - name: Build the phone APK
@@ -96,6 +98,8 @@ jobs:
           PHAROS_ANDROID_VERSION_CODE: ${{ needs.version.outputs.code }}
           PHAROS_ANDROID_VERSION_NAME: ${{ needs.version.outputs.name }}
           PHAROS_ANDROID_APK_OUT: ${{ runner.temp }}/apks/pharos-phone-${{ needs.version.outputs.name }}.apk
+          # Empty unless the variable is set: the app then asks for its server (FR-901).
+          PHAROS_TV_SERVER: ${{ vars.PHAROS_APPS_SERVER }}
         run: nix run .#android-phone-apk -- --release
 
       # A different key would make every installed copy's update fail to install, so

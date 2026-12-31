@@ -8,8 +8,10 @@ this repo, tagged `apps-v<date>`. Each release holds two files:
 | `pharos-phone-<version>.apk` | Android phones (64-bit, Android 8 or newer) |
 | `pharos-tv-<version>.apk` | Android TV and Google TV boxes, 32-bit and 64-bit |
 
-Both apps open on the Pharos server they were built for. Nobody types a
-server address. Each person signs in with their own Pharos account.
+The first time either app opens, it asks for your Pharos server's address
+(it starts with `https://`). Ask the server owner for it. The app keeps it,
+and Settings can change it later. Each person signs in with their own Pharos
+account.
 
 - [Installing](#installing)
 - [Publishing (server owner)](#publishing-server-owner)
@@ -37,7 +39,7 @@ Obtainium installs apps from GitHub and tells you when an update is out.
 5. Tap **Add**, then **Install**.
 6. Android asks to allow installs from Obtainium. Allow it, then go back
    and install again.
-7. Open Pharos and sign in.
+7. Open Pharos, enter the server's address, and sign in.
 
 Updates appear in Obtainium's list. Tap **Update** to install one. Your
 sign-in and downloads stay.
@@ -113,6 +115,20 @@ gh variable set PHAROS_ANDROID_CERT_SHA256 --body '<the fingerprint>'
 ```
 
 Colons and letter case in the fingerprint do not matter.
+
+### The server the apps name
+
+By default the published apps name no server and ask for one when they
+first open. To publish apps that open on your server without asking, set
+the repository variable `PHAROS_APPS_SERVER` to its `https://` address:
+
+```sh
+gh variable set PHAROS_APPS_SERVER --body 'https://your-pharos.example'
+```
+
+The address then stays out of the repository's files, but anyone who
+downloads a release can read it from the APK. Local builds take it from
+`PHAROS_TV_SERVER`, or from the first line of `~/.config/pharos/server`.
 
 ### Versions
 

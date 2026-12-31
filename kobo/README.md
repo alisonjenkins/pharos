@@ -110,8 +110,11 @@ kobo/build.sh                        # without Nix; see the script's header
 kobo/build.sh --setup                # build, then install over USB
 ```
 
-The server is baked in at build time (`PHAROS_KOBO_SERVER`; the Nix package
-takes a `server` argument).
+With no server named at build time, the Kobo asks for the address on first
+start. To bake one in, set `PHAROS_KOBO_SERVER` (for `nix build`, add
+`--impure` so the build can read it; the Nix package also takes a `server`
+argument), or for `build.sh` put the address on the first line of
+`~/.config/pharos/server`. No address is kept in the repository.
 
 ## Putting it on the Kobo
 
