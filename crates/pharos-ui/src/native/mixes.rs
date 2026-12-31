@@ -1201,7 +1201,7 @@ fn MixEditor(
                 span { "songs" }
             }
             if let Some(note) = save_note {
-                p { class: "pharos-mix-problem", role: "status",
+                p { class: "pharos-mix-problem", role: "alert",
                     "Saved mixes could not be loaded, so this one cannot be saved yet: {note}"
                 }
             }

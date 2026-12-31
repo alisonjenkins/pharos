@@ -391,7 +391,7 @@ pub fn Shell(
                     }
                 }
                 if libraries_failed && libraries.is_empty() {
-                    p { class: "pharos-muted pharos-library-nav-failed", role: "status",
+                    p { class: "pharos-muted pharos-library-nav-failed", role: "alert",
                         "Couldn't load your libraries. They come back when the connection does."
                     }
                 }
