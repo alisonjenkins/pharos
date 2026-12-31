@@ -1,6 +1,6 @@
 //! Test support: a [`DebuggingRecorder`] snapshotter that can be read repeatedly.
 //!
-//! `metrics-util` 0.20's `Snapshotter::snapshot()` drains what it reads
+//! `metrics-util`'s `Snapshotter::snapshot()` drains what it reads
 //! (counters and gauges are swapped to zero, histogram buckets are cleared),
 //! so the second read in a test sees nothing and a "was never recorded"
 //! assertion passes vacuously. [`CumulativeSnapshotter`] folds every drain

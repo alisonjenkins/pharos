@@ -70,7 +70,7 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["encoder", "optimization", "std"] }
 md-5 = { version = "0.11" }
 memchr = { version = "2" }
-metrics-util = { version = "0.20" }
+metrics-util = { version = "0.21" }
 mio = { version = "1", features = ["net", "os-ext"] }
 moxcms = { version = "0.8", features = ["in_place"] }
 nom = { version = "8" }
