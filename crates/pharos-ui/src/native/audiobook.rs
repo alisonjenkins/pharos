@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn leaving_resets_only_the_element_still_driven() {
         use super::super::watch_view::{OUTGOING_ID, VIDEO_ID};
-        use dioxus::dioxus_core::{NoOpMutations, ScopeId};
+        use dioxus::dioxus_vdom::{NoOpMutations, ScopeId};
         #[derive(Clone)]
         struct Props {
             id: Rc<Cell<&'static str>>,

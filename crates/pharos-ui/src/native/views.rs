@@ -3202,7 +3202,7 @@ mod tests {
     /// busy, this counts three mounts.
     #[test]
     fn going_busy_and_back_keeps_the_screen_mounted() {
-        use dioxus::dioxus_core::NoOpMutations;
+        use dioxus::dioxus_vdom::NoOpMutations;
         use std::cell::Cell;
         use std::rc::Rc;
         #[derive(Clone)]
