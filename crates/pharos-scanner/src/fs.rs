@@ -6235,7 +6235,7 @@ async fn walk(root: PathBuf, exts: HashSet<String>) -> DomainResult<WalkOutcome>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     /// Spec 033 (V940) — a reset drops what an enrichment wrote and keeps
@@ -6338,8 +6338,20 @@ mod tests {
     /// One `retire_folded_copy(from, into)` call.
     type RetireCall = (MediaId, Vec<(MediaId, pharos_core::FoldResume)>);
 
+    /// Clone-able: clones share state, so the watcher tests can keep a handle
+    /// to assert against while the watch task owns another.
+    #[derive(Clone, Default)]
+    pub(crate) struct MemStore(std::sync::Arc<MemInner>);
+
+    impl std::ops::Deref for MemStore {
+        type Target = MemInner;
+        fn deref(&self) -> &MemInner {
+            &self.0
+        }
+    }
+
     #[derive(Default)]
-    struct MemStore {
+    pub(crate) struct MemInner {
         inner: Mutex<HashMap<MediaId, MediaItem>>,
         states: Mutex<HashMap<MediaId, ScanState>>,
         fps: Mutex<HashMap<MediaId, pharos_core::Fingerprint>>,

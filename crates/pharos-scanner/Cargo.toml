@@ -67,6 +67,9 @@ libav-probe = ["dep:pharos-transcode"]
 watch = ["dep:notify", "tokio/sync", "tokio/time"]
 
 [dev-dependencies]
+# Its own `watch` feature, so the watcher and its tests build in every test
+# run: no shipped build turns it on, so nothing else compiles them.
+pharos-scanner = { path = ".", features = ["watch"] }
 criterion = { workspace = true }
 metrics-util.workspace = true
 pharos-test-metrics = { path = "../pharos-test-metrics" }

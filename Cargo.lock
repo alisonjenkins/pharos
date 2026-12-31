@@ -8424,6 +8424,7 @@ dependencies = [
  "metrics-util",
  "notify",
  "pharos-core",
+ "pharos-scanner",
  "pharos-test-metrics",
  "pharos-transcode",
  "proptest",
