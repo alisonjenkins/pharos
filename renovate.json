@@ -5,6 +5,15 @@
   ],
   "automergeStrategy": "rebase",
   "rebaseWhen": "conflicted",
+  "nix": {
+    "enabled": true,
+    "lockFileMaintenance": {
+      "enabled": true,
+      "schedule": [
+        "before 4am on monday"
+      ]
+    }
+  },
   "packageRules": [
     {
       "description": "Patch and minor updates are batched by the merge queue like any feature PR: a Renovate PR no longer runs the heavy CI jobs on its own, so automerging it on green would merge it untested. Major bumps still need manual review.",
@@ -18,6 +27,13 @@
       "description": "@playwright/test must equal nixpkgs playwright-driver.version (browsers come from the nix store, see compat-playwright/package.json). Bump by hand together with the flake nixpkgs pin.",
       "matchPackageNames": ["@playwright/test", "playwright", "playwright-core"],
       "enabled": false
+    },
+    {
+      "description": "Weekly flake.lock refresh (`nix flake update`, the only way the rev-less inputs move). A nixpkgs bump moves playwright-driver, so before merging such a PR, set @playwright/test by hand to the new `nix eval --raw --inputs-from . nixpkgs#playwright-driver.version` (the rule above keeps Renovate off it). rust-toolchain.toml follows the stable channel, so a rust-overlay bump also moves rustc and clippy.",
+      "matchManagers": [
+        "nix"
+      ],
+      "automerge": false
     },
     {
       "description": "getrandom02 is pinned to 0.2 on purpose (crates/pharos-ui/Cargo.toml): the web build needs its `js` feature, which 0.3+ replaced with `wasm_js`, so a newer copy would not unify with dioxus's transitive 0.2.",
