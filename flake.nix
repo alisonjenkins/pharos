@@ -1722,9 +1722,11 @@
                 android_sdk.accept_license = true;
               };
             };
-            # dx 0.8 generates a Gradle project with compileSdk/targetSdk 34.
+            # compileSdk/targetSdk come from each app's Dioxus.toml `[android]`
+            # (dx 0.8 defaults both to 34): the phone app builds against 36,
+            # the TV app against 34.
             sdk = apkgs.androidenv.composeAndroidPackages {
-              platformVersions = [ "34" ];
+              platformVersions = [ "34" "36" ];
               buildToolsVersions = [ "34.0.0" "35.0.0" ];
               includeNDK = true;
               includeEmulator = false;
