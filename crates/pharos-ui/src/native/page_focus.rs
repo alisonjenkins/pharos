@@ -63,12 +63,23 @@ pub fn arrival_may_take(focus_in_main: bool, focus_from_page_change: bool) -> bo
     !focus_in_main || focus_from_page_change
 }
 
+/// A section's own menu that stays mounted from one of its pages to the
+/// next (Settings' sidebar). A link activated by keyboard there keeps the
+/// focus across the page change; that focus was the visitor's on the last
+/// page, not one the new page placed.
+pub const PAGE_NAV_ATTR: &str = "data-page-nav";
+
+/// Focus that survived from before the page change: inside the kept last
+/// listing (`RETAINED`) or a section menu that stays mounted
+/// (`PAGE_NAV_ATTR`). Such focus does not count as the new page's.
+pub const SURVIVED: &str = "[aria-busy=\"true\"], [data-page-nav]";
+
 /// Whether the new page already holds the focus, so the page change leaves
-/// it be: the focus is inside `main` (not `main` itself) and not inside the
-/// last page's listing kept up while this one loads (`RETAINED`). A tile
-/// activated by keyboard in that listing keeps the focus until the listing
-/// is replaced, and the page change must still move it, or it is lost
-/// with the tile.
+/// it be: the focus is inside `main` (not `main` itself) and not focus that
+/// survived from the last page (`SURVIVED`). A tile activated by keyboard
+/// in the kept listing keeps the focus until the listing is replaced, and a
+/// Settings sidebar link keeps it while the panel beside it changes; the
+/// page change must still move it to the new page's heading.
 pub fn page_holds_focus(focus_in_main: bool, focus_in_retained: bool) -> bool {
     focus_in_main && !focus_in_retained
 }
@@ -145,6 +156,17 @@ mod tests {
         assert!(!may_announce(3, true));
         assert!(!may_announce(0, false));
         assert!(may_announce(3, false));
+    }
+
+    /// The survived-focus selector covers both the kept listing and the
+    /// section menus, so neither is read as the new page's focus.
+    #[test]
+    fn focus_survived_from_the_last_page_covers_the_kept_listing_and_menus() {
+        assert!(SURVIVED.contains(RETAINED), "{SURVIVED}");
+        assert!(
+            SURVIVED.contains(&format!("[{PAGE_NAV_ATTR}]")),
+            "{SURVIVED}"
+        );
     }
 
     /// B1584: a keyboard-activated tile in the kept busy listing is the last
