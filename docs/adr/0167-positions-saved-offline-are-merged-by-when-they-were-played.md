@@ -43,12 +43,18 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   (`only_if_newer`), so whichever play is newer wins in the end: a newer
   held report replaces an offline record stored before it, and an offline
   record newer than the held report keeps it out.
-- A finished record put at now (no time, or one ahead of the server's
-  clock) over a row already finished counts no second play: it cannot be
-  told from its own retry after a lost answer, whose time moves to a later
-  now. The store checks this in the same conditional write
-  (`OfflinePlay.at_moved`), so a retry on another replica that overlaps
-  the first cannot count twice either.
+- Each record carries its own id (`recordId`, since schema 62): a hash of
+  what the device holds for it, so every send of one record has the same
+  id with nothing more to store on the device. The row keeps the id of the
+  offline record that last wrote it (`user_data.offline_record_id`), and
+  the store's conditional write refuses a record whose id is the row's,
+  whatever time it carries: that is its own retry after a lost answer, and
+  it is answered and counted `repeat`. A record without an id (a client
+  older than schema 62) falls back to the earlier guard: finished, put at
+  now (no time, or one ahead of the server's clock), over a row already
+  finished, it counts no second play (`OfflinePlay.at_moved`), in the same
+  write, so a retry on another replica that overlaps the first cannot
+  count twice either.
 - A kept record is stored as a stop would be: past the played threshold, or
   `finished` from the device, marks it played (count + 1, place cleared);
   otherwise the place is the resume point. A place under the minimum resume
@@ -60,8 +66,10 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   the device drops that record and never retries it (V1570). A store fault
   is `unavailable`; the device keeps the record for the next reconnect.
 - Every record counts once in `pharos_offline_progress_total{outcome}`
-  (kept, finished, older, below_minimum, refused, store_error) and is logged
-  with its item, the sent and held times and the verdict (V1571).
+  (kept, finished, older, repeat, below_minimum, refused, store_error) and
+  is logged with its item, the sent and held times, the record id and the
+  verdict (V1571); the device's line for the record carries the same
+  `record_id`.
 - The device keeps at most one record per (user, item), the newest, in a
   plain-text queue shared by every client (`pharos_client::offline_progress`),
   at most 200, sent oldest first, and only while the user it was played as
@@ -75,33 +83,22 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   client having to know what the server holds.
 - A device with a wrong clock can still misorder its own records against
   other devices' plays; the clamp to now bounds the damage to "counts as
-  now". A device whose clock runs ahead and that watches a finished item
-  again offline does not add to its play count.
-- A record has no identity of its own across retries, so a retry after a
-  lost answer is judged afresh against the row as it is then. It passes as
-  a newer play whenever the row was left older than the record between the
-  sends:
-  - by a live write stamped before the record but written after it, from
-    any clock: a live report is applied whatever the stored time
-    (`only_if_newer` unset), and a stop writes back the row it read, so
-    either can move `last_played_at` back under a record stored meanwhile;
-  - by any live write, while a fast device's clock is still ahead: the
-    retry is put at its own now, and the finished-row guard no longer
-    applies once a live report or stop moved the row;
-  - or by nothing at all, once the server's clock has passed a fast
-    device's time: that time goes through unmoved and is newer than the
-    now the first send was put at.
-  Then a finish counts a second time, and a place written in between, on
-  any device, is replaced by the record's. Without a lost answer none of
-  these happen, and a clock that is not ahead with no older-stamped write
-  between keeps the retry refused. Keeping the device's time when a little
-  ahead, with live writes keeping the later time, was tried and opened
-  worse cases for every client (held reports dropped, Undo of a removal
-  passing stale); closing the retry cases for good means a per-record id
-  sent with the record and stored on the row (a wire field, a column and a
-  migration). An older-stamped live write that lands after a newer offline
-  record also undoes that record's place on its own, as it does a newer
-  live stop from another device today: live writes are last-writer-wins.
+  now".
+- A retry after a lost answer is stored once: the id stays on the row
+  through live writes (a live report, a stop or Mark played leaves it as it
+  is), so neither an older-stamped live write between the sends, nor a
+  fast device clock, nor the server's clock passing the device's time lets
+  the retry through as a new play. A device that watches a finished item
+  again offline counts it again, as the second watch is a new record. The
+  row keeps only the latest offline record's id: a retry of an earlier
+  record after a later one was stored is refused by time instead (it is
+  older), and a client older than schema 62 keeps the limits this ADR first
+  recorded for records with no identity (a retry passes as a newer play
+  when a live write, a fast clock or the server's clock passing the
+  device's time left the row older than the record between the sends).
+- An older-stamped live write that lands after a newer offline record also
+  undoes that record's place on its own, as it does a newer live stop from
+  another device today: live writes are last-writer-wins.
 - The minimum resume point and the played threshold stay the server's, so
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
