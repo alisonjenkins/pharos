@@ -204,6 +204,8 @@ pub fn Root() -> Element {
         let decision =
             super::page_focus::on_page_change(&at, super::shell::current().remote_driven());
         if decision != super::page_focus::Decision::Move {
+            // A watch for the last page's heading is not this page's.
+            platform::stop_page_focus_watch();
             platform::info(&format!(
                 "pharos: page focus route={} verdict={} reason={}",
                 at.name(),
@@ -215,23 +217,11 @@ pub fn Root() -> Element {
         spawn(async move {
             // After the render that puts the new page in.
             platform::sleep_ms(0).await;
-            let main = super::views::MAIN_ID;
-            let mut landed = platform::focus_page_start(main, false);
-            // A page still loading has no heading yet: the focus waits on
-            // `main` and moves to the heading once it shows, unless the
-            // visitor moved it meanwhile or left the page.
-            let mut waits = 0;
-            while landed == "main" && waits < PAGE_FOCUS_WAITS {
-                platform::sleep_ms(PAGE_FOCUS_WAIT_MS).await;
-                waits += 1;
-                if *focused_for.peek() != at {
-                    landed = "superseded";
-                    break;
-                }
-                landed = platform::focus_page_start(main, true);
-            }
+            // A page still loading has no heading yet: the platform keeps
+            // watch and moves the focus when one is added (`waiting`).
+            let landed = platform::focus_page_start(super::views::MAIN_ID);
             platform::info(&format!(
-                "pharos: page focus route={} verdict={} reason={} landed={landed} waits={waits}",
+                "pharos: page focus route={} verdict={} reason={} landed={landed}",
                 at.name(),
                 decision.label(),
                 decision.reason()
@@ -389,10 +379,6 @@ struct PageAnnouncer(Signal<String>);
 
 /// How long the emptied live line waits before the page's name goes in.
 const ANNOUNCE_AFTER_MS: u32 = 100;
-/// How often, and how many times, a page change looks again for a heading
-/// still loading: about 3 s in all.
-const PAGE_FOCUS_WAIT_MS: u32 = 150;
-const PAGE_FOCUS_WAITS: u32 = 20;
 
 /// A play the compact player takes in place of a navigation to the watch
 /// page (spec 020 FR-001): the page stays and the stage plays the item.
