@@ -14,9 +14,10 @@
 #   PHAROS_ANDROID_VERSION_CODE        versionCode (default minutes since 2026-01-01 UTC)
 #   PHAROS_ANDROID_VERSION_NAME        versionName (default dx's, from the crate version)
 #   PHAROS_TV_SERVER                   the server the build points at, as the UI's
-#                                      DEFAULT_SERVER reads it (default Alison's; empty =
-#                                      ask on first run); its host is the one whose links
-#                                      the app opens (ADR 0172)
+#                                      BUILD_SERVER reads it (default: the first line of
+#                                      ~/.config/pharos/server if there is one, else none
+#                                      and the app asks on first run; empty = none); its
+#                                      host is the one whose links the app opens (ADR 0172)
 
 set -euo pipefail
 
@@ -30,8 +31,15 @@ for arg in "$@"; do
 done
 
 # Spec 051 FR-901: the server the app talks to until its Settings change it.
-# Set PHAROS_TV_SERVER empty to build an app that asks for one on first run.
-export PHAROS_TV_SERVER="${PHAROS_TV_SERVER-https://prototype.aliflix.alison-jenkins.com}"
+# No address lives in the repo. PHAROS_TV_SERVER names one (set it empty for
+# none); unset, the first line of ${XDG_CONFIG_HOME:-~/.config}/pharos/server
+# is used when that file exists; else no server is named and the app asks on
+# first run.
+server_file=${XDG_CONFIG_HOME:-$HOME/.config}/pharos/server
+if [ -z "${PHAROS_TV_SERVER+set}" ] && [ -f "$server_file" ]; then
+  PHAROS_TV_SERVER=$(head -n 1 "$server_file" | tr -d '[:space:]')
+fi
+export PHAROS_TV_SERVER="${PHAROS_TV_SERVER-}"
 if [ -z "$PHAROS_TV_SERVER" ]; then
   unset PHAROS_TV_SERVER
   echo "android: building with no server named; the app asks on first run" >&2
@@ -114,22 +122,27 @@ cp -r crates/pharos-ui/android/res/. "$main_dir/res/"
 cp -r crates/pharos-phone/android/res/. "$main_dir/res/"
 rm -f "$main_dir/res/README.md"
 
-# FR-603 / ADR 0172: the app opens links to the server it was built for.
-# The default matches tv_page.rs's DEFAULT_SERVER.
-link_server=${PHAROS_TV_SERVER:-https://prototype.aliflix.alison-jenkins.com}
-link_host=${link_server#https://}
-link_host=${link_host%%/*}
-link_host=${link_host%%:*}
-case $link_server in
-  https://?*) ;;
-  *) echo "android-phone-apk: PHAROS_TV_SERVER '$link_server' is not an https:// address" >&2; exit 1 ;;
-esac
-sed -i "s/pharos-link-host\.invalid/$link_host/" "$main_dir/AndroidManifest.xml"
-grep -q "android:host=\"$link_host\"" "$main_dir/AndroidManifest.xml" || {
-  echo "android-phone-apk: could not set the link host $link_host in $main_dir/AndroidManifest.xml" >&2
-  exit 1
-}
-echo "android-phone-apk: links to $link_host open in the app" >&2
+# FR-603 / ADR 0172: the app opens links to the server it was built for. A
+# build that names none keeps the manifest's placeholder host
+# (pharos-link-host.invalid), which no link matches, so no link opens in it.
+if [ -n "${PHAROS_TV_SERVER:-}" ]; then
+  link_server=$PHAROS_TV_SERVER
+  link_host=${link_server#https://}
+  link_host=${link_host%%/*}
+  link_host=${link_host%%:*}
+  case $link_server in
+    https://?*) ;;
+    *) echo "android-phone-apk: PHAROS_TV_SERVER '$link_server' is not an https:// address" >&2; exit 1 ;;
+  esac
+  sed -i "s/pharos-link-host\.invalid/$link_host/" "$main_dir/AndroidManifest.xml"
+  grep -q "android:host=\"$link_host\"" "$main_dir/AndroidManifest.xml" || {
+    echo "android-phone-apk: could not set the link host $link_host in $main_dir/AndroidManifest.xml" >&2
+    exit 1
+  }
+  echo "android-phone-apk: links to $link_host open in the app" >&2
+else
+  echo "android-phone-apk: no server named, so no links open in the app" >&2
+fi
 
 # dx writes versionCode 1 every build; count minutes since 2026-01-01 UTC so
 # every build installs as newer (as the TV script does).
@@ -182,7 +195,7 @@ echo "android-phone-apk: 5/6 adding the car's classes as $car_dex (gradle wrote 
 mv "$tmp/dex/classes.dex" "$tmp/$car_dex"
 (cd "$tmp" && zip -q -0 unsigned.apk "$car_dex")
 
-AAPT2=$build_tools/aapt2 bash "$root/scripts/android-phone-apk-check.sh" "$tmp/unsigned.apk" || {
+PHAROS_TV_SERVER="${PHAROS_TV_SERVER-}" AAPT2=$build_tools/aapt2 bash "$root/scripts/android-phone-apk-check.sh" "$tmp/unsigned.apk" || {
   echo "android-phone-apk: the built APK failed its checks; not signing it" >&2
   exit 1
 }
