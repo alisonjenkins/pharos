@@ -1093,7 +1093,7 @@ async fn sync_offline_progress(cat: NativeCatalogue, shared: Arc<Shared>, state:
         };
         shared.pending.set_user(Some(&user));
         let sent = offline_queue::flush(&shared.pending, &user, |id, p| {
-            cat.record_progress(id, p.position_ms, p.finished, p.at_ms)
+            cat.record_progress(id, p.position_ms, p.finished, p.at_ms, p.record_id())
         })
         .await;
         if sent != offline_queue::Flushed::default() {

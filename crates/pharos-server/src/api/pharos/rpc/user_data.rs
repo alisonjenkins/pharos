@@ -207,10 +207,11 @@ impl server::user_data::Handler for UserData {
     ) -> Result<(), capnp::Error> {
         let params = params.get()?;
         let id = read_item_id(params.get_id()?)?;
-        let (position_ms, finished, at_ms) = (
+        let (position_ms, finished, at_ms, record_id) = (
             params.get_position_ms(),
             params.get_finished(),
             params.get_at(),
+            params.get_record_id(),
         );
         let recorded = match (self.session.current_user().await, id) {
             (Err(denial), _) => Err(denial),
@@ -222,6 +223,7 @@ impl server::user_data::Handler for UserData {
                     position_ms,
                     finished,
                     at_ms,
+                    record_id,
                 },
             )
             .await
@@ -478,6 +480,7 @@ fn wire_verdict(verdict: Verdict) -> ProgressVerdict {
         Verdict::Kept => W::Kept,
         Verdict::Finished => W::Finished,
         Verdict::Older => W::Older,
+        Verdict::Repeat => W::Repeat,
         Verdict::BelowMinimum => W::BelowMinimum,
         // Never answered as a verdict: both are errors on the wire.
         Verdict::Refused | Verdict::StoreError => W::Older,
