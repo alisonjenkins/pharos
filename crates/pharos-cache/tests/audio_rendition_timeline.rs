@@ -134,7 +134,9 @@ fn beep_offset_in(fragment: &Path) -> f64 {
     );
     let bytes = std::fs::read(&raw).expect("read decoded fragment");
     let samples: Vec<f64> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| f64::from(i16::from_le_bytes([c[0], c[1]])).abs())
         .collect();
     assert!(!samples.is_empty(), "fragment decoded to nothing");

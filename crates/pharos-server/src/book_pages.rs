@@ -259,7 +259,9 @@ fn has_colour(rgba: &[u8]) -> bool {
     let pixels = rgba.len() / 4;
     let allowed = pixels / COLOUR_SHARE;
     let coloured = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| {
             let (r, g, b) = (p[0], p[1], p[2]);
             r.max(g).max(b) - r.min(g).min(b) > COLOUR_SPREAD
@@ -271,7 +273,7 @@ fn has_colour(rgba: &[u8]) -> bool {
 
 /// Composites `rgba` over white paper in place, leaving every pixel opaque.
 fn on_white(rgba: &mut [u8]) {
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         let alpha = u16::from(p[3]);
         if alpha == 255 {
             continue;
@@ -296,7 +298,7 @@ fn grey_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
         .take(rows)
         .enumerate()
     {
-        for (x, p) in line.chunks_exact(4).enumerate() {
+        for (x, p) in line.as_chunks::<4>().0.iter().enumerate() {
             // Rec. 601 luma, in integers.
             let luma =
                 (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000;

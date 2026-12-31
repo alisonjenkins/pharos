@@ -233,7 +233,7 @@ fn faint_fringes_do_not_make_a_page_colour() {
     let mut rgba = vec![255u8; 1000 * 4 * 4];
     rgba[0..4].copy_from_slice(&[255, 0, 0, 255]);
     assert!(!has_colour(&rgba));
-    for p in rgba.chunks_exact_mut(4).take(10) {
+    for p in rgba.as_chunks_mut::<4>().0.iter_mut().take(10) {
         p.copy_from_slice(&[255, 0, 0, 255]);
     }
     assert!(has_colour(&rgba));

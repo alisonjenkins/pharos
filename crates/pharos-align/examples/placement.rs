@@ -117,7 +117,9 @@ fn emission(prefix: &str, lines: &[Line]) -> Result<(Vec<f32>, usize, usize), Er
     }
     let bytes = std::fs::read(format!("{prefix}.em"))?;
     let data: Vec<f32> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     Ok((data, frames, n_samples))

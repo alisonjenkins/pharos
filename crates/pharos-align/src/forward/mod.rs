@@ -46,7 +46,7 @@ pub fn normalise(wave: &[f32]) -> Vec<f32> {
 pub fn emission(logits: &[f32]) -> Vec<f32> {
     let frames = logits.len() / LOGITS;
     let mut out = Vec::with_capacity(frames * CLASSES);
-    for row in logits.chunks_exact(LOGITS) {
+    for row in logits.as_chunks::<LOGITS>().0 {
         let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let sum: f32 = row.iter().map(|&x| (x - max).exp()).sum();
         let log_sum = max + sum.ln();
@@ -331,7 +331,7 @@ mod tests {
         let logits: Vec<f32> = (0..2 * LOGITS).map(|i| (i % 7) as f32 - 3.0).collect();
         let out = emission(&logits);
         assert_eq!(out.len(), 2 * CLASSES);
-        for row in out.chunks_exact(CLASSES) {
+        for row in out.as_chunks::<CLASSES>().0 {
             let total: f32 = row[..LOGITS].iter().map(|x| x.exp()).sum();
             assert!((total - 1.0).abs() < 1e-5, "{total}");
             assert_eq!(row[LOGITS], 0.0);

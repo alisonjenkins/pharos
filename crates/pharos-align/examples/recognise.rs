@@ -22,7 +22,9 @@ const USAGE: &str = "usage: recognise MODEL IN.f32 OUT.json [IN.f32 OUT.json ...
 
 fn read_f32(path: &str) -> Result<Vec<f32>, Error> {
     let b = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
-    Ok(b.chunks_exact(4)
+    Ok(b.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
 }
