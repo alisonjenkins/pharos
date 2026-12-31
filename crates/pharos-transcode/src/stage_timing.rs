@@ -396,7 +396,7 @@ impl StageTiming {
     /// ffmpeg's own `fps=` reads 0.00 on fast jobs, so it is recomputed.
     pub fn effective_fps(&self) -> Option<f64> {
         let p = self.progress?;
-        (p.frames > 0 && self.total_secs > 0.0).then(|| p.frames as f64 / self.total_secs)
+        (p.frames > 0 && self.total_secs > 0.0).then_some(p.frames as f64 / self.total_secs)
     }
 
     /// Media seconds produced per wall second.

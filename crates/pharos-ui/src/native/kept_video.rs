@@ -1559,7 +1559,7 @@ mod tests {
             move || runs.borrow_mut().end_put("u", "1", old)
         });
         let write = Settle::default();
-        let mut task = Box::pin(release_when_settled(write.clone(), guard));
+        let mut task = std::pin::pin!(release_when_settled(write.clone(), guard));
         // The caller awaits the same write, is polled, then dropped because
         // a sibling file failed.
         let mut caller = Box::pin(write.clone());

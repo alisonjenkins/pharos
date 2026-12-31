@@ -54,7 +54,7 @@ impl<VatId: 'static> Drop for DisconnectOnDrop<VatId> {
         // shutdown, needs the system driven, and the system is going away, so
         // one poll is all there is. On a connection that already ended it is a
         // no-op.
-        let mut disconnector = Box::pin(disconnector);
+        let mut disconnector = std::pin::pin!(disconnector);
         let _ = disconnector
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));
