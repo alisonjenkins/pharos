@@ -22,7 +22,7 @@ ignore = [
     "RUSTSEC-2025-0141",
     # RUSTSEC-2026-0258 — unbounded empty DATA frames in `h2` < 0.4.16.
     # Patched only on the 0.4 line; there is no fixed 0.3.x release. pharos's
-    # hyper/tonic path already resolves the fixed h2 0.4.19. The h2 0.3.27 in
+    # hyper/tonic path already resolves the fixed h2 0.4.21. The h2 0.3.27 in
     # the lockfile comes from `actix-http`, and it IS compiled into the shipped
     # binary: the `awc` / `actix-test` dev-dependencies require
     # `actix-http/http2`, and cargo-hakari unifies dev features into
@@ -76,7 +76,7 @@ ignore = [
     # built: `cargo tree -i zstd-safe@5.0.2 --workspace --all-features
     # --target all -e all` is EMPTY. Cargo still locks it because the lockfile
     # resolves every optional dependency. The zstd-safe that is compiled is
-    # 8.2.0, which is fixed. Re-check if anything enables Burn's `tch`
+    # 8.5.0, which is fixed. Re-check if anything enables Burn's `tch`
     # backend, and drop the entry when burn-tch moves off zip 0.6.
     "RUSTSEC-2026-0403",
     # RUSTSEC-2026-0543 — `chrono` is "unmaintained" (all versions; no safe
