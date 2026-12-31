@@ -395,6 +395,33 @@ async fn a_held_write_the_store_drops_is_counted_as_dropped_not_persisted() {
     );
 }
 
+/// ADR-0167: a live report (not held) is applied unless the row holds a
+/// play more than `LIVE_WRITE_SKEW_SECS` newer than it, stored after the
+/// report was taken (an offline place sent meanwhile). Then nothing is
+/// written and the write counts as `dropped_stale`, not `persisted`.
+/// Disarm check: with the live arm of the store's condition made always
+/// true, the report writes over the newer row and counts persisted.
+#[actix_web::test]
+async fn a_live_write_never_undoes_a_newer_play() {
+    let (state, token, uid) = seed().await;
+    let app = app!(state);
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let newer = pharos_core::UserItemData {
+        last_played_position_ticks: 42,
+        // An hour ahead: far past the skew allowed between replicas.
+        last_played_at: pharos_server::sync_recovery::now_unix_secs() + 3_600,
+        ..Default::default()
+    };
+    state.stores.set_user_data(uid, 1, newer).await.unwrap();
+
+    progress!(app, token, 10u64);
+    assert_eq!(counter(&snapshotter, "dropped_stale", "first"), 1);
+    assert_eq!(counter(&snapshotter, "persisted", "first"), 0);
+    assert_eq!(stored(&state, uid).await, newer, "the newer row was kept");
+}
+
 fn later(secs: u64) -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(secs)
 }
@@ -584,6 +611,14 @@ impl UserDataStore for Wrapped {
                     .await
             }
         }
+    }
+    async fn record_playback_stop(
+        &self,
+        user: UserId,
+        item: pharos_core::MediaId,
+        stop: pharos_core::PlaybackStop,
+    ) -> pharos_core::DomainResult<Option<pharos_core::UserItemData>> {
+        self.inner.record_playback_stop(user, item, stop).await
     }
     async fn record_offline_play(
         &self,

@@ -635,8 +635,10 @@ pub fn count_below_minimum() {
 /// the write's latency, the tail the route's p99 came from.
 ///
 /// `held` marks a report written late (the background tick, shutdown): the
-/// store then drops it when the row already holds something at least as new,
-/// and the write is counted as `dropped_stale` rather than `persisted`.
+/// store then drops it when the row already holds something at least as new.
+/// A live report is dropped only when the row holds a play more than
+/// `LIVE_WRITE_SKEW_SECS` newer (ADR-0167). Either way a dropped write is
+/// counted as `dropped_stale` rather than `persisted`.
 pub async fn persist<S: UserDataStore>(
     store: &S,
     key: &ProgressKey,
@@ -657,9 +659,8 @@ pub async fn persist<S: UserDataStore>(
         Err(_) => "failed",
         // The store returns the stored row when it drops the report.
         Ok(row)
-            if held
-                && (row.last_played_at != progress.at
-                    || row.last_played_position_ticks != progress.position_ticks) =>
+            if row.last_played_at != progress.at
+                || row.last_played_position_ticks != progress.position_ticks =>
         {
             "dropped_stale"
         }
