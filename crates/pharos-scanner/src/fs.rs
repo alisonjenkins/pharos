@@ -5989,14 +5989,10 @@ fn looks_like_season_dir(name: &str) -> bool {
     }
     // Compact "S01", "S1" — only when whole component is that form so
     // we don't grab a file named "S01E03.mkv" (handled by SxxEyy path).
-    if lower.starts_with('s')
+    lower.starts_with('s')
         && lower.len() >= 2
         && lower.len() <= 4
         && lower[1..].chars().all(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    false
 }
 
 /// Whether this entry is a filesystem artefact wearing a media extension.

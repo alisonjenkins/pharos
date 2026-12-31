@@ -87,7 +87,7 @@ impl Matched {
     pub fn share(&self) -> Option<f64> {
         let with = self.lines.iter().filter(|l| l.words > 0).count();
         let anchored = self.lines.iter().filter(|l| l.anchor.is_some()).count();
-        (with > 0).then(|| anchored as f64 / with as f64)
+        (with > 0).then_some(anchored as f64 / with as f64)
     }
 }
 

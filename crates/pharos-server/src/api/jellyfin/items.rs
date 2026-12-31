@@ -3506,10 +3506,7 @@ impl UserDataFilter {
                 return false;
             }
         }
-        if self.is_resumable && (ud.played || ud.last_played_position_ticks == 0) {
-            return false;
-        }
-        true
+        !(self.is_resumable && (ud.played || ud.last_played_position_ticks == 0))
     }
 }
 
@@ -4155,17 +4152,13 @@ async fn maybe_list_music(
                 return false;
             }
         }
-        if !any_artist_ids.is_empty()
-            && !aa_hash
+        any_artist_ids.is_empty()
+            || aa_hash
                 .as_deref()
                 .is_some_and(|h| any_artist_ids.contains(h))
-            && !ar_hash
+            || ar_hash
                 .as_deref()
                 .is_some_and(|h| any_artist_ids.contains(h))
-        {
-            return false;
-        }
-        true
     };
     // B1454 — a library ParentId scopes the albums to the tracks that library
     // owns, so a Books library lists its audiobooks rather than every album.
