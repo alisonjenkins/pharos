@@ -53,13 +53,13 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 half = { version = "2", default-features = false, features = ["bytemuck", "num-traits", "serde", "std"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", features = ["serde"] }
 icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data", "utf16_iter", "utf8_iter"] }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 indexmap = { version = "2" }
 itertools = { version = "0.13" }
 libc = { version = "0.2" }
@@ -72,7 +72,6 @@ md-5 = { version = "0.11" }
 memchr = { version = "2" }
 metrics-util = { version = "0.20" }
 mio = { version = "1", features = ["net", "os-ext"] }
-moxcms = { version = "0.8", features = ["in_place"] }
 nom = { version = "8" }
 num-complex = { version = "0.4", features = ["bytemuck"] }
 num-integer = { version = "0.1", features = ["i128"] }
@@ -86,7 +85,7 @@ quick-xml = { version = "0.42", features = ["escape-html"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rapidhash = { version = "4" }
-read-fonts = { version = "0.47" }
+read-fonts = { version = "0.47", features = ["type1"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -100,7 +99,7 @@ sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
 simd-adler32 = { version = "0.3" }
 simdutf8 = { version = "0.1", features = ["aarch64_neon"] }
-skrifa = { version = "0.49" }
+skrifa = { version = "0.50", features = ["type1"] }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
@@ -160,6 +159,7 @@ futures-executor = { version = "0.3" }
 futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", features = ["serde"] }
 icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
@@ -219,7 +219,6 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "de
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -231,12 +230,10 @@ tower = { version = "0.5", default-features = false, features = ["balance", "buf
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["public_imp"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -248,7 +245,6 @@ tower = { version = "0.5", default-features = false, features = ["balance", "buf
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["public_imp"] }
 
 [target.aarch64-apple-darwin.dependencies]
@@ -256,7 +252,6 @@ block2 = { version = "0.6" }
 dispatch2 = { version = "0.3", default-features = false, features = ["alloc", "block2", "objc2"] }
 errno = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
@@ -270,7 +265,6 @@ tower = { version = "0.5", default-features = false, features = ["balance", "buf
 [target.aarch64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["public_imp"] }
 
@@ -279,7 +273,6 @@ block2 = { version = "0.6" }
 dispatch2 = { version = "0.3", default-features = false, features = ["alloc", "block2", "objc2"] }
 errno = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
@@ -293,7 +286,6 @@ tower = { version = "0.5", default-features = false, features = ["balance", "buf
 [target.x86_64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
 simdutf8 = { version = "0.1", default-features = false, features = ["public_imp"] }
 
