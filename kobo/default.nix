@@ -13,8 +13,11 @@
   pkg-config,
   # The server the app signs in to when none was chosen on the reader. The
   # device build bakes it in. "" bakes in none (an empty PHAROS_KOBO_SERVER is
-  # read as no server), so the Kobo asks for the address on first start.
-  server ? "https://prototype.aliflix.alison-jenkins.com",
+  # read as no server), so the Kobo asks for the address on first start. No
+  # address lives in the repo: the default reads PHAROS_KOBO_SERVER from the
+  # environment, which only an --impure build sees
+  # (`PHAROS_KOBO_SERVER=https://… nix build --impure .#kobo`).
+  server ? builtins.getEnv "PHAROS_KOBO_SERVER",
 }:
 let
   # Keep in step with cobalt.env.

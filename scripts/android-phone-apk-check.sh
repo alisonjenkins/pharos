@@ -8,6 +8,9 @@
 #
 #   bash scripts/android-phone-apk-check.sh path/to/pharos-phone.apk
 #
+# PHAROS_TV_SERVER, when set, is the server the build named: the link filter
+# must name its host. Unset or empty, the filter must keep the placeholder.
+#
 # AAPT2 names the aapt2 binary; without it the script asks the `.#android`
 # dev shell. Each check prints `ok` or `FAIL` with the value it found; the
 # exit status is the number of failures (0 = good).
@@ -75,14 +78,27 @@ if printf '%s\n' "$manifest" | grep -q '"android.media.browse.MediaBrowserServic
 else
   fail "service has no MediaBrowserService intent filter"
 fi
-# FR-603 / ADR 0172: the link filter names the build's server, never the
-# placeholder the source carries.
-if printf '%s\n' "$manifest" | grep -q 'pharos-link-host.invalid'; then
-  fail "link filter still names pharos-link-host.invalid"
-elif printf '%s\n' "$manifest" | grep -q '"/ui/together/"'; then
-  pass "link filter covers /ui/together/"
-else
+# FR-603 / ADR 0172: a build that names a server (PHAROS_TV_SERVER, as
+# android-phone-apk.sh exports it) puts that host in the link filter in place
+# of the source's placeholder; a build that names none (FR-901) keeps the
+# placeholder, which no link matches.
+if ! printf '%s\n' "$manifest" | grep -q '"/ui/together/"'; then
   fail "manifest has no /ui/together/ link filter"
+elif [ -n "${PHAROS_TV_SERVER:-}" ]; then
+  want_host=${PHAROS_TV_SERVER#https://}
+  want_host=${want_host%%/*}
+  want_host=${want_host%%:*}
+  if printf '%s\n' "$manifest" | grep -q 'pharos-link-host.invalid'; then
+    fail "link filter still names pharos-link-host.invalid, want $want_host"
+  elif printf '%s\n' "$manifest" | grep -qF "\"$want_host\""; then
+    pass "link filter covers /ui/together/ on $want_host"
+  else
+    fail "link filter does not name $want_host"
+  fi
+elif printf '%s\n' "$manifest" | grep -q 'pharos-link-host.invalid'; then
+  pass "no server named: link filter keeps pharos-link-host.invalid"
+else
+  fail "no server named, but the link filter names a host other than pharos-link-host.invalid"
 fi
 
 # The notification's small icon and the themed launcher layer (crates/pharos-ui/android/res).
