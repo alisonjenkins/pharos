@@ -82,6 +82,10 @@ stdenv.mkDerivation {
 
   # kobo-pharos is a path package, so nothing new is downloaded for it.
   cargoDeps = rustPlatform.importCargoLock { lockFile = "${patched}/Cargo.lock"; };
+  # nixpkgs' cargoSetupHook otherwise sets LIBSQLITE3_SYS_USE_PKG_CONFIG (and
+  # friends), so the host test build links a system libsqlite3 that is not
+  # here: Cobalt builds the bundled SQLite, as its own CI does.
+  dontCargoUseSystemLibs = true;
 
   postPatch = ''
     mkdir -p examples/pharos
