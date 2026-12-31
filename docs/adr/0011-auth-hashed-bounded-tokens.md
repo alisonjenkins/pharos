@@ -8,7 +8,7 @@
 
 pharos uses Jellyfin's bearer-token auth (ADR-0001): a client authenticates with
 username/password and gets an `AccessToken` it presents on every request. As
-pharos moves toward public exposure (`prototype.aliflix.…`), two weaknesses in
+pharos moves toward public exposure (on a public host name), two weaknesses in
 the naive version had to be fixed: tokens stored in plaintext (a DB read =
 account takeover) with no expiry (a leaked token is valid forever), and a
 first-admin bootstrap that relied on hardcoded Playwright seed credentials which
