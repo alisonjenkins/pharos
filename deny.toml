@@ -20,37 +20,6 @@ ignore = [
     # input). No safe upgrade exists (bincode 2.x is a different API).
     # Re-evaluate if we migrate the framing to postcard.
     "RUSTSEC-2025-0141",
-    # RUSTSEC-2026-0194 (quadratic duplicate-attribute check) and
-    # RUSTSEC-2026-0195 (unbounded namespace-declaration allocation in
-    # `NsReader`), both in `quick-xml` < 0.41.
-    #
-    # pharos is already on 0.41 (workspace manifest). These hit ONLY the copy
-    # `boko` 0.5.0 pins at `0.39`, and `cargo update` cannot lift it: for a 0.x
-    # crate, 0.39 → 0.41 is a breaking range, so the fix needs an upstream
-    # release. Ignored on REACHABILITY, and the two differ:
-    #
-    # * 0195 needs `NsReader` / `NamespaceResolver`, of which boko contains
-    #   zero uses — every parse goes through `Reader::from_str`. (Checked by
-    #   name: the `read_resolved`-shaped hits in that crate are
-    #   `resolve_element_role`, a KFX schema helper with no XML involvement.)
-    #
-    # * 0194 is the one that WOULD apply to a plain `Reader`: boko iterates
-    #   `.attributes()` in 12 places and never calls `.with_checks(false)`.
-    #   It is unreachable from pharos for a different reason — only three
-    #   files in boko touch `quick_xml` at all, and the two that PARSE
-    #   (`src/epub/parser.rs`, `src/import/epub.rs`) are the EPUB *importer*.
-    #   pharos calls boko exclusively on `.mobi`/`.azw`/`.azw3`, whose format
-    #   is chosen from the extension, so the epub importer is never entered;
-    #   the Kindle path's only quick-xml use is `escape::unescape` in
-    #   `src/mobi/parser.rs`, a pure string function with no reader and no
-    #   attributes. pharos parses real epubs with its OWN reader on 0.41.
-    #
-    # Worth more care than a routine transitive ignore, because the input IS
-    # user-supplied ebook files. Re-check both if pharos ever hands boko an
-    # `.epub`, or if boko starts resolving namespaces. Drop the entry when
-    # boko moves to quick-xml 0.41.
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
     # RUSTSEC-2026-0258 — unbounded empty DATA frames in `h2` < 0.4.16.
     # Patched only on the 0.4 line; there is no fixed 0.3.x release. pharos's
     # hyper/tonic path already resolves the fixed h2 0.4.19. The h2 0.3.27 in
@@ -70,17 +39,16 @@ ignore = [
     # there is no TLS termination in-process. Re-check on any change to how the
     # server is bound, and drop the entry when actix-http moves to h2 0.4.
     "RUSTSEC-2026-0258",
-    # zip 8.6.0 (pinned by `boko` 0.5.0, whose `zip = "8"` cannot reach 9.x):
-    # RUSTSEC-2026-0367 (SUID/SGID kept on extract),
-    # -0368 and -0369 (`extract()` follows attacker-controlled symlinks),
-    # RUSTSEC-2026-0429 (`extract()` aborts on a symlink entry with a large
-    # declared size).
-    # No fixed 8.x exists, and every one of these lives in
-    # `ZipArchive::extract` / `ZipStreamReader::extract`. boko only reads
-    # entries (`ZipArchive::by_name`) and writes via `ZipWriter`; it never
-    # extracts to disk (`grep -rn "extract" boko-0.5.0/src` hits only its own
-    # KFX metadata helpers). pharos's own zip (9.x) is unaffected. Drop all
-    # four when boko moves to zip 9.
+    # RUSTSEC-2026-0367 (SUID/SGID kept on extract), -0368 and -0369
+    # (`extract()` follows attacker-controlled symlinks) and -0429
+    # (`extract()` aborts on a symlink entry with a large declared size),
+    # all in zip < 9. The only such zip in Cargo.lock is 0.6.6, from tch /
+    # torch-sys <- burn-tch, Burn's optional libtorch backend, the same
+    # never-built chain as RUSTSEC-2026-0403: `cargo tree -i zip@0.6.6
+    # --workspace --all-features --target all -e normal,build` is EMPTY.
+    # The zip that is compiled is 9.x, which is fixed. Drop all four when
+    # burn-tch moves off zip 0.6, and re-check if anything enables Burn's
+    # `tch` backend.
     "RUSTSEC-2026-0367",
     "RUSTSEC-2026-0368",
     "RUSTSEC-2026-0369",
@@ -92,15 +60,12 @@ ignore = [
     # code of its own into the shipped binary, so there is nothing reachable
     # at run time. Drop the entry when a lofty release no longer pulls it in.
     "RUSTSEC-2024-0436",
-    # RUSTSEC-2025-0057 (fxhash) and RUSTSEC-2024-0370 (proc-macro-error) are
-    # "no longer maintained", not vulnerable. Both reach the graph only
-    # through pharos-ui's `mobile` feature (025 Android TV): dioxus/mobile
-    # pulls in dioxus-desktop, whose wry/kuchikiki/selectors (fxhash) and
-    # tray-icon/gtk/glib-macros (proc-macro-error) never build for Android
-    # and are not in the server or web bundle. proc-macro-error is a
-    # proc-macro and ships no code. Drop both when dioxus-desktop moves off
-    # them.
-    "RUSTSEC-2025-0057",
+    # RUSTSEC-2024-0370 — `proc-macro-error` is "no longer maintained", not
+    # vulnerable. It reaches the graph only through pharos-ui's `mobile`
+    # feature (025 Android TV): dioxus/mobile pulls in dioxus-desktop, whose
+    # tray-icon/gtk/glib-macros never build for Android and are not in the
+    # server or web bundle. It is a proc-macro and ships no code. Drop it
+    # when dioxus-desktop moves off it.
     "RUSTSEC-2024-0370",
     # RUSTSEC-2026-0403 — uninitialised memory exposed when streaming
     # decompression of a legacy zstd frame fails, in zstd-safe < 7.4.0. The
