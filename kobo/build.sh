@@ -9,8 +9,8 @@
 #   e.g. --setup --dry-run, --setup --menu, --setup --undo
 # KOBO_COBALT_DIR picks the work directory (default kobo/.cobalt, git-ignored).
 # Needs: git, rustup (it installs Cobalt's toolchain from rust-toolchain.toml),
-# a host C compiler named cc and the lld linker (build scripts link
-# for this machine with cc -fuse-ld=lld), curl, make and shasum (Cobalt's PDF
+# a host C compiler named cc and the mold linker (the native test, clippy and
+# kobo-cli builds link with cc -fuse-ld=mold), curl, make and shasum (Cobalt's PDF
 # worker is built from a MuPDF source archive it downloads),
 # and either zig on PATH or a musl C toolchain for the reader named by
 # CC_armv7_unknown_linux_musleabihf and AR_armv7_unknown_linux_musleabihf.
@@ -38,10 +38,10 @@ if ! command -v cc >/dev/null; then
   echo "kobo/build.sh: no cc on PATH; add a host C compiler (e.g. nixpkgs#gcc)" >&2
   exit 1
 fi
-if ! command -v ld.lld >/dev/null; then
-  # The build-machine link passes -fuse-ld=lld, and
-  # gcc then fails with "cannot find 'ld'" when lld is missing.
-  echo "kobo/build.sh: no ld.lld on PATH; add lld (e.g. nixpkgs#lld)" >&2
+if ! command -v ld.mold >/dev/null; then
+  # The build-machine link passes -fuse-ld=mold, and
+  # gcc then fails with "cannot find 'ld'" when mold is missing.
+  echo "kobo/build.sh: no ld.mold on PATH; add mold (e.g. nixpkgs#mold)" >&2
   exit 1
 fi
 

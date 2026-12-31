@@ -1,12 +1,20 @@
-# Faster linking on the native Linux target with the LLD linker — pharos's
-# binaries are large and the default bfd/gold link dominates a chunk of every
-# build. `-fuse-ld=lld` drives the cc linker to ld.lld (provided by the devShell
-# + the nix build inputs). The Rust-bundled rust-lld would avoid the extra
-# package, but selecting it (`-C link-self-contained=+linker`) is still unstable
-# on the pinned stable toolchain, so use the system ld.lld — same linker, stable
-# flag.
+# Link the native Linux target with mold — pharos's binaries are large and the
+# link step is a sizeable slice of every incremental build and test run.
+# mold relinks the debug server binary about a third faster than lld (ADR 0174).
+#
+# `-fuse-ld=mold` makes the cc driver run ld.mold, which the devShell and every
+# nix build that compiles this workspace provide (`pkgs.mold`, the nix-wrapped
+# mold). Since Rust 1.90 rustc links this target with its bundled rust-lld by
+# default (it passes `-fuse-ld=lld` itself); a link-arg comes after that, so
+# this `-fuse-ld=mold` wins. `-C linker-features=-lld` would say it outright
+# but older toolchains reject it, and kobo/build.sh builds with Cobalt's 1.85.
 #
 # Scoped to the native target ONLY: the wasm32-unknown-unknown UI build links
-# with wasm-ld and must not see these flags.
+# with wasm-ld and the Android/Kobo cross targets use their own toolchains'
+# linkers. A build given `--target` does not apply these flags to its build
+# scripts and proc macros, so builds for those other targets do not need
+# ld.mold. Every build that produces this target's binaries does, with or
+# without an explicit `--target x86_64-unknown-linux-gnu`: the workspace's
+# own, and kobo/build.sh's native test and CLI builds.
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

@@ -148,7 +148,7 @@ steps rather than Cobalt's own installer, whose releases do not carry Pharos.
 On a Linux machine with Nix, from the repository root:
 
 ```sh
-nix shell nixpkgs#zig nixpkgs#rustup nixpkgs#gcc nixpkgs#lld --command kobo/build.sh --setup
+nix shell nixpkgs#zig nixpkgs#rustup nixpkgs#gcc nixpkgs#mold --command kobo/build.sh --setup
 ```
 
 `build.sh` builds Cobalt with the patch and the app, runs the app's tests,
@@ -176,7 +176,7 @@ without `showexec`, then point setup at it:
 udisksctl unmount -b /dev/sdX   # the KOBOeReader device, see lsblk
 sudo mkdir -p /mnt/kobo
 sudo mount -t vfat -o uid=$(id -u),gid=$(id -g),fmask=0022,dmask=0022,utf8,shortname=mixed,flush /dev/sdX /mnt/kobo
-nix shell nixpkgs#zig nixpkgs#rustup nixpkgs#gcc nixpkgs#lld --command kobo/build.sh --setup --volume /mnt/kobo
+nix shell nixpkgs#zig nixpkgs#rustup nixpkgs#gcc nixpkgs#mold --command kobo/build.sh --setup --volume /mnt/kobo
 sudo umount /mnt/kobo           # setup cannot eject a mount made with sudo
 ```
 
@@ -236,7 +236,7 @@ releases on this build, because they would remove Pharos.
 With the Kobo plugged in and connected:
 
 ```sh
-nix shell nixpkgs#zig nixpkgs#rustup nixpkgs#gcc nixpkgs#lld --command kobo/build.sh --setup --undo
+nix shell nixpkgs#zig nixpkgs#rustup nixpkgs#gcc nixpkgs#mold --command kobo/build.sh --setup --undo
 ```
 
 This removes Cobalt and its menu entry, and turns SSH off again. It moves the
