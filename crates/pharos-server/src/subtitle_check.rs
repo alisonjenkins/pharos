@@ -188,9 +188,9 @@ impl Listen for FfmpegEars {
                 samples.push(i16::from_le_bytes([lo, bytes[0]]));
                 bytes = &bytes[1..];
             }
-            let mut pairs = bytes.chunks_exact(2);
-            samples.extend(pairs.by_ref().map(|b| i16::from_le_bytes([b[0], b[1]])));
-            carry = pairs.remainder().first().copied();
+            let (pairs, rest) = bytes.as_chunks::<2>();
+            samples.extend(pairs.iter().map(|b| i16::from_le_bytes(*b)));
+            carry = rest.first().copied();
             ears.push(&samples);
         }
         let status = child.wait().await.map_err(|e| format!("wait: {e}"))?;

@@ -16,7 +16,9 @@ pub const MIN_HASHABLE_SIZE: u64 = (WINDOW as u64) * 2;
 
 fn window_sum(window: &[u8]) -> u64 {
     window
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|w| {
             let mut b = [0u8; 8];
             b.copy_from_slice(w);

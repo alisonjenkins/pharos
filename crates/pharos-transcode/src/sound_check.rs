@@ -325,7 +325,7 @@ impl Analyser {
 
     /// Feed interleaved stereo frames.
     pub fn push(&mut self, samples: &[f32]) {
-        for frame in samples.chunks_exact(2) {
+        for frame in samples.as_chunks::<2>().0 {
             let (l, r) = (frame[0], frame[1]);
             self.frames += 1;
             let (l2, r2) = (l as f64 * l as f64, r as f64 * r as f64);
@@ -779,7 +779,9 @@ pub fn analyse_wav(mut r: impl Read) -> Result<SoundReport, String> {
         samples.extend(
             buf.get(..whole)
                 .unwrap_or_default()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         );
         a.push(&samples);

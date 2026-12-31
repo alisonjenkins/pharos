@@ -59,7 +59,7 @@ pub fn stitched<E>(
         };
         let first = chunk.input.start / FE_HOP;
         let last = chunk.keep.end == pcm.len();
-        for (f, row) in rows.chunks_exact(CLASSES).enumerate() {
+        for (f, row) in rows.as_chunks::<CLASSES>().0.iter().enumerate() {
             let at = (first + f) * FE_HOP;
             if at >= chunk.keep.start && (last || at < chunk.keep.end) {
                 out.extend_from_slice(row);
@@ -118,7 +118,12 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let frames: Vec<usize> = got.chunks_exact(CLASSES).map(|r| r[0] as usize).collect();
+        let frames: Vec<usize> = got
+            .as_chunks::<CLASSES>()
+            .0
+            .iter()
+            .map(|r| r[0] as usize)
+            .collect();
         assert_eq!(frames, (0..CpuModel::frames(n)).collect::<Vec<_>>());
         let none = stitched(&pcm, |_: &[f32]| Ok::<_, ()>(None)).unwrap();
         assert_eq!(none, None, "a model with no emission gives none");
