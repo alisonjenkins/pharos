@@ -79,7 +79,7 @@ nix develop -c sh scripts/tv-hls.sh
 # shellcheck disable=SC2016 # expanded by the dev shell, not here
 android_home=$(nix develop .#android -c sh -c 'echo "$ANDROID_HOME"')
 build_tools=$android_home/build-tools/35.0.0
-platform=$android_home/platforms/android-34/android.jar
+platform=$android_home/platforms/android-36/android.jar
 
 # Phones are arm64; a 32-bit-only phone is not a target (spec 044).
 echo "android-phone-apk: 1/6 building libmain.so for arm64 ($profile)" >&2
