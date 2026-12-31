@@ -1439,8 +1439,10 @@ pub fn focus_by_id(id: &str) {
 /// After a page change (spec 051 FR-704): the focus goes to the first
 /// heading in `main_id`, or to `main_id` itself when it has none, unless the
 /// new page already put the focus inside it. Says which: `heading`, `main`,
-/// `kept_in_page` or `none` (no such element). Never scrolls.
-pub fn focus_page_start(main_id: &str) -> &'static str {
+/// `kept_in_page`, `left` or `none` (no such element). Never scrolls.
+/// `again`: a later look for a heading still loading, which acts only while
+/// the focus is still on `main_id` itself (else `left`).
+pub fn focus_page_start(main_id: &str, again: bool) -> &'static str {
     use wasm_bindgen::JsCast;
     let Some(doc) = document() else {
         return "none";
@@ -1448,9 +1450,13 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
     let Some(main) = doc.get_element_by_id(main_id) else {
         return "none";
     };
-    if doc
-        .active_element()
-        .is_some_and(|a| a != main && main.contains(Some(&*a)))
+    let active = doc.active_element();
+    if again && active.as_ref() != Some(&main) {
+        return "left";
+    }
+    if active
+        .as_ref()
+        .is_some_and(|a| *a != main && main.contains(Some(a)))
     {
         return "kept_in_page";
     }
@@ -1461,6 +1467,8 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
             }
             (h, "heading")
         }
+        // Already on `main`: nothing to move until a heading shows.
+        None if again => return "main",
         None => (main, "main"),
     };
     let opts = js_sys::Object::new();
