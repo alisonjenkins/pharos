@@ -2002,7 +2002,8 @@ input:focus-visible {
 }
 /* The shell under the player is out of sight, so out of the tab order and
    the accessibility tree too. */
-:root[data-stage="full"] .pharos-shell {
+:root[data-stage="full"] .pharos-shell,
+:root[data-stage="full"] .pharos-skip-link {
   visibility: hidden;
 }
 /* A playback error stays readable over the picture. */
@@ -2905,9 +2906,8 @@ input:focus-visible {
   outline: 2px solid var(--px-color-focus);
   outline-offset: 2px;
 }
-/* A page change gives its heading (or the page) the focus for screen
-   readers; a pointer user sees no ring for it. */
-.pharos-main:focus:not(:focus-visible),
+/* A page change gives its heading the focus for screen readers; a pointer
+   user sees no ring for it. */
 .pharos-main :is(h1, h2)[tabindex="-1"]:focus:not(:focus-visible) {
   outline: none;
 }
@@ -6917,9 +6917,14 @@ body::before {
   border-top: var(--px-border) solid var(--px-color-border);
   background: var(--px-color-surface-raised);
 }
-/* The main area takes focus only as a fallback (B1540); no ring for it. */
-.pharos-main:focus {
+/* The main area takes focus only as a fallback (B1540) and from the skip
+   link (FR-704): no ring for a pointer, a ring for the keyboard. */
+.pharos-main:focus:not(:focus-visible) {
   outline: none;
+}
+.pharos-main:focus-visible {
+  outline: 2px solid var(--px-color-focus);
+  outline-offset: -2px;
 }
 /* The page keeps room for the bar, so it hides nothing. This ties the
    TV's `:root[data-device="tv"] .pharos-main` and wins by coming later. */
