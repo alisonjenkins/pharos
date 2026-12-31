@@ -150,6 +150,7 @@ pub async fn flush(api: &NativeApi, user: &str) -> Flushed {
                 play.position_ms,
                 play.finished,
                 play.at_ms,
+                play.record_id(),
             )
             .await
         }

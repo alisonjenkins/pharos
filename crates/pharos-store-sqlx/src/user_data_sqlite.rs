@@ -95,7 +95,7 @@ impl UserDataStore for SqliteStore {
         user: UserId,
         item: MediaId,
         play: pharos_core::OfflinePlay,
-    ) -> DomainResult<Option<UserItemData>> {
+    ) -> DomainResult<pharos_core::OfflineWrite> {
         let id_bytes = user.0.as_bytes().to_vec();
         let item_i64 = media_id_i64(item)?;
         let pos = if play.finished {
@@ -105,35 +105,90 @@ impl UserDataStore for SqliteStore {
         };
         let pos_i64 = i64::try_from(pos)
             .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
+        let record_id = crate::offline_record_id(play.record_id);
+        let mut tx = self.pool().begin().await.map_err(map_err)?;
+        // A record with an id is told from its retry by the ids this item
+        // accepted, the newest OFFLINE_RECORD_HISTORY of them, so a retry
+        // is refused even after another record wrote the row (ADR-0167).
+        // Taken first, in the same transaction as the write: a retry racing
+        // on another replica finds it taken.
+        if let Some(id) = record_id {
+            let taken = sqlx::query(
+                "INSERT INTO offline_record_history (user_id, item_id, record_id)
+                 VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            )
+            .bind(id_bytes.clone())
+            .bind(item_i64)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?
+            .rows_affected();
+            if taken == 0 {
+                tx.rollback().await.map_err(map_err)?;
+                return Ok(pharos_core::OfflineWrite::Repeat);
+            }
+        }
         // The inserted row is the play on its own: played and a count of 1
-        // when finished. On conflict those columns carry the increment.
+        // when finished. On conflict those columns carry the increment. A
+        // record without an id falls back to the moved-time guard.
         let row: Option<UserDataRow> = sqlx::query_as(
             "INSERT INTO user_data
                (user_id, item_id, played, play_count, last_played_position_ticks,
-                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
-             VALUES (?, ?, ?, ?, ?, 0, ?, NULL, NULL)
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index,
+                offline_record_id)
+             VALUES (?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?)
              ON CONFLICT(user_id, item_id) DO UPDATE SET
                played = MAX(user_data.played, excluded.played),
                play_count = user_data.play_count + excluded.play_count,
                last_played_position_ticks = excluded.last_played_position_ticks,
-               last_played_at = excluded.last_played_at
+               last_played_at = excluded.last_played_at,
+               offline_record_id = excluded.offline_record_id
              WHERE user_data.last_played_at < excluded.last_played_at
+               AND (excluded.offline_record_id IS NULL
+                    OR user_data.offline_record_id IS NOT excluded.offline_record_id)
                AND NOT (? = 1 AND user_data.played = 1
                         AND user_data.last_played_position_ticks = 0)
              RETURNING played, play_count, last_played_position_ticks, is_favorite,
                        last_played_at, audio_stream_index, subtitle_stream_index",
         )
-        .bind(id_bytes)
+        .bind(id_bytes.clone())
         .bind(item_i64)
         .bind(i64::from(play.finished))
         .bind(i64::from(play.finished))
         .bind(pos_i64)
         .bind(play.at)
-        .bind(i64::from(play.finished && play.at_moved))
-        .fetch_optional(self.pool())
+        .bind(record_id)
+        .bind(i64::from(
+            play.finished && play.at_moved && record_id.is_none(),
+        ))
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_err)?;
-        Ok(row.map(row_to_data))
+        let Some(row) = row else {
+            // Not newer: nothing stored, and the id is not kept as accepted.
+            tx.rollback().await.map_err(map_err)?;
+            return Ok(pharos_core::OfflineWrite::NotNewer);
+        };
+        if record_id.is_some() {
+            sqlx::query(
+                "DELETE FROM offline_record_history
+                 WHERE user_id = ? AND item_id = ? AND rowid NOT IN (
+                   SELECT rowid FROM offline_record_history
+                   WHERE user_id = ? AND item_id = ?
+                   ORDER BY rowid DESC LIMIT ?)",
+            )
+            .bind(id_bytes.clone())
+            .bind(item_i64)
+            .bind(id_bytes)
+            .bind(item_i64)
+            .bind(crate::OFFLINE_RECORD_HISTORY)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        }
+        tx.commit().await.map_err(map_err)?;
+        Ok(pharos_core::OfflineWrite::Stored(row_to_data(row)))
     }
 
     #[tracing::instrument(skip(self), fields(user.id = %user.0, media.id = %item))]
