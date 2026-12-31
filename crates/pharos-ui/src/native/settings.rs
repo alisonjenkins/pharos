@@ -92,7 +92,9 @@ impl Section {
 pub fn SettingsLayout(current: Section, children: Element) -> Element {
     rsx! {
         div { class: "pharos-settings",
-            nav { class: "pharos-settings-nav", aria_label: "Settings",
+            // Stays mounted across its pages: a link focused here is the
+            // last page's focus, which the page change moves (FR-704).
+            nav { class: "pharos-settings-nav", aria_label: "Settings", "data-page-nav": "true",
                 p { class: "pharos-settings-title", "Settings" }
                 ul {
                     for section in Section::listed() {
@@ -205,6 +207,12 @@ mod tests {
         assert!(current.contains("/ui/settings/playback"), "{html}");
         assert!(html.contains("page body"), "{html}");
         assert!(html.contains("aria-label=\"Settings\""), "{html}");
+        // FR-704: the sidebar stays mounted across its pages, so a link
+        // focused in it is marked as the last page's focus.
+        let nav = html.split("<nav").nth(1).unwrap_or("");
+        let nav_tag = nav.split('>').next().unwrap_or("");
+        let marker = format!("{}=\"true\"", super::super::page_focus::PAGE_NAV_ATTR);
+        assert!(nav_tag.contains(&marker), "{html}");
     }
 
     fn choices(selected: &str) -> String {

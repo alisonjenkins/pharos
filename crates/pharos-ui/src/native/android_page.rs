@@ -1213,7 +1213,7 @@ pub fn focus_page_start(main_id: &str) -> &'static str {
          }}",
         js_str(main_id),
         js_str(super::page_focus::RETAINED),
-        js_str(super::page_focus::RETAINED)
+        js_str(super::page_focus::SURVIVED)
     ));
     "asked"
 }
