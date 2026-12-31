@@ -157,9 +157,17 @@ fn literals_are_read_outside_comments() {
     );
 }
 
-/// The attribute names of the rsx element whose `{` opens at `open`:
-/// `name: value,` pairs up to its first child.
+/// The attribute names of the rsx element whose `{` opens at `open`.
 fn attributes(body: &str, open: usize) -> Vec<String> {
+    attribute_list(body, open)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The `name: value,` pairs of the rsx element whose `{` opens at `open`,
+/// up to its first child, each value as its source text.
+fn attribute_list(body: &str, open: usize) -> Vec<(String, String)> {
     let bytes = body.as_bytes();
     let mut i = open + 1;
     let mut names = Vec::new();
@@ -192,8 +200,9 @@ fn attributes(body: &str, open: usize) -> Vec<String> {
         if !after.starts_with(':') || after.starts_with("::") {
             break;
         }
-        names.push(rest[..name_len].trim_matches('"').to_owned());
+        let name = rest[..name_len].trim_matches('"').to_owned();
         i += skipped + name_len + (rest[name_len..].len() - after.len()) + 1;
+        let value_from = i;
         // Skip the value to the comma that ends it.
         let (mut depth, mut in_str) = (0i32, false);
         while i < bytes.len() {
@@ -216,13 +225,36 @@ fn attributes(body: &str, open: usize) -> Vec<String> {
                 }
                 depth -= 1;
             } else if c == b',' && depth == 0 {
-                i += 1;
                 break;
             }
             i += 1;
         }
+        names.push((name, body[value_from..i.min(body.len())].trim().to_owned()));
+        if bytes.get(i) == Some(&b',') {
+            i += 1;
+        }
     }
     names
+}
+
+/// Why `role`'s value (its source text) is wrong for a line of `kind`, or
+/// `None`: an error line says `alert`, a status line `status` or, when it
+/// can carry an error, `alert`. Every role the value can take is a string
+/// literal in it, so a role worked out elsewhere is refused too. A
+/// countdown's status line may be a `timer`, the live role for one.
+fn role_problem(kind: &str, value: &str) -> Option<String> {
+    let allowed: &[&str] = if kind == "error" {
+        &["alert"]
+    } else {
+        &["status", "alert", "timer"]
+    };
+    let said: Vec<&str> = value.split('"').skip(1).step_by(2).collect();
+    if said.is_empty() {
+        return Some(format!("role {value} is not a literal"));
+    }
+    said.iter()
+        .find(|r| !allowed.contains(r))
+        .map(|r| format!("role \"{r}\" (wants {})", allowed.join(" or ")))
 }
 
 /// What a class token marks: an error line or a status line.
@@ -293,15 +325,23 @@ fn every_error_and_status_line_has_a_role() {
                 _ => counted.1 += 1,
             }
             let open = body[..start].rfind('{').unwrap();
-            if !attributes(&body, open).iter().any(|a| a == "role") {
-                let line = body[..start].matches('\n').count() + 1;
-                missing.push(format!("{file}:{line} {token} ({kind} line)"));
+            let line = body[..start].matches('\n').count() + 1;
+            match attribute_list(&body, open)
+                .iter()
+                .find(|(name, _)| name == "role")
+            {
+                None => missing.push(format!("{file}:{line} {token} ({kind} line)")),
+                Some((_, value)) => {
+                    if let Some(why) = role_problem(kind, value) {
+                        missing.push(format!("{file}:{line} {token} ({kind} line): {why}"));
+                    }
+                }
             }
         }
     }
     assert!(
         missing.is_empty(),
-        "{} lines have no role (error lines need role=\"alert\", status lines role=\"status\"):\n{}",
+        "{} lines have no role or the wrong one (error lines need role=\"alert\", status lines role=\"status\"):\n{}",
         missing.len(),
         missing.join("\n")
     );
@@ -321,4 +361,24 @@ fn the_attribute_reader_stops_at_the_first_child() {
     assert_eq!(attributes(src, 4), ["class", "data-end"]);
     let src = r#"button { r#type: "button", onclick: move |_| f(a, b), "Go" }"#;
     assert_eq!(attributes(src, 7), ["type", "onclick"]);
+    let src = r#"p { class: "x", role: "alert", "{t}" }"#;
+    assert_eq!(
+        attribute_list(src, 2)[1],
+        ("role".to_owned(), "\"alert\"".to_owned())
+    );
+}
+
+#[test]
+fn a_role_must_be_the_one_its_line_needs() {
+    assert_eq!(role_problem("error", "\"alert\""), None);
+    assert_eq!(role_problem("status", "\"status\""), None);
+    assert_eq!(
+        role_problem("status", r#"if e { "alert" } else { "status" }"#),
+        None
+    );
+    assert!(role_problem("error", "\"presentation\"").is_some());
+    assert!(role_problem("error", "\"status\"").is_some());
+    assert!(role_problem("error", r#"if e { "alert" } else { "status" }"#).is_some());
+    assert!(role_problem("status", "\"none\"").is_some());
+    assert!(role_problem("status", "role_of(x)").is_some());
 }
