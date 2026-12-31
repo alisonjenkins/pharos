@@ -18,7 +18,7 @@ categories = ["rendering", "wasm"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-hayro = "0.9"
+hayro = "0.10"
 quire = { path = "../quire" }
 thiserror = "2"
 
