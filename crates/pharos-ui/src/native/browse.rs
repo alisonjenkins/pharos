@@ -4652,7 +4652,7 @@ mod tests {
                 if dom.wait_for_work().now_or_never().is_none() {
                     break;
                 }
-                dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+                dom.render_immediate(&mut dioxus::dioxus_vdom::NoOpMutations);
             }
         };
         let shown = Props(Rc::new(RefCell::new((1, "Films"))));
@@ -4669,7 +4669,7 @@ mod tests {
 
         *shown.0.borrow_mut() = (2, "Shows");
         dom.mark_dirty(ScopeId::APP);
-        dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        dom.render_immediate(&mut dioxus::dioxus_vdom::NoOpMutations);
         settle(&mut dom);
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains(r#"href="/ui/title/20""#), "{html}");

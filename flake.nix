@@ -68,17 +68,17 @@
 
 
         # `dx` must match the Dioxus version the workspace locks
-        # (0.8.0-alpha.3, ADR-0078); nixpkgs ships 0.7. Built with the pinned
+        # (0.8.0-alpha.4; the move to 0.8 is ADR-0078); nixpkgs ships 0.7. Built with the pinned
         # toolchain: dioxus-cli 0.8 needs rustc 1.93. Bump version and both
         # hashes together with the `dioxus` workspace dep.
         dioxusCli = (pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; }).buildRustPackage rec {
           pname = "dioxus-cli";
-          version = "0.8.0-alpha.3";
+          version = "0.8.0-alpha.4";
           src = pkgs.fetchCrate {
             inherit pname version;
-            hash = "sha256-n1Lk9eCjr1vGqvCDbrOmbU7TTvdcGdx/chRsj4Z3a+Q=";
+            hash = "sha256-r+FaJZZlgozckCJoCd5C5Vt95cKIYqTRXq2RGLFkTMw=";
           };
-          cargoHash = "sha256-nqGrW0Sf7DWdrSXSKcSl+FlO+1NY4uZA7G7G4AGItuw=";
+          cargoHash = "sha256-HDTXHWIjm/VmCLU+l9l+Q0TkjjT57ae1KoPUm+4LAgY=";
           buildFeatures = [ "no-downloads" "disable-telemetry" ];
           env.OPENSSL_NO_VENDOR = 1;
           # nixpkgs' cargoSetupHook otherwise sets AWS_LC_SYS_USE_SYSTEM, and
