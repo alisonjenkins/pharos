@@ -96,9 +96,24 @@ We will add `UserData.recordProgress(id, positionMs, finished, at)` (schema
   recorded for records with no identity (a retry passes as a newer play
   when a live write, a fast clock or the server's clock passing the
   device's time left the row older than the record between the sends).
-- An older-stamped live write that lands after a newer offline record also
-  undoes that record's place on its own, as it does a newer live stop from
-  another device today: live writes are last-writer-wins.
+- Live writes never undo a newer play either. A live progress report and a
+  stop are stamped with the server's now and written in one conditional
+  statement each (`record_playback_progress`, `record_playback_stop`): they
+  are applied unless the row holds a play more than `LIVE_WRITE_SKEW_SECS`
+  (5 s) newer than their stamp, which can only be a play stored after they
+  were taken (an offline place sent meanwhile, a later report). The
+  allowance is the clock skew between replicas: a replica whose clock runs
+  a little behind is not silenced, and inside those 5 s a stalled live
+  write can still undo a newer offline place, as before. A dropped report
+  counts `pharos_progress_writes_total{outcome="dropped_stale"}` and a
+  dropped stop `pharos_play_stop_total{outcome="skipped",
+  reason="newer_play"}`. A finished stop adds its play in the write, so a
+  play stored meanwhile is never lost to a stale read (the stop no longer
+  reads the row first; `store_error/user_data_read` is no longer counted).
+  A replica whose clock runs more than 5 s behind another's has its live
+  writes for a title dropped for as long as the other's latest write for
+  it is ahead of its own now; keeping replicas' clocks in step (NTP) is
+  assumed. Mark played still writes the row it read.
 - The minimum resume point and the played threshold stay the server's, so
   an offline play and a live one of the same length end the same way.
 - `last_played_at` now sometimes holds a device's time rather than the
