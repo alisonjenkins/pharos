@@ -491,7 +491,18 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
             ));
             return Ok(());
         }
-        if !focus::request(env)? {
+        // Foreground before focus, as `session::transport_with` does; the
+        // refused arm's PAUSED state leaves the foreground again, and a
+        // failing focus request or start gives it back too.
+        crate::foreground::sync(env, STATE_PLAYING);
+        let focused = match focus::request(env) {
+            Ok(focused) => focused,
+            Err(e) => {
+                crate::session::release_failed_start(env, &player, "player onPrepared");
+                return Err(e);
+            }
+        };
+        if !focused {
             set_playback_state(env, session.as_obj(), STATE_PAUSED, at)?;
             log(&format!(
                 "player onPrepared id={}: audio focus refused, paused",
@@ -499,13 +510,18 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
             ));
             return Ok(());
         }
-        env.call_method(
-            player.as_obj(),
-            jni::jni_str!("start"),
-            jni::jni_sig!("()V"),
-            &[],
-        )
-        .map_err(jerr("start"))?;
+        if let Err(e) = env
+            .call_method(
+                player.as_obj(),
+                jni::jni_str!("start"),
+                jni::jni_sig!("()V"),
+                &[],
+            )
+            .map_err(jerr("start"))
+        {
+            crate::session::release_failed_start(env, &player, "player onPrepared");
+            return Err(e);
+        }
         if let Some(st) = state_lock()?.as_mut() {
             st.started = true;
         }

@@ -226,10 +226,70 @@ pub(crate) fn transport_with(env: &mut Env, method: &str, state: i32, explicit: 
     }
     let started = st.started;
     drop(guard);
-    if method == "start" && !focus::request(env)? {
-        log("start: audio focus refused, not started");
-        return Ok(());
+    if method != "start" {
+        return call_transport(env, method, state, started, &session, &player);
     }
+    // Android 15 (targetSdk 35+) refuses audio focus to an app that is
+    // neither on top nor in a foreground service, and a car or notification
+    // press arrives as neither: go foreground first.
+    foreground::sync(env, STATE_PLAYING);
+    let played = match focus::request(env) {
+        Ok(true) => call_transport(env, method, state, started, &session, &player).map(|()| true),
+        Ok(false) => {
+            log("start: audio focus refused, not started");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    };
+    // Nothing is playing unless the start went through, so the service must
+    // not stay in the foreground it took above, whether focus was refused or
+    // the focus request or the player's start failed.
+    if !matches!(played, Ok(true)) {
+        release_failed_start(env, &player, "start");
+    }
+    played.map(|_| ())
+}
+
+/// Takes back the foreground a start promised `player` before it failed.
+///
+/// A Java exception the failure left pending is cleared and logged first:
+/// no further JNI call is safe while one is pending, and the foreground
+/// change below is several. The decision and the change are made under the
+/// state lock, so a newer play cannot set its player in between and have
+/// its foreground taken away: paused while `player` is still the current
+/// one, stopped if a stop took it away and nothing replaced it, and left
+/// alone when a newer play owns the foreground.
+pub(crate) fn release_failed_start(env: &mut Env, player: &GlobalRef, what: &str) {
+    let exception = crate::take_exception(env);
+    if !exception.is_empty() {
+        log(&format!("{what}: failed{exception}"));
+    }
+    let Ok(guard) = state_lock() else {
+        foreground::sync(env, STATE_PAUSED);
+        return;
+    };
+    let now = match guard.as_ref().and_then(|st| st.player.as_ref()) {
+        None => Some(STATE_STOPPED),
+        Some(now) => match env.is_same_object(now.as_obj(), player.as_obj()) {
+            Ok(false) => None,
+            Ok(true) | Err(_) => Some(STATE_PAUSED),
+        },
+    };
+    if let Some(now) = now {
+        foreground::sync(env, now);
+    }
+    drop(guard);
+}
+
+/// Calls `method` on a prepared `player` and publishes the new state.
+fn call_transport(
+    env: &mut Env,
+    method: &str,
+    state: i32,
+    started: bool,
+    session: &GlobalRef,
+    player: &GlobalRef,
+) -> R<()> {
     if player_call_valid(method, started) {
         env.call_method(
             player.as_obj(),
