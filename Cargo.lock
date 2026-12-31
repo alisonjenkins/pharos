@@ -8520,6 +8520,7 @@ dependencies = [
  "metrics-util 0.21.0",
  "notify",
  "pharos-core",
+ "pharos-scanner",
  "pharos-test-metrics",
  "pharos-transcode",
  "proptest",
