@@ -84,7 +84,7 @@ quick-xml = "0.42"
 # beyond ffmpeg is what rules out a PDF rasteriser (R11) and a rar reader
 # (R7). An epub IS a zip, so `zip` covers epub and cbz both.
 zip = { version = "9", default-features = false, features = ["deflate"] }
-sevenz-rust2 = { version = "0.25", default-features = false }
+sevenz-rust2 = { version = "0.30", default-features = false }
 # The integrity check inflates PDF FlateDecode streams itself: lopdf's own
 # decoder logs a corrupt stream and returns what it got, which hides damage.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
