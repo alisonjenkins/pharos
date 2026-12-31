@@ -491,6 +491,9 @@ pub extern "system" fn Java_com_alisonjenkins_pharos_auto_PharosPlayerListener_o
             ));
             return Ok(());
         }
+        // Foreground before focus, as `session::transport_with` does; the
+        // refused arm's PAUSED state leaves the foreground again.
+        crate::foreground::sync(env, STATE_PLAYING);
         if !focus::request(env)? {
             set_playback_state(env, session.as_obj(), STATE_PAUSED, at)?;
             log(&format!(

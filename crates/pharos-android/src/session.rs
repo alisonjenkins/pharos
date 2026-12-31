@@ -226,9 +226,16 @@ pub(crate) fn transport_with(env: &mut Env, method: &str, state: i32, explicit: 
     }
     let started = st.started;
     drop(guard);
-    if method == "start" && !focus::request(env)? {
-        log("start: audio focus refused, not started");
-        return Ok(());
+    if method == "start" {
+        // Android 15 (targetSdk 35+) refuses audio focus to an app that is
+        // neither on top nor in a foreground service, and a car or
+        // notification press arrives as neither: go foreground first.
+        foreground::sync(env, STATE_PLAYING);
+        if !focus::request(env)? {
+            foreground::sync(env, STATE_PAUSED);
+            log("start: audio focus refused, not started");
+            return Ok(());
+        }
     }
     if player_call_valid(method, started) {
         env.call_method(
