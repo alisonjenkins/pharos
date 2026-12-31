@@ -2226,10 +2226,22 @@ impl UserDataStore for AnyStore {
         user: UserId,
         item: MediaId,
         play: pharos_core::OfflinePlay,
-    ) -> DomainResult<Option<UserItemData>> {
+    ) -> DomainResult<pharos_core::OfflineWrite> {
         match self {
             AnyStore::Sqlite(s) => s.record_offline_play(user, item, play).await,
             AnyStore::Postgres(p) => p.record_offline_play(user, item, play).await,
+        }
+    }
+
+    async fn offline_record_accepted(
+        &self,
+        user: UserId,
+        item: MediaId,
+        record_id: u64,
+    ) -> DomainResult<bool> {
+        match self {
+            AnyStore::Sqlite(s) => s.offline_record_accepted(user, item, record_id).await,
+            AnyStore::Postgres(p) => p.offline_record_accepted(user, item, record_id).await,
         }
     }
 

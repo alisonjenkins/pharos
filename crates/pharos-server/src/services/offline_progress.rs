@@ -5,7 +5,8 @@
 //! by the older offline record (V1569).
 
 use pharos_core::{
-    DomainError, MediaItem, MediaKind, MediaStore, OfflinePlay, User, UserDataStore, UserItemData,
+    DomainError, MediaItem, MediaKind, MediaStore, OfflinePlay, OfflineWrite, User, UserDataStore,
+    UserItemData,
 };
 
 use crate::services::library::DetailError;
@@ -23,6 +24,9 @@ pub enum Verdict {
     Finished,
     /// The server holds a play as new or newer: nothing stored.
     Older,
+    /// The server already stored this very record (the same record id): a
+    /// retry whose first answer was lost. Nothing stored.
+    Repeat,
     /// Not finished and under the minimum resume point (ADR-0114): nothing
     /// stored, as a live stop there would store nothing.
     BelowMinimum,
@@ -35,10 +39,11 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    pub const ALL: [Verdict; 6] = [
+    pub const ALL: [Verdict; 7] = [
         Verdict::Kept,
         Verdict::Finished,
         Verdict::Older,
+        Verdict::Repeat,
         Verdict::BelowMinimum,
         Verdict::Refused,
         Verdict::StoreError,
@@ -49,6 +54,7 @@ impl Verdict {
             Verdict::Kept => "kept",
             Verdict::Finished => "finished",
             Verdict::Older => "older",
+            Verdict::Repeat => "repeat",
             Verdict::BelowMinimum => "below_minimum",
             Verdict::Refused => "refused",
             Verdict::StoreError => "store_error",
@@ -69,6 +75,9 @@ pub struct Record {
     pub finished: bool,
     /// When it was played, unix ms on the device's clock; 0 means now.
     pub at_ms: i64,
+    /// The device's id for the record, the same on every send of it; 0 when
+    /// it sent none (a client older than schema 62).
+    pub record_id: u64,
 }
 
 /// Why a record has no stored state to answer with.
@@ -98,9 +107,11 @@ pub fn moved_to_now(at_ms: i64, now_secs: i64) -> bool {
 /// newer-wins rule is tested without a store (V1569). The store applies the
 /// same comparison again in its write, so a play stored meanwhile wins.
 ///
-/// `at_moved` is [`moved_to_now`]: a finished record put at now, over a row
-/// that is already finished, may be the retry of one the server stored
-/// whose answer was lost, so it counts no second play (it is `Older`).
+/// `at_moved` is [`moved_to_now`]: a finished record without an id, put at
+/// now over a row that is already finished, may be the retry of one the
+/// server stored whose answer was lost, so it counts no second play (it is
+/// `Older`). A record with an id (`has_id`) is told from its retry by the id
+/// in the store's write instead, so a second watch counts.
 pub fn decide(
     data: UserItemData,
     position_ticks: u64,
@@ -108,11 +119,12 @@ pub fn decide(
     below_minimum: bool,
     at_secs: i64,
     at_moved: bool,
+    has_id: bool,
 ) -> (Verdict, Option<UserItemData>) {
     if data.last_played_at >= at_secs {
         return (Verdict::Older, None);
     }
-    if is_finished && at_moved && data.played && data.last_played_position_ticks == 0 {
+    if is_finished && at_moved && !has_id && data.played && data.last_played_position_ticks == 0 {
         return (Verdict::Older, None);
     }
     if !is_finished && below_minimum {
@@ -147,6 +159,7 @@ pub async fn record(
             user.id = %user.id.0,
             position_ms = record.position_ms,
             sent_at_ms = record.at_ms,
+            record_id = record.record_id,
             verdict = Verdict::Refused.label(),
             reason,
             "offline progress refused, nothing stored"
@@ -164,6 +177,7 @@ pub async fn record(
                 media.id = record.item,
                 user.id = %user.id.0,
                 sent_at_ms = record.at_ms,
+                record_id = record.record_id,
                 verdict = Verdict::StoreError.label(),
                 step = "access check",
                 "offline progress not stored"
@@ -211,7 +225,15 @@ pub async fn record(
         .get_user_data(user.id, record.item)
         .await
         .map_err(|e| store_error(record, user, "user data read", e))?;
-    let (mut verdict, next) = decide(held, position, is_finished, below, at_secs, at_moved);
+    let (mut verdict, next) = decide(
+        held,
+        position,
+        is_finished,
+        below,
+        at_secs,
+        at_moved,
+        record.record_id != 0,
+    );
     // The write compares again: another replica may have stored a newer
     // play since the read above, and that play wins (V1569).
     let mut lost_race = false;
@@ -222,6 +244,7 @@ pub async fn record(
                 finished: is_finished,
                 at: at_secs,
                 at_moved,
+                record_id: record.record_id,
             };
             match state
                 .stores
@@ -229,13 +252,32 @@ pub async fn record(
                 .await
                 .map_err(|e| store_error(record, user, "user data write", e))?
             {
-                Some(stored) => Some(stored),
-                None => {
+                OfflineWrite::Stored(stored) => Some(stored),
+                OfflineWrite::NotNewer => {
                     verdict = Verdict::Older;
                     lost_race = true;
                     None
                 }
+                OfflineWrite::Repeat => {
+                    verdict = Verdict::Repeat;
+                    lost_race = true;
+                    None
+                }
             }
+        }
+        // Not newer, with an id: a retry of an accepted record carries the
+        // same time, so the time alone would call it older. The store's
+        // accepted ids tell it, and nothing is written (CR #1638).
+        None if verdict == Verdict::Older && record.record_id != 0 => {
+            if state
+                .stores
+                .offline_record_accepted(user.id, record.item, record.record_id)
+                .await
+                .map_err(|e| store_error(record, user, "record id read", e))?
+            {
+                verdict = Verdict::Repeat;
+            }
+            None
         }
         None => None,
     };
@@ -259,6 +301,7 @@ pub async fn record(
         finished = is_finished,
         sent_at = at_secs,
         sent_at_ms = record.at_ms,
+        record_id = record.record_id,
         held_at = held.last_played_at,
         at_moved,
         lost_race,
@@ -277,6 +320,7 @@ fn store_error(record: Record, user: &User, step: &'static str, e: DomainError) 
         media.id = record.item,
         user.id = %user.id.0,
         sent_at_ms = record.at_ms,
+        record_id = record.record_id,
         verdict = Verdict::StoreError.label(),
         step,
         error = %e,
@@ -319,30 +363,41 @@ mod tests {
     }
 
     #[test]
+    fn a_second_watch_with_an_id_counts_and_its_retry_is_the_stores_to_refuse() {
+        let (_, first) = decide(held(100, 40 * S), 0, true, true, 1_000, true, true);
+        let first = first.expect("stored");
+        // Finished again, put at now over a finished row: with an id it is a
+        // new play (the store refuses a retry by the id it keeps).
+        let (verdict, next) = decide(first, 0, true, true, 1_005, true, true);
+        assert_eq!(verdict, Verdict::Finished);
+        assert_eq!(next.expect("stored").play_count, 2);
+    }
+
+    #[test]
     fn a_retried_finish_put_at_now_counts_one_play() {
         // A fast device clock: stored at server second 1000, the answer lost.
-        let (verdict, first) = decide(held(100, 40 * S), 0, true, true, 1_000, true);
+        let (verdict, first) = decide(held(100, 40 * S), 0, true, true, 1_000, true, false);
         assert_eq!(verdict, Verdict::Finished);
         let first = first.expect("stored");
         // The retry lands at 1005, after the 1000 it stored: not a second play.
-        let (verdict, next) = decide(first, 0, true, true, 1_005, true);
+        let (verdict, next) = decide(first, 0, true, true, 1_005, true, false);
         assert_eq!(verdict, Verdict::Older);
         assert!(next.is_none());
         // A dated record over a finished row is a play watched again.
         assert_eq!(
-            decide(first, 0, true, true, 1_005, false).0,
+            decide(first, 0, true, true, 1_005, false, false).0,
             Verdict::Finished
         );
         // A place that is not finished is the same on every retry.
         assert_eq!(
-            decide(first, 600 * S, false, false, 1_005, true).0,
+            decide(first, 600 * S, false, false, 1_005, true, false).0,
             Verdict::Kept
         );
     }
 
     #[test]
     fn a_newer_record_moves_the_resume_point() {
-        let (verdict, next) = decide(held(100, 5 * S), 600 * S, false, false, 200, false);
+        let (verdict, next) = decide(held(100, 5 * S), 600 * S, false, false, 200, false, false);
         assert_eq!(verdict, Verdict::Kept);
         let next = next.expect("stored");
         assert_eq!(next.last_played_position_ticks, 600 * S);
@@ -353,12 +408,12 @@ mod tests {
     #[test]
     fn an_older_record_never_undoes_a_later_play() {
         // Watched online at 300 after the flight's record at 200 (V1569).
-        let (verdict, next) = decide(held(300, 900 * S), 600 * S, false, false, 200, false);
+        let (verdict, next) = decide(held(300, 900 * S), 600 * S, false, false, 200, false, false);
         assert_eq!(verdict, Verdict::Older);
         assert!(next.is_none());
         // The same second counts as held: the server's play stands.
         assert_eq!(
-            decide(held(200, 0), 600 * S, true, false, 200, false).0,
+            decide(held(200, 0), 600 * S, true, false, 200, false, false).0,
             Verdict::Older
         );
     }
@@ -367,7 +422,7 @@ mod tests {
     fn a_finished_record_marks_played_and_clears_the_point() {
         let mut was = held(100, 40 * S);
         was.play_count = 2;
-        let (verdict, next) = decide(was, 0, true, true, 200, false);
+        let (verdict, next) = decide(was, 0, true, true, 200, false, false);
         assert_eq!(verdict, Verdict::Finished);
         let next = next.expect("stored");
         assert!(next.played);
@@ -377,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_peek_under_the_minimum_stores_nothing() {
-        let (verdict, next) = decide(held(100, 900 * S), 20 * S, false, true, 200, false);
+        let (verdict, next) = decide(held(100, 900 * S), 20 * S, false, true, 200, false, false);
         assert_eq!(verdict, Verdict::BelowMinimum);
         assert!(next.is_none());
     }

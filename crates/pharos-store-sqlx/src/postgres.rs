@@ -4803,6 +4803,36 @@ impl TokenStore for PostgresStore {
     }
 }
 
+/// Namespace (`classid`) of the per user and item advisory lock an offline
+/// play's write holds (`"OFFL"`): two-int advisory locks are their own lock
+/// space, and this class differs from every other one this store takes
+/// (`bg_lock`'s `"SYNC"`, and the high word of its single-key lock).
+const OFFLINE_LOCK_CLASS: i32 = 0x4F46_464C;
+
+/// Stable 32-bit FNV-1a of a user and item, the offline lock's `objid`. A
+/// collision only makes two items' offline writes take turns.
+fn offline_lock_objid(user: &[u8], item: i64) -> i32 {
+    offline_hash(user, item)
+}
+
+/// The `(classid, objid)` of the advisory lock an offline play's write for
+/// `user` and `item` holds, for a test that holds it from another
+/// connection to show the write waits for it.
+#[doc(hidden)]
+pub fn offline_play_lock(user: UserId, item: MediaId) -> DomainResult<(i32, i32)> {
+    let item = media_id_i64(item)?;
+    Ok((OFFLINE_LOCK_CLASS, offline_hash(user.0.as_bytes(), item)))
+}
+
+fn offline_hash(user: &[u8], item: i64) -> i32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in user.iter().chain(item.to_le_bytes().iter()) {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    i32::from_ne_bytes(hash.to_ne_bytes())
+}
+
 impl UserDataStore for PostgresStore {
     #[tracing::instrument(skip(self), fields(user.id = %user.0, media.id = %item))]
     async fn get_user_data(&self, user: UserId, item: MediaId) -> DomainResult<UserItemData> {
@@ -4872,7 +4902,7 @@ impl UserDataStore for PostgresStore {
         user: UserId,
         item: MediaId,
         play: pharos_core::OfflinePlay,
-    ) -> DomainResult<Option<UserItemData>> {
+    ) -> DomainResult<pharos_core::OfflineWrite> {
         let id_bytes = user.0.as_bytes().to_vec();
         let item_i64 = media_id_i64(item)?;
         let pos = if play.finished {
@@ -4883,34 +4913,119 @@ impl UserDataStore for PostgresStore {
         let pos_i64 = i64::try_from(pos)
             .map_err(|e| DomainError::Backend(format!("position overflow: {e}")))?;
         let finished = i32::from(play.finished);
+        let record_id = crate::offline_record_id(play.record_id);
+        let backend = |e: sqlx::Error| DomainError::Backend(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // One write per user and item at a time, held to the commit: the
+        // history's `seq` is then taken in the order the records are
+        // accepted, so the prune below keeps the newest 32 accepted ids
+        // (CR #1638). Any replica takes the same lock.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(OFFLINE_LOCK_CLASS)
+            .bind(offline_lock_objid(&id_bytes, item_i64))
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        // A record with an id is told from its retry by the ids this item
+        // accepted, the newest OFFLINE_RECORD_HISTORY of them, so a retry
+        // is refused even after another record wrote the row (ADR-0167).
+        // Taken first, in the same transaction as the write: a retry racing
+        // on another replica waits on the key, then finds it taken.
+        if let Some(id) = record_id {
+            let taken = sqlx::query(
+                "INSERT INTO offline_record_history (user_id, item_id, record_id)
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(id_bytes.clone())
+            .bind(item_i64)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?
+            .rows_affected();
+            if taken == 0 {
+                tx.rollback().await.map_err(backend)?;
+                return Ok(pharos_core::OfflineWrite::Repeat);
+            }
+        }
         // The inserted row is the play on its own: played and a count of 1
-        // when finished. On conflict those columns carry the increment.
+        // when finished. On conflict those columns carry the increment. A
+        // record without an id falls back to the moved-time guard.
         let row: Option<PgUserDataRow> = sqlx::query_as(
             "INSERT INTO user_data
                (user_id, item_id, played, play_count, last_played_position_ticks,
-                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index)
-             VALUES ($1, $2, $3, $3, $4, 0, $5, NULL, NULL)
+                is_favorite, last_played_at, audio_stream_index, subtitle_stream_index,
+                offline_record_id)
+             VALUES ($1, $2, $3, $3, $4, 0, $5, NULL, NULL, $7)
              ON CONFLICT (user_id, item_id) DO UPDATE SET
                played = GREATEST(user_data.played, EXCLUDED.played),
                play_count = user_data.play_count + EXCLUDED.play_count,
                last_played_position_ticks = EXCLUDED.last_played_position_ticks,
-               last_played_at = EXCLUDED.last_played_at
+               last_played_at = EXCLUDED.last_played_at,
+               offline_record_id = EXCLUDED.offline_record_id
              WHERE user_data.last_played_at < EXCLUDED.last_played_at
+               AND (EXCLUDED.offline_record_id IS NULL
+                    OR user_data.offline_record_id IS DISTINCT FROM EXCLUDED.offline_record_id)
                AND NOT ($6 AND user_data.played = 1
                         AND user_data.last_played_position_ticks = 0)
              RETURNING played, play_count, last_played_position_ticks, is_favorite,
                        last_played_at, audio_stream_index, subtitle_stream_index",
         )
-        .bind(id_bytes)
+        .bind(id_bytes.clone())
         .bind(item_i64)
         .bind(finished)
         .bind(pos_i64)
         .bind(play.at)
-        .bind(play.finished && play.at_moved)
+        .bind(play.finished && play.at_moved && record_id.is_none())
+        .bind(record_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(row) = row else {
+            // Not newer: nothing stored, and the id is not kept as accepted.
+            tx.rollback().await.map_err(backend)?;
+            return Ok(pharos_core::OfflineWrite::NotNewer);
+        };
+        if record_id.is_some() {
+            sqlx::query(
+                "DELETE FROM offline_record_history
+                 WHERE user_id = $1 AND item_id = $2 AND seq NOT IN (
+                   SELECT seq FROM offline_record_history
+                   WHERE user_id = $1 AND item_id = $2
+                   ORDER BY seq DESC LIMIT $3)",
+            )
+            .bind(id_bytes)
+            .bind(item_i64)
+            .bind(crate::OFFLINE_RECORD_HISTORY)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)?;
+        Ok(pharos_core::OfflineWrite::Stored(row_to_user_data(row)))
+    }
+
+    #[tracing::instrument(skip(self), fields(user.id = %user.0, media.id = %item))]
+    async fn offline_record_accepted(
+        &self,
+        user: UserId,
+        item: MediaId,
+        record_id: u64,
+    ) -> DomainResult<bool> {
+        let Some(id) = crate::offline_record_id(record_id) else {
+            return Ok(false);
+        };
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM offline_record_history
+             WHERE user_id = $1 AND item_id = $2 AND record_id = $3",
+        )
+        .bind(user.0.as_bytes().to_vec())
+        .bind(media_id_i64(item)?)
+        .bind(id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DomainError::Backend(e.to_string()))?;
-        Ok(row.map(row_to_user_data))
+        Ok(found.is_some())
     }
 
     #[tracing::instrument(skip(self), fields(user.id = %user.0, media.id = %item))]

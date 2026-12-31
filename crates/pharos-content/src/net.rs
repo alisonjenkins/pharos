@@ -316,15 +316,16 @@ impl NativeCatalogue {
         position_ms: u64,
         finished: bool,
         at_ms: i64,
+        record_id: u64,
     ) -> Result<Verdict, ClientError> {
         if self.closed.get() {
             return Err(ClientError::Rpc(capnp::Error::disconnected(
                 "connection closed".into(),
             )));
         }
-        let call = self
-            .api
-            .record_progress(&self.info, id, position_ms, finished, at_ms);
+        let call =
+            self.api
+                .record_progress(&self.info, id, position_ms, finished, at_ms, record_id);
         tokio::select! {
             r = call => r,
             () = tokio::time::sleep(tv_auth::CALL_TIMEOUT) => Err(ClientError::Rpc(

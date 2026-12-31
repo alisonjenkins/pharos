@@ -61,6 +61,7 @@ async fn send(
     position_ms: u64,
     finished: bool,
     at_ms: i64,
+    record_id: u64,
 ) -> Result<(ProgressVerdict, bool, u64), String> {
     let user_data = session.user_data_request().send().pipeline.get_user_data();
     let mut req = user_data.record_progress_request();
@@ -75,6 +76,7 @@ async fn send(
     req.get().set_position_ms(position_ms);
     req.get().set_finished(finished);
     req.get().set_at(at_ms);
+    req.get().set_record_id(record_id);
     let reply = req.send().promise.await.expect("recordProgress");
     match reply.get().unwrap().get_result().unwrap().which().unwrap() {
         recorded_progress_result::Recorded(r) => {
@@ -130,23 +132,23 @@ async fn the_newer_play_wins() {
             let film = WireId::Real(FILM);
             // Played offline an hour ago, 40 minutes in.
             assert_eq!(
-                send(&session, film, 2_400_000, false, hour_ago).await,
+                send(&session, film, 2_400_000, false, hour_ago, 0).await,
                 Ok((ProgressVerdict::Kept, false, 2_400_000))
             );
             // A record from before that (another download, flushed late)
             // does not undo it.
             assert_eq!(
-                send(&session, film, 600_000, false, two_hours_ago).await,
+                send(&session, film, 600_000, false, two_hours_ago, 0).await,
                 Ok((ProgressVerdict::Older, false, 2_400_000))
             );
             // A peek under the minimum resume point stores nothing.
             assert_eq!(
-                send(&session, film, 10_000, false, now - 1_000).await,
+                send(&session, film, 10_000, false, now - 1_000, 0).await,
                 Ok((ProgressVerdict::BelowMinimum, false, 2_400_000))
             );
             // Finished on the device: watched, resume point cleared.
             assert_eq!(
-                send(&session, film, 0, true, now - 500).await,
+                send(&session, film, 0, true, now - 500, 0).await,
                 Ok((ProgressVerdict::Finished, true, 0))
             );
         })
@@ -182,6 +184,164 @@ async fn the_newer_play_wins() {
     );
 }
 
+/// Schema 62: a record carries its id on every send, and the row keeps the
+/// id of the record that wrote it. A finished record from a device whose
+/// clock runs ahead is put at the server's now, so its retry (the answer
+/// lost) lands at a later now: time alone cannot tell it from a new play,
+/// the id does. The retry counts no second play and is answered and
+/// counted `repeat`, with the id in the log line.
+/// Disarm check: with the `offline_record_id` comparison removed from the
+/// upsert's WHERE, the retry is stored and the play count is 2.
+#[actix_web::test]
+async fn a_retried_record_is_stored_once() {
+    let fx = crate::common::seed_rich_with(|state| state.with_min_resume(2, 60)).await;
+    seed(&fx).await;
+    let logs = Captured::default();
+    let _log = tracing::subscriber::set_default(subscriber(&logs));
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    const ID: u64 = 0xfeed_beef_0000_0001;
+    let ahead = now_ms() + 86_400_000;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let client = connect(&fx);
+            let session = session_for(&client, &fx.user_token).await;
+            let film = WireId::Real(FILM);
+            assert_eq!(
+                send(&session, film, 0, true, ahead, ID).await,
+                Ok((ProgressVerdict::Finished, true, 0))
+            );
+            // Into the server's next second, so the retry's now is later.
+            let second = now_ms() / 1000;
+            while now_ms() / 1000 == second {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                send(&session, film, 0, true, ahead, ID).await,
+                Ok((ProgressVerdict::Repeat, true, 0))
+            );
+        })
+        .await;
+    let held = fx
+        .state
+        .stores
+        .get_user_data(fx.user_id, FILM)
+        .await
+        .unwrap();
+    assert_eq!(held.play_count, 1, "the retry counted a second play");
+    let outcome = |o| {
+        counter(
+            &snapshotter,
+            "pharos_offline_progress_total",
+            &[("outcome", o)],
+        )
+    };
+    assert_eq!(outcome("finished"), 1);
+    assert_eq!(outcome("repeat"), 1);
+    let text = logs.text();
+    // On the repeat's own line: the first send's line names the id too.
+    assert!(
+        text.lines()
+            .any(|line| line.contains("verdict=\"repeat\"")
+                && line.contains(&format!("record_id={ID}"))),
+        "{text}"
+    );
+}
+
+/// CR #1638: a dated record's retry carries the same time as the row it
+/// wrote, and is answered `repeat`, not `older`; a record with another id
+/// at an older time is still `older`. And a lost-answer retry from one
+/// device after another device's record wrote the row is still a repeat:
+/// the store keeps the item's accepted ids, not only the last one.
+/// Disarm check: with the `offline_record_accepted` arm removed from
+/// `offline_progress::record`, the dated retry is answered `older`; with
+/// the history check off in the
+/// sqlite store, it is answered `older` too (both verified red).
+#[actix_web::test]
+async fn a_retry_is_a_repeat_whatever_wrote_the_row_since() {
+    let fx = crate::common::seed_rich_with(|state| state.with_min_resume(2, 60)).await;
+    seed(&fx).await;
+    let logs = Captured::default();
+    let _log = tracing::subscriber::set_default(subscriber(&logs));
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = pharos_test_metrics::snapshotter(&recorder);
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    const DATED: u64 = 0xfeed_beef_0000_0011;
+    const OTHER: u64 = 0xfeed_beef_0000_0012;
+    const A: u64 = 0xfeed_beef_0000_0021;
+    const B: u64 = 0xfeed_beef_0000_0022;
+    let ahead = now_ms() + 86_400_000;
+    let next_second = || async {
+        let second = now_ms() / 1000;
+        while now_ms() / 1000 == second {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let client = connect(&fx);
+            let session = session_for(&client, &fx.user_token).await;
+            let film = WireId::Real(FILM);
+            let dated = now_ms() - 600_000;
+            assert_eq!(
+                send(&session, film, 600_000, false, dated, DATED).await,
+                Ok((ProgressVerdict::Kept, false, 600_000))
+            );
+            assert_eq!(
+                send(&session, film, 600_000, false, dated, DATED).await,
+                Ok((ProgressVerdict::Repeat, false, 600_000)),
+                "the dated retry"
+            );
+            assert_eq!(
+                send(&session, film, 300_000, false, dated - 60_000, OTHER).await,
+                Ok((ProgressVerdict::Older, false, 600_000))
+            );
+            // Two devices whose clocks run ahead, each put at the server's now.
+            assert_eq!(
+                send(&session, film, 0, true, ahead, A).await,
+                Ok((ProgressVerdict::Finished, true, 0))
+            );
+            next_second().await;
+            assert_eq!(
+                send(&session, film, 0, true, ahead, B).await,
+                Ok((ProgressVerdict::Finished, true, 0))
+            );
+            next_second().await;
+            assert_eq!(
+                send(&session, film, 0, true, ahead, A).await,
+                Ok((ProgressVerdict::Repeat, true, 0)),
+                "device A's retry after B wrote the row"
+            );
+        })
+        .await;
+    let held = fx
+        .state
+        .stores
+        .get_user_data(fx.user_id, FILM)
+        .await
+        .unwrap();
+    assert_eq!(held.play_count, 2, "a retry counted a play");
+    let outcome = |o| {
+        counter(
+            &snapshotter,
+            "pharos_offline_progress_total",
+            &[("outcome", o)],
+        )
+    };
+    assert_eq!(outcome("repeat"), 2);
+    assert_eq!(outcome("older"), 1);
+    let text = logs.text();
+    // Each repeat on its own line with its id, not the first sends' lines.
+    for id in [DATED, A] {
+        assert!(
+            text.lines().any(|line| line.contains("verdict=\"repeat\"")
+                && line.contains(&format!("record_id={id}"))),
+            "no repeat line for {id}: {text}"
+        );
+    }
+}
+
 /// V1570: an item that is gone, a book and a folder are refused for good,
 /// store nothing, and count as refused with the reason in the log.
 /// Disarm check: with the book check removed from `offline_progress::record`,
@@ -201,15 +361,15 @@ async fn a_refused_record_stores_nothing() {
             let client = connect(&fx);
             let session = session_for(&client, &fx.user_token).await;
             assert_eq!(
-                send(&session, WireId::Real(GONE), 2_400_000, false, at).await,
+                send(&session, WireId::Real(GONE), 2_400_000, false, at, 31).await,
                 Err("notFound".to_owned())
             );
             assert_eq!(
-                send(&session, WireId::Real(BOOK), 2_400_000, false, at).await,
+                send(&session, WireId::Real(BOOK), 2_400_000, false, at, 32).await,
                 Err("invalid: id".to_owned())
             );
             assert_eq!(
-                send(&session, WireId::Synth(9), 2_400_000, false, at).await,
+                send(&session, WireId::Synth(9), 2_400_000, false, at, 33).await,
                 Err("notFound".to_owned())
             );
         })
@@ -232,6 +392,13 @@ async fn a_refused_record_stores_nothing() {
     let text = logs.text();
     assert!(
         text.contains("offline progress refused") && text.contains("reason=\"book\""),
+        "{text}"
+    );
+    // Every refusal names the record (V1571), the folder one too.
+    assert!(
+        ["record_id=31", "record_id=32", "record_id=33"]
+            .iter()
+            .all(|id| text.contains(id)),
         "{text}"
     );
 }

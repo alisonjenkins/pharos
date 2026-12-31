@@ -1572,7 +1572,9 @@ where
         finished,
         at,
         at_moved: false,
+        record_id: 0,
     };
+    use pharos_core::OfflineWrite::{NotNewer, Repeat, Stored};
     let first = UserDataStore::record_offline_play(
         &store,
         uid,
@@ -1586,7 +1588,7 @@ where
         last_played_at: 1_700_000_200,
         ..Default::default()
     };
-    assert_eq!(first, Some(first_row), "no row yet: the play is the row");
+    assert_eq!(first, Stored(first_row), "no row yet: the play is the row");
     let held = UserItemData {
         play_count: 2,
         last_played_position_ticks: 8_000,
@@ -1604,7 +1606,7 @@ where
                 .await
                 .unwrap();
         assert_eq!(
-            older, None,
+            older, NotNewer,
             "a play at {at} is not newer than the stored one"
         );
     }
@@ -1627,7 +1629,7 @@ where
         last_played_at: 1_700_000_700,
         ..held
     };
-    assert_eq!(kept, Some(kept_row));
+    assert_eq!(kept, Stored(kept_row));
     let done = UserDataStore::record_offline_play(
         &store,
         uid,
@@ -1643,7 +1645,7 @@ where
         last_played_at: 1_700_000_800,
         ..held
     };
-    assert_eq!(done, Some(done_row));
+    assert_eq!(done, Stored(done_row));
     // CR review 15: a finished record put at the server's now, retried on
     // another replica after the first write, is not written over the
     // finished row it left: the play counts once, and the guard is in the
@@ -1660,7 +1662,7 @@ where
     )
     .await
     .unwrap();
-    assert_eq!(retried, None, "a moved retry counted a second play");
+    assert_eq!(retried, NotNewer, "a moved retry counted a second play");
     let watched_again = UserDataStore::record_offline_play(
         &store,
         uid,
@@ -1674,7 +1676,7 @@ where
         last_played_at: 1_700_000_806,
         ..done_row
     };
-    assert_eq!(watched_again, Some(watched_again_row));
+    assert_eq!(watched_again, Stored(watched_again_row));
     UserDataStore::set_user_data(&store, uid, offline_id, done_row)
         .await
         .unwrap();
@@ -1683,6 +1685,115 @@ where
             .await
             .unwrap(),
         done_row
+    );
+
+    // A record with an id (schema 62) is told from its retry by the id the
+    // row keeps, whatever time the retry carries: a finished one put at now
+    // over a finished row is a new play, and its retry, on any replica and at
+    // any later time, is refused as a repeat. Each id is the row's until
+    // another record writes it; the full 64 bits round-trip.
+    let with_id = |position_ticks, finished, at, record_id| pharos_core::OfflinePlay {
+        at_moved: true,
+        record_id,
+        ..offline(position_ticks, finished, at)
+    };
+    let again = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(0, true, 1_700_000_900, 77),
+    )
+    .await
+    .unwrap();
+    let again_row = UserItemData {
+        play_count: 4,
+        last_played_at: 1_700_000_900,
+        ..done_row
+    };
+    assert_eq!(again, Stored(again_row), "a second watch with an id counts");
+    for at in [1_700_000_900, 1_700_000_905] {
+        let retry =
+            UserDataStore::record_offline_play(&store, uid, offline_id, with_id(0, true, at, 77))
+                .await
+                .unwrap();
+        assert_eq!(retry, Repeat, "the retry at {at} counted a second play");
+    }
+    for record_id in [78, u64::MAX] {
+        let next = UserDataStore::record_offline_play(
+            &store,
+            uid,
+            offline_id,
+            with_id(
+                4_000,
+                false,
+                1_700_000_910 + i64::from(record_id == u64::MAX),
+                record_id,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(next, Stored(_)), "record {record_id}: {next:?}");
+    }
+    let retry = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(4_000, false, 1_700_000_990, u64::MAX),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry, Repeat, "the full 64 bits are kept");
+    // CR #1638: the item keeps every accepted id, the newest 32, not only
+    // the row's last: 77's retry after 78 and u64::MAX wrote the row is
+    // still a repeat. Past 32 later ids it is forgotten.
+    let retry = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(0, true, 1_700_000_995, 77),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retry, Repeat,
+        "77's retry after other records wrote the row"
+    );
+    for n in 0..32 {
+        let at = 1_700_001_000 + n;
+        let next = UserDataStore::record_offline_play(
+            &store,
+            uid,
+            offline_id,
+            with_id(4_000, false, at, 1_000 + u64::try_from(n).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(next, Stored(_)), "record {n}: {next:?}");
+    }
+    let forgotten = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(4_000, false, 1_700_001_100, 77),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(forgotten, Stored(_)), "77 is past the history");
+    let older = UserDataStore::record_offline_play(
+        &store,
+        uid,
+        offline_id,
+        with_id(4_000, false, 1_700_000_100, 79),
+    )
+    .await
+    .unwrap();
+    assert_eq!(older, NotNewer);
+    assert_eq!(
+        UserDataStore::get_user_data(&store, uid, offline_id)
+            .await
+            .unwrap()
+            .play_count,
+        4
     );
 
     // Folding a copy's row into its item keeps the furthest state of the
@@ -5757,6 +5868,223 @@ async fn postgres_a_conditional_note_edit_never_overwrites_a_later_one() {
         .await
         .expect("connect postgres");
     run_a_conditional_note_edit_never_overwrites_a_later_one(p).await;
+}
+
+/// CR #1638 (ADR-0167): offline plays of one item racing on several
+/// connections are accepted one at a time, so the item's history keeps the
+/// newest 32 accepted ids: each accepted play is newer than the one before
+/// it, so those are the 32 latest-dated of the plays stored, and every one
+/// of them is still a repeat. The read-only check agrees, and writes
+/// nothing.
+async fn run_racing_offline_plays_keep_the_newest_accepted_ids<S>(store: S)
+where
+    S: pharos_core::MediaStore + pharos_core::UserStore + UserDataStore,
+{
+    use pharos_core::OfflineWrite::{Repeat, Stored};
+    let rec = user_record("racing offline");
+    let uid = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let item: MediaId = 8_901;
+    MediaStore::put(&store, media_item(item, "Racing Item"))
+        .await
+        .unwrap();
+    let play = |at: i64, record_id: u64| pharos_core::OfflinePlay {
+        position_ticks: 1_000,
+        finished: false,
+        at,
+        at_moved: false,
+        record_id,
+    };
+    let mut stored: Vec<(i64, u64)> = Vec::new();
+    // Most of the history first, then waves that race across the bound.
+    for n in 0..28_i64 {
+        let id = 1 + u64::try_from(n).unwrap();
+        let w = store
+            .record_offline_play(uid, item, play(1_700_000_000 + n, id))
+            .await
+            .unwrap();
+        assert!(matches!(w, Stored(_)), "{w:?}");
+        stored.push((1_700_000_000 + n, id));
+    }
+    for wave in 0..4_i64 {
+        // Launched out of date order, so the order the plays reach the
+        // store is not the order they can be accepted in.
+        let plays: Vec<(i64, u64)> = [5_i64, 0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10]
+            .into_iter()
+            .map(|n| {
+                let at = 1_700_001_000 + wave * 100 + n;
+                (at, 1_000 + u64::try_from(wave * 100 + n).unwrap())
+            })
+            .collect();
+        let answers = futures_util::future::join_all(
+            plays
+                .iter()
+                .map(|&(at, id)| store.record_offline_play(uid, item, play(at, id))),
+        )
+        .await;
+        for (&(at, id), answer) in plays.iter().zip(answers) {
+            if matches!(answer.unwrap(), Stored(_)) {
+                stored.push((at, id));
+            }
+        }
+    }
+    stored.sort_unstable();
+    assert!(stored.len() > 32, "only {} stored", stored.len());
+    let newest = &stored[stored.len() - 32..];
+    for &(_, id) in newest {
+        assert!(
+            store.offline_record_accepted(uid, item, id).await.unwrap(),
+            "{id} is among the newest 32 accepted"
+        );
+    }
+    let before = UserDataStore::get_user_data(&store, uid, item)
+        .await
+        .unwrap();
+    for &(_, id) in newest {
+        let again = store
+            .record_offline_play(uid, item, play(1_800_000_000, id))
+            .await
+            .unwrap();
+        assert_eq!(again, Repeat, "{id}'s retry");
+    }
+    let (_, oldest) = stored[stored.len() - 33];
+    assert!(!store
+        .offline_record_accepted(uid, item, oldest)
+        .await
+        .unwrap());
+    assert!(!store.offline_record_accepted(uid, item, 0).await.unwrap());
+    assert_eq!(
+        UserDataStore::get_user_data(&store, uid, item)
+            .await
+            .unwrap(),
+        before,
+        "a check or a repeat wrote"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_racing_offline_plays_keep_the_newest_accepted_ids() {
+    let s = pharos_store_sqlx::sqlite::SqliteStore::connect("sqlite::memory:")
+        .await
+        .expect("connect in-memory sqlite");
+    run_racing_offline_plays_keep_the_newest_accepted_ids(s).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_racing_offline_plays_keep_the_newest_accepted_ids() {
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_racing_offline_plays_keep_the_newest_accepted_ids: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "racing_offline").await;
+    let p = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    run_racing_offline_plays_keep_the_newest_accepted_ids(p).await;
+}
+
+/// CR #1638 (ADR-0167): an offline play's write on postgres waits for the
+/// user and item's advisory lock, so another replica's write in flight
+/// (here a transaction holding the lock) is accepted, and its history id
+/// taken, before this one takes its own. Then, past a prune, an id among
+/// the newest 32 accepted is still a repeat.
+/// Disarm check: with the lock removed from `record_offline_play`, the
+/// write completes while the lock is held and this test fails.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_an_offline_play_waits_for_the_write_in_flight() {
+    use pharos_core::OfflineWrite::{Repeat, Stored};
+    use sqlx::Connection;
+    let Ok(url) = std::env::var("PHAROS_TEST_POSTGRES_URL") else {
+        eprintln!("SKIP postgres_an_offline_play_waits_for_the_write_in_flight: PHAROS_TEST_POSTGRES_URL unset");
+        return;
+    };
+    let url = fresh_postgres_url(&url, "offline_lock").await;
+    let store = pharos_store_sqlx::postgres::PostgresStore::connect(&url)
+        .await
+        .expect("connect postgres");
+    let rec = user_record("offline lock");
+    let uid = rec.id;
+    UserStore::create(&store, rec).await.unwrap();
+    let item: MediaId = 8_902;
+    MediaStore::put(&store, media_item(item, "Locked Item"))
+        .await
+        .unwrap();
+    let play = |at: i64, record_id: u64| pharos_core::OfflinePlay {
+        position_ticks: 1_000,
+        finished: false,
+        at,
+        at_moved: false,
+        record_id,
+    };
+    let (class, objid) = pharos_store_sqlx::postgres::offline_play_lock(uid, item).unwrap();
+    let mut other = sqlx::postgres::PgConnection::connect(&url).await.unwrap();
+    let mut held = other.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(class)
+        .bind(objid)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let write = store.record_offline_play(uid, item, play(1_700_000_100, 7));
+    tokio::pin!(write);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut write)
+            .await
+            .is_err(),
+        "the write went ahead while another write held the lock"
+    );
+    // It waits on that lock, and has taken no history id meanwhile.
+    let mut look = sqlx::postgres::PgConnection::connect(&url).await.unwrap();
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+           AND classid = $1::oid AND objid = $2::oid",
+    )
+    .bind(i64::from(class))
+    .bind(i64::from(u32::from_ne_bytes(objid.to_ne_bytes())))
+    .fetch_one(&mut look)
+    .await
+    .unwrap();
+    assert_eq!(waiting, 1, "the write is not waiting on the offline lock");
+    let taken: i64 = sqlx::query_scalar("SELECT count(*) FROM offline_record_history")
+        .fetch_one(&mut look)
+        .await
+        .unwrap();
+    assert_eq!(taken, 0, "an id was taken before the lock");
+    held.commit().await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), write)
+        .await
+        .expect("the write went on once the lock was free")
+        .unwrap();
+    assert!(matches!(first, Stored(_)), "{first:?}");
+    // 31 later records and a prune: 7 is still among the newest 32.
+    for n in 0..31_i64 {
+        let next = store
+            .record_offline_play(
+                uid,
+                item,
+                play(1_700_000_200 + n, 100 + u64::try_from(n).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next, Stored(_)), "{next:?}");
+    }
+    assert_eq!(
+        store
+            .record_offline_play(uid, item, play(1_800_000_000, 7))
+            .await
+            .unwrap(),
+        Repeat,
+        "a retained id is a repeat after the prune"
+    );
+    // One more and 7 is the oldest of 33: forgotten.
+    let next = store
+        .record_offline_play(uid, item, play(1_700_000_300, 200))
+        .await
+        .unwrap();
+    assert!(matches!(next, Stored(_)), "{next:?}");
+    assert!(!store.offline_record_accepted(uid, item, 7).await.unwrap());
 }
 
 /// V1587: a retire clears the copy's own translation rows and no other
