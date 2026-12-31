@@ -8265,12 +8265,12 @@ mod remote_ip_tests {
 
     #[test]
     fn public_addresses_are_remote() {
-        // The Lace incident's real client IP.
-        assert!(remote("62.169.136.4"));
+        // A public client IP, as a remote viewer has.
+        assert!(remote("9.9.9.9"));
         assert!(remote("8.8.8.8"));
         assert!(remote("2606:4700:4700::1111"));
         // host:port and bracketed-v6:port forms parse too.
-        assert!(remote("62.169.136.4:54321"));
+        assert!(remote("9.9.9.9:54321"));
         assert!(remote("[2606:4700:4700::1111]:443"));
     }
 
