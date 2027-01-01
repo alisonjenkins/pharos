@@ -885,9 +885,11 @@
             pkgs.python3Packages.opentelemetry-exporter-otlp-proto-grpc
           ];
           nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
+          # One list element per word: the nixpkgs update's makeWrapper no
+          # longer splits "--prefix PATH : …" written as one string.
           makeWrapperArgs = [
-            "--prefix PATH : ${pkgs.ffmpeg-headless}/bin"
-            "--set-default TORCH_HOME ${alignerTorchHome}"
+            "--prefix" "PATH" ":" "${pkgs.ffmpeg-headless}/bin"
+            "--set-default" "TORCH_HOME" "${alignerTorchHome}"
           ];
         };
         alignerImage = pkgs.dockerTools.streamLayeredImage {
