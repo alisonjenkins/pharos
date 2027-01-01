@@ -63,6 +63,9 @@
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.openssl ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.curl ];
+          # nixpkgs' cargoSetupHook otherwise sets AWS_LC_SYS_USE_SYSTEM, and
+          # there is no system AWS-LC here: aws-lc-sys builds its vendored one.
+          dontCargoUseSystemLibs = true;
           doCheck = false;
         };
 
