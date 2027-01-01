@@ -6538,10 +6538,15 @@ impl HlsSegmentCache {
         // leave it at zero (measured, ffmpeg 8.1); padding the front is what
         // actually restores the source timeline. A SEEK session needs no pad —
         // `-ss X` lands on source X exactly.
+        //
+        // B1611 — the delay is a bare number, which adelay reads as
+        // milliseconds. ffmpeg 9.1 reads a `ms` suffix as seconds (1700ms
+        // padded 1700 s, a 29-minute rendition of a 40 s clip) and 9.0 read an
+        // `s` suffix wrongly, so a suffix is right on one version only.
         let mut filters = Vec::new();
         if start_seg == 0 && audio_start_secs > 0.0 {
             filters.push(format!(
-                "adelay=delays={:.3}ms:all=1",
+                "adelay=delays={:.3}:all=1",
                 audio_start_secs * 1000.0
             ));
         }
@@ -15228,7 +15233,7 @@ mod tests {
         .unwrap();
         let joined = a.join(" ");
         assert!(
-            joined.contains("-af adelay=delays=1700.000ms:all=1"),
+            joined.contains("-af adelay=delays=1700.000:all=1"),
             "{joined}"
         );
         // The pad belongs before the encoder, not after it.
@@ -15247,7 +15252,7 @@ mod tests {
             (
                 0,
                 1.7,
-                "adelay=delays=1700.000ms:all=1,aresample=async=1:min_hard_comp=0.02",
+                "adelay=delays=1700.000:all=1,aresample=async=1:min_hard_comp=0.02",
             ),
         ] {
             let a = HlsSegmentCache::audio_hls_args(
