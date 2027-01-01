@@ -1325,7 +1325,7 @@ mod endpoint_tests {
     #[test]
     fn a_public_forwarded_address_is_outside_the_network() {
         let req = TestRequest::default()
-            .insert_header(("X-Forwarded-For", "75.161.182.180"))
+            .insert_header(("X-Forwarded-For", "9.9.9.9"))
             .to_http_request();
         let info = endpoint_info(&req);
         assert!(!info.is_in_network, "a public address is remote");
