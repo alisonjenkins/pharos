@@ -61,7 +61,7 @@ icu_provider = { version = "2", default-features = false, features = ["alloc", "
 indexmap = { version = "2" }
 itertools = { version = "0.13" }
 libc = { version = "0.2" }
-libsqlite3-sys = { version = "0.30", default-features = false, features = ["bundled", "pkg-config", "unlock_notify", "vcpkg"] }
+libsqlite3-sys = { version = "0.40", default-features = false, features = ["bundled", "pkg-config", "unlock_notify", "vcpkg"] }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
@@ -162,7 +162,7 @@ icu_provider = { version = "2", default-features = false, features = ["alloc", "
 indexmap = { version = "2" }
 itertools = { version = "0.13" }
 libc = { version = "0.2" }
-libsqlite3-sys = { version = "0.30", default-features = false, features = ["bundled", "pkg-config", "unlock_notify", "vcpkg"] }
+libsqlite3-sys = { version = "0.40", default-features = false, features = ["bundled", "pkg-config", "unlock_notify", "vcpkg"] }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
