@@ -805,6 +805,14 @@ pub fn host_frame_fresh() -> bool {
     false
 }
 
+pub fn media_sound(_id: &str) -> super::visualiser::Sound {
+    super::visualiser::Sound::Paused
+}
+
+pub fn new_canvas(_host_id: &str, _canvas_id: &str) -> bool {
+    false
+}
+
 pub fn media_playing(_id: &str) -> bool {
     false
 }

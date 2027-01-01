@@ -344,6 +344,22 @@ impl WebglSurface {
 }
 
 impl Surface for WebglSurface {
+    fn enter(&mut self, host_id: &str) {
+        let host = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(host_id));
+        if let Some(host) = host {
+            host.replace_children_with_node_1(&self.canvas);
+            self.since_read = BOX_READ_FRAMES;
+        }
+    }
+
+    fn place(&mut self, host_id: &str) {
+        if !self.canvas.is_connected() {
+            self.enter(host_id);
+        }
+    }
+
     fn needs_frame(&self) -> bool {
         self.context.get() != Context::Live
     }

@@ -62,6 +62,16 @@ pub mod wire {
     }
 }
 
+/// What a song's media element is doing, as far as the picture goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sound {
+    Playing,
+    /// Stopped part way through by someone.
+    Paused,
+    /// Over, or not started: one song is following another.
+    Between,
+}
+
 /// A visualiser look, or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Style {
@@ -253,6 +263,13 @@ impl Analysis {
             self.bins.iter_mut().for_each(|b| *b -= db);
             self.wave.iter_mut().for_each(|s| *s /= volume);
         }
+        self.update();
+    }
+
+    /// A frame of silence: the bars fall as they do when the music stops.
+    pub fn quiet(&mut self) {
+        self.bins.fill(f32::NEG_INFINITY);
+        self.wave.fill(0.0);
         self.update();
     }
 

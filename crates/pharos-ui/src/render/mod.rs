@@ -30,6 +30,13 @@ pub trait Surface {
     /// Draw one frame, sizing the canvas to its box first.
     fn draw(&mut self, frame: &Frame<'_>) -> Result<(), Fallback>;
 
+    /// Move the canvas into the element `host_id`, where it carries on with
+    /// the same context.
+    fn enter(&mut self, _host_id: &str) {}
+
+    /// [`Surface::enter`] when the canvas is no longer in the page.
+    fn place(&mut self, _host_id: &str) {}
+
     /// Whether the surface needs drawing even though nothing on screen
     /// changed, as while it waits out or recovers from a lost context.
     fn needs_frame(&self) -> bool {

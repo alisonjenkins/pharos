@@ -5057,6 +5057,35 @@ fn release_detached_taps() {
     });
 }
 
+/// What the media element `id` is doing, for the visualiser.
+pub fn media_sound(id: &str) -> super::visualiser::Sound {
+    use super::visualiser::Sound;
+    match video_element(id) {
+        Some(m) if m.ended() || m.current_src().is_empty() => Sound::Between,
+        Some(m) if !m.paused() => Sound::Playing,
+        Some(m) if m.played().length() > 0 => Sound::Paused,
+        _ => Sound::Between,
+    }
+}
+
+/// Put a new visualiser canvas `canvas_id` in the element `host_id`, in place
+/// of whatever is there; false when the host is not in the page.
+pub fn new_canvas(host_id: &str, canvas_id: &str) -> bool {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    let (Some(host), Ok(canvas)) = (
+        document.get_element_by_id(host_id),
+        document.create_element("canvas"),
+    ) else {
+        return false;
+    };
+    canvas.set_id(canvas_id);
+    canvas.set_class_name("pharos-visualiser");
+    host.replace_children_with_node_1(&canvas);
+    true
+}
+
 /// Whether the media element `id` has a source and is playing.
 pub fn media_playing(id: &str) -> bool {
     video_element(id).is_some_and(|m| !m.paused() && !m.current_src().is_empty())

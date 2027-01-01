@@ -191,6 +191,7 @@ pub mod tv_turn;
 pub mod versions;
 pub mod views;
 pub mod visualiser;
+mod visualiser_run;
 pub mod watch_link;
 pub mod watch_view;
 pub mod whats_new;

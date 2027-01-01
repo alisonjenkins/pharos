@@ -15,22 +15,21 @@ use super::platform;
 use super::playback::{clock, MediaEvent, MediaState};
 use super::queue::{Entry, QueueAction, Source};
 use super::style_picker::StylePicker;
-use super::visualiser::{Analysis, AudioTap, Style, STYLE_KEY};
+use super::visualiser::{AudioTap, Style, STYLE_KEY};
+#[cfg(not(all(feature = "mobile", target_os = "android")))]
+use super::visualiser_run;
 use super::watch_view::{
     not_transport, slider_key, total_ms, transport_key, use_shortcuts, Control, Volume,
     SEEK_STEP_MS, VIDEO_ID,
 };
 use pharos_client::api::{ClientEvent, ClientEventKind, ClientLevel, ItemRef, Lyrics};
 
-use crate::render::{self, Fallback, Frame, Surface};
+use crate::render::{self, Fallback};
 
 pub const CANVAS_ID: &str = "pharos-visualiser";
-#[cfg_attr(all(feature = "mobile", target_os = "android"), allow(dead_code))]
-const PREFERS_REDUCED_MOTION: &str = "(prefers-reduced-motion: reduce)";
-/// How often the theme colours are re-read, so a theme change mid-song
-/// retints without a style lookup every frame.
-const PALETTE_REFRESH_MS: f64 = 1000.0;
-
+/// The box the visualiser's canvas is moved into: the canvas outlives the
+/// screen, so the screen does not draw it itself (B1610).
+pub const HOST_ID: &str = "pharos-visualiser-host";
 /// How close the playhead must be to a requested seek to count as arrived.
 const SEEK_SETTLE_MS: u64 = 1_000;
 
@@ -106,13 +105,16 @@ fn note_stored(
 /// The analyser on this screen's media element. Web Audio routes an element
 /// once, so it outlives style changes and is shared with each visualiser.
 #[derive(Clone, Default)]
-struct Tap {
-    tap: Rc<RefCell<Option<Box<dyn AudioTap>>>>,
+pub(super) struct Tap {
+    pub(super) tap: Rc<RefCell<Option<Box<dyn AudioTap>>>>,
     tried: Rc<Cell<bool>>,
     /// Set when the host's engine plays the song and there is no element:
     /// whether it is playing. Nothing is tapped, and the visualiser follows
     /// this instead of the element.
-    on_host: Rc<Cell<Option<bool>>>,
+    pub(super) on_host: Rc<Cell<Option<bool>>>,
+    /// The song's media element, whose id changes as the song starts and as
+    /// it hands over to the next.
+    pub(super) media_id: Rc<Cell<&'static str>>,
     /// Why the last attempt waited, so each new reason is logged once.
     waiting: Rc<Cell<Option<&'static str>>>,
     /// The page draws a host's pushed frames: `on_host` then follows whether
@@ -133,13 +135,13 @@ impl Tap {
     /// from the element's `playing` as well as the visualiser's frames, so a
     /// song is tapped with the player shrunk too (B734, V682): the tap's
     /// running context is what keeps the output awake through a pause.
-    fn refresh_hosted(&self) {
+    pub(super) fn refresh_hosted(&self) {
         if self.hosted.get() {
             self.on_host.set(Some(platform::host_frame_fresh()));
         }
     }
 
-    fn connect(&self, media_id: &str) {
+    pub(super) fn connect(&self, media_id: &str) {
         if self.tried.get() || self.on_host.get().is_some() {
             return;
         }
@@ -259,6 +261,7 @@ pub fn ListenView(
     };
     let tap = use_hook(Tap::default);
     tap.on_host.set(on_host.then_some(!media.paused));
+    tap.media_id.set(media_id);
     // Lyrics, karaoke and the visualiser are sound with a picture: the
     // screen stays on while the song plays here, and may sleep once it is
     // paused or this view goes (051 FR-206).
@@ -376,10 +379,11 @@ pub fn ListenView(
             oncontextmenu: move |evt: MouseEvent| shortcuts.context_menu(&evt),
             onmousedown: move |evt: MouseEvent| shortcuts.mouse_down(&evt),
             "data-playing": if media.paused { "false" } else { "true" },
-            if let (false, Some(program), None) = (compact, current.program(), fallback()) {
+            // One screen in sight, one visualiser: a song still waiting to take
+            // over must not pull the canvas out of the one showing.
+            if let (true, Some(program), None) = (in_sight && !compact, current.program(), fallback()) {
                 Visualiser {
                     key: "{current.label()}",
-                    media_id,
                     style: current,
                     program,
                     tap: tap.clone(),
@@ -1052,15 +1056,14 @@ pub fn Icon(path: &'static str) -> Element {
     }
 }
 
-/// The canvas and its frame loop; remounted per style, so each style gets a
-/// fresh surface and a dropped one stops drawing.
+/// The canvas's place on this screen and its frame loop; remounted per style,
+/// so each style gets a fresh surface. The canvas itself carries on from song
+/// to song ([`visualiser_run`]).
 #[component]
 fn Visualiser(
     style: Style,
     program: render::Program,
     tap: Tap,
-    /// The `<audio>` element the tap reads.
-    media_id: &'static str,
     on_fallback: EventHandler<Fallback>,
 ) -> Element {
     // On the TV the page draws: this crate, built to wasm, runs the same
@@ -1091,26 +1094,14 @@ fn Visualiser(
     use_effect(move || {
         let tap = tap.clone();
         spawn(async move {
-            let opened = render::open(
-                CANVAS_ID,
-                program,
-                platform::prefers(PREFERS_REDUCED_MOTION),
-            );
-            let outcome = match opened {
-                Ok(surface) => {
-                    report(style, None);
-                    draw(surface, &tap, media_id).await
-                }
-                Err(f) => Err(f),
-            };
-            if let Err(f) = outcome {
+            if let Err(f) = visualiser_run::run(style, program, &tap).await {
                 report(style, Some(&f));
                 on_fallback.call(f);
             }
         });
     });
     rsx! {
-        canvas { id: CANVAS_ID, class: "pharos-visualiser", aria_hidden: "true" }
+        div { id: HOST_ID, class: "pharos-visualiser-host", aria_hidden: "true" }
     }
 }
 
@@ -1127,22 +1118,13 @@ pub async fn run_page_visualiser(style_label: &str) -> Result<(), Fallback> {
     // The app marks a page whose song plays in the host's engine: it pushes
     // the analysis, and there is no element to tap (ADR-0133).
     let tap = Tap::default();
+    tap.media_id.set(VIDEO_ID);
     if platform::host_frames() {
         *tap.tap.borrow_mut() = Some(platform::host_frame_tap());
         tap.hosted.set(true);
         tap.on_host.set(Some(false));
     }
-    let outcome = match render::open(
-        CANVAS_ID,
-        program,
-        platform::prefers(PREFERS_REDUCED_MOTION),
-    ) {
-        Ok(surface) => {
-            report(style, None);
-            draw(surface, &tap, VIDEO_ID).await
-        }
-        Err(f) => Err(f),
-    };
+    let outcome = visualiser_run::run(style, program, &tap).await;
     if let Err(f) = &outcome {
         report(style, Some(f));
     }
@@ -1152,7 +1134,7 @@ pub async fn run_page_visualiser(style_label: &str) -> Result<(), Fallback> {
 /// Log the renderer decision and send it as client events (016
 /// `renderer_mode`, and `webgl_context_lost` when that is the reason).
 #[cfg_attr(all(feature = "mobile", target_os = "android"), allow(dead_code))]
-fn report(style: Style, fallback: Option<&Fallback>) {
+pub(super) fn report(style: Style, fallback: Option<&Fallback>) {
     let (line, events) = renderer_signals(style, fallback);
     platform::info(&line);
     for event in events {
@@ -1196,88 +1178,12 @@ fn renderer_signals(style: Style, fallback: Option<&Fallback>) -> (String, Vec<C
     (line, events)
 }
 
-/// How long a paused visualiser waits between looks for the song playing
-/// again: a few looks a second rather than every frame (FR-706).
-const IDLE_CHECK_MS: u32 = 200;
-
-/// Whether the visualiser has nothing to draw: a frame is up, the song is
-/// paused and the surface needs no frame of its own.
-fn idle(drawn: bool, playing: bool, needs_frame: bool) -> bool {
-    drawn && !playing && !needs_frame
-}
-
-/// Draw every animation frame until the component unmounts (which drops
-/// this future) or the surface fails. A paused song keeps its last frame,
-/// so a headset spends no GPU time on a still picture, and the loop looks
-/// for play again every [`IDLE_CHECK_MS`] rather than every frame.
-#[cfg_attr(all(feature = "mobile", target_os = "android"), allow(dead_code))]
-async fn draw(
-    mut surface: Box<dyn Surface>,
-    tap: &Tap,
-    media_id: &'static str,
-) -> Result<(), Fallback> {
-    let start = platform::now_ms();
-    let mut palette = platform::theme_palette();
-    let mut palette_at = start;
-    let mut analysis: Option<Analysis> = None;
-    let mut analysed_rate = 0.0;
-    let mut drawn = false;
-    loop {
-        platform::animation_frame().await;
-        tap.refresh_hosted();
-        if idle(
-            drawn,
-            tap.on_host
-                .get()
-                .unwrap_or_else(|| platform::media_playing(media_id)),
-            surface.needs_frame(),
-        ) {
-            platform::sleep_ms(IDLE_CHECK_MS).await;
-            continue;
-        }
-        let now = platform::now_ms();
-        if now - palette_at >= PALETTE_REFRESH_MS {
-            palette = platform::theme_palette();
-            palette_at = now;
-        }
-        tap.connect(media_id);
-        let mut slot = tap.tap.borrow_mut();
-        let analysis = slot.as_mut().map(|t| {
-            // A song at another rate puts each bin at another frequency.
-            if analysis.is_none() || (t.sample_rate() - analysed_rate).abs() > 1.0 {
-                analysed_rate = t.sample_rate();
-                analysis = Some(Analysis::new(t.bins(), analysed_rate));
-            }
-            let a = analysis.get_or_insert_with(|| Analysis::new(t.bins(), analysed_rate));
-            a.read(t.as_mut());
-            &*a
-        });
-        surface.draw(&Frame {
-            time_s: Frame::clock(now, start),
-            palette,
-            level: analysis.map_or(0.0, Analysis::level),
-            data: analysis.map(Analysis::data),
-        })?;
-        drawn = true;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use crate::native::queue::Source;
-
-    /// FR-706: only a paused song with a frame up and a settled surface
-    /// waits; anything else draws on the next frame.
-    #[test]
-    fn a_paused_visualiser_waits_once_its_frame_is_up() {
-        assert!(idle(true, false, false));
-        assert!(!idle(false, false, false), "the first frame is drawn");
-        assert!(!idle(true, true, false), "a playing song draws");
-        assert!(!idle(true, false, true), "a recovering surface draws");
-    }
 
     /// ADR-0133: only a page drawing a host's frames lets the pushed frame
     /// decide whether the loop draws; the element path is left alone.
@@ -1913,12 +1819,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_style_mounts_a_canvas_behind_the_controls() {
+    fn the_default_style_mounts_the_visualisers_place_behind_the_controls() {
         let html = render("Teardrop", None);
-        assert!(
-            open_tag(&html, "canvas").contains(&format!(r#"id="{CANVAS_ID}""#)),
-            "{html}"
-        );
+        assert!(html.contains(&format!(r#"id="{HOST_ID}""#)), "{html}");
         assert!(html.contains("♪"));
     }
 
